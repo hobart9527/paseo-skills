@@ -9,7 +9,7 @@
 
 | 维度 | 核心指标 | 采集来源 | 🟢 健康 | 🟡 需关注 | 🔴 需收敛 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **D1 有效成本与摩擦税** | `frictionTax`（hook rewrite/ask/deny + 流程性 verify FAIL 占可控事件/tool calls 比重）、`dirty_worktree` 次数、Token/源码行、Compaction 次数 | `harness-metrics.jsonl` + Claude transcript + `git diff` | `compactions = 0`、`dirty_worktree = 0`、`file_limit ask ≤ 1` | `compactions = 1` 或 `dirty_worktree = 1–2` 或 `sanitize_paseo ≥ 3` | `compactions ≥ 2`、`dirty_worktree ≥ 3` 或人工打断 ≥ 4 |
+| **D1 有效成本与摩擦税** | `frictionTax`（hook rewrite/ask/deny 扣除正常 `role_late_bind` + 流程性 verify FAIL 占可控事件/tool calls 比重）、`dirty_worktree` 次数、Token/源码行、Compaction 次数 | `harness-metrics.jsonl` + Claude/Codex transcript + `git diff` | `compactions = 0`、`dirty_worktree = 0`、`file_limit ask ≤ 1` | `compactions = 1` 或 `dirty_worktree = 1–2` 或 `sanitize_paseo ≥ 3` | `compactions ≥ 2`、`dirty_worktree ≥ 3` 或人工打断 ≥ 4 |
 | **D2 Oracle 真实检出率** | `Required=yes` Verify 覆盖率、`unprovable` 拦截、`testMutations`、`mutationsCaught`（可选变异注入演练 `K/M`） | `tier2-verify` / `acceptance` + `risk-scan` + 变异抽检 | Verify 100% 可证明、无未授权断言削弱；变异检出率 `≥ 80%` | 存在 `testMutations` 需人工复核，或变异检出 `50%–79%` | 存在 `unprovable` 漏放、自然语言 Verify 或变异检出 `< 50%` |
 | **D3 真实时间阶段拆解** | 总墙钟跨度、各阶段占比（Recon / 契约 / 实现 / 门禁重试 / 审查等待）、Git 提交跨度 | Git commit 时间戳 + Paseo agent `createdAt` / transcript 首尾时间戳 | 重试与审查等待占比 `< 20%`；无长时间空等 | 契约+审查占比 `> 50%` 或单阶段明显卡顿 | 门禁/返工重试耗时超过正向开发耗时 |
 | **D4 Tier 路由校准度** | 初始判定 Tier (`tierInitial`) vs 最终所需 Tier (`tierRequired` / `tierFinal`)；中途溢出 / 降级次数 | `scanRepo` (`sourceFiles`, `scopes`) + `freeze-check` + 人工记录 | 一次定档命中（`tierInitial == tierFinal`） | Tier 3 结构降级 `handoff`（正常止损） | Tier 1 起手写到一半被 `file_limit`/`scope_cross` 强转 Tier 2 |

@@ -20,7 +20,7 @@ openspec/changes/<name>/
 
 ## Check, Delivery & Archive
 1. `openspec validate <name> --strict` exits 0 before coding.
-2. Mark finished tasks `[x]` and run `node "$PIPELINE_HOME"/tier2-verify.mjs <base> --change-dir openspec/changes/<name>` (Verify, drift, `risk-scan.mjs`). If `REVIEW_REQUIRED`, run 1+1 reviewer and `pipeline-run.mjs record-review --mode tier2`.
-3. After `/ship` merges to `<default>`, run `openspec archive <name> -y` on `<default>`.
+2. Mark finished tasks `[x]` and run `node "$PIPELINE_HOME"/tier2-verify.mjs <base> --change-dir openspec/changes/<name>` (Verify, drift, `risk-scan.mjs`). If `REVIEW_REQUIRED`, run 1+1 reviewer and `pipeline-run.mjs record-review --mode tier2` (record `BLOCKED` too via `--verdict PASS|BLOCKED|HUMAN_ACCEPT`).
+3. After `/ship` merges to `<default>`, run `openspec archive <name> -y` on `<default>` and start a fresh session for the next feature.
 
 Grows into concurrent DAG (`tasks >= 4` and `maxWidth >= 3`, or `maxWidth >= 2`, `weightedSpeedup >= 1.8`): switch `.openspec.yaml` to `schema: paseo-pipeline`, add `Depends on:` + `proposal.md`, run `acceptance sync` + `/paseo-pipeline`.

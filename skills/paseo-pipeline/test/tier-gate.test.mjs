@@ -940,6 +940,7 @@ test('P1-1 large_file asks once, promotes via askedSigs after disk change, prese
     assert.equal(riskBlock.verdict, 'block');
     assert.equal(riskBlock.reasonCode, 'risk_sentinel');
     assert.ok(riskBlock.reason.includes(`pipeline-run.mjs risk-scan ${baseSha}`), riskBlock.reason);
+    assert.match(riskBlock.reason, /pipeline-run\.mjs record-review --mode tier1 --verdict PASS\|BLOCKED\|HUMAN_ACCEPT --reviewer <id> --sha <commit-sha>/);
 
     sh(riskRoot, 'add', '.');
     sh(riskRoot, 'commit', '-qm', 'commit auth fix');

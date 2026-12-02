@@ -10,6 +10,7 @@ const script = fileURLToPath(new URL('../merge-task.mjs', import.meta.url));
 const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
 // `node --test` refuses to run nested files when this leaks in from the outer run.
 delete env.NODE_TEST_CONTEXT;
+if (!env.PIPELINE_TELEMETRY_FILE && !env.PIPELINE_TELEMETRY) env.PIPELINE_TELEMETRY = 'off';
 
 const WORKER = '9b2f4c1e-2222-4a2b-8c3d-000000000002';
 const OTHER_WORKER = '9b2f4c1e-4444-4a2b-8c3d-000000000004';

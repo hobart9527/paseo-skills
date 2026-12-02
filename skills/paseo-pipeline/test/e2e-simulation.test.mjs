@@ -18,6 +18,7 @@ const env = {
   GIT_COMMITTER_EMAIL: 'tester@test.local',
 };
 delete env.NODE_TEST_CONTEXT;
+if (!env.PIPELINE_TELEMETRY_FILE && !env.PIPELINE_TELEMETRY) env.PIPELINE_TELEMETRY = 'off';
 
 // One worker per task; these are distinct agents, not distinct process roles.
 const GONGBU_1 = '11111111-0002-4000-8000-000000000002';

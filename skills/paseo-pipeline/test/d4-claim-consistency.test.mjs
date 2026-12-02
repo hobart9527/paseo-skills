@@ -25,6 +25,7 @@ const env = {
   GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t',
 };
 delete env.NODE_TEST_CONTEXT;
+if (!env.PIPELINE_TELEMETRY_FILE && !env.PIPELINE_TELEMETRY) env.PIPELINE_TELEMETRY = 'off';
 
 function git(cwd, ...args) {
   const r = spawnSync('git', args, { cwd, env, encoding: 'utf8' });

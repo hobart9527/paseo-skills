@@ -73,9 +73,20 @@ function fastLinkedWorktreeTarget(target) {
   }
 }
 
-function hasHandoffProgress(wtInfo) {
-  if (fs.existsSync(path.join(wtInfo.wtRoot, 'handoff-progress.md'))) return true;
-  return Boolean(wtInfo.gitDir && fs.existsSync(path.join(wtInfo.gitDir, 'handoff-progress.md')));
+function hasHandoffProgress(wtInfo, compactAt = 0) {
+  const candidates = [
+    path.join(wtInfo.wtRoot, 'handoff-progress.md'),
+    wtInfo.gitDir ? path.join(wtInfo.gitDir, 'handoff-progress.md') : null,
+  ].filter(Boolean);
+  for (const filePath of candidates) {
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile()) continue;
+      if (!(typeof compactAt === 'number' && compactAt > 0)) return true;
+      if (st.mtimeMs + 50 >= compactAt) return true;
+    } catch {}
+  }
+  return false;
 }
 
 function isHeavyWorktreeExempt(rel) {
@@ -87,7 +98,6 @@ function isHeavyWorktreeExempt(rel) {
 
 async function assessHeavyWorktreeWrite(wtInfo, sessionId) {
   if (isHeavyWorktreeExempt(wtInfo.rel)) return;
-  if (hasHandoffProgress(wtInfo)) return;
   const limit = inlineCompactLimit();
   if (limit <= 0) return;
   const sFile = inlineStateFile(sessionId);
@@ -101,6 +111,7 @@ async function assessHeavyWorktreeWrite(wtInfo, sessionId) {
   const meta = state?.__meta && typeof state.__meta === 'object' && !Array.isArray(state.__meta) ? state.__meta : null;
   const count = Number.isInteger(meta?.compactCount) ? meta.compactCount : 0;
   if (count < limit) return;
+  if (hasHandoffProgress(wtInfo, meta?.compactAt)) return;
 
   const approvedCount = Number(meta.compactApproved?.[wtInfo.wtRoot] ?? 0);
   if (approvedCount > 0) return;
@@ -123,7 +134,7 @@ async function assessHeavyWorktreeWrite(wtInfo, sessionId) {
     fs.writeFileSync(sFile, JSON.stringify({ ...state, __meta: nextMeta }));
   } catch {}
   const { recordEvent } = await import('../lib/telemetry.mjs');
-  recordEvent('tier_write', { tier: '2', action: 'ask', reasonCode: 'worktree_compact_heavy', count });
+  recordEvent('tier_write', { tier: '2', action: 'ask', reasonCode: 'worktree_compact_heavy', count }, { cwd: wtInfo.wtRoot });
   const reason = [
     `[tier-gate] 当前 worktree 会话已累计压缩 ${count} 次（≥${limit} 次重上下文红线），正试图继续修改源码 \`${wtInfo.rel}\`。`,
     '重/已压缩会话禁止无契约硬扩或连写业务代码；请先暂停业务编码：',
@@ -151,13 +162,14 @@ async function main() {
     target,
     sessionId: payload.session_id,
   });
+  const eventCwd = verdict.root || payload?.cwd || path.dirname(target);
   if (verdict.verdict === 'deny') {
     const { recordEvent } = await import('../lib/telemetry.mjs');
-    recordEvent('tier_write', { tier: '1', action: 'deny', reasonCode: verdict.reasonCode || 'tier1_limit' });
+    recordEvent('tier_write', { tier: '1', action: 'deny', reasonCode: verdict.reasonCode || 'tier1_limit' }, { cwd: eventCwd });
     console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: verdict.reason } }));
   } else if (verdict.verdict === 'ask') {
     const { recordEvent } = await import('../lib/telemetry.mjs');
-    recordEvent('tier_write', { tier: '1', action: 'ask', reasonCode: verdict.reasonCode || 'tier1_limit' });
+    recordEvent('tier_write', { tier: '1', action: 'ask', reasonCode: verdict.reasonCode || 'tier1_limit' }, { cwd: eventCwd });
     console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: `[tier-gate] ${verdict.reason}` } }));
   }
 }

@@ -244,3 +244,15 @@ node benchmarks/pipeline/replay-history.mjs --session <id>
 ```
 
 Use `--compare <git-ref>` before and after hook edits to verify latency improvements, friction reduction, and zero false negatives against `<git-ref>`.
+
+## Design-debt audit (prompt-change baseline)
+
+`replay-history.mjs` measures hooks, not what the model writes. `debt-audit.mjs` measures code outcome from git alone: it finds cleanup commits (dedupe / consolidate / remove legacy), blames the source lines each one deleted or rewrote, and reports which earlier commits introduced that debt, per month and per `Pipeline-Role`:
+
+```
+node benchmarks/pipeline/debt-audit.mjs --repo ../approval-hub --since 2026-09-01
+node benchmarks/pipeline/debt-audit.mjs --repo ../approval-hub --since 2026-09-01 --json --out /tmp/debt.json \
+  --judge 'claude -p --model flash --setting-sources "" --tools "" --no-session-persistence' --judge-limit 1000
+```
+
+Without `--judge` the counts are an upper bound (feature iteration and schema evolution look like cleanup). The judge reads one introducer/cleanup pair on stdin and prints `DEBT` or `NOT_DEBT`. Recent months are right-censored, so compare months that have had time to be cleaned. The judged introducer list is the candidate pool for prompt A/B replays.

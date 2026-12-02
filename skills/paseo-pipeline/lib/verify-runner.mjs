@@ -16,6 +16,9 @@ export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capt
   return new Promise((resolve) => {
     const childEnv = { ...process.env };
     delete childEnv.NODE_TEST_CONTEXT;
+    if (process.env.NODE_TEST_CONTEXT && !childEnv.PIPELINE_TELEMETRY_FILE && !childEnv.PIPELINE_TELEMETRY) {
+      childEnv.PIPELINE_TELEMETRY = 'off';
+    }
     const child = spawn('/bin/bash', ['-c', `set -o pipefail; ${command}`], {
       cwd,
       env: childEnv,
@@ -94,14 +97,20 @@ export async function runVerifyCommand(command, { cwd = process.cwd(), timeout =
   };
 }
 
-export function discoverPackageVerifyCommands(rootDir, baseRef) {
-  const diffRes = runGit(rootDir, ['diff', '--name-only', `${baseRef}...HEAD`]);
-  const changed = diffRes.status === 0 ? diffRes.stdout.split(/\r?\n/).filter(Boolean) : [];
+export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null } = {}) {
+  let changed = [];
+  if (Array.isArray(files) && files.length > 0) {
+    changed = files;
+  } else {
+    const diffRes = runGit(rootDir, ['diff', '--name-only', `${baseRef}...HEAD`]);
+    changed = diffRes.status === 0 ? diffRes.stdout.split(/\r?\n/).filter(Boolean) : [];
+  }
   if (!changed.length) return [];
+  const realRoot = (() => { try { return fs.realpathSync(rootDir); } catch { return path.resolve(rootDir); } })();
   const pkgDirs = new Set();
   for (const rel of changed) {
-    let dir = path.dirname(path.resolve(rootDir, rel));
-    while (dir.startsWith(rootDir)) {
+    let dir = path.dirname(path.resolve(realRoot, rel));
+    while (dir === realRoot || dir.startsWith(`${realRoot}${path.sep}`)) {
       const pkg = path.join(dir, 'package.json');
       if (fs.existsSync(pkg)) { pkgDirs.add(dir); break; }
       const parent = path.dirname(dir);
@@ -115,7 +124,7 @@ export function discoverPackageVerifyCommands(rootDir, baseRef) {
       const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
       const testScript = pkg?.scripts?.test;
       if (typeof testScript === 'string' && testScript.trim() && !/no test specified/i.test(testScript)) {
-        const relDir = path.relative(rootDir, dir) || '.';
+        const relDir = path.relative(realRoot, dir) || '.';
         cmds.push(relDir === '.' ? 'npm test' : `npm --prefix ${JSON.stringify(relDir)} test`);
       }
     } catch {}

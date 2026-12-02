@@ -39,6 +39,7 @@ Goal: merge the current branch into `<default>`, push to `origin`, then ask once
      3. Paseo workspace: `list_workspaces` matching `<source>` path; archive only when `kind=worktree`, no child workspace uses it as `parentWorkspaceId`, and `list_agents --cwd` shows no other `running` agent (run last if this session is inside it).
      4. Linked worktree (when not owned by a Paseo workspace): `git worktree remove <path>` from `<main-dir>`.
      5. Local branch: `git branch -d <source>` from `<main-dir>` (only after worktree removal is confirmed via `git worktree list`).
+     6. Stale handoff file (if untracked `handoff-progress.md` sits in `<main-dir>` or the cleaned worktree): remove it so future compactions do not read stale progress.
 
 ## Exceptions & Options
 

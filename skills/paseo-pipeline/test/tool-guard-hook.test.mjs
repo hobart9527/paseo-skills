@@ -713,3 +713,32 @@ test('tool guard checks repeated_failure before rewrite exit and expands ~ in ta
   }, { HOME: fakeHome, PASEO_HOME: fakeHome, PIPELINE_TELEMETRY_FILE: tel, state });
   assert.equal(unmappedHandoffAutoReview.permissionDecision, 'deny');
 });
+
+test('create_agent telemetry separates clean role_late_bind from sanitize_paseo error rewrites', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-role-tel-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const tel = path.join(tmp, 'metrics.jsonl');
+  const pHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-phome-'));
+  t.after(() => fs.rmSync(pHome, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(pHome, 'config.json'), JSON.stringify({ daemon: { agentProfiles: [
+    { id: 'agent_profile_anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt', modeId: 'full-access', thinkingOptionId: 'high' },
+  ] } }));
+
+  const lateBind = guard({
+    tool_name: 'mcp__paseo__create_agent',
+    tool_input: { provider: 'anchasi', title: 'Review fix', initialPrompt: 'Inspect commit' },
+  }, { PASEO_HOME: pHome, PIPELINE_TELEMETRY_FILE: tel, state: tmp });
+  assert.equal(lateBind.permissionDecision, 'allow');
+  assert.equal(lateBind.updatedInput.provider, 'codex/gpt');
+
+  const dirtyRewrite = guard({
+    tool_name: 'mcp__paseo__create_agent',
+    tool_input: { provider: 'codex/gpt', serverId: 'srv_invalid', title: 'Review fix', initialPrompt: 'Inspect commit' },
+  }, { PASEO_HOME: pHome, PIPELINE_TELEMETRY_FILE: tel, state: tmp });
+  assert.equal(dirtyRewrite.permissionDecision, 'allow');
+
+  const lines = fs.readFileSync(tel, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].reasonCode, 'role_late_bind');
+  assert.equal(lines[1].reasonCode, 'sanitize_paseo');
+});

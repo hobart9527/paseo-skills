@@ -26,6 +26,7 @@ const baseEnv = {
   GIT_COMMITTER_EMAIL: 'sandbox@test.local',
 };
 delete baseEnv.NODE_TEST_CONTEXT;
+if (!baseEnv.PIPELINE_TELEMETRY_FILE && !baseEnv.PIPELINE_TELEMETRY) baseEnv.PIPELINE_TELEMETRY = 'off';
 
 function fakePaseo(cwd) {
   const bin = path.join(cwd, '.fake-bin');

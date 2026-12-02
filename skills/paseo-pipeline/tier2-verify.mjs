@@ -7,10 +7,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseOptions } from './lib/cli.mjs';
-import { runGit } from './lib/git.mjs';
+import { runGit, primaryWorktree } from './lib/git.mjs';
 import { repoContext } from './lib/tier-gate.mjs';
 import { loadSpecTree, scanScenVerify, analyzeSpecTree, findStaleChanges } from './lib/spec-scan.mjs';
-import { parseTasks, isFileWithinScopes } from './lib/tasks.mjs';
+import { parseTasks, isFileWithinScopes, verifyLegs } from './lib/tasks.mjs';
 import { runVerifyCommand, discoverPackageVerifyCommands } from './lib/verify-runner.mjs';
 import { proveVerifyCommand } from './lib/verify-policy.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
@@ -77,6 +77,7 @@ let scopeUnion = [];
 let currentChangeName = null;
 
 const startedAt = Date.now();
+const repoOrigin = primaryWorktree(ctx.root) || ctx.root;
 const isolatedWorktree = !ctx.isPrimary;
 if (!isolatedWorktree || dirty) {
   const reasonCode = !isolatedWorktree ? 'not_worktree' : 'dirty_worktree';
@@ -88,7 +89,8 @@ if (!isolatedWorktree || dirty) {
     riskClasses: [],
     unprovableCount: 0,
     reasonCode,
-  });
+    repo: repoOrigin,
+  }, { cwd: ctx.root });
   const failReport = {
     verdict: 'FAIL',
     repo: ctx.root,
@@ -286,6 +288,44 @@ if (changeDir && scopeUnion.length > 0) {
   }
 }
 
+const VAL_TOK = `(?:"[^"]+"|'[^']+'|\\S+)`;
+const CWD_OPT_RE = new RegExp(`(?:^|\\s)(?:--prefix|-C|--dir|--cwd)(?:=${VAL_TOK}|\\s+${VAL_TOK})(?=\\s|$)`, 'g');
+const NAMESPACED_TEST_LEG = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:npm|pnpm|yarn|bun)\s+(?:--\S+(?:=\S+)?\s+)*(?:run(?:-script)?\s+)?(?:--\S+(?:=\S+)?\s+)*[A-Za-z0-9._-]+:test(?=\s|$)/i;
+const NARROW_TEST_FILTER = /(?:^|\s)(?:-t|-g|-k|--grep|--test-name-pattern|--testNamePattern)(?:=|\s|$)|(?:^|\s)--\s+(?!-)\S/i;
+const RUN_ALL_LEG = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:bash|sh)\s+)?(?:\.\/)?(?:[\w.-]+\/)*run-all\.sh(?:\s|$)/i;
+
+function isBroadLeg(leg) {
+  if (leg.broad) return !NARROW_TEST_FILTER.test(leg.command);
+  if (RUN_ALL_LEG.test(leg.command)) {
+    return leg.command.replace(RUN_ALL_LEG, '').trim().length === 0;
+  }
+  if (leg.paths.length > 0 || NARROW_TEST_FILTER.test(leg.command)) return false;
+  const stripped = leg.command.replace(CWD_OPT_RE, ' ').trim();
+  if (!NAMESPACED_TEST_LEG.test(stripped)) return false;
+  const rest = stripped.replace(NAMESPACED_TEST_LEG, '').trim();
+  if (!rest) return true;
+  return rest.split(/\s+/).every((tok) => tok.startsWith('-'));
+}
+
+function hasBroadTestSuite(cmds) {
+  return cmds.some((cmd) => verifyLegs(cmd).some((leg) => isBroadLeg(leg)));
+}
+
+const risk = scanRepo({ cwd, base, head: tip, workingTree: false });
+if (verifyCommands.length > 0 && !hasBroadTestSuite(verifyCommands) && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)) {
+  const triggers = [];
+  if (risk.classes.includes('persistence')) triggers.push('persistence');
+  if (risk.sourceFiles.length > 10) triggers.push(`${risk.sourceFiles.length} source files`);
+  const trigger = triggers.join(' + ');
+  for (const cmd of discoverPackageVerifyCommands(ctx.root, base, { files: risk.sourceFiles })) {
+    if (!verifyCommands.includes(cmd)) {
+      verifyCommands.push(cmd);
+      if (!autoDiscoveredVerify.includes(cmd)) autoDiscoveredVerify.push(cmd);
+      advisories.push(`AUTO_FULL_VERIFY: appended package test suite (${cmd}) because change touches ${trigger}`);
+    }
+  }
+}
+
 const unprovableVerify = [];
 const provableCommands = [];
 for (const cmd of verifyCommands) {
@@ -364,7 +404,6 @@ if (prechecksOk) {
   }
 }
 
-const risk = scanRepo({ cwd, base, head: dirty ? null : tip, workingTree: Boolean(dirty) });
 const reviewSignoff = findReviewSignoff({ cwd, changeDir, sha: tip, mode: 'tier2' });
 const reviewBlocked = reviewSignoff?.verdict === 'BLOCKED';
 const reviewSatisfied = !risk.reviewRequired || ['PASS', 'HUMAN_ACCEPT'].includes(reviewSignoff?.verdict);
@@ -397,6 +436,7 @@ recordEvent('tier2_verify', {
   durationMs: Date.now() - startedAt,
   riskClasses: risk.classes,
   unprovableCount: unprovableVerify.length,
+  repo: repoOrigin,
   reasonCode: !isolatedWorktree ? 'not_worktree'
     : (dirty ? 'dirty_worktree'
       : (unprovableVerify.length ? 'unprovable_verify'
@@ -404,7 +444,7 @@ recordEvent('tier2_verify', {
           : (!contractOk ? (collidingScenarios.length ? 'colliding_scen' : (taskErrors.length ? 'tasks_invalid' : 'openspec_invalid'))
             : (!allVerifyPassed ? 'verify_failed'
               : (reviewBlocked ? 'review_blocked' : undefined)))))),
-});
+}, { cwd: ctx.root });
 
 const report = {
   verdict,
@@ -461,7 +501,7 @@ if (parsed.options.json) {
     console.error(`FAIL: no Verify commands supplied or extracted from specs.\nHINT: for Contract: none, pass \`--verify "<cmd>"\` or \`--auto-verify\` (e.g. pipeline-run.mjs tier2-verify ${base} --verify "<cmd>")`);
   }
   for (const adv of advisories) console.log(`ADVISE: ${adv}`);
-  if (uncheckedTasks.length) console.log(`WARN: unchecked tasks in tasks.md: ${uncheckedTasks.join(', ')}`);
+  if (uncheckedTasks.length) console.log(`WARN: unchecked tasks in tasks.md: ${uncheckedTasks.join(', ')} (all ${verifyResults.length} extracted Verify command(s) still executed)`);
   for (const r of verifyResults) console.log(`${r.ok ? 'PASS' : 'FAIL'} verify (${r.durationMs}ms${r.cached ? `, cached @ ${tip.slice(0, 7)}` : ''}): ${r.command}`);
   if (reviewBlocked) {
     console.error(`FAIL: Tier 2 review BLOCKED (${reviewSignoff.reviewer}@${tip.slice(0, 7)}${reviewSignoff.reason ? `: ${reviewSignoff.reason}` : ''})`);

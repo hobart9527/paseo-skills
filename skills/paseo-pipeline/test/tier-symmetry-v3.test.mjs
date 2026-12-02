@@ -36,6 +36,7 @@ const git = (cwd, ...args) =>
 const runNode = (script, cwd, args = [], extraEnv = {}) => {
   const env = { ...process.env, ...extraEnv };
   delete env.NODE_TEST_CONTEXT;
+  if (!env.PIPELINE_TELEMETRY_FILE && !env.PIPELINE_TELEMETRY) env.PIPELINE_TELEMETRY = 'off';
   return spawnSync(process.execPath, [script, ...args], {
     cwd,
     encoding: 'utf8',
@@ -769,4 +770,116 @@ test('compactCount tracks worktree compactions, surfaces PIPELINE_HOME, and asks
 
   fs.writeFileSync(path.join(wt2, 'handoff-progress.md'), '# Progress\n');
   assert.equal(writeProbe(srcFile2).stdout.trim(), '');
+
+  // Stale handoff-progress.md (mtime < compactAt) must NOT bypass worktree_compact_heavy until refreshed post-compact
+  const wt3 = `${root}-cmp3`;
+  git(root, 'worktree', 'add', '-q', '-b', 'feat/cmp-heavy-3', wt3);
+  t.after(() => fs.rmSync(wt3, { recursive: true, force: true }));
+  const staleHandoff = path.join(wt3, 'handoff-progress.md');
+  fs.writeFileSync(staleHandoff, '# Old Batch Progress\n');
+  const past = new Date(Date.now() - 120_000);
+  fs.utimesSync(staleHandoff, past, past);
+  const srcFile3 = path.join(wt3, 'src', 'app3.js');
+  fs.mkdirSync(path.dirname(srcFile3), { recursive: true });
+  fs.writeFileSync(srcFile3, 'export const d = 4;\n');
+  const staleAsk = JSON.parse(writeProbe(srcFile3).stdout);
+  assert.equal(staleAsk.hookSpecificOutput.permissionDecision, 'ask');
+  fs.writeFileSync(staleHandoff, '# Fresh Post-Compact Progress\n');
+  assert.equal(writeProbe(srcFile3).stdout.trim(), '');
+});
+
+test('tier2-verify auto-appends package test suite on persistence changes when Verify is narrow', (t) => {
+  const root = makeRepo(t);
+  fs.mkdirSync(path.join(root, 'packages/server/src/db'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'packages/server/test'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'packages/server/package.json'), JSON.stringify({
+    name: 'srv',
+    type: 'module',
+    scripts: { test: 'node --test test/*.test.mjs' },
+  }));
+  fs.writeFileSync(path.join(root, 'packages/server/test/narrow.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; test("narrow", () => assert.ok(true));\n');
+  fs.writeFileSync(path.join(root, 'packages/server/test/chain.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; test("chain", () => assert.equal(1, 2));\n');
+  git(root, 'add', '.');
+  git(root, 'commit', '-qm', 'seed server package');
+
+  const wt = `${root}-persist`;
+  git(root, 'worktree', 'add', '-q', '-b', 'feat/persist', wt);
+  t.after(() => fs.rmSync(wt, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(wt, 'packages/server/src/db'), { recursive: true });
+  fs.writeFileSync(path.join(wt, 'packages/server/src/db/schema-v18-migration.ts'), 'export const v18 = true;\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'add v18 migration');
+
+  const telFile = path.join(path.dirname(root), 'metrics-persist.jsonl');
+  const failRes = runNode(TIER2_VERIFY, wt, ['main', '--verify', 'node --test packages/server/test/narrow.test.mjs', '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
+  assert.equal(failRes.status, 1);
+  const failJson = JSON.parse(failRes.stdout);
+  assert.equal(failJson.verdict, 'FAIL');
+  assert.ok(failJson.autoDiscoveredVerify.includes('npm --prefix "packages/server" test'));
+  assert.ok(failJson.advisories.some((a) => a.includes('AUTO_FULL_VERIFY') && a.includes('persistence')));
+
+  // Once the full package suite passes, tier2-verify succeeds (REVIEW_REQUIRED because persistence) and does not duplicate broad suites
+  fs.writeFileSync(path.join(wt, 'packages/server/test/chain.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; test("chain", () => assert.equal(1, 1));\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'fix chain test');
+  const okRes = runNode(TIER2_VERIFY, wt, ['main', '--verify', 'node --test packages/server/test/narrow.test.mjs', '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
+  assert.equal(okRes.status, 0, okRes.stderr + okRes.stdout);
+  const okJson = JSON.parse(okRes.stdout);
+  assert.equal(okJson.verdict, 'REVIEW_REQUIRED');
+  assert.equal(okJson.verifyResults.length, 2);
+
+  const broadAlready = runNode(TIER2_VERIFY, wt, ['main', '--verify', 'npm --prefix "packages/server" test', '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
+  assert.equal(broadAlready.status, 0, broadAlready.stderr + broadAlready.stdout);
+  assert.deepEqual(JSON.parse(broadAlready.stdout).autoDiscoveredVerify, []);
+});
+
+test('tier2-verify escalates persistence changes even when Verify uses a scoped namespaced script', (t) => {
+  const root = makeRepo(t);
+  fs.mkdirSync(path.join(root, 'packages/server/src/db'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'packages/server/test'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+    name: 'monorepo',
+    type: 'module',
+    scripts: { 'server:test': 'node --test' },
+  }));
+  fs.writeFileSync(path.join(root, 'packages/server/package.json'), JSON.stringify({
+    name: 'srv',
+    type: 'module',
+    scripts: { test: 'node --test test/*.test.mjs' },
+  }));
+  fs.writeFileSync(path.join(root, 'packages/server/test/narrow.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; test("narrow", () => assert.ok(true));\n');
+  fs.writeFileSync(path.join(root, 'packages/server/test/chain.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; test("chain", () => assert.equal(1, 2));\n');
+  git(root, 'add', '.');
+  git(root, 'commit', '-qm', 'seed monorepo package');
+
+  const wt = `${root}-persist-ns`;
+  git(root, 'worktree', 'add', '-q', '-b', 'feat/persist-ns', wt);
+  t.after(() => fs.rmSync(wt, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(wt, 'packages/server/src/db'), { recursive: true });
+  fs.writeFileSync(path.join(wt, 'packages/server/src/db/schema-v19-migration.ts'), 'export const v19 = true;\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'add v19 migration');
+
+  const telFile = path.join(path.dirname(root), 'metrics-persist-ns.jsonl');
+  const scopedCmd = 'npm run server:test -- packages/server/test/narrow.test.mjs';
+  const failRes = runNode(TIER2_VERIFY, wt, ['main', '--verify', scopedCmd, '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
+  assert.equal(failRes.status, 1, failRes.stderr + failRes.stdout);
+  const failJson = JSON.parse(failRes.stdout);
+  assert.equal(failJson.verdict, 'FAIL');
+  assert.equal(failJson.unprovableVerify.length, 0);
+  assert.ok(failJson.autoDiscoveredVerify.includes('npm --prefix "packages/server" test'));
+  assert.ok(failJson.advisories.some((a) => a.includes('AUTO_FULL_VERIFY') && a.includes('persistence')));
+
+  fs.writeFileSync(path.join(wt, 'packages/server/test/chain.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; test("chain", () => assert.equal(1, 1));\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'fix chain test');
+  const okRes = runNode(TIER2_VERIFY, wt, ['main', '--verify', scopedCmd, '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
+  assert.equal(okRes.status, 0, okRes.stderr + okRes.stdout);
+  const okJson = JSON.parse(okRes.stdout);
+  assert.equal(okJson.verdict, 'REVIEW_REQUIRED');
+  assert.equal(okJson.verifyResults.length, 2);
+
+  const bareBroad = runNode(TIER2_VERIFY, wt, ['main', '--verify', 'npm run server:test', '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
+  assert.equal(bareBroad.status, 0, bareBroad.stderr + bareBroad.stdout);
+  assert.deepEqual(JSON.parse(bareBroad.stdout).autoDiscoveredVerify, []);
 });

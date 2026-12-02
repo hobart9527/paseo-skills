@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { recordEvent } from '../lib/telemetry.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '../../..');
@@ -386,6 +387,173 @@ test('scorecard-5d tracks multi-line bash-only turns and flags YELLOW:fragmented
     assert.equal(batchReport.dimensions.d3.avgToolsPerTurn, 2);
     assert.equal(batchReport.dimensions.d3.bashOnlyTurns, 0);
     assert.ok(!batchReport.healthFlags.includes('YELLOW:fragmented_turns'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('scorecard-5d excludes role_late_bind from frictionTotal, filters by repo, falls back for unlabelled Tier 2, and parses Codex rollouts', () => {
+  const tmp = makeTempDir('scorecard-5d-p1-');
+  try {
+    const repo = path.join(tmp, 'target-repo');
+    const paseoHome = path.join(tmp, 'paseo-home');
+    const claudeProjects = path.join(tmp, 'claude-projects');
+    const codexSessions = path.join(tmp, 'codex-sessions', '2026', '12', '02');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(paseoHome, 'agents', 'target-repo'), { recursive: true });
+    fs.mkdirSync(claudeProjects, { recursive: true });
+    fs.mkdirSync(codexSessions, { recursive: true });
+
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.name', 'Test User']);
+    git(repo, ['config', 'user.email', 'test@example.com']);
+    fs.writeFileSync(path.join(repo, 'src/a.js'), 'export const a = 1;\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init'], {
+      GIT_AUTHOR_DATE: '2026-12-02T04:00:00Z',
+      GIT_COMMITTER_DATE: '2026-12-02T04:00:00Z',
+    });
+    const baseSha = git(repo, ['rev-parse', 'HEAD']);
+
+    const changeDir = path.join(repo, 'openspec/changes/tier2-chg');
+    fs.mkdirSync(path.join(changeDir, 'specs/core'), { recursive: true });
+    fs.writeFileSync(path.join(changeDir, 'specs/core/spec.md'), '### Requirement: R1\n#### Scenario: SCEN-T2-01\n- WHEN x THEN y\n');
+    fs.writeFileSync(path.join(repo, 'src/a.js'), 'export const a = 2;\nexport const b = 3;\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'feat: tier2 work'], {
+      GIT_AUTHOR_DATE: '2026-12-02T05:00:00Z',
+      GIT_COMMITTER_DATE: '2026-12-02T05:00:00Z',
+    });
+
+    const codexSid = '01a2341b-74cf-7e42-b0bf-e0fe9606f226';
+    fs.writeFileSync(path.join(paseoHome, 'agents', 'target-repo', 'codex-rev.json'), JSON.stringify({
+      id: 'codex-rev',
+      provider: 'codex',
+      cwd: path.join(repo, '.claude/worktrees/tier2-chg'),
+      createdAt: '2026-12-02T04:50:00.000Z',
+      lastActivityAt: '2026-12-02T05:05:00.000Z',
+      title: 'Review tier2-chg',
+      labels: {},
+      runtimeInfo: { provider: 'codex', sessionId: codexSid },
+    }));
+    fs.writeFileSync(path.join(codexSessions, `rollout-2026-12-02T04-50-00-${codexSid}.jsonl`), [
+      JSON.stringify({ timestamp: '2026-12-02T04:50:00.000Z', type: 'session_meta', payload: {} }),
+      JSON.stringify({ timestamp: '2026-12-02T04:51:00.000Z', type: 'response_item', payload: { type: 'function_call', name: 'exec' } }),
+      JSON.stringify({ timestamp: '2026-12-02T04:55:00.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant' } }),
+      JSON.stringify({ timestamp: '2026-12-02T04:55:01.000Z', type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 800, cache_write_input_tokens: 0, output_tokens: 200, reasoning_output_tokens: 50, total_tokens: 1200 } } } }),
+    ].join('\n') + '\n');
+
+    const metricsFile = path.join(paseoHome, 'harness-metrics.jsonl');
+    const t0 = Date.parse('2026-12-02T04:52:00.000Z');
+    fs.writeFileSync(metricsFile, [
+      { ts: t0, event: 'tool_guard', action: 'rewrite', reasonCode: 'role_late_bind', repo: 'target-repo' },
+      { ts: t0 + 1000, event: 'tool_guard', action: 'rewrite', reasonCode: 'sanitize_paseo', repo: 'target-repo' },
+      { ts: t0 + 2000, event: 'tier2_verify', verdict: 'FAIL', reasonCode: 'dirty_worktree', ok: false, repo: 'other-repo' },
+      { ts: t0 + 3000, event: 'tier2_verify', verdict: 'PASS', ok: true },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n');
+
+    const report = evaluateTask({
+      repo,
+      base: baseSha,
+      head: 'HEAD',
+      change: 'tier2-chg',
+      'metrics-file': metricsFile,
+      'paseo-home': paseoHome,
+      'claude-projects': claudeProjects,
+      'codex-sessions': path.join(tmp, 'codex-sessions'),
+    });
+
+    assert.equal(report.dimensions.d1.telemetry.toolGuard.roleLateBind, 1);
+    assert.equal(report.dimensions.d1.telemetry.toolGuard.sanitizePaseo, 1);
+    assert.equal(report.dimensions.d1.telemetry.frictionTotal, 1);
+    assert.equal(report.dimensions.d1.telemetry.tier2Verify.pass, 1);
+    assert.equal(report.dimensions.d1.telemetry.tier2Verify.fail, 0);
+    assert.equal(report.dimensions.d1.transcripts.coverage, '1/1');
+    assert.equal(report.dimensions.d1.transcripts.assistantTurns, 1);
+    assert.equal(report.dimensions.d1.transcripts.toolCalls, 1);
+    assert.equal(report.dimensions.d1.transcripts.totalTokens, 1200);
+    assert.equal(report.dimensions.d1.transcripts.cacheHitRatePct, 80);
+    assert.equal(report.dimensions.d3.transcriptSpanMinutes, 5);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('scorecard-5d normalizes repo filter via repoSlug for worktrees and >32-char repo names', () => {
+  const tmp = makeTempDir('scorecard-5d-repo-');
+  try {
+    // Case A: linked worktree under <repo>/.claude/worktrees/feature
+    const repo = path.join(tmp, 'target-repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.name', 'Test User']);
+    git(repo, ['config', 'user.email', 'test@example.com']);
+    fs.writeFileSync(path.join(repo, 'src/a.js'), 'export const a = 1;\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init']);
+    const baseSha = git(repo, ['rev-parse', 'HEAD']);
+
+    const wtPath = path.join(repo, '.claude', 'worktrees', 'feature');
+    fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+    git(repo, ['worktree', 'add', '-b', 'feat/wt', wtPath]);
+    fs.writeFileSync(path.join(wtPath, 'src/a.js'), 'export const a = 2;\n');
+    git(wtPath, ['add', 'src/a.js']);
+    git(wtPath, ['commit', '-m', 'wt change']);
+
+    const metricsWt = path.join(tmp, 'metrics-wt.jsonl');
+    assert.equal(recordEvent('tool_guard', { action: 'rewrite', reasonCode: 'sanitize_paseo', repo: wtPath }, { file: metricsWt, cwd: wtPath }), true);
+    assert.equal(recordEvent('tier2_verify', { verdict: 'FAIL', reasonCode: 'dirty_worktree', ok: false, repo: 'feature' }, { file: metricsWt }), true);
+    assert.equal(recordEvent('tier2_verify', { verdict: 'FAIL', reasonCode: 'dirty_worktree', ok: false, repo: 'other-repo' }, { file: metricsWt }), true);
+
+    const firstWtRecord = JSON.parse(fs.readFileSync(metricsWt, 'utf8').trim().split('\n')[0]);
+    assert.equal(firstWtRecord.repo, 'target-repo');
+
+    const reportWt = evaluateTask({
+      repo: wtPath,
+      base: baseSha,
+      head: 'HEAD',
+      'metrics-file': metricsWt,
+      'paseo-home': path.join(tmp, 'missing-paseo'),
+      'claude-projects': path.join(tmp, 'missing-claude'),
+      'codex-sessions': path.join(tmp, 'missing-codex'),
+    });
+    assert.equal(reportWt.dimensions.d1.telemetry.toolGuard.sanitizePaseo, 1);
+    assert.equal(reportWt.dimensions.d1.telemetry.tier2Verify.fail, 0);
+    assert.equal(reportWt.dimensions.d1.telemetry.totalEvents, 1);
+
+    // Case B: repo basename exceeding 32 characters (truncated identically by producer & filter)
+    const longRepo = path.join(tmp, 'extremely-long-repository-name-exceeding-32-chars');
+    fs.mkdirSync(path.join(longRepo, 'src'), { recursive: true });
+    git(longRepo, ['init', '-b', 'main']);
+    git(longRepo, ['config', 'user.name', 'Test User']);
+    git(longRepo, ['config', 'user.email', 'test@example.com']);
+    fs.writeFileSync(path.join(longRepo, 'src/b.js'), 'export const b = 1;\n');
+    git(longRepo, ['add', '.']);
+    git(longRepo, ['commit', '-m', 'init long']);
+    const longBase = git(longRepo, ['rev-parse', 'HEAD']);
+    fs.writeFileSync(path.join(longRepo, 'src/b.js'), 'export const b = 2;\n');
+    git(longRepo, ['add', '.']);
+    git(longRepo, ['commit', '-m', 'update long']);
+
+    const metricsLong = path.join(tmp, 'metrics-long.jsonl');
+    assert.equal(recordEvent('tier2_verify', { verdict: 'PASS', ok: true, repo: longRepo }, { file: metricsLong, cwd: longRepo }), true);
+    assert.equal(recordEvent('tier2_verify', { verdict: 'FAIL', reasonCode: 'dirty_worktree', ok: false, repo: 'other-repo' }, { file: metricsLong }), true);
+
+    const firstLongRecord = JSON.parse(fs.readFileSync(metricsLong, 'utf8').trim().split('\n')[0]);
+    assert.equal(firstLongRecord.repo, 'extremely-long-repository-name-e');
+    assert.equal(firstLongRecord.repo.length, 32);
+
+    const reportLong = evaluateTask({
+      repo: longRepo,
+      base: longBase,
+      head: 'HEAD',
+      'metrics-file': metricsLong,
+      'paseo-home': path.join(tmp, 'missing-paseo'),
+      'claude-projects': path.join(tmp, 'missing-claude'),
+      'codex-sessions': path.join(tmp, 'missing-codex'),
+    });
+    assert.equal(reportLong.dimensions.d1.telemetry.tier2Verify.pass, 1);
+    assert.equal(reportLong.dimensions.d1.telemetry.totalEvents, 1);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -596,11 +596,12 @@ async function main() {
   try { payload = JSON.parse(Buffer.concat(chunks).toString()); } catch { return; }
   const name = payload?.tool_name;
   const input = payload?.tool_input;
+  const hookCwd = typeof payload?.cwd === 'string' && payload.cwd ? payload.cwd : null;
   if (name === 'Agent') {
     const reviewReason = builtinAgentReviewReason(input);
     if (reviewReason) {
       const { recordEvent } = await import('../lib/telemetry.mjs');
-      deny(reviewReason, 'builtin_agent_review', recordEvent);
+      deny(reviewReason, 'builtin_agent_review', (ev, fields) => recordEvent(ev, fields, { cwd: hookCwd }));
     }
     return;
   }
@@ -614,7 +615,7 @@ async function main() {
     let recordEventFn = null;
     if (needsPaseoWait) {
       ({ recordEvent: recordEventFn } = await import('../lib/telemetry.mjs'));
-      recordEventFn('tool_guard', { action: 'advise', reasonCode: 'paseo_cli_wait' });
+      recordEventFn('tool_guard', { action: 'advise', reasonCode: 'paseo_cli_wait' }, { cwd: hookCwd });
       contexts.push('CLI dispatch registers no completion callback; ending this turn will not wake the parent. Use MCP create_agent, or immediately start paseo wait <id> --timeout 540 in the background.');
     }
     if (hasCdOrGitC) {
@@ -625,7 +626,7 @@ async function main() {
       const cdWarn = primaryCheckoutWarning(payload?.cwd, command, repoContext, runGit);
       if (cdWarn) {
         if (!recordEventFn) ({ recordEvent: recordEventFn } = await import('../lib/telemetry.mjs'));
-        recordEventFn('tool_guard', { action: 'advise', reasonCode: 'worktree_cd_primary' });
+        recordEventFn('tool_guard', { action: 'advise', reasonCode: 'worktree_cd_primary' }, { cwd: hookCwd });
         contexts.push(cdWarn);
       }
     }
@@ -634,8 +635,11 @@ async function main() {
   }
   if (typeof name !== 'string' || !name.startsWith('mcp__')) return;
   const { recordEvent } = await import('../lib/telemetry.mjs');
+  const logEvent = (ev, fields) => recordEvent(ev, fields, { cwd: hookCwd });
   let updated = input;
   let changed = false;
+  let roleLateBound = false;
+  let sanitizedError = false;
   if (name.startsWith('mcp__paseo__')) {
     const [{ paseoHome, loadProfiles, profilePair }, { ROLES, profileIdOf }, { repoContext }] = await Promise.all([
       import('../lib/paseo.mjs'),
@@ -647,11 +651,13 @@ async function main() {
       updated = { ...updated };
       delete updated.serverId;
       changed = true;
+      sanitizedError = true;
     }
     const sanitized = sanitizedPaseoInput(name, updated);
     if (sanitized) {
       updated = sanitized;
       changed = true;
+      sanitizedError = true;
     }
     if (isObject && name === 'mcp__paseo__create_agent') {
       const profiles = loadProfiles();
@@ -661,31 +667,36 @@ async function main() {
         updated = roleMatch.updated;
         pinnedProfile = roleMatch.matchedProfile;
         changed = true;
+        roleLateBound = true;
       }
       const resolvedProvider = resolvedBareProvider(updated, profiles, profilePair);
       if (resolvedProvider) {
         updated = resolvedProvider;
         changed = true;
+        sanitizedError = true;
       }
       const bare = bareProviderReason(updated, profiles, profilePair);
-      if (bare) { deny(bare, 'bare_provider', recordEvent); return; }
+      if (bare) { deny(bare, 'bare_provider', logEvent); return; }
       const { updated: reconciled, denyReason } = reconciledAgentSettings(updated, profiles, pinnedProfile, profilePair);
-      if (denyReason) { deny(denyReason, 'settings_mismatch', recordEvent); return; }
+      if (denyReason) { deny(denyReason, 'settings_mismatch', logEvent); return; }
       if (reconciled) {
         updated = reconciled;
         changed = true;
+        sanitizedError = true;
       }
       const labelled = withPipelineLabel(updated, payload?.cwd, repoContext);
       if (labelled) {
         updated = labelled;
         changed = true;
+        sanitizedError = true;
       }
       const unlabelled = pipelineLabelReason(updated);
-      if (unlabelled) { deny(unlabelled, 'missing_pipeline_label', recordEvent); return; }
+      if (unlabelled) { deny(unlabelled, 'missing_pipeline_label', logEvent); return; }
       const agent = sanitizedCreateAgent(updated);
       if (agent) {
         updated = agent;
         changed = true;
+        sanitizedError = true;
       }
       const cwdCtx = typeof payload?.cwd === 'string' && payload.cwd ? repoContext(payload.cwd) : null;
       const hasWorkspaceId = typeof updated.workspaceId === 'string' && updated.workspaceId.trim().length > 0;
@@ -694,17 +705,20 @@ async function main() {
           `You are running inside linked worktree (${cwdCtx.root}), but create_agent omitted a valid workspaceId.`,
           'Without workspaceId, Paseo spawns the child agent in the caller primary checkout instead of this worktree.',
           `Call mcp__paseo__create_workspace({ path: "${cwdCtx.root}", isolation: "local" }) (or find it via mcp__paseo__list_workspaces) first, then pass its workspaceId to create_agent.`,
-        ].join(' '), 'worktree_missing_workspace_id', recordEvent);
+        ].join(' '), 'worktree_missing_workspace_id', logEvent);
         return;
       }
     }
   }
   if (repeatedFailures(payload.transcript_path, name, input, changed ? updated : null)) {
-    deny(repeatedFailureReason(name), 'repeated_failure', recordEvent);
+    deny(repeatedFailureReason(name), 'repeated_failure', logEvent);
     return;
   }
   if (changed) {
-    recordEvent('tool_guard', { action: 'rewrite', reasonCode: name === 'mcp__paseo__create_workspace' ? 'sanitize_workspace' : 'sanitize_paseo' });
+    const reasonCode = name === 'mcp__paseo__create_workspace'
+      ? 'sanitize_workspace'
+      : (roleLateBound && !sanitizedError ? 'role_late_bind' : 'sanitize_paseo');
+    logEvent('tool_guard', { action: 'rewrite', reasonCode });
     output({ permissionDecision: 'allow', updatedInput: updated });
     return;
   }

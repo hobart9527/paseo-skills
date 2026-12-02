@@ -14,6 +14,7 @@ const env = {
   GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t',
 };
 delete env.NODE_TEST_CONTEXT;
+if (!env.PIPELINE_TELEMETRY_FILE && !env.PIPELINE_TELEMETRY) env.PIPELINE_TELEMETRY = 'off';
 
 const WORKER = '9b2f4c1e-2222-4a2b-8c3d-000000000002';
 
@@ -856,4 +857,33 @@ test('escalate-tier2 --into migrates dirty primary changes into an existing clea
   assert.equal(mergeJson.rollbackSha, mainShaBefore);
   assert.equal(mergeJson.driftVerifyResults.length, 1);
   assert.equal(fs.readFileSync(path.join(root, 'src/app.mjs'), 'utf8'), 'export const val = () => 2;\n');
+});
+
+test('role-spec resolves role tokens/aliases to live profile and paseo run command', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'role-spec-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cfgPath = path.join(dir, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    daemon: {
+      agentProfiles: [
+        { id: 'agent_profile_anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt', modeId: 'full-access', thinkingOptionId: 'high' },
+      ],
+    },
+  }));
+
+  const ok = spawnSync(process.execPath, [script, 'role-spec', 'anchasi', '--cwd', '/tmp/wt-demo', '--config', cfgPath, '--json'], { encoding: 'utf8', env });
+  assert.equal(ok.status, 0, ok.stderr + ok.stdout);
+  const data = JSON.parse(ok.stdout);
+  assert.equal(data.ok, true);
+  assert.equal(data.role, 'anchasi');
+  assert.equal(data.pair, 'codex/gpt');
+  assert.equal(data.modeId, 'full-access');
+  assert.match(data.paseoRunCmd, /^paseo run --provider codex --model gpt --mode full-access --new-workspace local --cwd /);
+
+  const zh = spawnSync(process.execPath, [script, 'role-spec', '按察司', '--config', cfgPath, '--json'], { encoding: 'utf8', env });
+  assert.equal(zh.status, 0, zh.stderr + zh.stdout);
+  assert.equal(JSON.parse(zh.stdout).pair, 'codex/gpt');
+
+  const missing = spawnSync(process.execPath, [script, 'role-spec', 'nonexistent', '--config', cfgPath], { encoding: 'utf8', env });
+  assert.equal(missing.status, 2);
 });

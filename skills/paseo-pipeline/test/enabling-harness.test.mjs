@@ -368,4 +368,20 @@ test('lib/telemetry records bounded fail-open events and pipeline-run report sum
   const cliReport = runNode(PIPELINE_RUN, dir, ['report', '--days', '7', '--json'], { PIPELINE_TELEMETRY_FILE: metricsFile });
   assert.equal(cliReport.status, 0, cliReport.stderr + cliReport.stdout);
   assert.equal(JSON.parse(cliReport.stdout).totalEvents, 4);
+
+  // Records normalized repo slug when cwd is a non-temp repo path (even inside .claude/worktrees/), and blocks temp-dir default writes even without NODE_TEST_CONTEXT
+  assert.equal(recordEvent('tier2_verify', { verdict: 'PASS', ok: true }, { file: metricsFile, cwd: '/Users/hobart/Codex/approval-hub/.claude/worktrees/feat-x' }), true);
+  const lastRec = JSON.parse(fs.readFileSync(metricsFile, 'utf8').trim().split('\n').at(-1));
+  assert.equal(lastRec.repo, 'approval-hub');
+  assert.ok(Buffer.byteLength(JSON.stringify(lastRec), 'utf8') < 200);
+
+  const probe = spawnSync(process.execPath, ['-e', `
+    import { recordEvent } from ${JSON.stringify(path.join(PIPELINE_DIR, 'lib', 'telemetry.mjs'))};
+    console.log(recordEvent('tier2_verify', { verdict: 'PASS' }, { cwd: ${JSON.stringify(dir)} }));
+  `], {
+    encoding: 'utf8',
+    env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'NODE_TEST_CONTEXT' && k !== 'PIPELINE_TELEMETRY_FILE' && k !== 'PIPELINE_TELEMETRY')),
+  });
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.equal(probe.stdout.trim(), 'false');
 });

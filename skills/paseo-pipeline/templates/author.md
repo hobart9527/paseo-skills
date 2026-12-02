@@ -29,7 +29,7 @@ Read baseline only for rules (`rg`, narrow windows, `path:line`) absent from `ba
 
 1. **Reach** — each SCEN names `Entry` and a `Verify with:` in `tasks.md` hitting that real entry (fresh-worktree runnable or note dep gap).
 2. **Shape** — cite real baseline field/route/enum/DB shapes (`CHECK`/migration); add a task or `OPEN-DECISION` for missing fields.
-3. **Removal** — every deletion states the gate it carried and its new owner.
+3. **Removal** — every deletion states the gate it carried and its new owner. A task that supersedes an existing concept extends its owner from `baseline-facts.md`, puts the superseded path and its same-scope callers in that task's `Write scope`, and makes `Verify with:` prove the old path is gone; contract callers (exported API, persisted schema, external protocol) become `OPEN-DECISION`, never a silent parallel implementation.
 4. **Soundness** — core invariants, non-goals, failure/rollback cases and concrete examples are stated, with no hidden external `[ASSUMPTION]`.
 
 ## DAG draft and route checks

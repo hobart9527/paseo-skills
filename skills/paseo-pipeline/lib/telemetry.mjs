@@ -1,12 +1,13 @@
 // Fail-open, secret-free local harness telemetry (ADR-0005).
 // Writes compact (<200B) event metadata lines to PIPELINE_TELEMETRY_FILE or ~/.paseo/harness-metrics.jsonl.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { paseoHome } from './paseo.mjs';
 
 const MAX_BYTES = 200;
 const DAY_MS = 86_400_000;
-const STRING_KEYS = ['verdict', 'action', 'reasonCode', 'tier', 'role'];
+const STRING_KEYS = ['verdict', 'action', 'reasonCode', 'tier', 'role', 'repo'];
 const NUM_KEYS = ['exit', 'durationMs', 'count', 'unprovableCount'];
 
 export const MONITORED_RULES = [
@@ -33,12 +34,45 @@ export function telemetryFile() {
   return process.env.PIPELINE_TELEMETRY_FILE || path.join(paseoHome(), 'harness-metrics.jsonl');
 }
 
+export function repoSlug(target) {
+  if (typeof target !== 'string' || !target.trim()) return '';
+  const normalized = target.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return '';
+  const wtMarker = '/.claude/worktrees/';
+  const base = normalized.includes(wtMarker) ? normalized.slice(0, normalized.indexOf(wtMarker)) : normalized;
+  const name = path.posix.basename(base);
+  return name && name !== '.' && name !== '/' ? name.slice(0, 32) : '';
+}
+
+function resolveRealPath(target) {
+  try { return fs.realpathSync(target); } catch { return path.resolve(target); }
+}
+
+function isTempPath(dir) {
+  if (typeof dir !== 'string' || !dir.trim()) return false;
+  const resolved = path.resolve(dir);
+  const real = resolveRealPath(dir);
+  const bases = new Set([
+    path.resolve(os.tmpdir()),
+    resolveRealPath(os.tmpdir()),
+    '/tmp',
+    '/private/tmp',
+  ]);
+  for (const base of bases) {
+    for (const candidate of [resolved, real]) {
+      if (candidate === base || candidate.startsWith(`${base}${path.sep}`)) return true;
+    }
+  }
+  return false;
+}
+
 function sanitizeFields(fields) {
   const clean = {};
   if (!fields || typeof fields !== 'object') return clean;
   for (const key of STRING_KEYS) {
     if (typeof fields[key] === 'string' && fields[key].trim()) {
-      clean[key] = fields[key].trim().slice(0, 48);
+      clean[key] = key === 'repo' ? repoSlug(fields[key]) : fields[key].trim().slice(0, 48);
+      if (!clean[key]) delete clean[key];
     }
   }
   for (const key of NUM_KEYS) {
@@ -56,20 +90,31 @@ function sanitizeFields(fields) {
   return clean;
 }
 
-export function recordEvent(event, fields = {}, { file = null } = {}) {
+export function recordEvent(event, fields = {}, { file = null, cwd = null } = {}) {
   try {
     if (process.env.PIPELINE_TELEMETRY === 'off') return false;
-    // Prevent `node --test` invocations from polluting the real global metrics file unless isolated.
-    if (!file && !process.env.PIPELINE_TELEMETRY_FILE && process.env.NODE_TEST_CONTEXT) return false;
+    // Prevent test invocations or tmp-dir fixtures from polluting the real global metrics file unless isolated.
+    if (!file && !process.env.PIPELINE_TELEMETRY_FILE) {
+      if (process.env.NODE_TEST_CONTEXT || isTempPath(cwd || process.cwd())) return false;
+    }
     const target = file || telemetryFile();
+    const cleanFields = sanitizeFields(fields);
+    if (!cleanFields.repo && typeof cwd === 'string' && cwd.trim() && !isTempPath(cwd)) {
+      const slug = repoSlug(cwd);
+      if (slug) cleanFields.repo = slug;
+    }
     const record = {
       ts: Date.now(),
       event: String(event || 'unknown').trim().slice(0, 32),
-      ...sanitizeFields(fields),
+      ...cleanFields,
     };
     let line = JSON.stringify(record);
     if (Buffer.byteLength(line, 'utf8') >= MAX_BYTES) {
       delete record.riskClasses;
+      line = JSON.stringify(record);
+    }
+    if (Buffer.byteLength(line, 'utf8') >= MAX_BYTES) {
+      delete record.repo;
       line = JSON.stringify(record);
     }
     if (Buffer.byteLength(line, 'utf8') >= MAX_BYTES && typeof record.reasonCode === 'string') {

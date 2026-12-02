@@ -25,6 +25,7 @@
 //   pipeline-run.mjs escalate-tier2 [<slug>] [--into <worktree>] [--branch <name>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]
 //   pipeline-run.mjs risk-scan <base> [<head>] [--cwd <dir>] [--working-tree] [--files <p1,p2>] [--tracked-only] [--json] [--require-clean]
 //   pipeline-run.mjs install-hook <worktree> [<worktree>...]
+//   pipeline-run.mjs role-spec <role> [--cwd <dir>] [--config <file>] [--json]
 //   pipeline-run.mjs report [--days N] [--json]
 
 import fs from 'node:fs';
@@ -38,7 +39,8 @@ import { findStaleChanges, scanScenarios } from './lib/spec-scan.mjs';
 import { runGit, listWorktreesMaybe, worktreeForBranch, primaryWorktree } from './lib/git.mjs';
 import { parseOptions, planOptions } from './lib/cli.mjs';
 import { runCleanup } from './lib/cleanup.mjs';
-import { recommendedWorkerRole } from './lib/roles.mjs';
+import { ROLES, profileIdOf, recommendedWorkerRole } from './lib/roles.mjs';
+import { loadProfiles, profilePair } from './lib/paseo.mjs';
 import { runVerifyCommand, discoverPackageVerifyCommands } from './lib/verify-runner.mjs';
 import { proveVerifyCommand } from './lib/verify-policy.mjs';
 import { recordReview, findReviewSignoff, isSignoffOnlyDescendant } from './lib/review-record.mjs';
@@ -1432,6 +1434,71 @@ if (command === 'acceptance') {
   const payload = { ok: true, branch, base: baseBranch, ...mergeOut };
   if (parsed.options.json) console.log(JSON.stringify(payload, null, 2));
   else console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergeOut.mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${mergeOut.driftedSynced ? `, synced drift & verified (${mergeOut.driftVerifyResults.length} cmd)` : ''})`);
+} else if (command === 'role-spec') {
+  let parsed;
+  try { parsed = parseOptions(rest, { cwd: 'value', config: 'value', json: 'boolean' }); } catch (error) { die(error.message); }
+  if (parsed.positional.length !== 1) die('role-spec needs <role> [--cwd <dir>] [--config <file>] [--json]');
+  const query = parsed.positional[0].trim();
+  const key = query.toLowerCase();
+  const mappedId = profileIdOf(key).toLowerCase();
+  const profiles = loadProfiles({ configPath: parsed.options.config || null });
+  const profileTokens = (p) => {
+    const out = [];
+    const pid = String(p?.id || '').trim().toLowerCase();
+    const pname = String(p?.name || '').trim().toLowerCase();
+    if (pid) out.push(pid);
+    if (pid.startsWith('agent_profile_')) out.push(pid.slice('agent_profile_'.length));
+    if (pname) {
+      out.push(pname);
+      const lead = pname.split(/[\s（(]/)[0].trim();
+      if (lead) out.push(lead);
+      for (const m of pname.matchAll(/[（(]([^）)]+)[）)]/g)) {
+        if (m[1].trim()) out.push(m[1].trim());
+      }
+    }
+    return new Set(out);
+  };
+  const matches = profiles.filter((p) => {
+    if (!profilePair(p)) return false;
+    const pid = String(p?.id || '').trim().toLowerCase();
+    return pid === mappedId || profileTokens(p).has(key);
+  });
+  const available = profiles
+    .filter((p) => profilePair(p))
+    .map((p) => `${String(p.id || '').replace(/^agent_profile_/, '')}(${p.name || profilePair(p)})`)
+    .join(', ');
+  if (matches.length !== 1) {
+    die(matches.length > 1
+      ? `ambiguous role "${query}"; matching profiles: ${matches.map((p) => p.id).join(', ')}`
+      : `unknown role "${query}"${available ? `; available: ${available}` : ''}`);
+  }
+  const profile = matches[0];
+  const pair = profilePair(profile);
+  const pid = String(profile.id || '').trim().toLowerCase();
+  const roleEntry = Object.entries(ROLES).find(([r]) => r === key || profileIdOf(r).toLowerCase() === pid);
+  const role = roleEntry?.[0] ?? (pid.startsWith('agent_profile_') ? pid.slice('agent_profile_'.length) : query);
+  const cmdParts = ['paseo', 'run', '--provider', profile.provider, '--model', profile.model];
+  if (profile.modeId) cmdParts.push('--mode', profile.modeId);
+  if (parsed.options.cwd) cmdParts.push('--new-workspace', 'local', '--cwd', JSON.stringify(path.resolve(parsed.options.cwd)));
+  const payload = {
+    ok: true,
+    role,
+    profileId: profile.id || null,
+    name: profile.name || null,
+    provider: profile.provider,
+    model: profile.model,
+    pair,
+    modeId: profile.modeId ?? null,
+    thinkingOptionId: profile.thinkingOptionId ?? null,
+    isWriter: Boolean(roleEntry?.[1]?.isWriter),
+    paseoRunCmd: cmdParts.join(' '),
+  };
+  if (parsed.options.json) {
+    console.log(JSON.stringify(payload, null, 2));
+  } else {
+    console.log(`${payload.role} (${payload.name || payload.profileId}): ${payload.pair}${payload.modeId ? ` mode=${payload.modeId}` : ''}${payload.thinkingOptionId ? ` thinking=${payload.thinkingOptionId}` : ''}`);
+    console.log(`cmd: ${payload.paseoRunCmd}`);
+  }
 } else {
-  die('usage: pipeline-run.mjs plan|prepare-author|prepare-task|hydrate|record-review|merge|cp2-merge|tier2-merge|status|cleanup|inspect|freeze|profiles|preflight|scenarios|acceptance|worker-check|tier2-verify|escalate-tier2|brief|risk-scan|install-hook|report ...', 2);
+  die('usage: pipeline-run.mjs plan|prepare-author|prepare-task|hydrate|record-review|merge|cp2-merge|tier2-merge|status|cleanup|inspect|freeze|profiles|preflight|scenarios|acceptance|worker-check|tier2-verify|escalate-tier2|brief|risk-scan|install-hook|role-spec|report ...', 2);
 }

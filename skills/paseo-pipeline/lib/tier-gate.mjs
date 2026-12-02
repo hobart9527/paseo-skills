@@ -9,6 +9,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const PIPELINE_HOME = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 import {
   DEFAULT_LIMIT,
   UNCOUNTED,
@@ -468,7 +471,7 @@ export function assessTierGate({ target, sessionId }) {
         askedSigs[rel] = targetSig(target);
         askedRules[rel] = 'test_blast';
         writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked: asked.includes(rel) ? asked : [...asked, rel], askedSigs, askedRules });
-        return { verdict: 'ask', reasonCode: 'test_blast', reason: testBlastReason(rel, testLimit, testFiles) };
+        return { verdict: 'ask', reasonCode: 'test_blast', root: ctx.root, reason: testBlastReason(rel, testLimit, testFiles) };
       }
       testFiles = [...testFiles, rel];
       writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked, testFiles });
@@ -490,13 +493,13 @@ export function assessTierGate({ target, sessionId }) {
     askedSigs[rel] = targetSig(target);
     askedRules[rel] = 'scope_cross';
     writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked: asked.includes(rel) ? asked : [...asked, rel], askedSigs, askedRules });
-    return { verdict: 'ask', reasonCode: 'scope_cross', reason: denyReason(known.length, limit, known, scopes) };
+    return { verdict: 'ask', reasonCode: 'scope_cross', root: ctx.root, reason: denyReason(known.length, limit, known, scopes) };
   }
   if (counted.length >= limit && !approvedRules.includes('file_limit')) {
     askedSigs[rel] = targetSig(target);
     askedRules[rel] = 'file_limit';
     writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked: asked.includes(rel) ? asked : [...asked, rel], askedSigs, askedRules });
-    return { verdict: 'ask', reasonCode: 'file_limit', reason: denyReason(counted.length, limit, counted) };
+    return { verdict: 'ask', reasonCode: 'file_limit', root: ctx.root, reason: denyReason(counted.length, limit, counted) };
   }
 
   const largeFileLines = largeFileLinesFromEnv();
@@ -505,7 +508,7 @@ export function assessTierGate({ target, sessionId }) {
     askedSigs[rel] = targetSig(target);
     askedRules[rel] = 'large_file';
     writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked: asked.includes(rel) ? asked : [...asked, rel], askedSigs, askedRules });
-    return { verdict: 'ask', reasonCode: 'large_file', reason: largeFileReason(rel, lineCount, largeFileLines) };
+    return { verdict: 'ask', reasonCode: 'large_file', root: ctx.root, reason: largeFileReason(rel, lineCount, largeFileLines) };
   }
 
   writeSegment(file, state, ctx.root, { ...keep, files: [...counted, rel], at: now, asked });
@@ -600,7 +603,7 @@ export function otherSessionsClaimedFiles(dir, currentSessionId, root, now = Dat
   return claimed;
 }
 
-function riskStopReason({ hits = [], testMutations = [], caveatRemovals = [] }, baseSha = 'HEAD') {
+function riskStopReason({ hits = [], testMutations = [], caveatRemovals = [] }, baseSha = 'HEAD', headSha = 'HEAD', dirtyTree = false) {
   const details = [];
   if (hits.length) {
     const classes = [...new Set(hits.map((h) => h.class))].sort();
@@ -613,10 +616,13 @@ function riskStopReason({ hits = [], testMutations = [], caveatRemovals = [] }, 
   if (caveatRemovals.length) {
     details.push(`文档/提示词安全约束削弱：${caveatRemovals.map((c) => `${c.file} (${c.reason})`).join('；')}`);
   }
+  const baseArg = baseSha || 'HEAD';
+  const shaArg = dirtyTree ? '<commit-sha>' : (String(headSha || 'HEAD').slice(0, 7) || 'HEAD');
+  const dirtyHint = dirtyTree ? '（请先 git commit 固化 SHA 再用该 SHA 执行 record-review）' : '';
   return [
     '[tier-gate] 本轮 Tier 1 改动触发风险/断言扫描哨兵：',
     ...details,
-    `风险不自动升档也无需用户授权，但收口前必须完成：\`pipeline-run.mjs risk-scan ${baseSha || 'HEAD'}\` + 1 次独立异构 reviewer（1+1 上限，可用 \`anchasi\` / \`/paseo-advisor\`，并用 \`pipeline-run.mjs record-review --mode tier1\` 登记），并在汇报中列出核验结论。`,
+    `风险不自动升档也无需用户授权，但收口前必须完成 \`node "${PIPELINE_HOME}"/pipeline-run.mjs risk-scan ${baseArg}\` + 1 次独立异构 reviewer（1+1 上限，可用 \`anchasi\` / \`/paseo-advisor\`）并登记结论：\`node "${PIPELINE_HOME}"/pipeline-run.mjs record-review --mode tier1 --verdict PASS|BLOCKED|HUMAN_ACCEPT --reviewer <id> --sha ${shaArg}\`${dirtyHint}，在汇报中列出核验结论。`,
   ].join('\n');
 }
 
@@ -789,7 +795,7 @@ export function assessStop({ cwd, sessionId }) {
     stopLargeReason,
     stopTestBlastReason,
     churnBlock ? churnReason(turnsAfter, ctx.isPrimary) : '',
-    riskBlock ? riskStopReason(riskFindings, snap.head) : '',
+    riskBlock ? riskStopReason(riskFindings, snap.head, head, dirtyTree) : '',
   ]
     .filter(Boolean).join('\n\n');
   const reportedFiles = (fileLimitBlock || scopeBlock || churnBlock) ? combined : [...changed].sort();
@@ -799,6 +805,6 @@ export function assessStop({ cwd, sessionId }) {
       : (largeFileBlock ? 'large_file'
         : (testBlastBlock ? 'test_blast'
           : (churnBlock ? 'churn' : 'risk_sentinel'))));
-  recordEvent('tier_stop', { verdict: 'block', reasonCode, tier: ctx.isPrimary ? '1' : '2', count: reportedFiles.length });
+  recordEvent('tier_stop', { verdict: 'block', reasonCode, tier: ctx.isPrimary ? '1' : '2', count: reportedFiles.length }, { cwd: ctx.root });
   return { verdict: 'block', reasonCode, files: reportedFiles, reason };
 }

@@ -106,7 +106,7 @@ export function recordReview({ cwd = process.cwd(), mode, verdict, reviewer = ''
     tier: normalizedMode === 'tier1' ? '1' : normalizedMode === 'tier2' ? '2' : '3',
     verdict: normalizedVerdict.toLowerCase(),
     role: normalizedMode,
-  });
+  }, { cwd: root });
 
   return {
     ok: true,

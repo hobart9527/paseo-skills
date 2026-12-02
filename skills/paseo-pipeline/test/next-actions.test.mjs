@@ -21,6 +21,7 @@ const env = {
   GIT_COMMITTER_EMAIL: 'next@test.local',
 };
 delete env.NODE_TEST_CONTEXT;
+if (!env.PIPELINE_TELEMETRY_FILE && !env.PIPELINE_TELEMETRY) env.PIPELINE_TELEMETRY = 'off';
 
 const TASKS = `- [x] 1.1 T-00 skeleton
   - Write scope: src/iface.mjs,test/iface.test.mjs
