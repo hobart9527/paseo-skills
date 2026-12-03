@@ -12,6 +12,7 @@ Production-grade agent skills for autonomous engineering delivery, multi-agent p
 | :--- | :--- | :--- | :--- |
 | **Paseo Pipeline** | [`skills/paseo-pipeline`](skills/paseo-pipeline) | Industrial multi-agent engineering delivery pipeline. Integrates OpenSpec lifecycle, declarative contract gates, and automated merge verification. | `/paseo-pipeline`, 流水线交付 |
 | **Paseo UI (2.0)** | [`skills/paseo-ui`](skills/paseo-ui) | AI-Native frontend and UI/UX industrial delivery pipeline. Features dual-mode execution (7 Lite fast-paths + 6-stage Full pipeline), upstream vendor isolation, and strict baseline craft arbitration. | `/paseo-ui`, UI设计, 界面优化 |
+| **Ship** | [`skills/ship`](skills/ship) | One-command merge & push delivery skill: preflight, tiered verify, local/PR merge + rollback, and post-merge cleanup. | `/ship`, 合并到 main 并 push, merge and push |
 
 ---
 
@@ -34,6 +35,9 @@ ln -sf ~/Codex/paseo-skills/skills/paseo-ui ~/.claude/skills/paseo-ui
 
 # Symlink Tier 2 handoff wrapper (fills the brief, then calls the Paseo-bundled /paseo-handoff)
 ln -sf ~/Codex/paseo-skills/skills/tier2-handoff ~/.claude/skills/tier2-handoff
+
+# Symlink Ship (one-command verify, merge, push, and cleanup)
+ln -sf ~/Codex/paseo-skills/skills/ship ~/.claude/skills/ship
 ```
 
 ### 3. Sync Vendored UI Skills (Paseo UI)

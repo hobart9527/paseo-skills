@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { discoverPackageVerifyCommands } from '../lib/verify-runner.mjs';
+import { proveVerifyCommand } from '../lib/verify-policy.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PIPELINE_DIR = path.resolve(here, '..');
@@ -361,6 +363,32 @@ test('tier2-verify --auto-verify discovers package.json test scripts for Contrac
   const report = JSON.parse(res.stdout);
   assert.equal(report.verdict, 'PASS');
   assert.deepEqual(report.autoDiscoveredVerify, ['npm test']);
+});
+
+test('discoverPackageVerifyCommands falls back to run-all.sh, Makefile, Cargo, Go, pytest cleanly', (t) => {
+  const mk = () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'conv-vr-')));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+  const rRun = mk();
+  fs.mkdirSync(path.join(rRun, 'pkg/test'), { recursive: true });
+  fs.writeFileSync(path.join(rRun, 'pkg/test/run-all.sh'), '#!/usr/bin/env bash\nexit 0\n');
+  assert.deepEqual(discoverPackageVerifyCommands(rRun, 'HEAD', { files: ['pkg/lib.mjs'] }), ['bash pkg/test/run-all.sh']);
+  assert.equal(proveVerifyCommand('bash pkg/test/run-all.sh').ok, true);
+
+  for (const [marker, content, expected] of [
+    ['Makefile', 'test:\n\t@echo ok\n', 'make test'],
+    ['Cargo.toml', '[package]\nname = "demo"\n', 'cargo test'],
+    ['go.mod', 'module example.com/demo\n', 'go test ./...'],
+    ['pyproject.toml', '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', 'pytest -q'],
+  ]) {
+    const d = mk();
+    fs.writeFileSync(path.join(d, marker), content);
+    const cmds = discoverPackageVerifyCommands(d, 'HEAD', { files: ['src/lib.txt'] });
+    assert.deepEqual(cmds, [expected], marker);
+    assert.equal(proveVerifyCommand(cmds[0]).ok, true, expected);
+  }
 });
 
 test('freeze-check routes doc-padded pseudo Tier 3 (only 3 substantive code/test tasks) to handoff', () => {

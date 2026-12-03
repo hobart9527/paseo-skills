@@ -16,7 +16,7 @@ openspec/changes/<name>/
 
 ## spec.md & tasks.md
 - `spec.md`: `## Purpose` (50+ chars, new only) + `## ADDED | MODIFIED | REMOVED Requirements`; `### Requirement:` (SHALL) + `#### Scenario: SCEN-<CAP>-NN <title>` (`WHEN`/`THEN`, `path:line`).
-- `tasks.md`: `- [ ] 1.1 T-01 <goal>`, `Write scope:`, `Entry:`, `Verify with:`, `Scenarios: SCEN-...`, serial. Legacy `- **Verify:**` in `specs/` works too.
+- `tasks.md`: `- [ ] 1.1 T-01 <goal>`, `Depends on:` (real deps only, never chain unrelated tasks; ≤2 disjoint parallel tracks), `Write scope:`, `Entry:`, `Verify with:`, `Scenarios: SCEN-...`. Legacy `- **Verify:**` in `specs/` works too.
 
 ## Check, Delivery & Archive
 1. `openspec validate <name> --strict` exits 0 before coding.

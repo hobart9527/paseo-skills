@@ -108,17 +108,25 @@ export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null }
   if (!changed.length) return [];
   const realRoot = (() => { try { return fs.realpathSync(rootDir); } catch { return path.resolve(rootDir); } })();
   const pkgDirs = new Set();
+  const nearestPkgDir = new Map();
   for (const rel of changed) {
     let dir = path.dirname(path.resolve(realRoot, rel));
+    let matchedPkgDir = null;
     while (dir === realRoot || dir.startsWith(`${realRoot}${path.sep}`)) {
       const pkg = path.join(dir, 'package.json');
-      if (fs.existsSync(pkg)) { pkgDirs.add(dir); break; }
+      if (fs.existsSync(pkg)) {
+        pkgDirs.add(dir);
+        matchedPkgDir = dir;
+        break;
+      }
       const parent = path.dirname(dir);
       if (parent === dir) break;
       dir = parent;
     }
+    nearestPkgDir.set(rel, matchedPkgDir);
   }
   const cmds = [];
+  const usablePkgDirs = new Set();
   for (const dir of [...pkgDirs].sort()) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
@@ -126,8 +134,66 @@ export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null }
       if (typeof testScript === 'string' && testScript.trim() && !/no test specified/i.test(testScript)) {
         const relDir = path.relative(realRoot, dir) || '.';
         cmds.push(relDir === '.' ? 'npm test' : `npm --prefix ${JSON.stringify(relDir)} test`);
+        usablePkgDirs.add(dir);
       }
     } catch {}
   }
+
+  // Layer A fallback: discover ancestor test/run-all.sh or tests/run-all.sh for files without a usable package.json test script.
+  const filesNeedingFallback = changed.filter((rel) => {
+    const pkgDir = nearestPkgDir.get(rel);
+    return !pkgDir || !usablePkgDirs.has(pkgDir);
+  });
+  const runAllScripts = new Set();
+  for (const rel of filesNeedingFallback) {
+    let dir = path.dirname(path.resolve(realRoot, rel));
+    while (dir === realRoot || dir.startsWith(`${realRoot}${path.sep}`)) {
+      let matched = false;
+      for (const testDir of ['test', 'tests']) {
+        const candidate = path.join(dir, testDir, 'run-all.sh');
+        if (fs.existsSync(candidate)) {
+          const relScript = path.relative(realRoot, candidate).split(path.sep).join('/');
+          runAllScripts.add(relScript);
+          matched = true;
+        }
+      }
+      if (matched) break;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  for (const relScript of [...runAllScripts].sort()) {
+    const arg = /^[A-Za-z0-9._/-]+$/.test(relScript) ? relScript : JSON.stringify(relScript);
+    cmds.push(`bash ${arg}`);
+  }
+
+  // Layer B fallback: non-JS root test runners only when neither package.json nor run-all.sh yielded any command.
+  if (cmds.length === 0) {
+    const makefilePath = path.join(realRoot, 'Makefile');
+    if (fs.existsSync(makefilePath)) {
+      try {
+        if (/^test\s*:/m.test(fs.readFileSync(makefilePath, 'utf8'))) cmds.push('make test');
+      } catch {}
+    }
+    if (cmds.length === 0 && fs.existsSync(path.join(realRoot, 'Cargo.toml'))) {
+      cmds.push('cargo test');
+    }
+    if (cmds.length === 0 && fs.existsSync(path.join(realRoot, 'go.mod'))) {
+      cmds.push('go test ./...');
+    }
+    if (cmds.length === 0) {
+      const hasPytestIni = fs.existsSync(path.join(realRoot, 'pytest.ini'));
+      let hasPyprojectPytest = false;
+      const pyprojectPath = path.join(realRoot, 'pyproject.toml');
+      if (fs.existsSync(pyprojectPath)) {
+        try {
+          hasPyprojectPytest = /\[tool\.pytest|pytest/i.test(fs.readFileSync(pyprojectPath, 'utf8'));
+        } catch {}
+      }
+      if (hasPytestIni || hasPyprojectPytest) cmds.push('pytest -q');
+    }
+  }
+
   return cmds;
 }

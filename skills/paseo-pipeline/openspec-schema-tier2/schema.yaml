@@ -18,7 +18,7 @@ artifacts:
     description: Serial implementation checklist and single source of truth for Entry and Verify with
     template: tasks.md
     instruction: |
-      Follow `lib/tasks.mjs` syntax exactly (`- [ ] 1.1 T-01 <goal>`, `Write scope:`, `Entry:`, `Verify with:`, `Scenarios: SCEN-...`). Keep Tier 2 tasks serial (`Depends on: none` or a linear chain; omit concurrent multi-branch DAGs unless escalating to `/paseo-pipeline`).
+      Follow `lib/tasks.mjs` syntax exactly (`- [ ] 1.1 T-01 <goal>`, `Write scope:`, `Entry:`, `Verify with:`, `Scenarios: SCEN-...`). Declare real dependencies in `Depends on:` (never artificially chain unrelated tasks); serial by default, or up to 2 disjoint vertical tracks with frozen/no shared interfaces in parallel worktrees; escalate to `/paseo-pipeline` once real parallelism reaches >=3 tracks (or >=2 with speedup >=1.8).
       Claim every declared SCEN at least once and never claim undeclared SCEN ids. Each `Verify with:` command must be provable and actually exercise the claimed behavior.
     requires:
       - specs
