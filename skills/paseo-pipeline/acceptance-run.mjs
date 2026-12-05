@@ -6,7 +6,7 @@ import { runGit, listWorktrees, commonGitDir, repoTopLevel } from './lib/git.mjs
 import { realOrResolved, isInsideDir } from './lib/paths.mjs';
 import { parseOptions } from './lib/cli.mjs';
 import { parseAcceptanceTable } from './lib/acceptance.mjs';
-import { runShell } from './lib/verify-runner.mjs';
+import { runShell, parseTestOutput } from './lib/verify-runner.mjs';
 
 const fail = (message) => { throw new Error(message); };
 const git = (cwd, args) => {
@@ -134,17 +134,26 @@ async function main() {
         continue;
       }
       const res = await runShell(row.command, { cwd: root, timeout, capture: true });
+      const testSummary = parseTestOutput(res.output);
+      const rowRes = testSummary ? { ...res, testSummary } : res;
       const pass = res.status === 0 && !res.signal && !res.timedOut && !res.overflow && !res.error;
-      record.rows.push({ ...row, ...res, result: pass ? 'PASS' : 'FAIL' });
+      record.rows.push({ ...row, ...rowRes, result: pass ? 'PASS' : 'FAIL' });
       try {
         snapshot(root, sha, branch);
       } catch (err) {
         record.invalidReason = err.message;
         break;
       }
-      executedCommands.set(row.command, { line: row.line, result: res, pass });
+      executedCommands.set(row.command, { line: row.line, result: rowRes, pass });
       if (!pass) break;
     }
+    const scenTrace = [];
+    for (const r of record.rows) {
+      for (const hit of r.testSummary?.scenHits || []) {
+        if (!scenTrace.some((x) => x.scen === hit.scen && x.testName === hit.testName)) scenTrace.push(hit);
+      }
+    }
+    if (scenTrace.length) record.scenTrace = scenTrace;
     record.uniqueCommandsExecuted = executedCommands.size;
     record.valid = !record.invalidReason && record.rows.length === rows.length && record.rows.every((r) => r.result === 'PASS');
     record.finishedAt = new Date().toISOString();

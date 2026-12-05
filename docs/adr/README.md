@@ -44,6 +44,7 @@ flowchart TB
 | [ADR-0008](0008-tier0-cache-hygiene-and-role-late-binding.md) | Tier 0 Zero-Friction Isolation, Cache Hygiene & Role Late Binding | Accepted | Landed (`tool-guard` role late binding, slim `profiles-check`, `tier-reminder` Tier 0 skip) |
 | [ADR-0009](0009-tier3-boundary-hardening-and-roi-fidelity.md) | Tier 3 Boundary Hardening, ROI Fidelity & Acceptance Deduplication | Accepted | Landed (`tool-guard`, `tier-write`, `merge-task`, `freeze-check`, `acceptance-run`, `pipeline-run`) |
 | [ADR-0010](0010-deterministic-supervisor-oracle-fidelity-and-signal-calibration.md) | Deterministic Execution Supervisor, Oracle Fidelity & Signal Calibration | Accepted | Landed (`lib/executor`, `lib/oracle-check`, `lib/code-context`, `freeze-check --light`, calibrated gates) |
+| [ADR-0011](0011-continuous-supervisor-cache-first-briefs-and-pretool-boundaries.md) | Continuous Supervisor, Cache-First Briefs, and PreTool Boundaries | Accepted | Landed (`executor` flow/healer/`--auto-final`, 3-layer brief, `tier2-ship`, `paseo-task-guard`, fast oracle) |
 
 ## 5-Question Fitness Gate (Before Any New Rule, Hook, or Script)
 

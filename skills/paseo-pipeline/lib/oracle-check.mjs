@@ -23,6 +23,11 @@ const MUTATION_OPS = [
   { name: 'or_to_and', pattern: /\|\|/, replace: '&&' },
   { name: 'return_true_flip', pattern: /\breturn\s+true\b/, replace: 'return false' },
   { name: 'return_false_flip', pattern: /\breturn\s+false\b/, replace: 'return true' },
+  { name: 'gt_flip', pattern: /(?<![=<>!])\s>\s(?!=)/, replace: ' >= ' },
+  { name: 'lt_flip', pattern: /(?<![=<>!])\s<\s(?!=)/, replace: ' <= ' },
+  { name: 'plus_to_minus', pattern: /(\w)\s*\+\s*(\d+)/, replace: '$1 - $2' },
+  { name: 'minus_to_plus', pattern: /(\w)\s*-\s*(\d+)/, replace: '$1 + $2' },
+  { name: 'return_null_flip', pattern: /\breturn\s+(?!true\b|false\b|null\b|undefined\b|;)[A-Za-z_$\[{][^;\n]*/, replace: 'return null' },
 ];
 
 export function oracleProofPath(cwd) {
@@ -76,14 +81,19 @@ const skipRed = (reason, ok = true, testedFiles = []) => ({ ok, skipped: true, r
 const skipMut = (reason, ok = true) => ({ ok, skipped: true, reason, total: 0, killed: 0, survived: 0, scorePct: null, survivors: [] });
 
 async function withShadowWorktree(cwd, ref, fn) {
+  const gDir = gitDirOf(cwd);
+  if (!gDir) throw new Error(`not a git repository: ${cwd}`);
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-shadow-'));
-  const shadowDir = path.join(fs.realpathSync(tmpBase), 'wt');
-  const add = runGit(cwd, ['worktree', 'add', '--detach', shadowDir, ref]);
-  if (add.status !== 0) {
-    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
-    throw new Error(`shadow git worktree add failed at ${ref}: ${(add.stderr || '').trim()}`);
-  }
+  const realBase = fs.realpathSync(tmpBase);
+  const shadowDir = path.join(realBase, 'wt');
+  const tmpIndex = path.join(realBase, 'index');
+  fs.mkdirSync(shadowDir, { recursive: true });
   try {
+    const gitEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+    const rt = runGit(cwd, ['--git-dir', gDir, 'read-tree', ref], { env: gitEnv });
+    if (rt.status !== 0) throw new Error(`shadow read-tree failed at ${ref}: ${(rt.stderr || '').trim()}`);
+    const co = runGit(cwd, ['--git-dir', gDir, '--work-tree', shadowDir, 'checkout-index', '-a', '-f'], { env: gitEnv });
+    if (co.status !== 0) throw new Error(`shadow checkout-index failed at ${ref}: ${(co.stderr || '').trim()}`);
     const dest = path.join(shadowDir, 'node_modules');
     if (!fs.existsSync(dest)) {
       for (const root of [cwd, primaryWorktree(cwd)].filter(Boolean)) {
@@ -97,8 +107,6 @@ async function withShadowWorktree(cwd, ref, fn) {
     }
     return await fn(shadowDir);
   } finally {
-    runGit(cwd, ['worktree', 'remove', '--force', shadowDir]);
-    runGit(cwd, ['worktree', 'prune']);
     try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
   }
 }
@@ -135,7 +143,7 @@ export async function runRedProof({ cwd = process.cwd(), base, head = 'HEAD', ve
     }
     const [passedCommands, failedCommands] = [[], []];
     for (const cmd of selectedCmds) {
-      const res = await runVerifyCommand(cmd, { cwd: shadowDir, timeout, streamToStdout: false });
+      const res = await runVerifyCommand(cmd, { cwd: shadowDir, timeout, streamToStdout: false, checkDirty: false });
       (res.ok ? passedCommands : failedCommands).push(res.ok ? { command: cmd, durationMs: res.durationMs } : { command: cmd, status: res.status, durationMs: res.durationMs });
     }
     const tautological = passedCommands.length > 0 && failedCommands.length === 0;
@@ -210,7 +218,7 @@ export async function runMicroMutation({ cwd = process.cwd(), base, head = 'HEAD
       try {
         fs.writeFileSync(targetPath, lines.join('\n'));
         for (const cmd of testCmds) {
-          if (!(await runVerifyCommand(cmd, { cwd: shadowDir, timeout, streamToStdout: false })).ok) {
+          if (!(await runVerifyCommand(cmd, { cwd: shadowDir, timeout, streamToStdout: false, checkDirty: false })).ok) {
             anyFailed = true;
             break;
           }
@@ -229,4 +237,39 @@ export async function runMicroMutation({ cwd = process.cwd(), base, head = 'HEAD
     }, { cwd: repoOrigin });
     return { ok: true, skipped: false, total, killed, survived: survivors.length, scorePct, survivors };
   });
+}
+
+export function verifyInterfaceExports(cwd, task) {
+  const entries = Array.isArray(task?.interface) ? task.interface : [];
+  if (!entries.length) return { ok: true, checked: [], missing: [] };
+  const checked = [];
+  const missing = [];
+  for (const spec of entries) {
+    const hashIdx = spec.indexOf('#');
+    const fileRel = (hashIdx === -1 ? spec : spec.slice(0, hashIdx)).trim();
+    const symbol = (hashIdx === -1 ? '' : spec.slice(hashIdx + 1)).trim();
+    const full = path.join(cwd, fileRel);
+    checked.push(spec);
+    if (!fs.existsSync(full)) {
+      missing.push({ spec, file: fileRel, symbol, reason: 'file_missing' });
+      continue;
+    }
+    if (!symbol) continue;
+    let src = '';
+    try { src = fs.readFileSync(full, 'utf8'); } catch {
+      missing.push({ spec, file: fileRel, symbol, reason: 'unreadable' });
+      continue;
+    }
+    const esc = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const patterns = [
+      new RegExp(`^\\s*export\\s+(?:default\\s+)?(?:declare\\s+)?(?:async\\s+)?(?:function\\*?\\s+|class\\s+|const\\s+|let\\s+|var\\s+|type\\s+|interface\\s+|enum\\s+)${esc}\\b`, 'm'),
+      new RegExp(`export\\s*\\{[^}]*\\b${esc}\\b[^}]*\\}`, 'm'),
+      new RegExp(`(?:module\\.exports|exports)\\.${esc}\\b`, 'm'),
+      new RegExp(`^(?:async\\s+)?(?:def|class)\\s+${esc}\\b|^${esc}\\s*=`, 'm'),
+      new RegExp(`^(?:func\\s+(?:\\([^)]+\\)\\s*)?|type\\s+|var\\s+|const\\s+)${esc}\\b`, 'm'),
+      new RegExp(`^\\s*pub(?:\\([^)]+\\))?\\s+(?:async\\s+)?(?:fn|struct|enum|trait|type|const)\\s+${esc}\\b`, 'm'),
+    ];
+    if (!patterns.some((re) => re.test(src))) missing.push({ spec, file: fileRel, symbol, reason: 'symbol_not_exported' });
+  }
+  return { ok: missing.length === 0, checked, missing };
 }

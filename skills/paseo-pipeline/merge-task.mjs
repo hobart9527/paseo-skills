@@ -7,23 +7,24 @@
 import { parseOptions } from './lib/cli.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseTasks, parseTaskLine, isFileWithinScopes, graphErrors, taskErrorsFor, verifyLegs, auditTestInfra } from './lib/tasks.mjs';
+import { parseTasks, parseTaskLine, isFileWithinScopes, isTestPath, graphErrors, taskErrorsFor, verifyLegs, auditTestInfra } from './lib/tasks.mjs';
 import { mergeDeps, regressionReplays } from './lib/schedule.mjs';
 import {
-  runGit, primaryWorktree, defaultBranchOf, diffNamesZ, repoTopLevel, resolveCommit, commitTrailers,
+  runGit, primaryWorktree, defaultBranchOf, diffNamesZ, repoTopLevel, resolveCommit, commitTrailers, worktreeForBranch,
 } from './lib/git.mjs';
 import { writeMergeState, clearMergeState } from './lib/merge-state.mjs';
 import { patchIdOf as patchIdFor, samePatchCommits as samePatchCommitsFor, scanWriterCommits } from './lib/provenance.mjs';
 import { missingDependency, dependencyMessage } from './lib/toolchain.mjs';
 import { runShell } from './lib/verify-runner.mjs';
 import { resolveTaskStaticCheck } from './lib/verify-policy.mjs';
+import { verifyInterfaceExports, readOracleProof, runRedProof } from './lib/oracle-check.mjs';
 import { recordEvent } from './lib/telemetry.mjs';
-const usage = 'Usage: merge-task.mjs <branch> <task-id> [<legacy-review-tag>] [--timeout ms] [--allow-test-infra]';
+const usage = 'Usage: merge-task.mjs <branch> <task-id> [<legacy-review-tag>] [--timeout ms] [--allow-test-infra] [--strict-oracle]';
 const repoOrigin = primaryWorktree(process.cwd()) || process.cwd();
 const REASONS = {
   2: 'usage', 3: 'state_error', 10: 'merge_conflict', 20: 'verify_failed', 21: 'regression_failed',
   30: 'scope_violation', 31: 'provenance_error', 34: 'base_drift', 35: 'dep_not_done',
-  36: 'missing_deps', 37: 'retry_cap', 38: 'oracle_tampering',
+  36: 'missing_deps', 37: 'retry_cap', 38: 'oracle_tampering', 39: 'tautological_oracle',
 };
 let mergeState = null;
 function fail(message, code = 1, reasonOverride = null) {
@@ -68,10 +69,11 @@ const s7 = (sha) => sha.slice(0, 7);
 const timing = {};
 const startedAt = Date.now();
 let parsedArgs;
-try { parsedArgs = parseOptions(process.argv.slice(2), { timeout: 'value', 'allow-attempt-over': 'boolean', 'allow-test-infra': 'boolean' }); }
+try { parsedArgs = parseOptions(process.argv.slice(2), { timeout: 'value', 'allow-attempt-over': 'boolean', 'allow-test-infra': 'boolean', 'strict-oracle': 'boolean' }); }
 catch (error) { fail(error.message, 2); }
 const allowAttemptOver = !!parsedArgs.options['allow-attempt-over'];
 const allowTestInfra = !!parsedArgs.options['allow-test-infra'];
+const strictOracle = Boolean(parsedArgs.options['strict-oracle']) || process.env.PIPELINE_ORACLE_MODE === 'strict';
 const timeoutRaw = parsedArgs.options.timeout ?? '1800000';
 const timeout = Number(timeoutRaw);
 if (!/^\d+$/.test(timeoutRaw) || !Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2147483647) fail('--timeout needs a positive integer in milliseconds (maximum 2147483647)', 2);
@@ -171,6 +173,23 @@ if (defaultBranch) {
 if (runGit(undefined, ['merge', '--no-ff', '--no-commit', tip]).status !== 0) {
   abortOwnedMerge();
   fail('merge conflict', 10);
+}
+const ifaceCheck = verifyInterfaceExports(process.cwd(), task);
+if (!ifaceCheck.ok) {
+  abortOwnedMerge();
+  fail(`missing declared Interface export(s): ${ifaceCheck.missing.map((m) => `${m.spec} (${m.reason})`).join(', ')}`, 20, 'missing_interface_export');
+}
+if (strictOracle) {
+  const taskWt = worktreeForBranch(undefined, branch);
+  let proof = readOracleProof(taskWt || process.cwd(), tip);
+  if (!proof && files.some(isTestPath)) {
+    const rp = await runRedProof({ cwd: taskWt || process.cwd(), base, head: tip, verifyCommands: [task.verify], timeout });
+    proof = { tip, redProof: rp };
+  }
+  if (proof?.redProof?.tautological) {
+    abortOwnedMerge();
+    fail(`strict oracle rejected tautological Red-Proof for ${taskId} @ ${s7(tip)} (${(proof.redProof.testedFiles || []).join(', ')})`, 39, 'tautological_oracle');
+  }
 }
 const porcelain = () => git(['status', '--porcelain=v1', '--untracked-files=all']);
 const before = porcelain();

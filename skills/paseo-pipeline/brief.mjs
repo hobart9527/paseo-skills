@@ -171,7 +171,10 @@ function appendBounded(sections, budget = JIT_BUDGET) {
 }
 
 async function compileTaskJitContext() {
-  const { extractExportedSignatures, extractTestPreamble, summarizeScopeSymbols, walkRepoFiles } = await import('./lib/code-context.mjs');
+  const {
+    extractExportedSignatures, extractTestPreamble, summarizeScopeSymbols,
+    summarizeImportedSignatures, walkRepoFiles,
+  } = await import('./lib/code-context.mjs');
   let out = '';
   let budgetLeft = JIT_BUDGET;
   const upstreamLines = [];
@@ -226,10 +229,17 @@ async function compileTaskJitContext() {
   }
   if (budgetLeft > 400 && Array.isArray(task.scope) && task.scope.length > 0) {
     const preWalked = walkRepoFiles(repo, 250);
-    const scopeOutline = summarizeScopeSymbols(repo, task.scope, Math.min(1600, Math.floor(budgetLeft * 0.5)), preWalked);
+    const scopeOutline = summarizeScopeSymbols(repo, task.scope, Math.min(1600, Math.floor(budgetLeft * 0.45)), preWalked);
     if (scopeOutline) {
       out += appendBounded([`## Scope symbol outline\n${scopeOutline}`], budgetLeft);
       budgetLeft = Math.max(0, JIT_BUDGET - out.length);
+    }
+    if (budgetLeft > 350) {
+      const importedSigs = summarizeImportedSignatures(repo, task.scope, Math.min(1400, Math.floor(budgetLeft * 0.45)), preWalked);
+      if (importedSigs) {
+        out += appendBounded([`## 1-Hop Imported Callee Signatures\n${importedSigs}`], budgetLeft);
+        budgetLeft = Math.max(0, JIT_BUDGET - out.length);
+      }
     }
     if (budgetLeft > 300) {
       const preamble = extractTestPreamble(repo, task.scope, 18, preWalked);
@@ -340,6 +350,41 @@ function pushCommonTaskMeta(lines, extrasForTask, verifyFallback = '') {
   lines.push(`- Scenarios: ${task.scenarios.join(', ') || 'none'}`);
 }
 
+async function buildSharedChangeLayer() {
+  const { loadRepoMap, extractCoreBaselineInvariants } = await import('./lib/code-context.mjs');
+  const primaryRoot = isGit ? primaryWorktree(repo) : null;
+  const parts = [];
+  const repoMapText = loadRepoMap(repo, 2400) || (primaryRoot ? loadRepoMap(primaryRoot, 2400) : '');
+  if (repoMapText) parts.push(`### Living Repo Map (openspec/repo-map.md)\n${repoMapText}`);
+  let sharedFacts = '';
+  if (role === 'worker') {
+    const factsPath = resolveBaselineFactsPath();
+    if (factsPath) {
+      try {
+        sharedFacts = extractCoreBaselineInvariants(fs.readFileSync(factsPath, 'utf8'), 1600);
+        if (sharedFacts) parts.push(`## Relevant baseline invariants & concept owners\n${sharedFacts}`);
+      } catch {}
+    }
+  }
+  const skeletons = parsed.tasks
+    .filter((item) => item.kind === 'skeleton' && item.interface?.length)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (skeletons.length) {
+    parts.push(['### Shared Skeleton Interfaces', ...skeletons.map((item) => `- ${item.id}: ${item.interface.join(', ')}`)].join('\n'));
+  }
+  return {
+    layerText: parts.length ? `## Shared Change Context\n${parts.join('\n\n')}` : '',
+    hasSharedCoreFacts: Boolean(sharedFacts),
+  };
+}
+
+let sharedCoreFactsInlined = false;
+if (['worker', 'tester'].includes(role) && prompt.includes('<!-- SHARED-CONTEXT-SLOT -->')) {
+  const { layerText, hasSharedCoreFacts } = await buildSharedChangeLayer();
+  sharedCoreFactsInlined = hasSharedCoreFacts;
+  prompt = prompt.replace(/\n*<!-- SHARED-CONTEXT-SLOT -->\n*/, layerText ? `\n\n${layerText}\n\n` : '\n\n');
+}
+
 if (task && ['worker', 'tester'].includes(role)) {
   const extrasForTask = extras.get(task.id) || {};
   const lines = [
@@ -374,7 +419,15 @@ if (task && ['worker', 'tester'].includes(role)) {
       try {
         const { extractRelevantBaselineFacts } = await import('./lib/code-context.mjs');
         const scopedFacts = extractRelevantBaselineFacts(fs.readFileSync(factsPath, 'utf8'), task.scope, 2000);
-        if (scopedFacts) lines.push('', '## Relevant baseline invariants & concept owners', scopedFacts);
+        if (scopedFacts) {
+          if (!sharedCoreFactsInlined) lines.push('', '## Relevant baseline invariants & concept owners', scopedFacts);
+          else {
+            const extraLines = scopedFacts.split(/\n(?=##\s+)/)
+              .filter((sec) => !/^##\s+(?:Concept Owners|Invariants|Hotspots|Architecture|Guardrails|Verify)/i.test(sec))
+              .join('\n\n').trim();
+            if (extraLines) lines.push('', '## Task-scoped baseline notes', extraLines);
+          }
+        }
       } catch {}
     }
   }
@@ -421,6 +474,12 @@ if (['reviewer', 'final', 'tier2-review', 'r0'].includes(role) && !task) {
         ...(mu && !mu.skipped ? [`- Micro-Mutation: ${mu.killed}/${mu.total} killed (${mu.scorePct ?? 'n/a'}%), survived=${mu.survived}`] : []),
       ]);
     }
+    if (oracleProof?.scenHits?.length) {
+      appendSection([
+        '## Scenario Execution Traceability',
+        ...oracleProof.scenHits.slice(0, 20).map((h) => `- ${h.scen}: ${h.testName}`),
+      ]);
+    }
   }
 }
 
@@ -463,7 +522,9 @@ const missing = [...new Set([...prompt.matchAll(/<([^<>\n]+)>/g)].map((match) =>
   .filter((key) => !RUNTIME.test(key))
   .filter((key) => Object.prototype.hasOwnProperty.call(values, key));
 
-const result = { prompt, missing };
+const dispatchIdx = ['worker', 'tester'].includes(role) ? prompt.indexOf('## Task Dispatch') : -1;
+const cachePrefixBytes = dispatchIdx !== -1 ? Buffer.byteLength(prompt.slice(0, dispatchIdx), 'utf8') : undefined;
+const result = { prompt, missing, ...(cachePrefixBytes !== undefined ? { cachePrefixBytes } : {}) };
 if (json) console.log(JSON.stringify(result, null, 2));
 else {
   process.stdout.write(prompt.endsWith('\n') ? prompt : `${prompt}\n`);

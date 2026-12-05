@@ -7,8 +7,13 @@ import { realOrResolved } from './paths.mjs';
  * Run git and return the raw result (`status`, `stdout`, `stderr`, `error`).
  * `cwd` may be undefined to inherit the current directory.
  */
-export function runGit(cwd, args, { input, maxBuffer, encoding = 'utf8' } = {}) {
-  return spawnSync('git', args, { cwd, encoding, ...(input === undefined ? {} : { input }), ...(maxBuffer === undefined ? {} : { maxBuffer }) });
+export function runGit(cwd, args, { input, maxBuffer, encoding = 'utf8', env } = {}) {
+  return spawnSync('git', args, {
+    cwd, encoding,
+    ...(input === undefined ? {} : { input }),
+    ...(maxBuffer === undefined ? {} : { maxBuffer }),
+    ...(env === undefined ? {} : { env }),
+  });
 }
 
 /** Trimmed stdout on success, `null` on any failure. For read-only probes. */

@@ -82,6 +82,63 @@ export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capt
   });
 }
 
+export function parseTestOutput(output) {
+  const raw = String(output || '');
+  if (!raw.trim()) return null;
+  let framework = null;
+  let [total, passed, failed, skipped, todo] = [0, 0, 0, 0, 0];
+
+  const ntTests = raw.match(/^(?:ℹ\s*|#\s+)tests\s+(\d+)\s*$/m);
+  if (ntTests) {
+    framework = 'node:test';
+    const num = (re) => Number(raw.match(re)?.[1] ?? 0);
+    total = Number(ntTests[1]);
+    passed = num(/^(?:ℹ\s*|#\s+)pass\s+(\d+)\s*$/m);
+    failed = num(/^(?:ℹ\s*|#\s+)fail\s+(\d+)\s*$/m);
+    skipped = num(/^(?:ℹ\s*|#\s+)skipped\s+(\d+)\s*$/m);
+    todo = num(/^(?:ℹ\s*|#\s+)todo\s+(\d+)\s*$/m);
+  } else {
+    const vjSummary = raw.match(/Tests:\s*(?:(\d+)\s+failed,\s*)?(?:(\d+)\s+skipped,\s*)?(\d+)\s+passed,\s*(\d+)\s+total/i)
+      || raw.match(/Tests\s+(?:(\d+)\s+failed\s*\|\s*)?(?:(\d+)\s+skipped\s*\|\s*)?(\d+)\s+passed\s*\((\d+)\)/i);
+    if (vjSummary) {
+      framework = 'vitest/jest';
+      failed = Number(vjSummary[1] ?? 0);
+      skipped = Number(vjSummary[2] ?? 0);
+      passed = Number(vjSummary[3] ?? 0);
+      total = Number(vjSummary[4] ?? (passed + failed + skipped));
+    } else if (/^collected\s+(\d+)\s+items?/m.test(raw) || /==+\s*\d+\s+(?:passed|failed|skipped|no tests ran)\b/m.test(raw)) {
+      framework = 'pytest';
+      passed = Number(raw.match(/\b(\d+)\s+passed\b/i)?.[1] ?? 0);
+      failed = Number(raw.match(/\b(\d+)\s+failed\b/i)?.[1] ?? 0);
+      skipped = Number(raw.match(/\b(\d+)\s+skipped\b/i)?.[1] ?? 0);
+      total = Number(raw.match(/^collected\s+(\d+)\s+items?/m)?.[1] ?? (passed + failed + skipped));
+    } else if (/---\s+(?:PASS|FAIL|SKIP):\s+\S+/m.test(raw) || /\[no test files\]/m.test(raw)) {
+      framework = 'go test';
+      passed = (raw.match(/^---\s+PASS:/gm) || []).length;
+      failed = (raw.match(/^---\s+FAIL:/gm) || []).length;
+      skipped = (raw.match(/^---\s+SKIP:/gm) || []).length;
+      total = passed + failed + skipped;
+    }
+  }
+  if (!framework) return null;
+
+  const scenHits = [];
+  const seen = new Set();
+  for (const line of raw.split(/\r?\n/)) {
+    const m = line.match(/^(?:\s*(?:✔|✓|ok\s+\d+\s+-|---\s+PASS:|PASSED)\s+)(.+)$/);
+    if (!m) continue;
+    const testName = m[1].replace(/\s+\(\d+(?:\.\d+)?m?s\)\s*$/, '').trim();
+    for (const sc of testName.matchAll(/\b(SCEN-[A-Z0-9-]+)\b/g)) {
+      const key = `${sc[1]}::${testName}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        scenHits.push({ scen: sc[1], testName });
+      }
+    }
+  }
+  return { framework, total, passed, failed, skipped, todo, empty: total === 0, scenHits };
+}
+
 export async function runVerifyCommand(command, { cwd = process.cwd(), timeout = 120_000, streamToStdout = false, checkDirty = true } = {}) {
   const before = checkDirty ? worktreeFingerprint(cwd) : null;
   const startedAt = Date.now();
@@ -89,11 +146,13 @@ export async function runVerifyCommand(command, { cwd = process.cwd(), timeout =
   const durationMs = Date.now() - startedAt;
   const after = checkDirty ? worktreeFingerprint(cwd) : null;
   const dirtyChanged = checkDirty && before !== null && after !== null && after !== before;
+  const testSummary = parseTestOutput(res.output);
   const ok = !res.error && res.status === 0 && !res.signal && !res.timedOut && !res.overflow && !dirtyChanged;
   return {
     ...res,
     durationMs,
     dirtyChanged,
+    testSummary,
     ok,
   };
 }

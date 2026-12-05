@@ -16,11 +16,11 @@ openspec/changes/<name>/
 
 ## spec.md & tasks.md
 - `spec.md`: `## Purpose` (50+ chars, new only) + `## ADDED | MODIFIED | REMOVED Requirements`; `### Requirement:` (SHALL) + `#### Scenario: SCEN-<CAP>-NN <title>` (`WHEN`/`THEN`, `path:line`).
-- `tasks.md`: `- [ ] 1.1 T-01 <goal>`, `Depends on:` (real deps only, ≤2 parallel tracks), `Write scope:`, `Entry:`, `Verify with:`, `Scenarios: SCEN-...`. Legacy `- **Verify:**` works too.
+- `tasks.md`: `- [ ] 1.1 T-01 <goal>`, `Depends on:` (≤2 parallel tracks), `Write scope:`, `Entry:`, `Interface:` (export-checked), `Verify with:`, `Scenarios: SCEN-...`. `- **Verify:**` ok.
 
 ## Check, Delivery & Archive
 1. `openspec validate <name> --strict` exits 0 before coding.
-2. Precheck edits with `tier2-verify.mjs <base> --working-tree`; mark `[x]` and run committed `tier2-verify.mjs <base> --change-dir openspec/changes/<name> [--auto-review]` (`--strict-oracle` verifies Red non-tautology). Or run 1+1 reviewer + `record-review --mode tier2`.
+2. Precheck edits with `tier2-verify.mjs <base> --working-tree`; close via location-independent `pipeline-run.mjs tier2-ship <base> [--auto-review]` (Verify + fast Red-Proof + SCEN check + review + `--ff-only` merge) or `tier2-verify.mjs <base> --change-dir openspec/changes/<name> [--strict-oracle]` + `record-review`.
 3. After `/ship` merges to `<default>`, run `openspec archive <name> -y` on `<default>` and start a fresh session for the next feature.
 
 Grows into concurrent DAG (`tasks >= 4` and `maxWidth >= 3`, or `maxWidth >= 2`, `weightedSpeedup >= 1.8`): switch `.openspec.yaml` to `schema: paseo-pipeline`, add `Depends on:` + `proposal.md`, run `acceptance sync` + `/paseo-pipeline`.

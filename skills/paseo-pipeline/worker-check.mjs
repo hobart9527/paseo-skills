@@ -2,7 +2,7 @@
 // Worker pre-delivery self-check: scope (30), trailers (31), ceshi tampering (38), Verify (20/36).
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseTasks, isFileWithinScopes, taskErrorsFor, graphErrors, auditTestInfra } from './lib/tasks.mjs';
+import { parseTasks, isFileWithinScopes, isTestPath, taskErrorsFor, graphErrors, auditTestInfra } from './lib/tasks.mjs';
 import { runGit, primaryWorktree, defaultBranchOf, diffNamesZ, repoTopLevel, resolveCommit } from './lib/git.mjs';
 import { filterDirtyPorcelain } from './lib/paths.mjs';
 import { scanWriterCommits } from './lib/provenance.mjs';
@@ -11,7 +11,7 @@ import { resolveTaskStaticCheck } from './lib/verify-policy.mjs';
 import { parseOptions } from './lib/cli.mjs';
 import { recordEvent } from './lib/telemetry.mjs';
 
-const usage = 'Usage: worker-check.mjs <change-dir> <task-id> [--timeout ms] [--allow-test-infra] [--static-check cmd] [--red-proof] [--strict-oracle] [--mutate]';
+const usage = 'Usage: worker-check.mjs <change-dir> <task-id> [--timeout ms] [--allow-test-infra] [--static-check cmd] [--red-proof] [--no-red-proof] [--strict-oracle] [--mutate]';
 const repoOrigin = primaryWorktree(process.cwd()) || process.cwd();
 
 function fail(message, code = 1, reasonCode = 'check_failed') {
@@ -24,7 +24,7 @@ let parsedArgs;
 try {
   parsedArgs = parseOptions(process.argv.slice(2), {
     timeout: 'value', 'allow-test-infra': 'boolean', 'static-check': 'value',
-    'red-proof': 'boolean', 'strict-oracle': 'boolean', mutate: 'boolean',
+    'red-proof': 'boolean', 'no-red-proof': 'boolean', 'strict-oracle': 'boolean', mutate: 'boolean',
   });
 } catch (error) {
   console.error(`[worker-check] ${error.message}\n${usage}`);
@@ -104,10 +104,19 @@ async function runGateVerify(cmd, failCode, reasonCode) {
     if (res.missingMessage) fail(`[worker-check] MISSING_DEPS: ${res.missingMessage}`, 36, 'missing_deps');
     fail(`[worker-check] ${failCode}: ${cmd}${res.dirtyChanged ? ' (modified worktree)' : ''}`, 20, reasonCode);
   }
-  return res.durationMs || 0;
+  if (res.testSummary?.empty) fail(`[worker-check] EMPTY_TEST_RUN: test runner executed 0 tests for ${cmd}`, 20, 'verify_empty_tests');
+  return res;
 }
 
-const verifyDurationMs = await runGateVerify(task.verify, 'VERIFY_FAILED', 'verify_failed');
+const strictOracle = Boolean(parsedArgs.options['strict-oracle']) || process.env.PIPELINE_ORACLE_MODE === 'strict';
+const verifyRun = await runGateVerify(task.verify, 'VERIFY_FAILED', 'verify_failed');
+const verifyDurationMs = verifyRun.durationMs || 0;
+const scenHits = verifyRun.testSummary?.scenHits || [];
+if ((verifyRun.testSummary?.skipped || 0) > 0) {
+  if (strictOracle) fail(`[worker-check] SKIPPED_TESTS: ${verifyRun.testSummary.skipped} test(s) skipped under strict oracle`, 39, 'skipped_tests');
+  console.log(`[worker-check] ADVISE SKIPPED_TESTS: ${verifyRun.testSummary.skipped} test(s) skipped`);
+}
+
 const staticCfg = resolveTaskStaticCheck(task.verify, {
   repoRoot: repoTopLevel(process.cwd()),
   explicitCmd: parsedArgs.options['static-check'],
@@ -115,14 +124,16 @@ const staticCfg = resolveTaskStaticCheck(task.verify, {
 let staticDurationMs = 0;
 if (staticCfg) {
   if (!staticCfg.valid) fail(`[worker-check] STATIC_CHECK_UNPROVABLE: ${staticCfg.reason || staticCfg.command}`, 20, 'static_check_unprovable');
-  staticDurationMs = await runGateVerify(staticCfg.command, 'STATIC_CHECK_FAILED', 'static_check_failed');
+  staticDurationMs = (await runGateVerify(staticCfg.command, 'STATIC_CHECK_FAILED', 'static_check_failed')).durationMs || 0;
 }
 
-const strictOracle = Boolean(parsedArgs.options['strict-oracle']) || process.env.PIPELINE_ORACLE_MODE === 'strict';
-const wantRedProof = Boolean(parsedArgs.options['red-proof']) || strictOracle;
-const wantMutate = Boolean(parsedArgs.options.mutate);
-if (wantRedProof || wantMutate) {
-  const { runRedProof, runMicroMutation, writeOracleProof } = await import('./lib/oracle-check.mjs');
+const { runRedProof, runMicroMutation, writeOracleProof, isTestExecutionCommand } = await import('./lib/oracle-check.mjs');
+const noRedProof = Boolean(parsedArgs.options['no-red-proof']) || process.env.PIPELINE_RED_PROOF === 'off';
+const hasChangedTests = changedFiles.some(isTestPath);
+const wantRedProof = !noRedProof && isTestExecutionCommand(task.verify) && (Boolean(parsedArgs.options['red-proof']) || strictOracle || hasChangedTests);
+const highRisk = (task.riskSurface || []).some((r) => /^(?:auth|money|concurrency|persistence)$/i.test(r));
+const wantMutate = Boolean(parsedArgs.options.mutate) || (!noRedProof && highRisk && process.env.PIPELINE_AUTO_MUTATE !== 'off' && changedFiles.some((f) => !isTestPath(f)));
+if (wantRedProof || wantMutate || scenHits.length) {
   let redProof = null;
   let mutation = null;
   if (wantRedProof) {
@@ -132,8 +143,9 @@ if (wantRedProof || wantMutate) {
       console.log(`[worker-check] ADVISE TAUTOLOGICAL_ORACLE: tests pass on base (${(redProof.testedFiles || []).join(', ')})`);
     }
   }
-  if (wantMutate) mutation = await runMicroMutation({ cwd: process.cwd(), base, head: tip, verifyCommands: [task.verify], timeout });
-  if (redProof || mutation) writeOracleProof(process.cwd(), { tip, base, taskId, redProof, mutation });
+  if (wantMutate) mutation = await runMicroMutation({ cwd: process.cwd(), base, head: tip, verifyCommands: [task.verify], maxMutants: parsedArgs.options.mutate ? 6 : 4, timeout });
+  if (redProof || mutation || scenHits.length) writeOracleProof(process.cwd(), { tip, base, taskId, redProof, mutation, ...(scenHits.length ? { scenHits } : {}) });
+  if (scenHits.length) console.log(`[worker-check] SCEN_TRACE: ${scenHits.map((h) => `${h.scen}->${h.testName}`).join('; ')}`);
 }
 
 recordEvent('worker_check', { ok: true, exit: 0, durationMs: verifyDurationMs + staticDurationMs, count: changedFiles.length, repo: repoOrigin }, { cwd: repoOrigin });

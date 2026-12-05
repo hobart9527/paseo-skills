@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { parseOptions, planOptions } from './lib/cli.mjs';
 import {
   runGit, gitMaybe, listWorktreesMaybe, worktreeForBranch, primaryWorktree,
-  gitDirOf, commonGitDir, repoTopLevel, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw,
+  gitDirOf, commonGitDir, repoTopLevel, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw, commitFilesZ,
 } from './lib/git.mjs';
 import { realOrResolved, existingAncestor, walkFiles } from './lib/paths.mjs';
 
@@ -17,8 +17,8 @@ const [command, ...rest] = process.argv.slice(2);
 
 const USAGE_HELP = {
   plan: 'plan <change-dir> [--json] [--worker-cap N] [--idle-minutes N]',
-  execute: 'execute <change-dir> [--mode auto|light|full] [--worker-cap N] [--max-steers N] [--strict-oracle] [--dry-run] [--once] [--base main] [--json]',
-  merge: 'merge <change-dir> <task-id> [--timeout=ms] [--allow-attempt-over] [--allow-test-infra]',
+  execute: 'execute <change-dir> [--mode auto|light|full] [--worker-cap N] [--max-steers N] [--strict-oracle] [--auto-final] [--dry-run] [--once] [--base main] [--json]',
+  merge: 'merge <change-dir> <task-id> [--timeout=ms] [--allow-attempt-over] [--allow-test-infra] [--strict-oracle]',
   status: 'status <change-dir> [--json]',
   cleanup: 'cleanup <change-dir> [--json] [--change <name>]',
   scenarios: 'scenarios <change-dir> [--json]',
@@ -34,6 +34,7 @@ const USAGE_HELP = {
   'record-review': 'record-review --mode r0|final|tier2|tier1 --verdict PASS|BLOCKED|INCOMPLETE|HUMAN_ACCEPT --reviewer <id> [--sha <ref>] [--change-dir <dir>] [--write-review-md] [--reason <text>] [--cwd <dir>] [--json]',
   'cp2-merge': 'cp2-merge <change-dir> [--base main] [--verify <cmd>]... [--timeout ms] [--skip-drift-verify] [--json]',
   'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
+  'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--strict-scope] [--strict-oracle] [--mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
   brief: 'brief <recon|author|revise|r0|final|tester|worker|reviewer|tier2|tier2-review> --change <name> --repo <path> [--task <id>] [--base <sha>] [--goal <text>] [--json]',
   'worker-check': 'worker-check <change-dir> <task-id> [--timeout ms] [--allow-test-infra] [--static-check <cmd>]',
   'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--strict-oracle] [--mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
@@ -64,10 +65,35 @@ const parseOrDie = (schema, argv = rest) => {
   try { return parseOptions(argv, schema); }
   catch (err) { die(err.message); }
 };
-const changeDirOf = (arg) => {
-  const dir = path.resolve(arg || '.');
-  if (!fs.existsSync(path.join(dir, 'tasks.md'))) die(`no tasks.md in ${dir}`, 3);
-  return dir;
+const changeDirOf = (arg, { allowBranchOnly = false } = {}) => {
+  const raw = arg || '.';
+  const dir = path.resolve(raw);
+  if (fs.existsSync(path.join(dir, 'tasks.md'))) return dir;
+  const cwd = process.cwd();
+  const root = repoTopLevel(cwd);
+  if (root) {
+    const changeName = path.basename(dir);
+    const primary = primaryWorktree(root);
+    const rel = relInside(root, dir);
+    const candidates = [
+      primary && !path.isAbsolute(raw) ? path.resolve(primary, raw) : null,
+      primary && rel ? path.join(primary, rel) : null,
+      (() => {
+        const intWt = worktreeForBranch(root, `integration/${changeName}`);
+        return intWt ? path.join(intWt, rel || path.join('openspec', 'changes', changeName)) : null;
+      })(),
+    ].filter(Boolean);
+    for (const cand of candidates) {
+      if (fs.existsSync(path.join(cand, 'tasks.md'))) return realOrResolved(cand);
+    }
+    if (allowBranchOnly && resolveCommit(root, `refs/heads/integration/${changeName}`)) {
+      const targetRel = rel || path.join('openspec', 'changes', changeName);
+      if (runGit(root, ['cat-file', '-e', `integration/${changeName}:${targetRel.split(path.sep).join('/')}/tasks.md`]).status === 0) {
+        return dir;
+      }
+    }
+  }
+  die(`no tasks.md in ${dir}`, 3);
 };
 const emitOut = (json, payload, renderText) => {
   if (json) console.log(JSON.stringify(payload, null, 2));
@@ -103,6 +129,14 @@ const headBranchOf = (cwd) => runGit(cwd, ['symbolic-ref', '--short', '-q', 'HEA
 const taskAttemptRefs = (cwd, change, taskId) => runGit(cwd, ['for-each-ref', '--format=%(refname:short)', `refs/heads/task/${change}/`]).stdout
   .split('\n').map((l) => l.trim()).filter((r) => r === `task/${change}/${taskId}` || r.startsWith(`task/${change}/${taskId}-a`))
   .sort((a, b) => Number(a.match(/-a(\d+)$/)?.[1] ?? 1) - Number(b.match(/-a(\d+)$/)?.[1] ?? 1));
+const writeWorktreeTaskGuard = (wtPath, payload) => {
+  const gDir = gitDirOf(wtPath);
+  if (!gDir) return null;
+  const guardPath = path.join(gDir, 'paseo-task-guard.json');
+  fs.writeFileSync(guardPath, `${JSON.stringify({ version: 1, ...payload, updatedAt: Date.now() }, null, 2)}\n`, 'utf8');
+  return guardPath;
+};
+
 const writeScaffold = (tplName, destPath, pairs) => {
   let text = fs.readFileSync(path.join(HOME, 'openspec-schema-tier2', 'templates', tplName), 'utf8');
   for (const [pat, rep] of pairs) text = text.replace(pat, rep);
@@ -268,10 +302,10 @@ function ensureIntegrationCheckout({ dir, root, worktreeRoot = null, hydrate = f
   return { ok: true, change, branch, worktree: worktreePath, createdBranch, createdWorktree, ...(hydration ? { hydration } : {}) };
 }
 
-function hookWarnings(change) {
-  return listWorktreesMaybe(undefined).flatMap((tree) => {
+function hookWarnings(change, cwd = undefined) {
+  return listWorktreesMaybe(cwd).flatMap((tree) => {
     if (!tree.branch || (tree.branch !== `integration/${change}` && !tree.branch.startsWith(`task/${change}/`))) return [];
-    const val = gitMaybe(undefined, ['-C', tree.path, 'config', '--get', 'core.hooksPath']) || '';
+    const val = gitMaybe(cwd, ['-C', tree.path, 'config', '--get', 'core.hooksPath']) || '';
     return val && path.resolve(val) === path.resolve(HOOKS_DIR) ? []
       : [`WARN ${tree.branch} (${tree.path}) has no author hook: run \`node ${path.join(HOME, 'pipeline-run.mjs')} install-hook ${tree.path}\`, or its worker commits will exit 31`];
   });
@@ -447,7 +481,7 @@ const FORWARD_SCRIPTS = {
 if (command === 'acceptance') {
   const [sub, ...subRest] = rest;
   if (sub === 'sync') forward('acceptance-sync.mjs', subRest);
-  if (sub === 'run') {
+  if (sub === 'run' || sub === 'check') {
     const forwarded = [...rest];
     let changeIdx = -1;
     let evidenceIdx = -1;
@@ -458,12 +492,14 @@ if (command === 'acceptance') {
         i += 1;
       } else if (!tok.startsWith('--') && changeIdx === -1) changeIdx = i;
     }
-    if (changeIdx !== -1 && fs.existsSync(forwarded[changeIdx])) {
-      const absChange = fs.realpathSync(path.resolve(forwarded[changeIdx]));
-      const repoRoot = repoTopLevel(absChange);
-      const relChange = repoRoot ? relInside(repoRoot, absChange) : null;
-      const intBranch = `integration/${path.basename(absChange)}`;
-      const intWtRaw = repoRoot && relChange && headBranchOf(repoRoot) !== intBranch ? worktreeForBranch(repoRoot, intBranch) : null;
+    if (changeIdx !== -1) {
+      const targetArg = forwarded[changeIdx];
+      const absTarget = fs.existsSync(targetArg) ? fs.realpathSync(path.resolve(targetArg)) : path.resolve(targetArg);
+      const repoRoot = repoTopLevel(fs.existsSync(absTarget) ? absTarget : process.cwd());
+      const changeName = path.basename(absTarget);
+      const intBranch = `integration/${changeName}`;
+      const relChange = (repoRoot && relInside(repoRoot, absTarget)) || `openspec/changes/${changeName}`;
+      const intWtRaw = repoRoot && headBranchOf(repoRoot) !== intBranch ? worktreeForBranch(repoRoot, intBranch) : null;
       const intWt = intWtRaw ? fs.realpathSync(intWtRaw) : null;
       if (intWt && intWt !== repoRoot && fs.existsSync(path.join(intWt, relChange, 'acceptance.md'))) {
         forwarded[changeIdx] = path.join(intWt, relChange);
@@ -553,15 +589,19 @@ if (command === 'acceptance') {
 } else if (command === 'plan') {
   const parsed = parseOrDie(planOptions);
   if (parsed.positional.length !== 1) die('plan needs <change-dir>');
-  const dir = changeDirOf(parsed.positional[0]);
-  for (const w of hookWarnings(path.basename(dir))) console.error(`[pipeline-run] ${w}`);
-  forward('next-actions.mjs');
+  const dir = changeDirOf(parsed.positional[0], { allowBranchOnly: true });
+  const root = repoTopLevel(fs.existsSync(dir) ? dir : process.cwd()) || process.cwd();
+  for (const w of hookWarnings(path.basename(dir), root)) console.error(`[pipeline-run] ${w}`);
+  const planArgs = [...rest];
+  const idx = planArgs.indexOf(parsed.positional[0]);
+  if (idx !== -1 && fs.existsSync(dir)) planArgs[idx] = dir;
+  forward('next-actions.mjs', planArgs, root);
 } else if (command === 'install-hook') {
   const parsed = parseOrDie({ 'replace-hooks': 'boolean' });
   const targets = parsed.positional.length ? parsed.positional.map((i) => path.resolve(i)) : [process.cwd()];
   process.exit(installHooks(targets, Boolean(parsed.options['replace-hooks'])).ok ? 0 : 1);
 } else if (command === 'merge') {
-  const parsed = parseOrDie({ timeout: 'value', 'allow-attempt-over': 'boolean', 'allow-test-infra': 'boolean' });
+  const parsed = parseOrDie({ timeout: 'value', 'allow-attempt-over': 'boolean', 'allow-test-infra': 'boolean', 'strict-oracle': 'boolean' });
   if (parsed.positional.length !== 2) die('merge needs <change-dir> <task-id>');
   const dir = changeDirOf(parsed.positional[0]);
   const taskId = parsed.positional[1];
@@ -569,10 +609,12 @@ if (command === 'acceptance') {
     ...(parsed.options.timeout !== undefined ? [`--timeout=${parsed.options.timeout}`] : []),
     ...(parsed.options['allow-attempt-over'] ? ['--allow-attempt-over'] : []),
     ...(parsed.options['allow-test-infra'] ? ['--allow-test-infra'] : []),
+    ...(parsed.options['strict-oracle'] ? ['--strict-oracle'] : []),
   ];
   const change = path.basename(dir);
-  const intWt = worktreeForBranch(repoTopLevel(dir) || process.cwd(), `integration/${change}`);
-  const mergeCwd = intWt ? fs.realpathSync(intWt) : undefined;
+  const root = repoTopLevel(dir) || repoTopLevel(process.cwd()) || process.cwd();
+  const intWt = worktreeForBranch(root, `integration/${change}`);
+  const mergeCwd = intWt ? fs.realpathSync(intWt) : root;
   const branch = taskAttemptRefs(mergeCwd, change, taskId).at(-1);
   if (!branch) die(`no branch for ${taskId} under task/${change}/`, 3);
   forward('merge-task.mjs', [branch, taskId, ...mergeOpts], mergeCwd);
@@ -732,7 +774,7 @@ if (command === 'acceptance') {
   if (parsed.positional.length !== 2) die('prepare-task needs <change-dir> <task-id>');
   const [dir, taskId] = [changeDirOf(parsed.positional[0]), parsed.positional[1]];
   const change = path.basename(dir);
-  const [{ parseTasks }, { readTasksMarkdown }, { recommendedWorkerRole }] = await Promise.all([
+  const [{ parseTasks, isTestPath }, { readTasksMarkdown }, { recommendedWorkerRole }] = await Promise.all([
     import('./lib/tasks.mjs'), import('./lib/tasks-source.mjs'), import('./lib/roles.mjs'),
   ]);
   const task = parseTasks(readTasksMarkdown(dir, change).markdown).tasks.find((i) => i.id === taskId);
@@ -770,17 +812,35 @@ if (command === 'acceptance') {
   }
 
   const hydration = applyHooksAndHydrate(worktreePath, { replaceHooks: Boolean(parsed.options['replace-hooks']), hydrate: Boolean(parsed.options.hydrate) });
-  const commits = runGit(worktreePath, ['log', '--format=%(trailers:key=Pipeline-Role,valueonly)', '--no-merges', `${baseBranch}..${branch}`]);
-  const hasCeshi = commits.status === 0 && commits.stdout.split(/\r?\n/).some((r) => r.trim().toLowerCase() === 'ceshi');
+  const commits = runGit(worktreePath, ['log', '--format=%H%x00%(trailers:key=Pipeline-Role,valueonly)', '--no-merges', `${baseBranch}..${branch}`]);
+  const immutableSet = new Set();
+  let hasCeshi = false;
+  if (commits.status === 0) {
+    for (const line of commits.stdout.split(/\r?\n/).filter(Boolean)) {
+      const [sha, cRole] = line.split('\0');
+      if (String(cRole || '').trim().toLowerCase() === 'ceshi') {
+        hasCeshi = true;
+        for (const f of commitFilesZ(worktreePath, sha) || []) immutableSet.add(f.replace(/\\/g, '/'));
+      }
+    }
+  }
   const briefKind = task.review === 'strict' && !hasCeshi ? 'tester' : 'worker';
   const role = briefKind === 'tester' ? 'ceshi' : recommendedWorkerRole(task);
+  const testScopes = task.scope.filter(isTestPath);
+  const guardScopes = briefKind === 'tester' && testScopes.length ? testScopes : task.scope;
+  const guardPath = writeWorktreeTaskGuard(worktreePath, {
+    change, taskId, role, readOnly: false,
+    scopes: guardScopes,
+    immutablePaths: briefKind === 'tester' ? [] : [...immutableSet].sort(),
+  });
   const briefRes = runJsonSub('brief.mjs', [briefKind, '--change', change, '--repo', root, '--task', taskId, '--json'], root);
   if (briefRes.status !== 0) die(`brief failed:\n${briefRes.stderr}${briefRes.stdout}`, briefRes.status);
   const titleFull = `[Pipeline] ${role} ${branch.slice(`task/${change}/`.length)} ${change}`;
   const out = {
     change, task: taskId, branch, base: baseBranch, worktree: worktreePath, role, briefKind,
     title: titleFull.length <= 60 ? titleFull : `[Pipeline] ${role} ${branch.slice(`task/${change}/`.length)}`,
-    labels: { 'pipeline.change': change }, prompt: briefRes.data.prompt, ...(hydration ? { hydration } : {}),
+    labels: { 'pipeline.change': change }, prompt: briefRes.data.prompt,
+    ...(guardPath ? { guardPath } : {}), ...(hydration ? { hydration } : {}),
   };
   emitOut(parsed.options.json, out, () => {
     console.log(`prepared ${taskId}: branch=${branch} worktree=${worktreePath} role=${role} briefKind=${briefKind}`);
@@ -794,19 +854,22 @@ if (command === 'acceptance') {
   const { resolved: dir, existingDir } = resolveWithExistingRealpath(parsed.positional[0]);
   const root = repoTopLevel(existingDir);
   if (!root) die('not a git repository', 3);
+  const primaryRoot = primaryWorktree(root) || root;
   const relChangeDir = relInside(root, dir);
   if (!relChangeDir) die(`change directory ${dir} is outside repository ${root}`, 3);
-  const dirtyPrimary = porcelainRaw(root).trim();
-  if (dirtyPrimary) die(`working tree is not clean (${dirtyPrimary.split('\n').length} entries); commit/stash other session work first`, 3);
 
   const change = path.basename(dir);
   const baseBranch = parsed.options.base || 'main';
   const integrationBranch = `integration/${change}`;
   if (!resolveCommit(root, `refs/heads/${integrationBranch}`)) die(`missing branch ${integrationBranch}`, 3);
   const intWorktree = worktreeForBranch(root, integrationBranch);
-  const targetBaseWt = resolveTargetBaseWt({ root, baseBranch, commandName: 'cp2-merge' });
+  const targetBaseWt = resolveTargetBaseWt({ root: primaryRoot, baseBranch, commandName: 'cp2-merge' });
+  if (intWorktree && porcelainRaw(intWorktree).trim()) {
+    const entries = porcelainRaw(intWorktree).trim().split('\n').length;
+    die(`working tree is not clean (${entries} entries); commit/stash integration work first`, 3);
+  }
   const baseShaBefore = shaOf(targetBaseWt, baseBranch);
-  const integrationTip = shaOf(root, integrationBranch);
+  const integrationTip = shaOf(targetBaseWt, integrationBranch);
 
   const [{ parseTasks }, { parseAcceptanceTable }, { findReviewSignoff }, { recordEvent }] = await Promise.all([
     import('./lib/tasks.mjs'), import('./lib/acceptance.mjs'), import('./lib/review-record.mjs'), import('./lib/telemetry.mjs'),
@@ -846,13 +909,13 @@ if (command === 'acceptance') {
     buildMarkerPayload: () => ({ baseSha: baseShaBefore, signedPreSyncSha: driftMarker?.signedPreSyncSha || signedPreSyncSha || integrationTip }),
     resolveVerifyCommands: () => {
       const cmds = [...(parsed.options.verify ?? [])];
-      const intChangeDir = path.join(intWorktree, 'openspec', 'changes', change);
-      if (!cmds.length && fs.existsSync(path.join(intChangeDir, 'acceptance.md'))) {
+      const intChangeDir = intWorktree ? path.join(intWorktree, 'openspec', 'changes', change) : null;
+      if (!cmds.length && intChangeDir && fs.existsSync(path.join(intChangeDir, 'acceptance.md'))) {
         for (const row of parseAcceptanceTable(fs.readFileSync(path.join(intChangeDir, 'acceptance.md'), 'utf8')).rows) {
           if (/^yes$/i.test(row.required) && row.verify && !cmds.includes(row.verify)) cmds.push(row.verify);
         }
       }
-      if (!cmds.length && fs.existsSync(path.join(intChangeDir, 'tasks.md'))) {
+      if (!cmds.length && intChangeDir && fs.existsSync(path.join(intChangeDir, 'tasks.md'))) {
         for (const t of parseTasks(fs.readFileSync(path.join(intChangeDir, 'tasks.md'), 'utf8')).tasks) {
           const v = String(t.verify || '').replace(/^`(.+)`$/, '$1').trim();
           if (v && !cmds.includes(v)) cmds.push(v);
@@ -871,8 +934,9 @@ if (command === 'acceptance') {
 } else if (command === 'status') {
   const parsed = parseOrDie({ json: 'boolean' });
   if (parsed.positional.length > 1) die('status accepts one <change-dir>');
-  const dir = changeDirOf(parsed.positional[0]);
+  const dir = changeDirOf(parsed.positional[0], { allowBranchOnly: true });
   const change = path.basename(dir);
+  const root = repoTopLevel(fs.existsSync(dir) ? dir : process.cwd()) || process.cwd();
   const [{ parseTasks }, { readTasksMarkdown, doneVerification }] = await Promise.all([import('./lib/tasks.mjs'), import('./lib/tasks-source.mjs')]);
   let markdown;
   let tasksSource;
@@ -881,8 +945,8 @@ if (command === 'acceptance') {
   if (!tasks.length) errors.push({ code: 'EMPTY_TASKS', message: 'tasks.md parsed to zero tasks' });
   if (errors.length) die(`invalid tasks.md (${tasksSource}):\n${errors.map((e) => `${e.code}${e.task ? ` ${e.task}` : ''}: ${e.message}`).join('\n')}`, 3);
   const done = tasks.filter((t) => t.done);
-  const headSha = resolveCommit(undefined, `refs/heads/integration/${change}`);
-  const attention = doneVerification(change, tasks, dir, headSha);
+  const headSha = resolveCommit(root, `refs/heads/integration/${change}`);
+  const attention = doneVerification(change, tasks, fs.existsSync(dir) ? dir : root, headSha);
   emitOut(parsed.options.json, {
     change, integrationHead: headSha, tasksSource,
     done: done.map((t) => t.id), open: tasks.filter((t) => !t.done).map((t) => t.id), attention,
@@ -1017,6 +1081,73 @@ if (command === 'acceptance') {
   emitOut(parsed.options.json, { ok: true, branch, base: baseBranch, ...mergeOut }, () => {
     console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergeOut.mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${mergeOut.driftedSynced ? `, synced drift & verified (${mergeOut.driftVerifyResults.length} cmd)` : ''})`);
   });
+} else if (command === 'tier2-ship') {
+  const parsed = parseOrDie({
+    base: 'value', branch: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean',
+    'strict-scope': 'boolean', 'no-fail-fast': 'boolean', 'red-proof': 'boolean', 'no-red-proof': 'boolean',
+    'strict-oracle': 'boolean', mutate: 'boolean', 'auto-review': 'boolean', cwd: 'value', timeout: 'value',
+    'skip-drift-verify': 'boolean', 'no-cache': 'boolean', json: 'boolean',
+  });
+  if (parsed.positional.length > 1) die(`Usage: pipeline-run.mjs ${USAGE_HELP['tier2-ship']}`);
+  const cwd = path.resolve(parsed.options.cwd || process.cwd());
+  const root = repoTopLevel(cwd);
+  if (!root) die(`not a git repository: ${cwd}`, 3);
+  const branch = parsed.options.branch || headBranchOf(root);
+  const wtRaw = parsed.options.branch ? worktreeForBranch(root, branch) : root;
+  const wtCwd = wtRaw ? realOrResolved(wtRaw) : root;
+  const baseBranch = parsed.positional[0] || parsed.options.base || defaultBranchOf(wtCwd) || 'main';
+  if (!branch || branch === baseBranch) die(`tier2-ship must target a feature branch distinct from ${baseBranch}`, 3);
+
+  const sharedFlags = [
+    ...(parsed.options['change-dir'] ? ['--change-dir', parsed.options['change-dir']] : []),
+    ...((parsed.options.verify ?? []).flatMap((v) => ['--verify', v])),
+    ...(parsed.options['auto-verify'] ? ['--auto-verify'] : []),
+    ...(parsed.options.timeout !== undefined ? ['--timeout', String(parsed.options.timeout)] : []),
+  ];
+  const autoRedProof = !parsed.options['no-red-proof'] && process.env.PIPELINE_RED_PROOF !== 'off';
+  const verifyArgs = [
+    baseBranch, ...sharedFlags,
+    ...(parsed.options['strict-scope'] ? ['--strict-scope'] : []),
+    ...(parsed.options['no-fail-fast'] ? ['--no-fail-fast'] : []),
+    ...((parsed.options['red-proof'] || autoRedProof) ? ['--red-proof'] : []),
+    ...(parsed.options['no-red-proof'] ? ['--no-red-proof'] : []),
+    ...(parsed.options['strict-oracle'] ? ['--strict-oracle'] : []),
+    ...(parsed.options.mutate ? ['--mutate'] : []),
+    ...(parsed.options['auto-review'] ? ['--auto-review'] : []),
+    ...(parsed.options['no-cache'] ? ['--no-cache'] : []),
+    '--cwd', wtCwd, '--json',
+  ];
+  const verifyRes = runJsonSub('tier2-verify.mjs', verifyArgs, wtCwd);
+  const verifyData = verifyRes.data;
+  if (verifyRes.status !== 0 || verifyData?.verdict !== 'PASS') {
+    const out = {
+      ok: false, stage: 'tier2-verify', branch, base: baseBranch,
+      verdict: verifyData?.verdict || 'FAIL', verify: verifyData, ...(verifyRes.stderr ? { error: verifyRes.stderr } : {}),
+    };
+    emitOut(parsed.options.json, out, () => {
+      console.error(`[tier2-ship] stopped at tier2-verify: verdict=${out.verdict}`);
+      if (verifyRes.stderr) console.error(verifyRes.stderr);
+      for (const a of verifyData?.nextActions || []) if (a.briefCmd) console.error(`NEXT: ${a.briefCmd} -> ${a.recordCmd}`);
+    });
+    process.exit(verifyRes.status || 1);
+  }
+  const mergeArgs = [
+    'tier2-merge', branch, '--base', baseBranch, ...sharedFlags,
+    ...(parsed.options['skip-drift-verify'] ? ['--skip-drift-verify'] : []),
+    '--cwd', wtCwd, '--json',
+  ];
+  const mergeRes = runJsonSub('pipeline-run.mjs', mergeArgs, wtCwd);
+  if (mergeRes.status !== 0 || !mergeRes.data?.ok) {
+    const out = {
+      ok: false, stage: 'tier2-merge', branch, base: baseBranch,
+      verify: verifyData, merge: mergeRes.data, error: mergeRes.stderr || mergeRes.stdout || 'tier2-merge failed',
+    };
+    emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] tier2-merge failed: ${out.error}`));
+    process.exit(mergeRes.status || 1);
+  }
+  emitOut(parsed.options.json, { ok: true, stage: 'shipped', branch, base: baseBranch, verify: verifyData, merge: mergeRes.data }, () => {
+    console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict})`);
+  });
 } else if (command === 'role-spec') {
   const parsed = parseOrDie({ cwd: 'value', config: 'value', json: 'boolean' });
   if (parsed.positional.length !== 1) die('role-spec needs <role> [--cwd <dir>] [--config <file>] [--json]');
@@ -1059,7 +1190,7 @@ if (command === 'acceptance') {
   });
   process.exit(ok ? 0 : 39);
 } else if (command === 'execute') {
-  const parsed = parseOrDie({ mode: 'value', 'worker-cap': 'value', 'max-steers': 'value', 'strict-oracle': 'boolean', 'dry-run': 'boolean', once: 'boolean', base: 'value', 'poll-timeout': 'value', timeout: 'value', json: 'boolean' });
+  const parsed = parseOrDie({ mode: 'value', 'worker-cap': 'value', 'max-steers': 'value', 'strict-oracle': 'boolean', 'auto-final': 'boolean', 'dry-run': 'boolean', once: 'boolean', base: 'value', 'poll-timeout': 'value', timeout: 'value', json: 'boolean' });
   const dirArg = parsed.positional[0];
   if (!dirArg || parsed.positional.length > 1) die(`Usage: pipeline-run.mjs ${USAGE_HELP.execute}`);
   const { runExecute } = await import('./lib/executor.mjs');
@@ -1067,8 +1198,8 @@ if (command === 'acceptance') {
   const out = await runExecute({
     changeDir: dirArg, mode: parsed.options.mode || 'auto', workerCap: parsed.options['worker-cap'] ? Number(parsed.options['worker-cap']) : 3,
     maxSteers: numOpt('max-steers', 1), dryRun: Boolean(parsed.options['dry-run']), once: Boolean(parsed.options.once),
-    strictOracle: Boolean(parsed.options['strict-oracle']), base: parsed.options.base || 'main',
-    pollTimeoutSec: numOpt('poll-timeout', 600), timeoutMs: numOpt('timeout', 1_800_000),
+    strictOracle: Boolean(parsed.options['strict-oracle']), autoFinal: Boolean(parsed.options['auto-final']),
+    base: parsed.options.base || 'main', pollTimeoutSec: numOpt('poll-timeout', 600), timeoutMs: numOpt('timeout', 1_800_000),
   });
   emitOut(parsed.options.json, out, () => {
     console.log(`[execute] ${out.change || dirArg} mode=${out.mode} route=${out.route || 'none'} ok=${out.ok}`);
@@ -1093,5 +1224,5 @@ if (command === 'acceptance') {
     console.log(outPath ? `[repo-map] wrote ${outPath} (${generated.markdown.length}B)` : generated.markdown);
   });
 } else {
-  die('usage: pipeline-run.mjs plan|execute|prepare-author|prepare-integration|prepare-task|hydrate|record-review|merge|cp2-merge|tier2-merge|status|cleanup|inspect|freeze|profiles|preflight|scenarios|acceptance|worker-check|tier2-verify|oracle-check|repo-map|escalate-tier2|brief|risk-scan|install-hook|role-spec|report ...', 2);
+  die('usage: pipeline-run.mjs plan|execute|prepare-author|prepare-integration|prepare-task|hydrate|record-review|merge|cp2-merge|tier2-merge|tier2-ship|status|cleanup|inspect|freeze|profiles|preflight|scenarios|acceptance|worker-check|tier2-verify|oracle-check|repo-map|escalate-tier2|brief|risk-scan|install-hook|role-spec|report ...', 2);
 }

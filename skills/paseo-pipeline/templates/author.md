@@ -8,7 +8,7 @@ Mode: `FULL | REVISE`. Change: `<change>`. Output: `openspec/changes/<change>/`.
 2. Write the rule list first: `proposal.md` with `## What Changes` (one line per rule), `## OPEN-DECISION` for supplied choices, and `## Baseline`. Commit before reading baseline code.
 3. Draft a compact DAG next: task IDs, dependencies, `maxWidth`, and one-line goal per task. Tier 3 requires `tasks >= 4` and `maxWidth >= 3` with `weightedSpeedup >= 1.6` (or `maxWidth >= 2` with `weightedSpeedup >= 1.8`); never split to qualify.
 4. After the rule-list commit, the baseline is fair game — consult `baseline-facts.md` first and research only missing gaps (`path:line`), committing small. Write pure-behavior `specs/` (SCEN-numbered `WHEN`/`THEN`; executable `Verify` lives in `tasks.md`) and run `freeze-check --structural --stage specs` before authoring `tasks.md`. **Never run full test suites before `specs/` is committed.**
-5. Finish `tasks.md` (`Write scope:`, `Entry:`, `Verify with:`, `Scenarios:`, optional `Required:`), derive `acceptance.md` via `pipeline-run.mjs acceptance sync <change-dir>`, then run supplied structural `freeze-check` on the committed package; it is authoritative for route. On handoff, existing `acceptance.md` is historical, superseded by `tier2-verify`. Handoff `COMPLETE` needs structural exit 0 with no blocks and matching checked/reported SHA.
+5. Finish `tasks.md` (`Write scope:`, `Entry:`, optional `Interface:`, `Verify with:`, `Scenarios:`, optional `Required:`), derive `acceptance.md` via `pipeline-run.mjs acceptance sync <change-dir>`, then run supplied structural `freeze-check` on the committed package; it is authoritative for route. On handoff, existing `acceptance.md` is historical, superseded by `tier2-verify`. Handoff `COMPLETE` needs structural exit 0 with no blocks and matching checked/reported SHA.
 6. If route is `pipeline`, confirm complete package: proposal, SCEN-numbered spec deltas, tasks, acceptance, and review artifact. Add `design.md` only when schema criteria apply.
 
 ## Assignment and boundaries
@@ -36,7 +36,7 @@ Read baseline only for rules (`rg`, narrow windows, `path:line`) absent from `ba
 
 Claim source: `tasks.md` `Scenarios:`; `acceptance sync` compiles `Tasks`, `Entry`, `Verify`, and `Required`. Reuse baseline IDs only under MODIFIED/REMOVED; resolve active conflicts honestly.
 
-List task ID, behavior goal, dependencies, Write scope, Entry and Verify for `freeze-check`. Keep vertical slices together (never split horizontally by layer on an unfrozen interface). Wave 0 needs shared contracts and real consumers (`Uses` a `Kind: skeleton` for shared assembly). Parallel Write scopes stay disjoint; dependencies follow consumer readiness. Workers own tests + implementation (`Review: strict` adds independent Red only when needed).
+List task ID, behavior goal, dependencies, Write scope, Entry and Verify for `freeze-check` (optional `Interface:` exports are verified by `merge-task` and injected downstream; `openspec/config.yaml` `auto_fix_cmd` enables 0-token lint self-heal). Keep vertical slices together (never split horizontally by layer on an unfrozen interface). Wave 0 needs shared contracts and real consumers (`Uses` a `Kind: skeleton` for shared assembly). Parallel Write scopes stay disjoint; dependencies follow consumer readiness. Workers own tests + implementation (`Review: strict` adds independent Red only when needed).
 
 ## Commit and check sequence
 

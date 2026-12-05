@@ -1,11 +1,5 @@
 # Independent Red Brief
 
-Task: `<T-id>` in `<change>`. Workspace/branch: `<workspace>` / `<branch>`.
-Contract: `<task + spec sections>`. Base SHA: `<sha>`.
-Test paths: `<explicit test file paths within frozen Write scope>`.
-Real entry / available interface: `<path:symbol and baseline evidence>`.
-Frozen Verify: `<command>`. Scenarios: `<SCENs>`. Role: `ceshi`.
-
 ## Own the test oracle, not implementation
 
 - Used only for explicit `Review: strict`, or requested test-first work in Tier 2. Ordinary workers own both tests and implementation. A risk label alone does not select a separate tester.
@@ -20,3 +14,12 @@ Frozen Verify: `<command>`. Scenarios: `<SCENs>`. Role: `ceshi`.
 `COMPLETE | BLOCKED | INCOMPLETE`, task, branch, base/tip SHA, **Red commit**, changed test paths, scenarios, **actual command**, exit code, **assertion failure**, and why it is an expected behavior failure. Include missing interfaces and limitations. Never report unrun commands as evidence.
 
 The dispatcher checks this evidence before starting the worker. A test-author commit is a routing signal, not proof that tests are meaningful; the plan cannot infer assertion quality from Git trailers.
+
+<!-- SHARED-CONTEXT-SLOT -->
+
+## Task Dispatch
+Task: `<T-id>` in `<change>`. Workspace/branch: `<workspace>` / `<branch>`.
+Contract: `<task + spec sections>`. Base SHA: `<sha>`.
+Test paths: `<explicit test file paths within frozen Write scope>`.
+Real entry / available interface: `<path:symbol and baseline evidence>`.
+Frozen Verify: `<command>`. Scenarios: `<SCENs>`. Role: `ceshi`.

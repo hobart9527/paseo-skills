@@ -51,7 +51,25 @@ selftest() {
   out="$(printf '%s' '{"tool_name":"Agent","tool_input":{"description":"Tier 2 independent review","prompt":"You are an independent reviewer. Output PASS or BLOCKED."}}' | PIPELINE_TELEMETRY=off PIPELINE_TIER_GATE_STATE="$guard_state" node "$PIPELINE_HOME/hooks/tool-guard-hook.mjs" 2>/dev/null)" || { rm -rf "$guard_state"; return 1; }
   rm -rf "$guard_state"
   printf '%s' "$out" | grep -q '"permissionDecision":"deny"' || return 1
-  write_gate_probe
+  write_gate_probe || return 1
+  task_guard_probe
+}
+# Probe PreToolUse task-guard enforcement on linked worktrees (Edit/Write scope & Bash write escape).
+task_guard_probe() {
+  local dir wt_parent wt git_dir state out rc=0
+  dir="$(mktemp -d)"; wt_parent="$(mktemp -d)"; state="$(mktemp -d)"; wt="$wt_parent/wt"
+  git -C "$dir" init -q 2>/dev/null || { rm -rf "$dir" "$wt_parent" "$state"; return 1; }
+  git -C "$dir" -c user.name=t -c user.email=t@t commit --allow-empty -q -m init 2>/dev/null || { rm -rf "$dir" "$wt_parent" "$state"; return 1; }
+  git -C "$dir" worktree add -q -b probe "$wt" HEAD 2>/dev/null || { rm -rf "$dir" "$wt_parent" "$state"; return 1; }
+  git_dir="$(git -C "$wt" rev-parse --git-dir 2>/dev/null)" || { rm -rf "$dir" "$wt_parent" "$state"; return 1; }
+  case "$git_dir" in /*) ;; *) git_dir="$wt/$git_dir" ;; esac
+  printf '%s\n' '{"taskId":"T-01","scopes":["src/allowed.ts"]}' > "$git_dir/paseo-task-guard.json"
+  out="$(printf '%s' '{"tool_name":"Write","tool_input":{"file_path":"'"$wt"'/src/forbidden.ts"},"cwd":"'"$wt"'","session_id":"selftest-guard"}' | PIPELINE_TELEMETRY=off PIPELINE_TIER_GATE_STATE="$state" node "$PIPELINE_HOME/hooks/tier-write-hook.mjs" 2>/dev/null)" || rc=1
+  printf '%s' "$out" | grep -q '"permissionDecision":"deny"' || rc=1
+  out="$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"echo x > src/forbidden.ts"},"cwd":"'"$wt"'","session_id":"selftest-guard"}' | PIPELINE_TELEMETRY=off PIPELINE_TIER_GATE_STATE="$state" node "$PIPELINE_HOME/hooks/tool-guard-hook.mjs" 2>/dev/null)" || rc=1
+  printf '%s' "$out" | grep -q '"permissionDecision":"deny"' || rc=1
+  rm -rf "$dir" "$wt_parent" "$state"
+  return "$rc"
 }
 # Probe the write gate in a throwaway primary checkout: first 3 distinct source files allow,
 # and the 4th returns `ask`.

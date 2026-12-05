@@ -59,11 +59,11 @@ npm install -g @accesslint/cli @accesslint/chrome playwright @playwright/cli
 ## 🛠️ Skill Highlights
 
 ### 1. `paseo-pipeline`
-- **Contract Freeze (`freeze-check.mjs`)**: Parses task DAG and waves, enforces scenario mapping, scope isolation, and narrow per-task verification before dispatch.
-- **Paseo-native orchestration**: Paseo owns agents, workspaces, labels, and finish notifications; git owns durable state. No lease ledger or polling loop.
-- **Frontier concurrency**: Tasks dispatch as soon as dependencies are Done and scopes are disjoint; vertical slices keep behavior, wiring, fixtures, and tests together.
-- **Deterministic Merge (`merge-task.mjs`)**: Enforces provenance trailers, dependency completion, Write scope, drift checks, frozen Verify and regression replay before `--no-ff` integration; quality is judged once by the independent FINAL review.
-- **Architecture Decisions**: See [`docs/adr/README.md`](docs/adr/README.md) for the Enabling Harness architecture principles, decision history, and 5-question fitness gate.
+- **Contract Freeze & Cache-First Briefs (`freeze-check.mjs`, `brief.mjs`, `repo-map`)**: Parses task DAGs (`paseo-pipeline` / `paseo-tier2`), enforces scenario mapping and scope isolation, and compiles 3-layer cache-first worker/reviewer briefs (`repo-map.md`, `baseline-facts.md`, 1-hop signatures).
+- **Continuous-Flow Supervisor (`pipeline-run.mjs execute`)**: Runs `auto | light | full` execution without wave barriers, performs 0-token pre-steer self-healing (dirty worktree auto-commit, dep hydration, `main` drift sync, `auto_fix_cmd`), and automates retry escalation & `--auto-final` verification.
+- **PreToolUse Sandbox & Location-Independent CLI**: Enforces per-task `Write scope`, immutable `ceshi` Red paths, read-only role locks (`chanpin`/`anchasi`), and Bash write-escape blocking via `paseo-task-guard.json`, while resolving repo state from any worktree via `git-common-dir` (plus local `workspaceId` auto-injection).
+- **Deterministic Gates (`merge-task`, `worker-check`, `tier2-ship`)**: Verifies provenance trailers, declared `Interface:` exports, fast Red-Proof (optional `--strict-oracle`), zero-test (`EMPTY_TEST_RUN`) & `SCEN-*` traceability, regression replay, and atomic Tier 2 `--ff-only` closure.
+- **Architecture Decisions**: See [`docs/adr/README.md`](docs/adr/README.md) (through ADR-0011) for the Enabling Harness architecture principles, decision history, and 5-question fitness gate.
 
 ### 2. `paseo-ui` (Paseo UI 2.0)
 - **Dual-Mode Execution**:

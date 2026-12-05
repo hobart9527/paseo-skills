@@ -124,19 +124,62 @@ const readJsonObject = (filePath) => {
   } catch { return null; }
 };
 
-function isTopLevelSessionOnIntegration(wtInfo) {
+function isPathWithinScopesInline(relPath, scopes) {
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '');
+  if (!norm || norm.startsWith('..') || path.isAbsolute(norm)) return false;
+  return (scopes || []).some((raw) => {
+    const s = String(raw || '').trim().replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '');
+    if (!s) return false;
+    if (s.includes('*')) {
+      const esc = s.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*');
+      return new RegExp(`^${esc}(?:/.*)?$`).test(norm);
+    }
+    return norm === s || norm.startsWith(`${s}/`);
+  });
+}
+
+function findAgentMeta(roots) {
   const agentId = String(process.env.PASEO_AGENT_ID || '').trim();
-  if (!agentId) return false;
+  if (!agentId) return null;
   const pHome = process.env.PASEO_HOME || path.join(os.homedir(), '.paseo');
-  const primary = primaryRootFromGitDir(wtInfo.gitDir);
-  for (const dir of [primary, wtInfo.wtRoot].filter(Boolean)) {
-    for (const candidate of [dir, realOrResolved(dir)]) {
-      const encoded = candidate.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
-      const meta = readJsonObject(path.join(pHome, 'agents', encoded, `${agentId}.json`));
-      if (meta) return !(meta.labels && typeof meta.labels === 'object' ? meta.labels : {})['paseo.parent-agent-id'];
+  for (const dir of [...new Set((roots || []).filter(Boolean).flatMap((d) => [d, realOrResolved(d)]))]) {
+    const encoded = dir.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
+    const meta = readJsonObject(path.join(pHome, 'agents', encoded, `${agentId}.json`));
+    if (meta) return meta;
+  }
+  return null;
+}
+
+function detectPipelineAgentRole(roots) {
+  const meta = findAgentMeta(roots);
+  if (!meta) return null;
+  const labels = meta.labels && typeof meta.labels === 'object' ? meta.labels : {};
+  const labelRole = String(labels['pipeline.role'] || '').trim().toLowerCase();
+  if (['chanpin', 'anchasi', 'hanlin'].includes(labelRole)) return labelRole;
+  const title = `${meta.title || ''} ${meta.name || ''}`;
+  const m = title.match(/^\[Pipeline\]\s+(chanpin|anchasi|hanlin)\b/i) || title.match(/\b(chanpin|anchasi|hanlin)\b/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+function repoRelativeForPrimary(target, roots) {
+  const resolved = realOrResolved(target);
+  for (const base of (roots || []).filter(Boolean)) {
+    let cur = realOrResolved(base);
+    while (cur) {
+      if (fs.existsSync(path.join(cur, '.git'))) {
+        return inside(cur, resolved) ? { root: cur, rel: path.relative(cur, resolved).split(path.sep).join('/') } : null;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
     }
   }
-  return false;
+  return null;
+}
+
+function isTopLevelSessionOnIntegration(wtInfo) {
+  const meta = findAgentMeta([primaryRootFromGitDir(wtInfo.gitDir), wtInfo.wtRoot]);
+  return meta ? !(meta.labels && typeof meta.labels === 'object' ? meta.labels : {})['paseo.parent-agent-id'] : false;
 }
 
 function emitPreToolDecision(permissionDecision, permissionDecisionReason) {
@@ -148,6 +191,34 @@ async function denyTier3(wtRoot, reasonCode, msg) {
   recordEvent('tier_write', { tier: '3', action: 'deny', reasonCode }, { cwd: wtRoot });
   emitPreToolDecision('deny', msg);
   return true;
+}
+
+async function assessRoleAndTaskGuard({ root, rel, gitDir = null, payload }) {
+  const roots = [primaryRootFromGitDir(gitDir), root, payload?.cwd, path.dirname(payload?.tool_input?.file_path || root)];
+  const agentRole = detectPipelineAgentRole(roots);
+  if (agentRole === 'anchasi' || agentRole === 'chanpin') {
+    return denyTier3(root, 'readonly_role_write', `[tier-gate] Read-only role (${agentRole}) cannot modify repository files: ${rel}`);
+  }
+  if (agentRole === 'hanlin' && rel !== 'openspec' && !rel.startsWith('openspec/')) {
+    return denyTier3(root, 'hanlin_outside_openspec', `[tier-gate] Author role (hanlin) may only edit under openspec/; blocked: ${rel}`);
+  }
+  const guard = gitDir ? readJsonObject(path.join(gitDir, 'paseo-task-guard.json')) : null;
+  if (!guard) return false;
+  if (guard.readOnly === true) {
+    return denyTier3(root, 'readonly_role_write', `[tier-gate] Read-only guarded workspace (${guard.role || 'observer'}) cannot edit files: ${rel}`);
+  }
+  const callerInWt = typeof payload?.cwd !== 'string' || !payload.cwd || inside(root, realOrResolved(payload.cwd));
+  if (!callerInWt) return false;
+  if (Array.isArray(guard.immutablePaths) && guard.immutablePaths.includes(rel)) {
+    return denyTier3(root, 'ceshi_red_immutable', `[tier-gate] ceshi Red test path is immutable: ${rel} (fix implementation or report blocked: instead of weakening Red tests)`);
+  }
+  if (guard.change && (rel === `openspec/changes/${guard.change}` || rel.startsWith(`openspec/changes/${guard.change}/`))) {
+    return denyTier3(root, 'frozen_contract_edit', `[tier-gate] Frozen OpenSpec contract is read-only for task worker ${guard.taskId || ''}: ${rel}`);
+  }
+  if (rel !== 'handoff-progress.md' && Array.isArray(guard.scopes) && guard.scopes.length > 0 && !isPathWithinScopesInline(rel, guard.scopes)) {
+    return denyTier3(root, 'task_scope_violation', `[tier-gate] ${rel} is outside ${guard.taskId || 'task'} frozen Write scope (${guard.scopes.join(', ')})`);
+  }
+  return false;
 }
 
 async function assessTier3WorktreeBoundary(wtInfo, payload) {
@@ -231,8 +302,13 @@ async function main() {
   const wtInfo = fastLinkedWorktreeTarget(target);
   if (wtInfo) {
     if (await assessTier3WorktreeBoundary(wtInfo, payload)) return;
+    if (await assessRoleAndTaskGuard({ root: wtInfo.wtRoot, rel: wtInfo.rel, gitDir: wtInfo.gitDir, payload })) return;
     await assessHeavyWorktreeWrite(wtInfo, payload.session_id);
     return;
+  }
+  if (process.env.PASEO_AGENT_ID) {
+    const info = repoRelativeForPrimary(target, [payload?.cwd, path.dirname(target)]);
+    if (info && await assessRoleAndTaskGuard({ root: info.root, rel: info.rel, gitDir: null, payload })) return;
   }
   const { editLines, isFullWrite } = measureEditSpan(payload?.tool_name, payload?.tool_input);
   const { assessTierGate } = await import('../lib/tier-gate.mjs');

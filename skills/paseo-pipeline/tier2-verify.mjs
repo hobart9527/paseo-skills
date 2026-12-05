@@ -19,13 +19,13 @@ import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, recordReview } from './lib/review-record.mjs';
 import { recordEvent } from './lib/telemetry.mjs';
 
-const usage = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--strict-oracle] [--mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
+const usage = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--no-red-proof] [--strict-oracle] [--mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 
 let parsed;
 try {
   parsed = parseOptions(process.argv.slice(2), {
     'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'working-tree': 'boolean',
-    'strict-scope': 'boolean', 'no-fail-fast': 'boolean', 'red-proof': 'boolean', 'strict-oracle': 'boolean',
+    'strict-scope': 'boolean', 'no-fail-fast': 'boolean', 'red-proof': 'boolean', 'no-red-proof': 'boolean', 'strict-oracle': 'boolean',
     mutate: 'boolean', 'auto-review': 'boolean', cwd: 'value', timeout: 'value', 'no-cache': 'boolean', json: 'boolean',
   });
 } catch (error) {
@@ -255,6 +255,9 @@ const prechecksOk = isolatedWorktree && (workingTreeMode || !dirty) && contractO
 let verifyResults = [];
 let allVerifyPassed = prechecksOk;
 let verifyCached = false;
+let emptyTestRun = false;
+let skippedTestCount = 0;
+const scenTrace = [];
 const contractDigest = computeContractDigest(changeDir);
 const rFile = workingTreeMode ? null : receiptFile(cwd);
 if (prechecksOk) {
@@ -269,29 +272,50 @@ if (prechecksOk) {
   }
   if (cachedHit) {
     verifyResults = cachedHit.verifyResults.map((r) => ({ ...r, cached: true }));
+    if (Array.isArray(cachedHit.scenTrace)) scenTrace.push(...cachedHit.scenTrace);
     allVerifyPassed = true;
     verifyCached = true;
   } else {
     for (const cmd of orderedProvableCommands) {
       const res = await runVerifyCommand(cmd, { cwd, timeout, streamToStdout: !parsed.options.json });
-      verifyResults.push({ command: cmd, ok: res.ok, status: res.status, dirtyChanged: res.dirtyChanged, durationMs: res.durationMs, missingDependency: res.missingDependency, cached: false });
-      if (!res.ok) {
+      const ts = res.testSummary;
+      if (ts?.empty) {
+        emptyTestRun = true;
+        advisories.push(`EMPTY_TEST_RUN: verify command ran 0 tests (${cmd})`);
+      }
+      if ((ts?.skipped || 0) > 0) skippedTestCount += ts.skipped;
+      for (const hit of ts?.scenHits || []) if (!scenTrace.some((x) => x.scen === hit.scen && x.testName === hit.testName)) scenTrace.push(hit);
+      const effectiveOk = res.ok && !ts?.empty;
+      verifyResults.push({
+        command: cmd, ok: effectiveOk, status: res.status, dirtyChanged: res.dirtyChanged,
+        durationMs: res.durationMs, missingDependency: res.missingDependency, cached: false,
+        ...(ts ? { testSummary: ts } : {}),
+      });
+      if (!effectiveOk) {
         allVerifyPassed = false;
         if (!parsed.options['no-fail-fast']) break;
       }
     }
     if (allVerifyPassed && rFile && !workingTreeMode && filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText === '') {
-      try { fs.writeFileSync(rFile, JSON.stringify({ tip, contractDigest, commands: orderedProvableCommands, allVerifyPassed: true, verifyResults, at: Date.now() })); } catch {}
+      try { fs.writeFileSync(rFile, JSON.stringify({ tip, contractDigest, commands: orderedProvableCommands, allVerifyPassed: true, verifyResults, scenTrace, at: Date.now() })); } catch {}
     }
   }
 }
 
 const strictOracle = Boolean(parsed.options['strict-oracle']) || process.env.PIPELINE_ORACLE_MODE === 'strict';
-const [wantRedProof, wantMutate] = [Boolean(parsed.options['red-proof']) || strictOracle, Boolean(parsed.options.mutate)];
+const noRedProof = Boolean(parsed.options['no-red-proof']) || process.env.PIPELINE_RED_PROOF === 'off';
+const redEnvOn = /^(?:1|true|on|always)$/i.test(process.env.PIPELINE_RED_PROOF || '');
+const wantRedProof = !noRedProof && (Boolean(parsed.options['red-proof']) || strictOracle || Boolean(parsed.options['auto-review']) || redEnvOn);
+const highRiskSurface = risk.classes.some((c) => ['auth', 'money', 'concurrency', 'persistence'].includes(c)) && risk.sourceFiles.length > 0;
+const wantMutate = !workingTreeMode && !noRedProof && (Boolean(parsed.options.mutate) || (wantRedProof && process.env.PIPELINE_AUTO_MUTATE !== 'off' && highRiskSurface));
 let redProof = null;
 let mutation = null;
 let oracleOk = true;
-if (prechecksOk && allVerifyPassed && ((!workingTreeMode && !parsed.options['no-cache']) || wantRedProof || wantMutate)) {
+if (skippedTestCount > 0) {
+  advisories.push(`SKIPPED_TESTS: ${skippedTestCount} test(s) skipped during verify`);
+  if (strictOracle) oracleOk = false;
+}
+if (prechecksOk && allVerifyPassed && ((!workingTreeMode && !parsed.options['no-cache']) || wantRedProof || wantMutate || scenTrace.length)) {
   const { runRedProof, runMicroMutation, writeOracleProof, readOracleProof } = await import('./lib/oracle-check.mjs');
   const oracleProof = (!workingTreeMode && !parsed.options['no-cache']) ? readOracleProof(cwd, tip) : null;
   redProof = oracleProof?.redProof || (wantRedProof ? await runRedProof({ cwd, base, head: workingTreeMode ? 'HEAD' : tip, verifyCommands: orderedProvableCommands, workingTree: workingTreeMode, timeout }) : null);
@@ -299,8 +323,8 @@ if (prechecksOk && allVerifyPassed && ((!workingTreeMode && !parsed.options['no-
     advisories.push(`TAUTOLOGICAL_ORACLE: new/modified tests pass against ${base.slice(0, 7)} without prod changes (${(redProof.testedFiles || []).join(', ')})`);
     if (strictOracle) oracleOk = false;
   }
-  mutation = oracleProof?.mutation || (wantMutate && !workingTreeMode ? await runMicroMutation({ cwd, base, head: tip, verifyCommands: orderedProvableCommands, timeout }) : null);
-  if (!workingTreeMode && (redProof || mutation)) writeOracleProof(cwd, { tip, base, redProof, mutation });
+  mutation = oracleProof?.mutation || (wantMutate ? await runMicroMutation({ cwd, base, head: tip, verifyCommands: orderedProvableCommands, maxMutants: parsed.options.mutate ? 6 : 4, timeout }) : null);
+  if (!workingTreeMode && (redProof || mutation || scenTrace.length)) writeOracleProof(cwd, { tip, base, redProof, mutation, ...(scenTrace.length ? { scenHits: scenTrace } : {}) });
 }
 
 const evalReviewState = () => {
@@ -393,8 +417,8 @@ const resolveReasonCode = () => {
   if (unprovableVerify.length) return 'unprovable_verify';
   if (!scopeOk) return 'scope_drift';
   if (!contractOk) return collidingScenarios.length ? 'colliding_scen' : (taskErrors.length ? 'tasks_invalid' : 'openspec_invalid');
-  if (!allVerifyPassed) return 'verify_failed';
-  if (!oracleOk) return 'tautological_oracle';
+  if (!allVerifyPassed) return emptyTestRun ? 'verify_empty_tests' : 'verify_failed';
+  if (!oracleOk) return skippedTestCount > 0 ? 'skipped_tests' : 'tautological_oracle';
   return reviewBlocked ? 'review_blocked' : undefined;
 };
 
@@ -417,7 +441,7 @@ const report = buildReport({
   signoff: reviewSignoff,
   riskReport: risk,
   actions: nextActions,
-  extra: { mode: workingTreeMode ? 'working_tree' : 'committed', oracle: (redProof || mutation) ? { redProof, mutation } : null, autoReview },
+  extra: { mode: workingTreeMode ? 'working_tree' : 'committed', oracle: (redProof || mutation || scenTrace.length) ? { redProof, mutation, scenTrace } : null, autoReview },
 });
 
 if (parsed.options.json) {

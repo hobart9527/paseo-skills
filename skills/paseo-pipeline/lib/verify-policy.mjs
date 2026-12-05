@@ -233,6 +233,18 @@ export function readRepoStaticCheck(repoRoot) {
   return { command: proved.command || cmd, valid: proved.ok, reason: proved.reason };
 }
 
+export function readRepoAutoFixCmd(repoRoot) {
+  if (!repoRoot) return null;
+  let raw;
+  try { raw = fs.readFileSync(path.join(repoRoot, 'openspec', 'config.yaml'), 'utf8'); } catch { return null; }
+  const match = raw.match(/^\s*auto_fix_cmd\s*:\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^#\n]*?))\s*(?:#.*)?$/m);
+  if (!match) return null;
+  const cmd = String(match[1] ?? match[2] ?? match[3] ?? '').trim();
+  if (!cmd || /^(?:null|~|false|off|none)$/i.test(cmd)) return null;
+  if (/[\n;`|]|\$\(|(?:bash|sh)\s+-c|\beval\b/.test(cmd)) return null;
+  return { command: cmd };
+}
+
 export function resolveTaskStaticCheck(taskVerify, { repoRoot = null, explicitCmd = undefined } = {}) {
   let cfg = null;
   if (explicitCmd !== undefined) {

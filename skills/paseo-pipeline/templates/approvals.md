@@ -26,9 +26,9 @@ After resume, reread approval records. Changed object or command needs new appro
 
 ## Operator reference
 
-`plan`/`status` exit 3 means unreadable or ambiguous state or invalid tasks, not idle: repair the input, or pass a verified `--other-change <id>` for another change's agent. Done lines are written by the merge gate only.
+`plan`/`status` exit 3 means unreadable or ambiguous state or invalid tasks, not idle: repair the input, or pass a verified `--other-change <id>` for another change's agent; CLI commands (`plan`/`status`/`merge`/`cp2-merge`/`acceptance`) are location-independent via `git-common-dir`. Done lines are written by the merge gate only.
 
-Merge exit codes: 1 ordinary refusal; 2 usage; 3 post-merge record/cleanup failure (check Done before any retry); 10 conflict; 20 Verify; 21 regression (environment issue: fix the environment, keep Verify/tests frozen); 30 scope; 31 provenance; 34 base/drift; 35 dependency; 36 dependencies not installed; 37 retry cap (human approval, then `plan --allow-attempt-over <T-id>`); 38 test-infrastructure change (human approval, then `merge --allow-test-infra`, which releases that check only). Plan labels: `MERGE <T-id>`, `MERGE-WAIT <T-id>`.
+Merge exit codes: 1 ordinary refusal; 2 usage; 3 post-merge record/cleanup failure (check Done before any retry); 10 conflict; 20 Verify or missing_interface_export; 21 regression (environment issue: fix the environment, keep Verify/tests frozen); 30 scope; 31 provenance; 34 base/drift; 35 dependency; 36 dependencies not installed; 37 retry cap (human approval, then `plan --allow-attempt-over <T-id>`); 38 test-infrastructure change (human approval, then `merge --allow-test-infra`, which releases that check only); 39 TAUTOLOGICAL_ORACLE (`--strict-oracle`). Plan labels: `MERGE <T-id>`, `MERGE-WAIT <T-id>`.
 
 Serialize merges. After an interrupted merge, inspect `MERGE_HEAD`, the worktree and refs; pending markers stay until the gate clears them.
 
