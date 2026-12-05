@@ -25,12 +25,13 @@ const HOOKS = {
 };
 
 function parseArgs(argv) {
-  const opts = { days: 10, limit: 25, session: null, compare: null, json: false };
+  const opts = { days: 10, limit: 25, session: null, sessions: null, compare: null, json: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--days' && argv[i + 1]) opts.days = Number(argv[++i]);
     else if (a === '--limit' && argv[i + 1]) opts.limit = Number(argv[++i]);
     else if (a === '--session' && argv[i + 1]) opts.session = argv[++i];
+    else if (a === '--sessions' && argv[i + 1]) opts.sessions = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--compare' && argv[i + 1]) opts.compare = argv[++i];
     else if (a === '--json') opts.json = true;
   }
@@ -70,10 +71,12 @@ function git(cwd, ...args) {
   }).trim();
 }
 
-function discoverTranscripts({ days, limit, session }) {
+function discoverTranscripts({ days, limit, session, sessions }) {
   const projectsRoot = path.join(os.homedir(), '.claude', 'projects');
   if (!fs.existsSync(projectsRoot)) return [];
   const cutoff = Date.now() - days * 86_400_000;
+  const pinnedOrder = Array.isArray(sessions) && sessions.length > 0 ? sessions : null;
+  const pinnedSet = pinnedOrder ? new Set(pinnedOrder) : null;
   const candidates = [];
   for (const dir of fs.readdirSync(projectsRoot)) {
     if (dir.startsWith('-private-tmp')) continue;
@@ -83,15 +86,24 @@ function discoverTranscripts({ days, limit, session }) {
     if (!st.isDirectory()) continue;
     for (const name of fs.readdirSync(fullDir)) {
       if (!name.endsWith('.jsonl')) continue;
-      if (session && !name.includes(session)) continue;
+      const id = name.replace(/\.jsonl$/, '');
+      if (pinnedSet) {
+        if (!pinnedSet.has(id)) continue;
+      } else if (session && !name.includes(session)) {
+        continue;
+      }
       const fullPath = path.join(fullDir, name);
       try {
         const fst = fs.statSync(fullPath);
-        if (!session && fst.mtimeMs < cutoff) continue;
-        if (fst.size < 2048) continue;
-        candidates.push({ path: fullPath, size: fst.size, mtimeMs: fst.mtimeMs, id: name.replace(/\.jsonl$/, '') });
+        if (!pinnedSet && !session && fst.mtimeMs < cutoff) continue;
+        if (!pinnedSet && fst.size < 2048) continue;
+        candidates.push({ path: fullPath, size: fst.size, mtimeMs: fst.mtimeMs, id });
       } catch {}
     }
+  }
+  if (pinnedOrder) {
+    const byId = new Map(candidates.map((c) => [c.id, c]));
+    return pinnedOrder.map((id) => byId.get(id)).filter(Boolean);
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return candidates.slice(0, limit);
@@ -145,7 +157,16 @@ function extractEvents(jsonlPath) {
         if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(name)) {
           const fp = input.file_path || input.notebook_path;
           if (typeof fp === 'string' && fp) {
-            events.push({ kind: 'write', toolName: name, filePath: fp, cwd });
+            const evWrite = { kind: 'write', toolName: name, filePath: fp, cwd };
+            if (typeof input.old_string === 'string') evWrite.old_string = input.old_string.slice(0, 8192);
+            if (typeof input.new_string === 'string') evWrite.new_string = input.new_string.slice(0, 8192);
+            if (Array.isArray(input.edits)) {
+              evWrite.edits = input.edits.slice(0, 32).map((e) => ({
+                old_string: typeof e?.old_string === 'string' ? e.old_string.slice(0, 4096) : '',
+                new_string: typeof e?.new_string === 'string' ? e.new_string.slice(0, 4096) : '',
+              }));
+            }
+            events.push(evWrite);
           }
         } else if (name === 'Bash' || name === 'Agent' || name.startsWith('mcp__paseo__')) {
           events.push({ kind: 'guard', toolName: name, input, cwd });
@@ -282,9 +303,13 @@ function replayTranscript(candidate) {
       } else if (ev.kind === 'write') {
         stats.writes += 1;
         const target = mapPathToSandbox(ev.filePath, repoRootGuess, primary, worktreeMap, outsideDir);
+        const toolInput = { file_path: target };
+        if (typeof ev.old_string === 'string') toolInput.old_string = ev.old_string;
+        if (typeof ev.new_string === 'string') toolInput.new_string = ev.new_string;
+        if (Array.isArray(ev.edits)) toolInput.edits = ev.edits;
         const wr = runHook(HOOKS.write, {
           tool_name: ev.toolName,
-          tool_input: { file_path: target },
+          tool_input: toolInput,
           cwd,
           session_id: sid,
         }, env);

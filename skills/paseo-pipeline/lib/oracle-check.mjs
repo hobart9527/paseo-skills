@@ -1,0 +1,232 @@
+// Deterministic SDD Oracle Checks: Red-Proof (tautological oracle detection) and Diff-Scoped Micro-Mutation.
+// Runs in ephemeral detached Git shadow worktrees inside os.tmpdir() and leaves zero workspace dirt.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { runGit, primaryWorktree, gitDirOf, resolveCommit, parseNameStatusZ } from './git.mjs';
+import { isTestPath, UNCOUNTED, NON_SUBSTANTIVE_SCOPE } from './paths.mjs';
+import { verifyLegs } from './tasks.mjs';
+import { proveVerifyCommand } from './verify-policy.mjs';
+import { runVerifyCommand } from './verify-runner.mjs';
+import { recordEvent } from './telemetry.mjs';
+
+const STATIC_ONLY_CMD = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:node\s+--check|tsc\s+--noEmit|eslint\b|prettier\b|ruff\s+check|mypy\b|pyright\b|biome\s+check)/i;
+const TEST_EXEC_HINT = /\b(?:node\s+--test|pytest|unittest|vitest|jest|mocha|cargo\s+test|go\s+test|bun\s+test|npm\s+(?:run\s+)?test|pnpm\s+test|yarn\s+test)\b|run-all\.sh/i;
+const NON_BEHAVIORAL_SRC = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!)|import\s+(?:type\s+)?[\w*{]|import\s*['"]|export\s+(?:type|interface)\b|type\s+\w+\s*=|interface\s+\w+\s*[{<]|console\.(?:log|debug|info)\s*\()/;
+
+const MUTATION_OPS = [
+  { name: 'strict_eq_flip', pattern: /===/, replace: '!==' },
+  { name: 'strict_neq_flip', pattern: /!==/, replace: '===' },
+  { name: 'gte_flip', pattern: />=/, replace: '>' },
+  { name: 'lte_flip', pattern: /<=/, replace: '<' },
+  { name: 'and_to_or', pattern: /&&/, replace: '||' },
+  { name: 'or_to_and', pattern: /\|\|/, replace: '&&' },
+  { name: 'return_true_flip', pattern: /\breturn\s+true\b/, replace: 'return false' },
+  { name: 'return_false_flip', pattern: /\breturn\s+false\b/, replace: 'return true' },
+];
+
+export function oracleProofPath(cwd) {
+  const gitDir = gitDirOf(cwd);
+  return gitDir ? path.join(gitDir, 'paseo-oracle-proof.json') : null;
+}
+
+export function writeOracleProof(cwd, proof) {
+  const target = oracleProofPath(cwd);
+  if (!target) return null;
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, JSON.stringify({ ...proof, at: Date.now() }, null, 2));
+    return target;
+  } catch { return null; }
+}
+
+export function readOracleProof(cwd, expectedTip = null) {
+  const target = oracleProofPath(cwd);
+  if (!target || !fs.existsSync(target)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    return (!expectedTip || parsed.tip === expectedTip) ? parsed : null;
+  } catch { return null; }
+}
+
+export function isTestExecutionCommand(rawCmd) {
+  const proved = proveVerifyCommand(rawCmd);
+  if (!proved.ok) return false;
+  if (STATIC_ONLY_CMD.test(proved.command)) return false;
+  if (TEST_EXEC_HINT.test(proved.command)) return true;
+  return verifyLegs(proved.command).some((leg) => leg.paths.some((p) => isTestPath(p)));
+}
+
+function selectRelevantCommands(verifyCommands, targetFiles, fallbackAll = true) {
+  const execCmds = [...new Set((verifyCommands || [])
+    .map((c) => proveVerifyCommand(c))
+    .filter((p) => p.ok && isTestExecutionCommand(p.command))
+    .map((p) => p.command))];
+  if (!execCmds.length) return [];
+  const fileSet = new Set(targetFiles.map((f) => f.replace(/\\/g, '/')));
+  const direct = execCmds.filter((cmd) => verifyLegs(cmd).some((leg) => leg.paths.some((p) => {
+    const norm = p.replace(/\\/g, '/').replace(/^\.\//, '');
+    return fileSet.has(norm) || [...fileSet].some((tf) => tf.startsWith(`${norm}/`) || norm.startsWith(`${tf}/`));
+  })));
+  return direct.length ? direct.slice(0, 3) : (fallbackAll ? execCmds.slice(0, 2) : []);
+}
+
+const skipRed = (reason, ok = true, testedFiles = []) => ({ ok, skipped: true, reason, tautological: false, testedFiles });
+const skipMut = (reason, ok = true) => ({ ok, skipped: true, reason, total: 0, killed: 0, survived: 0, scorePct: null, survivors: [] });
+
+async function withShadowWorktree(cwd, ref, fn) {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-shadow-'));
+  const shadowDir = path.join(fs.realpathSync(tmpBase), 'wt');
+  const add = runGit(cwd, ['worktree', 'add', '--detach', shadowDir, ref]);
+  if (add.status !== 0) {
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+    throw new Error(`shadow git worktree add failed at ${ref}: ${(add.stderr || '').trim()}`);
+  }
+  try {
+    const dest = path.join(shadowDir, 'node_modules');
+    if (!fs.existsSync(dest)) {
+      for (const root of [cwd, primaryWorktree(cwd)].filter(Boolean)) {
+        const candidate = path.join(root, 'node_modules');
+        if (!fs.existsSync(candidate)) continue;
+        try {
+          fs.symlinkSync(candidate, dest, 'dir');
+          break;
+        } catch {}
+      }
+    }
+    return await fn(shadowDir);
+  } finally {
+    runGit(cwd, ['worktree', 'remove', '--force', shadowDir]);
+    runGit(cwd, ['worktree', 'prune']);
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+  }
+}
+
+function changedFilesBetween(cwd, baseSha, headRef, workingTree = false) {
+  const diffRes = runGit(cwd, ['diff', '--name-status', '-z', ...(workingTree ? [baseSha] : [`${baseSha}...${headRef}`])]);
+  const entries = diffRes.status === 0 ? parseNameStatusZ(diffRes.stdout) : [];
+  if (workingTree) {
+    const untracked = runGit(cwd, ['ls-files', '--others', '--exclude-standard', '-z']);
+    if (untracked.status === 0) for (const file of untracked.stdout.split('\0').filter(Boolean)) entries.push({ status: '?', file });
+  }
+  return entries;
+}
+
+export async function runRedProof({ cwd = process.cwd(), base, head = 'HEAD', verifyCommands = [], workingTree = false, timeout = 120_000 } = {}) {
+  const baseSha = resolveCommit(cwd, base);
+  if (!baseSha) return skipRed(`invalid_base:${base}`, false);
+  const changedTests = [...new Set(changedFilesBetween(cwd, baseSha, head, workingTree).filter((e) => ['A', 'M', '?'].includes(e.status) && isTestPath(e.file)).map((e) => e.file.replace(/\\/g, '/')))];
+  if (!changedTests.length) return skipRed('no_changed_tests');
+  const selectedCmds = selectRelevantCommands(verifyCommands, changedTests, true);
+  if (!selectedCmds.length) return skipRed('no_test_verify_command', true, changedTests);
+
+  return withShadowWorktree(cwd, baseSha, async (shadowDir) => {
+    for (const rel of changedTests) {
+      const dest = path.join(shadowDir, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      if (workingTree) {
+        const src = path.join(cwd, rel);
+        if (fs.existsSync(src)) fs.copyFileSync(src, dest);
+      } else {
+        const blob = runGit(cwd, ['show', `${head}:${rel}`], { encoding: null });
+        if (blob.status === 0 && blob.stdout) fs.writeFileSync(dest, blob.stdout);
+      }
+    }
+    const [passedCommands, failedCommands] = [[], []];
+    for (const cmd of selectedCmds) {
+      const res = await runVerifyCommand(cmd, { cwd: shadowDir, timeout, streamToStdout: false });
+      (res.ok ? passedCommands : failedCommands).push(res.ok ? { command: cmd, durationMs: res.durationMs } : { command: cmd, status: res.status, durationMs: res.durationMs });
+    }
+    const tautological = passedCommands.length > 0 && failedCommands.length === 0;
+    const repoOrigin = primaryWorktree(cwd) || cwd;
+    recordEvent('oracle_check', {
+      verdict: tautological ? 'tautological' : 'red_proven',
+      reasonCode: tautological ? 'tautological_oracle' : 'red_proven',
+      count: changedTests.length, repo: repoOrigin,
+    }, { cwd: repoOrigin });
+    return { ok: !tautological, skipped: false, tautological, verdict: tautological ? 'TAUTOLOGICAL_ORACLE' : 'RED_PROVEN', testedFiles: changedTests, passedCommands, failedCommands };
+  });
+}
+
+function collectDiffMutations(cwd, baseSha, headRef, maxMutants = 6) {
+  const diffRes = runGit(cwd, ['diff', '--unified=0', '--no-ext-diff', baseSha, headRef]);
+  if (diffRes.status !== 0 || !diffRes.stdout) return [];
+  const byFile = new Map();
+  let currentFile = null;
+  let newLineNum = 0;
+
+  for (const line of diffRes.stdout.split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) currentFile = null;
+    else if (line.startsWith('+++ b/')) {
+      const c = line.slice(6).replace(/\\/g, '/');
+      currentFile = c !== '/dev/null' && !isTestPath(c) && !UNCOUNTED(c) && !NON_SUBSTANTIVE_SCOPE.test(c) ? c : null;
+    } else if (!currentFile) continue;
+    else if (line.startsWith('@@ ')) newLineNum = Number.parseInt(/\+(\d+)/.exec(line)?.[1] || '0', 10);
+    else if (line.startsWith('+') && !line.startsWith('+++')) {
+      const code = line.slice(1);
+      if (code.trim() && !NON_BEHAVIORAL_SRC.test(code)) {
+        for (const op of MUTATION_OPS) {
+          if (!op.pattern.test(code)) continue;
+          const mutated = code.replace(op.pattern, op.replace);
+          if (mutated !== code) {
+            (byFile.get(currentFile) ?? byFile.set(currentFile, []).get(currentFile)).push({ file: currentFile, line: newLineNum, op: op.name, original: code, mutated });
+            break;
+          }
+        }
+      }
+      newLineNum += 1;
+    } else if (!line.startsWith('-') && !line.startsWith('\\')) newLineNum += 1;
+  }
+
+  const picked = [];
+  const queues = [...byFile.values()];
+  while (picked.length < maxMutants && queues.some((q) => q.length > 0)) {
+    for (const q of queues) if (q.length > 0 && picked.length < maxMutants) picked.push(q.shift());
+  }
+  return picked;
+}
+
+export async function runMicroMutation({ cwd = process.cwd(), base, head = 'HEAD', verifyCommands = [], maxMutants = 6, timeout = 120_000 } = {}) {
+  const [baseSha, headSha] = [resolveCommit(cwd, base), resolveCommit(cwd, head)];
+  if (!baseSha || !headSha) return skipMut('invalid_ref', false);
+  const mutants = collectDiffMutations(cwd, baseSha, headSha, maxMutants);
+  if (!mutants.length) return skipMut('no_mutatable_lines');
+  const testCmds = selectRelevantCommands(verifyCommands, mutants.map((m) => m.file), true);
+  if (!testCmds.length) return skipMut('no_test_verify_command');
+
+  return withShadowWorktree(cwd, headSha, async (shadowDir) => {
+    let killed = 0;
+    const survivors = [];
+    for (const mutant of mutants) {
+      const targetPath = path.join(shadowDir, mutant.file);
+      if (!fs.existsSync(targetPath)) continue;
+      const originalFile = fs.readFileSync(targetPath, 'utf8');
+      const lines = originalFile.split('\n');
+      const idx = mutant.line - 1;
+      if (idx < 0 || idx >= lines.length || lines[idx] !== mutant.original) continue;
+      lines[idx] = mutant.mutated;
+      let anyFailed = false;
+      try {
+        fs.writeFileSync(targetPath, lines.join('\n'));
+        for (const cmd of testCmds) {
+          if (!(await runVerifyCommand(cmd, { cwd: shadowDir, timeout, streamToStdout: false })).ok) {
+            anyFailed = true;
+            break;
+          }
+        }
+      } finally { fs.writeFileSync(targetPath, originalFile); }
+      if (anyFailed) killed += 1;
+      else survivors.push({ file: mutant.file, line: mutant.line, op: mutant.op });
+    }
+    const total = killed + survivors.length;
+    const scorePct = total > 0 ? Number(((killed / total) * 100).toFixed(1)) : null;
+    const repoOrigin = primaryWorktree(cwd) || cwd;
+    recordEvent('oracle_check', {
+      verdict: total > 0 && killed === 0 ? 'weak_oracle' : 'mutation_tested',
+      reasonCode: total > 0 && killed === 0 ? 'mutation_zero_kill' : 'mutation_tested',
+      scorePct: scorePct ?? undefined, count: total, repo: repoOrigin,
+    }, { cwd: repoOrigin });
+    return { ok: true, skipped: false, total, killed, survived: survivors.length, scorePct, survivors };
+  });
+}

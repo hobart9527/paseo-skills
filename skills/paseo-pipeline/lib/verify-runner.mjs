@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { runGit } from './git.mjs';
+import { realOrResolved } from './paths.mjs';
 import { missingDependency, dependencyMessage } from './toolchain.mjs';
 
 export function worktreeFingerprint(cwd) {
@@ -97,6 +98,17 @@ export async function runVerifyCommand(command, { cwd = process.cwd(), timeout =
   };
 }
 
+function walkAncestors(startDir, rootDir, visit) {
+  let dir = startDir;
+  while (dir === rootDir || dir.startsWith(`${rootDir}${path.sep}`)) {
+    if (visit(dir)) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
 export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null } = {}) {
   let changed = [];
   if (Array.isArray(files) && files.length > 0) {
@@ -106,23 +118,15 @@ export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null }
     changed = diffRes.status === 0 ? diffRes.stdout.split(/\r?\n/).filter(Boolean) : [];
   }
   if (!changed.length) return [];
-  const realRoot = (() => { try { return fs.realpathSync(rootDir); } catch { return path.resolve(rootDir); } })();
+  const realRoot = realOrResolved(rootDir);
   const pkgDirs = new Set();
   const nearestPkgDir = new Map();
   for (const rel of changed) {
-    let dir = path.dirname(path.resolve(realRoot, rel));
-    let matchedPkgDir = null;
-    while (dir === realRoot || dir.startsWith(`${realRoot}${path.sep}`)) {
-      const pkg = path.join(dir, 'package.json');
-      if (fs.existsSync(pkg)) {
-        pkgDirs.add(dir);
-        matchedPkgDir = dir;
-        break;
-      }
-      const parent = path.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
+    const matchedPkgDir = walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (dir) => {
+      if (!fs.existsSync(path.join(dir, 'package.json'))) return false;
+      pkgDirs.add(dir);
+      return true;
+    });
     nearestPkgDir.set(rel, matchedPkgDir);
   }
   const cmds = [];
@@ -146,22 +150,17 @@ export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null }
   });
   const runAllScripts = new Set();
   for (const rel of filesNeedingFallback) {
-    let dir = path.dirname(path.resolve(realRoot, rel));
-    while (dir === realRoot || dir.startsWith(`${realRoot}${path.sep}`)) {
+    walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (dir) => {
       let matched = false;
       for (const testDir of ['test', 'tests']) {
         const candidate = path.join(dir, testDir, 'run-all.sh');
         if (fs.existsSync(candidate)) {
-          const relScript = path.relative(realRoot, candidate).split(path.sep).join('/');
-          runAllScripts.add(relScript);
+          runAllScripts.add(path.relative(realRoot, candidate).split(path.sep).join('/'));
           matched = true;
         }
       }
-      if (matched) break;
-      const parent = path.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
+      return matched;
+    });
   }
   for (const relScript of [...runAllScripts].sort()) {
     const arg = /^[A-Za-z0-9._/-]+$/.test(relScript) ? relScript : JSON.stringify(relScript);
@@ -170,28 +169,16 @@ export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null }
 
   // Layer B fallback: non-JS root test runners only when neither package.json nor run-all.sh yielded any command.
   if (cmds.length === 0) {
-    const makefilePath = path.join(realRoot, 'Makefile');
-    if (fs.existsSync(makefilePath)) {
-      try {
-        if (/^test\s*:/m.test(fs.readFileSync(makefilePath, 'utf8'))) cmds.push('make test');
-      } catch {}
-    }
-    if (cmds.length === 0 && fs.existsSync(path.join(realRoot, 'Cargo.toml'))) {
-      cmds.push('cargo test');
-    }
-    if (cmds.length === 0 && fs.existsSync(path.join(realRoot, 'go.mod'))) {
-      cmds.push('go test ./...');
-    }
-    if (cmds.length === 0) {
-      const hasPytestIni = fs.existsSync(path.join(realRoot, 'pytest.ini'));
-      let hasPyprojectPytest = false;
-      const pyprojectPath = path.join(realRoot, 'pyproject.toml');
-      if (fs.existsSync(pyprojectPath)) {
-        try {
-          hasPyprojectPytest = /\[tool\.pytest|pytest/i.test(fs.readFileSync(pyprojectPath, 'utf8'));
-        } catch {}
+    const readIf = (rel) => { try { return fs.readFileSync(path.join(realRoot, rel), 'utf8'); } catch { return null; } };
+    const makefile = readIf('Makefile');
+    if (makefile && /^test\s*:/m.test(makefile)) cmds.push('make test');
+    else if (fs.existsSync(path.join(realRoot, 'Cargo.toml'))) cmds.push('cargo test');
+    else if (fs.existsSync(path.join(realRoot, 'go.mod'))) cmds.push('go test ./...');
+    else {
+      const pyproject = readIf('pyproject.toml');
+      if (fs.existsSync(path.join(realRoot, 'pytest.ini')) || (pyproject && /\[tool\.pytest|pytest/i.test(pyproject))) {
+        cmds.push('pytest -q');
       }
-      if (hasPytestIni || hasPyprojectPytest) cmds.push('pytest -q');
     }
   }
 

@@ -370,15 +370,16 @@ test('阈值不发散：TIER_RULES、SKILL、author 模板与正本的 Tier 1 �
   if (fs.existsSync(canon)) copies['~/.claude/CLAUDE.md'] = fs.readFileSync(canon, 'utf8');
   const routing = path.join(os.homedir(), '.paseo', 'task-routing.md');
   if (fs.existsSync(routing)) copies['~/.paseo/task-routing.md'] = fs.readFileSync(routing, 'utf8');
-  const tier3 = /(?:≥\s*|>=\s*|at least |tasks >= )(\d+)[^\n]{0,40}?(?:实质?任务|substantive tasks|tasks)?[^\n]{0,40}?maxWidth\s*(?:≥|>=)\s*(\d+)/g;
+  const tier3 = /(?:(?:≥\s*|>=\s*|at least )(\d+)(?!\.)[^\n]{0,20}?(?:实质?任务|substantive tasks|tasks)|tasks\s*(?:≥|>=)\s*(\d+)(?!\.))[^\n]{0,50}?maxWidth\s*(?:≥|>=)\s*(\d+)/g;
   for (const [name, text] of Object.entries(copies)) {
     for (const m of text.matchAll(/Tier 1[^\n]{0,8}?(?:≤|<=)\s*(\d+)/g)) assert.equal(Number(m[1]), DEFAULT_LIMIT, `${name}: Tier 1 上限 ${m[0]}`);
     for (const m of text.matchAll(tier3)) {
-      const tasks = Number(m[1]);
-      const width = Number(m[2]);
+      const tasks = Number(m[1] || m[2]);
+      const width = Number(m[3]);
       assert.deepEqual([tasks, width], [4, 3], `${name}: Tier 3 门槛 ${m[0]}`);
     }
     if (name !== '~/.paseo/task-routing.md') {
+      assert.match(text, /maxWidth\s*(?:≥|>=)\s*3[^\n]{0,36}1\.6/, `${name}: maxWidth>=3 ROI floor`);
       assert.match(text, /maxWidth\s*(?:≥|>=)\s*2[^\n]{0,36}1\.8/, `${name}: maxWidth>=2 ROI fallback`);
     }
   }
@@ -1162,6 +1163,42 @@ test('Tier 1 risk_sentinel suppresses async-wait commit self-lock and cross-sess
     const cBlock = stop(cRoot, 'session-cur');
     assert.equal(cBlock.verdict, 'block');
     assert.equal(cBlock.reasonCode, 'file_limit');
+  } finally {
+    if (prevTel === undefined) delete process.env.PIPELINE_TELEMETRY;
+    else process.env.PIPELINE_TELEMETRY = prevTel;
+  }
+}));
+
+test('Tier 1 risk_sentinel ignores concurrent sibling commit on claimed files and testFiles', () => withState((dir) => {
+  const prevTel = process.env.PIPELINE_TELEMETRY;
+  process.env.PIPELINE_TELEMETRY = 'off';
+  try {
+    const root = makeRepo();
+    fs.mkdirSync(path.join(root, 'src', 'auth'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'auth', 'login.js'), 'export const scope = "base";\n');
+    fs.writeFileSync(path.join(root, 'test', 'auth.test.js'), 'import test from "node:test"; import assert from "node:assert/strict"; test("login", () => { assert.equal(1, 1); });\n');
+    sh(root, 'add', '.');
+    sh(root, 'commit', '-qm', 'seed auth and test');
+
+    snap(root, 'readonly-qa');
+    snap(root, 'peer-fix');
+
+    assert.equal(assessTierGate({ target: path.join(root, 'src', 'auth', 'login.js'), sessionId: 'peer-fix' }).verdict, 'allow');
+    assert.equal(assessTierGate({ target: path.join(root, 'test', 'auth.test.js'), sessionId: 'peer-fix' }).verdict, 'allow');
+    fs.writeFileSync(path.join(root, 'src', 'auth', 'login.js'), 'export const scope = "contact";\n');
+    fs.writeFileSync(path.join(root, 'test', 'auth.test.js'), 'import test from "node:test"; import assert from "node:assert/strict"; test("login", () => { assert.equal(2, 2); });\n');
+    sh(root, 'add', 'src/auth/login.js', 'test/auth.test.js');
+    sh(root, 'commit', '-qm', 'peer fix auth and update assertion');
+
+    const roStop = stop(root, 'readonly-qa');
+    assert.deepEqual(roStop, { verdict: 'ok', files: [] });
+    const roStatePath = path.join(dir, 'readonly-qa.json');
+    assert.ok(!fs.existsSync(roStatePath) || JSON.parse(fs.readFileSync(roStatePath, 'utf8'))[root]?.riskReported !== true);
+
+    const peerStop = stop(root, 'peer-fix');
+    assert.equal(peerStop.verdict, 'block');
+    assert.equal(peerStop.reasonCode, 'risk_sentinel');
   } finally {
     if (prevTel === undefined) delete process.env.PIPELINE_TELEMETRY;
     else process.env.PIPELINE_TELEMETRY = prevTel;

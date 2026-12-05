@@ -1,6 +1,8 @@
 // Verify command safety & provability prover shared by freeze-check (Tier 3) and tier2-verify (Tier 2).
 // Accepts only shell commands whose exit status is deterministically linked to real verification work
 // (F-1..F-7): prevents `true`, `echo ok || true`, `node -e "0"`, `bash -c`, `eval`, or `| cat` spoofing.
+import fs from 'node:fs';
+import path from 'node:path';
 import { FIXTURE_DIR, isTestPath } from './paths.mjs';
 import { FULL_SUITE_LEG, legPaths, verifyLegs } from './tasks.mjs';
 
@@ -42,14 +44,20 @@ export function maskShell(text) {
   let out = '';
   let quote = null;
   for (const ch of text) {
-    if (quote === "'") { if (ch === "'") { quote = null; out += ch; } else out += ch === '\n' ? ch : 'x'; }
-    else if (quote === '"') {
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      out += ch === "'" || ch === '\n' ? ch : 'x';
+    } else if (quote === '"') {
       if (ch === '`' || ch === '\\') out += ch;
       else if (ch === '$' || (out.endsWith('$') && (ch === '(' || ch === '{'))) out += ch;
-      else if (ch === '"') { quote = null; out += ch; }
-      else out += ch === '\n' ? ch : 'x';
-    } else if (ch === "'" || ch === '"') { quote = ch; out += ch; }
-    else out += ch;
+      else if (ch === '"') {
+        quote = null;
+        out += ch;
+      } else out += ch === '\n' ? ch : 'x';
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+    } else out += ch;
   }
   return out;
 }
@@ -61,42 +69,32 @@ const ITERATION_VAR = /^\$\{?([A-Za-z_]\w*)\}?$/;
 const INLINE_CODE = /^(?:node|bun|deno|python[0-9.]*|ruby|perl|php)\b.*(?:^|\s)(?:-e|--eval|--print|-p)(?:\s|=|$)/;
 const ANY_ARGS = new Set(['tsc', 'eslint', 'swc', 'babel', 'jest', 'mocha', 'phpunit', 'rspec', 'php', 'pytest']);
 const RUN_SCRIPT = '(?:(?:[A-Za-z0-9._-]+:)*(?:test|build|lint|check|typecheck|type-check|verify|spec)(?:[:_-][A-Za-z0-9._-]+)*)';
+const ANY_ARG_RE = /^(?:-\S+\s+)*\S/;
+const YARN_LIKE = new RegExp(`^(?:(?:-\\S+)\\s+)*(?:test|(?:run\\s+)?${RUN_SCRIPT})(?:\\s|$)`);
+const PNPM_LIKE = new RegExp(`^(?:(?:-\\S+)\\s+)*(?:test|t|(?:run\\s+)?${RUN_SCRIPT})(?:\\s|$)`);
+const PYTEST_M = /^(?:(?:-\S+)\s+)*-m\s+pytest(?:\s|$)/;
+const PYTEST_RUN = /^(?:(?:-\S+)\s+)*(?:run\s+)?pytest(?:\s|$)/;
+const NPX_LIKE = /^(?:(?:-\S+)\s+)*(?:tsc|eslint|biome|swc|babel|jest|vitest|mocha|playwright|cypress|tsx|ts-node)(?:\s|$)/;
+const BARE_TEST = /^(?:(?:-\S+)\s+)*test(?:\s|$)/;
 const RUNS_TESTS = {
   node: /^(?:-\S+\s+)*--test(?:\s|$)/,
   npm: new RegExp(`^(?:(?:-\\S+)\\s+)*(?:test|t|run(?:-script)?\\s+${RUN_SCRIPT})(?:\\s|$)`),
-  pnpm: new RegExp(`^(?:(?:-\\S+)\\s+)*(?:test|t|(?:run\\s+)?${RUN_SCRIPT})(?:\\s|$)`),
-  yarn: new RegExp(`^(?:(?:-\\S+)\\s+)*(?:test|(?:run\\s+)?${RUN_SCRIPT})(?:\\s|$)`),
-  bun: new RegExp(`^(?:(?:-\\S+)\\s+)*(?:test|(?:run\\s+)?${RUN_SCRIPT})(?:\\s|$)`),
-  deno: /^(?:(?:-\S+)\s+)*test(?:\s|$)/,
-  go: /^(?:(?:-\S+)\s+)*test(?:\s|$)/,
+  pnpm: PNPM_LIKE, yarn: YARN_LIKE, bun: YARN_LIKE,
+  deno: BARE_TEST, go: BARE_TEST, dotnet: BARE_TEST, swift: BARE_TEST, xcodebuild: BARE_TEST,
   cargo: /^(?:(?:-\S+)\s+)*(?:test|nextest)(?:\s|$)/,
   make: /^(?:(?:-\S+|\S+=\S*)\s+)*(?:test|check|lint)(?:\s|$)/,
-  pytest: /^(?:(?:-\S+)\s+)*\S/,
-  python: /^(?:(?:-\S+)\s+)*-m\s+pytest(?:\s|$)/,
-  python3: /^(?:(?:-\S+)\s+)*-m\s+pytest(?:\s|$)/,
-  uv: /^(?:(?:-\S+)\s+)*(?:run\s+)?pytest(?:\s|$)/,
-  poetry: /^(?:(?:-\S+)\s+)*(?:run\s+)?pytest(?:\s|$)/,
-  dotnet: /^(?:(?:-\S+)\s+)*test(?:\s|$)/,
+  pytest: ANY_ARG_RE, tsc: ANY_ARG_RE, eslint: ANY_ARG_RE, swc: ANY_ARG_RE, babel: ANY_ARG_RE,
+  jest: ANY_ARG_RE, mocha: ANY_ARG_RE, phpunit: ANY_ARG_RE, rspec: ANY_ARG_RE, php: ANY_ARG_RE,
+  python: PYTEST_M, python3: PYTEST_M,
+  uv: PYTEST_RUN, poetry: PYTEST_RUN,
   mvn: /^(?:(?:-\S+)\s+)*(?:test|verify)(?:\s|$)/,
   gradle: /^(?:(?:-\S+)\s+)*(?:test|check)(?:\s|$)/,
-  tsc: /^(?:-\S+\s+)*\S/,
-  eslint: /^(?:-\S+\s+)*\S/,
   biome: /^(?:(?:-\S+)\s+)*(?:check|ci)(?:\s|$)/,
-  swc: /^(?:-\S+\s+)*\S/,
-  babel: /^(?:-\S+\s+)*\S/,
-  jest: /^(?:-\S+\s+)*\S/,
   vitest: /^(?:(?:-\S+)\s+)*(?:run)?(?:\s|$)/,
-  mocha: /^(?:-\S+\s+)*\S/,
-  playwright: /^(?:(?:-\S+)\s+)*test(?:\s|$)/,
+  playwright: BARE_TEST,
   cypress: /^(?:(?:-\S+)\s+)*run(?:\s|$)/,
-  phpunit: /^(?:-\S+\s+)*\S/,
-  rspec: /^(?:-\S+\s+)*\S/,
   ruby: /^(?:-\S+\s+)*-e(?:\s|$)/,
-  php: /^(?:-\S+\s+)*\S/,
-  swift: /^(?:(?:-\S+)\s+)*test(?:\s|$)/,
-  xcodebuild: /^(?:(?:-\S+)\s+)*test(?:\s|$)/,
-  npx: /^(?:(?:-\S+)\s+)*(?:tsc|eslint|biome|swc|babel|jest|vitest|mocha|playwright|cypress|tsx|ts-node)(?:\s|$)/,
-  bunx: /^(?:(?:-\S+)\s+)*(?:tsc|eslint|biome|swc|babel|jest|vitest|mocha|playwright|cypress|tsx|ts-node)(?:\s|$)/,
+  npx: NPX_LIKE, bunx: NPX_LIKE,
 };
 
 export function isManualVerify(text) {
@@ -174,7 +172,10 @@ export function unprovableVerifyReason(text, loopList = null, rootCommand = text
         && words.length === 2 && verifyTestPath(words[1].replace(/^['"]|['"]$/g, ''))) return true;
       const args = [];
       for (let i = 1; i < words.length; i += 1) {
-        if (/^(?:--prefix|-C|--dir|--cwd|--project|-p|-c|--config|--reporter|--filter)$/.test(words[i])) { i += 1; continue; }
+        if (/^(?:--prefix|-C|--dir|--cwd|--project|-p|-c|--config|--reporter|--filter)$/.test(words[i])) {
+          i += 1;
+          continue;
+        }
         args.push(words[i]);
       }
       return RUNS_TESTS[program].test(args.join(' '));
@@ -217,4 +218,30 @@ export function proveVerifyCommand(raw) {
   const reason = unprovableVerifyReason(command);
   if (reason) return { ok: false, command, reason };
   return { ok: true, command, reason: null };
+}
+
+export function readRepoStaticCheck(repoRoot) {
+  if (!repoRoot) return null;
+  const cfgPath = path.join(repoRoot, 'openspec', 'config.yaml');
+  let raw;
+  try { raw = fs.readFileSync(cfgPath, 'utf8'); } catch { return null; }
+  const match = raw.match(/^\s*static_check\s*:\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^#\n]*?))\s*(?:#.*)?$/m);
+  if (!match) return null;
+  const cmd = String(match[1] ?? match[2] ?? match[3] ?? '').trim();
+  if (!cmd || /^(?:null|~|false|off|none)$/i.test(cmd)) return null;
+  const proved = proveVerifyCommand(cmd);
+  return { command: proved.command || cmd, valid: proved.ok, reason: proved.reason };
+}
+
+export function resolveTaskStaticCheck(taskVerify, { repoRoot = null, explicitCmd = undefined } = {}) {
+  let cfg = null;
+  if (explicitCmd !== undefined) {
+    const p = proveVerifyCommand(explicitCmd);
+    cfg = p.command ? { command: p.command, valid: p.ok, reason: p.reason } : null;
+  } else {
+    cfg = readRepoStaticCheck(repoRoot);
+  }
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  if (!cfg || norm(taskVerify).includes(norm(cfg.command))) return null;
+  return cfg;
 }

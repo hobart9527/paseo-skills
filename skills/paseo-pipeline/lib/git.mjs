@@ -1,5 +1,7 @@
-// Shared Git helpers: single invocation wrapper + NUL-delimited worktree discovery.
+// Shared Git helpers: single invocation wrapper + NUL-delimited worktree/diff/metadata discovery.
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { realOrResolved } from './paths.mjs';
 
 /**
  * Run git and return the raw result (`status`, `stdout`, `stderr`, `error`).
@@ -27,7 +29,10 @@ export function listWorktrees(cwd) {
   const trees = [];
   let current = null;
   for (const field of result.stdout.split('\0')) {
-    if (field === '') { current = null; continue; }
+    if (field === '') {
+      current = null;
+      continue;
+    }
     if (field.startsWith('worktree ')) {
       current = { path: field.slice('worktree '.length), branch: null, prunable: false };
       trees.push(current);
@@ -51,4 +56,65 @@ export function worktreeForBranch(cwd, branch) {
 /** Primary repository checkout (first `git worktree list` entry), or `null` outside Git. */
 export function primaryWorktree(cwd) {
   return listWorktreesMaybe(cwd)[0]?.path ?? null;
+}
+
+export function resolveGitPathDir(cwd, flag) {
+  const abs = runGit(cwd, ['rev-parse', '--path-format=absolute', flag]);
+  if (abs.status === 0 && abs.stdout.trim()) return realOrResolved(abs.stdout.trim());
+  const rel = runGit(cwd, ['rev-parse', flag]);
+  if (rel.status !== 0 || !rel.stdout.trim()) return null;
+  const v = rel.stdout.trim();
+  return realOrResolved(path.isAbsolute(v) ? v : (cwd ? path.resolve(cwd, v) : path.resolve(v)));
+}
+
+export const gitDirOf = (cwd) => resolveGitPathDir(cwd, '--git-dir');
+export const commonGitDir = (cwd) => resolveGitPathDir(cwd, '--git-common-dir');
+
+export function repoTopLevel(cwd) {
+  const out = gitMaybe(cwd, ['rev-parse', '--show-toplevel']);
+  return out ? realOrResolved(out) : null;
+}
+
+export function resolveCommit(cwd, ref) {
+  const raw = String(ref || '').trim();
+  return raw ? gitMaybe(cwd, ['rev-parse', '--verify', '--quiet', `${raw}^{commit}`]) : null;
+}
+
+export function defaultBranchOf(cwd) {
+  return ['main', 'master'].find((name) => runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]).status === 0);
+}
+
+export function diffNamesZ(cwd, args) {
+  const res = runGit(cwd, ['diff', '--no-renames', '--name-only', '-z', ...args]);
+  return res.status === 0 ? res.stdout.split('\0').filter(Boolean) : [];
+}
+
+export function commitFilesZ(cwd, commit) {
+  const res = runGit(cwd, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit]);
+  return res.status === 0 ? res.stdout.split('\0').filter(Boolean) : null;
+}
+
+export function commitTrailers(cwd, commit, key) {
+  return (gitMaybe(cwd, ['show', '-s', `--format=%(trailers:key=${key},valueonly)`, commit]) || '')
+    .split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+}
+
+export const porcelainRaw = (cwd) => runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout || '';
+
+/** Parse `git diff --name-status -z` output into `{ status, file, from? }` entries. */
+export function parseNameStatusZ(raw) {
+  const tokens = String(raw || '').split('\0').filter((t) => t.length > 0);
+  const out = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const kind = tokens[i][0];
+    if (kind === 'R' || kind === 'C') {
+      const from = tokens[++i];
+      const to = tokens[++i];
+      if (to) out.push({ status: kind, file: to, from });
+    } else {
+      const file = tokens[++i];
+      if (file) out.push({ status: kind, file });
+    }
+  }
+  return out;
 }

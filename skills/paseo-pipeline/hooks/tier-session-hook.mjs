@@ -43,22 +43,15 @@ async function main() {
   const compactState = isCompact ? incrementCompactCount(payload?.session_id) : null;
   const contexts = [];
   const inWorktree = skipInjection(payload?.cwd);
-  if (!inWorktree) {
-    contexts.push(SESSION_CONTEXT);
-    if (isCompact) {
-      contexts.push(`脚本路径：\`PIPELINE_HOME=${PIPELINE_HOME}\``);
-      const heavy = compactHeavyNotice(compactState.count, worktreeCompactLimitFromEnv(), payload?.cwd, true);
-      if (heavy) contexts.push(heavy);
-    }
-  } else if (isCompact) {
-    contexts.push(WORKTREE_COMPACT_REDLINE);
-    const heavy = compactHeavyNotice(compactState.count, worktreeCompactLimitFromEnv(), payload?.cwd, false);
+  if (!inWorktree) contexts.push(SESSION_CONTEXT);
+  else if (isCompact) contexts.push(WORKTREE_COMPACT_REDLINE);
+  if (isCompact) {
+    if (!inWorktree) contexts.push(`脚本路径：\`PIPELINE_HOME=${PIPELINE_HOME}\``);
+    const heavy = compactHeavyNotice(compactState.count, worktreeCompactLimitFromEnv(), payload?.cwd, !inWorktree);
     if (heavy) contexts.push(heavy);
   }
   if (!contexts.length) return;
-  fs.writeSync(1, `${JSON.stringify({
-    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: contexts.join('\n\n') },
-  })}\n`);
+  fs.writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: contexts.join('\n\n') } })}\n`);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {

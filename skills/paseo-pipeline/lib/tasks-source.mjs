@@ -1,10 +1,8 @@
-// Task state lives on the integration branch. `merge-task` writes Done lines there; the
-// default branch keeps the frozen contract. Reading the local copy after the first merge
-// makes a Done task look unstarted, so `plan` re-dispatches it and its consumers wait
-// forever. One reader, used by both `plan` and `status`.
+// Authoritative tasks.md reader (prefers integration/<change> over local worktree) and Done verifier.
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGit } from './git.mjs';
+import { runGit, resolveCommit, commitTrailers, repoTopLevel } from './git.mjs';
+import { realOrResolved } from './paths.mjs';
 
 function diskCopy(changeDir) {
   const file = path.join(changeDir, 'tasks.md');
@@ -12,31 +10,36 @@ function diskCopy(changeDir) {
   return { markdown: fs.readFileSync(file, 'utf8'), source: 'worktree' };
 }
 
-/**
- * Read the authoritative tasks.md for a change.
- * @returns {{markdown: string, source: 'integration'|'worktree'}}
- * Throws when the integration branch exists but cannot supply the file: that is unreadable
- * state, not an empty DAG, and guessing would dispatch duplicates.
- */
 export function readTasksMarkdown(changeDir, change) {
-  const top = runGit(changeDir, ['rev-parse', '--show-toplevel']);
-  if (top.error || top.status !== 0) return diskCopy(changeDir);
-  const root = top.stdout.trim();
+  const root = repoTopLevel(changeDir);
+  if (!root) return diskCopy(changeDir);
   const ref = `refs/heads/integration/${change}`;
   const resolved = runGit(changeDir, ['rev-parse', '--verify', '--quiet', ref]);
   if (resolved.status === 1) return diskCopy(changeDir);
   if (resolved.status !== 0 || resolved.error) throw new Error(`cannot resolve ${ref}`);
-  // macOS reports /private/var for a repo opened through the /var symlink; compare real paths.
-  let realDir;
-  try { realDir = fs.realpathSync(path.resolve(changeDir)); } catch { realDir = path.resolve(changeDir); }
-  const rel = path.relative(root, realDir);
+  const rel = path.relative(root, realOrResolved(changeDir));
   if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new Error(`${changeDir} is outside repository ${root}; cannot locate its tasks.md on ${ref}`);
   }
-  const spec = `${ref}:${rel.split(path.sep).join('/')}/tasks.md`;
-  const shown = runGit(changeDir, ['show', spec]);
+  const shown = runGit(changeDir, ['show', `${ref}:${rel.split(path.sep).join('/')}/tasks.md`]);
   if (shown.status !== 0) {
     throw new Error(`${ref} has no ${rel}/tasks.md; commit the frozen contract to integration/${change} before planning`);
   }
   return { markdown: shown.stdout, source: 'integration' };
+}
+
+export function doneVerification(change, tasks, cwd, integrationSha = null) {
+  const intHead = integrationSha || resolveCommit(cwd, `refs/heads/integration/${change}`);
+  if (!intHead) return [];
+  const history = runGit(cwd, ['log', '--first-parent', '--merges', '--format=%H', intHead]);
+  if (history.status !== 0) {
+    return tasks.filter((t) => t.done).map((t) => ({ task: t.id, kind: 'DONE_UNVERIFIED', reason: 'cannot read integration first-parent history' }));
+  }
+  const merges = history.stdout.split('\n').filter(Boolean).map((sha) => ({
+    task: commitTrailers(cwd, sha, 'Pipeline-Task')[0] || '',
+    source: commitTrailers(cwd, sha, 'Pipeline-Source')[0] || '',
+  })).filter((c) => c.task && c.source);
+  return tasks
+    .filter((t) => t.done && (!resolveCommit(cwd, t.done.source) || !merges.some((c) => c.task === t.id && c.source.startsWith(t.done.source))))
+    .map((t) => ({ task: t.id, kind: 'DONE_UNVERIFIED', reason: `Done source ${t.done.source} has no matching first-parent merge trailer` }));
 }

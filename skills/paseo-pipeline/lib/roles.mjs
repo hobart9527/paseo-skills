@@ -81,11 +81,21 @@ export function expectedBriefFor(role) {
 }
 
 const UI_SCOPE_RE = /\.(?:tsx|jsx|vue|svelte)$|(?:^|\/)(?:ui|components|pages|views|styles)(?:\/|$)/i;
+const HIGH_RISK_SURFACE_RE = /^(?:auth|concurrency|persistence|money|external-write)$/i;
 
 /** Pick default worker profile from task metadata without inventing runtime state. */
 export function recommendedWorkerRole(task, extra = {}) {
   const scope = Array.isArray(task?.scope) ? task.scope : [];
-  if (scope.some((item) => UI_SCOPE_RE.test(String(item))) && !extra['risk-surface']) return 'jiangzuo';
-  if (task?.est === 'L' || extra['risk-surface']) return 'gaogong';
+  const rawRisks = [
+    ...(Array.isArray(task?.riskSurface) ? task.riskSurface : []),
+    ...(typeof extra['risk-surface'] === 'string'
+      ? extra['risk-surface'].replace(/[\[\]]/g, '').split(/[,\s]+/)
+      : Array.isArray(extra['risk-surface'])
+        ? extra['risk-surface']
+        : []),
+  ].map((item) => String(item).trim()).filter(Boolean);
+  const hasHighRisk = rawRisks.some((risk) => HIGH_RISK_SURFACE_RE.test(risk));
+  if (scope.some((item) => UI_SCOPE_RE.test(String(item))) && !hasHighRisk) return 'jiangzuo';
+  if (task?.est === 'L' || hasHighRisk) return 'gaogong';
   return 'gongbu';
 }

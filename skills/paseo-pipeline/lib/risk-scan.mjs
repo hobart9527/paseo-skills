@@ -1,167 +1,84 @@
 // Deterministic diff scanner for Tier 1/2/3 delivery gates.
-// Prevents subjective `Risk: none` escapes and silent test-oracle weakening by checking
-// actual changed files and diff hunks against the 5 named risk classes + test mutations.
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGit } from './git.mjs';
+import { runGit, repoTopLevel, resolveCommit, parseNameStatusZ } from './git.mjs';
 import { DEFAULT_LIMIT, EXEMPT, UNCOUNTED, FIXTURE_DIR, isTestPath, scopeKey } from './paths.mjs';
 
 export const RISK_CLASSES = ['auth', 'concurrency', 'persistence', 'money', 'external-write'];
+export { parseNameStatusZ };
+export const isTestFile = isTestPath;
 
 const HARD_PATH_RULES = [
-  {
-    riskClass: 'auth',
-    pattern: /(?:^|\/)(?:auth|authn|authz|session|oauth|jwt|rbac|acl|permission|permissions|security|crypto|credential|credentials|token|tokens)(?:[\/._-]|$)/i,
-    reason: 'path touches auth/security surface',
-  },
-  {
-    riskClass: 'concurrency',
-    pattern: /(?:^|\/)(?:lock|locks|mutex|semaphore|lease|leases|queue|queues|worker|workers|idempoten\w*|concurrent\w*|scheduler)(?:[\/._-]|$)/i,
-    reason: 'path touches concurrency/idempotency surface',
-  },
-  {
-    riskClass: 'persistence',
-    pattern: /(?:^|\/)(?:migrations?|schema|prisma|drizzle)(?:[\/._-]|$)|\.(?:sql|prisma)$/i,
-    reason: 'path touches schema/migration surface',
-  },
-  {
-    riskClass: 'money',
-    pattern: /(?:^|\/)(?:money|billing|tax|taxes|settlement|refund|refunds|ledger|payout|payouts|reconcil\w*)(?:[\/._-]|$)/i,
-    reason: 'path touches core billing/settlement surface',
-  },
-  {
-    riskClass: 'external-write',
-    pattern: /(?:^|\/)(?:webhook|webhooks|mailer|smtp|sms|kingdee|external|gateway|notifier)(?:[\/._-]|$)/i,
-    reason: 'path touches external-write integration surface',
-  },
+  { riskClass: 'auth', pattern: /(?:^|\/)(?:auth|authn|authz|session|oauth|jwt|rbac|acl|permission|permissions|security|crypto|credential|credentials|token|tokens)(?:[\/._-]|$)/i, reason: 'path touches auth/security surface' },
+  { riskClass: 'concurrency', pattern: /(?:^|\/)(?:lock|locks|mutex|semaphore|lease|leases|queue|queues|worker|workers|idempoten\w*|concurrent\w*|scheduler)(?:[\/._-]|$)/i, reason: 'path touches concurrency/idempotency surface' },
+  { riskClass: 'persistence', pattern: /(?:^|\/)(?:migrations?|schema|prisma|drizzle)(?:[\/._-]|$)|\.(?:sql|prisma)$/i, reason: 'path touches schema/migration surface' },
+  { riskClass: 'money', pattern: /(?:^|\/)(?:money|billing|tax|taxes|settlement|refund|refunds|ledger|payout|payouts|reconcil\w*)(?:[\/._-]|$)/i, reason: 'path touches core billing/settlement surface' },
+  { riskClass: 'external-write', pattern: /(?:^|\/)(?:webhook|webhooks|mailer|smtp|sms|kingdee|external|gateway|notifier)(?:[\/._-]|$)/i, reason: 'path touches external-write integration surface' },
 ];
 
 const LIGHT_PATH_RULES = [
-  {
-    riskClass: 'persistence',
-    pattern: /(?:^|\/)(?:db|database|sqlite|postgres|mysql|redis|repositories)(?:[\/._-]|$)/i,
-    reason: 'path-only persistence layer touch without write/DDL hunk',
-  },
-  {
-    riskClass: 'money',
-    pattern: /(?:^|\/)(?:pay|payment|payments|invoice|invoices|balance|pricing|price|fee|fees)(?:[\/._-]|$)/i,
-    reason: 'path-only money/invoice domain touch without arithmetic/settlement hunk',
-  },
+  { riskClass: 'persistence', pattern: /(?:^|\/)(?:db|database|sqlite|postgres|mysql|redis|repositories)(?:[\/._-]|$)/i, reason: 'path-only persistence layer touch without write/DDL hunk' },
+  { riskClass: 'money', pattern: /(?:^|\/)(?:pay|payment|payments|invoice|invoices|balance|pricing|price|fee|fees)(?:[\/._-]|$)/i, reason: 'path-only money/invoice domain touch without arithmetic/settlement hunk' },
 ];
 
 const HUNK_RULES = [
-  {
-    riskClass: 'auth',
-    pattern: /\b(?:jwt|oauth|rbac|acl|bearer|sessionId|checkPermission|hasPermission|authorize|authenticate|bcrypt|argon2|pbkdf2|hmac|timingSafeEqual|setCookie|httpOnly|sameSite|verifySignature|isAdmin)\b/i,
-    reason: 'diff touches auth/security primitive',
-  },
-  {
-    riskClass: 'concurrency',
-    pattern: /\b(?:idempotency|idempotent|mutex|semaphore|acquireLock|releaseLock|for\s+update|isolationLevel|BEGIN\s+TRANSACTION|Promise\.race|Atomics\.|dedup\w*|leaseId|optimisticLock)\b/i,
-    reason: 'diff touches concurrency/idempotency primitive',
-  },
-  {
-    riskClass: 'persistence',
-    pattern: /\b(?:CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|ADD\s+COLUMN|DROP\s+COLUMN|CREATE\s+(?:UNIQUE\s+)?INDEX|PRAGMA\s+|INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET)\b/i,
-    reason: 'diff touches database schema or persistence mutation',
-  },
-  {
-    riskClass: 'money',
-    pattern: /\b(?:currency|cents|amountCents|taxAmount|taxRate|netAmount|grossAmount|invoiceAmount|settlement|refund|payout|ledger|debit|credit|roundHalf)\b/i,
-    reason: 'diff touches monetary calculation or settlement semantics',
-  },
-  {
-    riskClass: 'external-write',
-    pattern: /(?:fetch\s*\([^)]*method\s*:\s*['"](?:POST|PUT|PATCH|DELETE)['"]|\baxios\.(?:post|put|patch|delete)\b|\.sendMail\b|\b(?:dispatchExternal|pushToRemote)\b)/i,
-    reason: 'diff performs external write or mutating HTTP call',
-  },
+  { riskClass: 'auth', pattern: /\b(?:jwt|oauth|rbac|acl|bearer|sessionId|checkPermission|hasPermission|authorize|authenticate|bcrypt|argon2|pbkdf2|hmac|timingSafeEqual|setCookie|httpOnly|sameSite|verifySignature|isAdmin)\b/i, reason: 'diff touches auth/security primitive' },
+  { riskClass: 'concurrency', pattern: /\b(?:idempotency|idempotent|mutex|semaphore|acquireLock|releaseLock|for\s+update|isolationLevel|BEGIN\s+TRANSACTION|Promise\.race|Atomics\.|dedup\w*|leaseId|optimisticLock)\b/i, reason: 'diff touches concurrency/idempotency primitive' },
+  { riskClass: 'persistence', pattern: /\b(?:CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|ADD\s+COLUMN|DROP\s+COLUMN|CREATE\s+(?:UNIQUE\s+)?INDEX|PRAGMA\s+|INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET)\b/i, reason: 'diff touches database schema or persistence mutation' },
+  { riskClass: 'money', pattern: /\b(?:currency|cents|amountCents|taxAmount|taxRate|netAmount|grossAmount|invoiceAmount|settlement|refund|payout|ledger|debit|credit|roundHalf)\b/i, reason: 'diff touches monetary calculation or settlement semantics' },
+  { riskClass: 'external-write', pattern: /(?:fetch\s*\([^)]*method\s*:\s*['"](?:POST|PUT|PATCH|DELETE)['"]|\baxios\.(?:post|put|patch|delete)\b|\.sendMail\b|\b(?:dispatchExternal|pushToRemote)\b)/i, reason: 'diff performs external write or mutating HTTP call' },
 ];
 
 const TEST_REMOVED_ASSERTION = /\b(?:assert|expect|should|rejects|throws|doesNotThrow|deepEqual|strictEqual|equal|match|toBe|toEqual|toThrow|toMatch)\b|\.(?:skip|todo|only)\b/;
 const TEST_SKIP_ADDED = /\b(?:test|it|describe)\.(?:skip|todo|only)\b|@?(?:pytest\.mark\.(?:skip|xfail)|unittest\.skip)\b/;
+const STRONG_ASSERTION = /\b(?:assert\.(?:equal|strictEqual|deepEqual|deepStrictEqual|match|throws|rejects|notEqual|doesNotMatch)|expect\s*\([^)]*\)\.(?:toBe|toEqual|toStrictEqual|toThrow|toMatch|toHaveBeenCalled|rejects)|should\.)/;
+const WEAK_ASSERTION = /\b(?:assert(?:\.ok)?\s*\(|toBeTruthy|toBeDefined|not\.toThrow|doesNotThrow)\b/;
 const DOC_OR_PROMPT_PATH = /(?:^|\/)(?:SKILL\.md|README\.md|CLAUDE\.md|task-routing\.md|(?:docs|templates)\/.*\.md)$/i;
-const DOC_CAVEAT_TERM = /\b(?:never|must not|do not|cannot|not\s+(?:an?|only|independence|sandbox|self)|read-only|refuse|block(?:ed)?|unverified|forbidden|prohibited|caveat)\b/gi;
+const DOC_CAVEAT_TERM = /\b(?:never|must\s+not|shall\s+not|forbidden|prohibited|read-only|unverified|not\s+(?:independence|sandbox|self|verified|enforced)|do\s+not\s+(?:push|deploy|merge|skip|bypass|modify|edit|run))\b/gi;
 const UI_ONLY_PATH = /(?:^|\/)(?:components|pages|views|styles)\/.*\.(?:tsx|jsx|css|scss|less)$/i;
 const PASSIVE_DOMAIN_PATH = /(?:^|\/)(?:types?|dtos?|interfaces?|constants?|labels?|i18n|locales)\/.*\.(?:ts|tsx|js|mjs|d\.ts)$|\.(?:d\.ts|dto\.ts|types\.ts)$|(?:^|\/)(?:web|frontend|client|ui)\/src\/(?:hooks|utils|formatters)\/.*\.(?:ts|tsx|js|mjs)$/i;
 const UI_PATH_RULE_SKIP = new Set(['money', 'persistence', 'external-write']);
 const COMMENT_ONLY_LINE = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!))/;
-const normalizeAssertionLine = (line) => line
-  .replace(/;+\s*$/, '')
-  .replace(/['"`]/g, "'")
-  .replace(/\s+/g, ' ')
-  .replace(/\s*([(),[\]{}:;=])\s*/g, '$1')
-  .trim();
+const NON_BEHAVIORAL_LINE = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!)|import\s+(?:type\s+)?[\w*{]|import\s*['"]|export\s+(?:type|interface)\b|type\s+\w+\s*=|interface\s+\w+\s*[{<]|console\.(?:log|debug|info)\s*\(|logger\.(?:debug|info|trace)\s*\(|(?:readonly\s+)?[A-Za-z_]\w*\??\s*:\s*(?:string|number|boolean|unknown|any|void|never|null|undefined|Record<|Array<)[^=;{}]*;|\}$)/;
 
-export const isTestFile = isTestPath;
-
-/** Parse `git diff --name-status -z` output into `{ status, file, from? }` entries. */
-export function parseNameStatusZ(raw) {
-  const tokens = String(raw || '').split('\0').filter((t) => t.length > 0);
-  const out = [];
-  for (let i = 0; i < tokens.length; i += 1) {
-    const code = tokens[i];
-    const kind = code[0];
-    if (kind === 'R' || kind === 'C') {
-      const from = tokens[++i];
-      const to = tokens[++i];
-      if (to) out.push({ status: kind, file: to, from });
-    } else {
-      const file = tokens[++i];
-      if (file) out.push({ status: kind, file });
-    }
-  }
-  return out;
+function allChangedLinesNonBehavioral(changedLines) {
+  const nonEmpty = changedLines.filter((l) => l.trim().length > 0);
+  return nonEmpty.length > 0 && nonEmpty.every((l) => NON_BEHAVIORAL_LINE.test(l));
 }
 
-/** Parse unified `git diff -U0` into per-file `{ added: string[], removed: string[] }`. */
+const normalizeAssertionLine = (line) => line.replace(/;+\s*$/, '').replace(/['"`]/g, "'")
+  .replace(/\s+/g, ' ').replace(/\s*([(),[\]{}:;=])\s*/g, '$1').trim();
+
 export function parseUnifiedDiff(diffText) {
   const byFile = new Map();
   let current = null;
   let fromPath = null;
   let inHunk = false;
+  const ensure = (rel) => byFile.get(rel) || byFile.set(rel, { added: [], removed: [] }).get(rel);
   for (const line of String(diffText || '').split(/\r?\n/)) {
     if (line.startsWith('diff --git ')) {
       current = null;
       fromPath = null;
       inHunk = false;
-      continue;
     }
-    if (line.startsWith('--- ')) {
+    else if (line.startsWith('--- ')) {
       const src = line.slice(4).trim();
       fromPath = src === '/dev/null' ? null : (src.startsWith('a/') ? src.slice(2) : src);
-      if (fromPath && !current) {
-        if (!byFile.has(fromPath)) byFile.set(fromPath, { added: [], removed: [] });
-        current = byFile.get(fromPath);
-      }
-      continue;
-    }
-    if (line.startsWith('+++ ')) {
+      if (fromPath && !current) current = ensure(fromPath);
+    } else if (line.startsWith('+++ ')) {
       const target = line.slice(4).trim();
       const rel = target === '/dev/null' ? fromPath : (target.startsWith('b/') ? target.slice(2) : target);
-      if (rel) {
-        if (!byFile.has(rel)) byFile.set(rel, { added: [], removed: [] });
-        current = byFile.get(rel);
-      } else {
-        current = null;
-      }
+      current = rel ? ensure(rel) : null;
       inHunk = false;
-      continue;
+    } else if (line.startsWith('@@ ')) inHunk = true;
+    else if (inHunk && current) {
+      if (line.startsWith('+')) current.added.push(line.slice(1));
+      else if (line.startsWith('-')) current.removed.push(line.slice(1));
     }
-    if (line.startsWith('@@ ')) {
-      inHunk = true;
-      continue;
-    }
-    if (!inHunk || !current) continue;
-    if (line.startsWith('+')) current.added.push(line.slice(1));
-    else if (line.startsWith('-')) current.removed.push(line.slice(1));
   }
   return byFile;
 }
 
-/**
- * Pure scanner over normalized `{ entries, diffText, untrackedContents }`.
- * Docs/openspec/test files are excluded from source-file risk classes (tests have dedicated oracle checks).
- */
 export function scanChanges({ entries = [], diffText = '', untrackedContents = new Map() } = {}) {
   const hunks = parseUnifiedDiff(diffText);
   const hits = [];
@@ -174,103 +91,94 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
   const seenHardFileClass = new Set();
   const seenAdvisories = new Set();
 
+  const record = (list, seen, obj, key) => {
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push(obj);
+  };
   const recordHit = (riskClass, file, reason, untracked = false) => {
     seenHardFileClass.add(`${riskClass}:${file}`);
-    const key = `${riskClass}:${file}:${reason}`;
-    if (seenHits.has(key)) return;
-    seenHits.add(key);
-    hits.push({ class: riskClass, file, reason, untracked: Boolean(untracked) });
+    record(hits, seenHits, { class: riskClass, file, reason, untracked: Boolean(untracked) }, `${riskClass}:${file}:${reason}`);
   };
-
-  const recordAdvisory = (riskClass, file, reason, untracked = false) => {
-    const key = `${riskClass}:${file}:${reason}`;
-    if (seenAdvisories.has(key)) return;
-    seenAdvisories.add(key);
-    advisoryHits.push({ class: riskClass, file, reason, untracked: Boolean(untracked) });
-  };
+  const recordAdvisory = (riskClass, file, reason, untracked = false) => record(
+    advisoryHits, seenAdvisories, { class: riskClass, file, reason, untracked: Boolean(untracked) }, `${riskClass}:${file}:${reason}`,
+  );
 
   for (const entry of entries) {
     const file = String(entry.file || '').replace(/\\/g, '/');
     if (!file) continue;
     const isUntracked = entry.status === '?';
     if (isUntracked) untrackedFiles.add(file);
-
     if (!EXEMPT(file)) sourceFiles.push(file);
 
+    const fileHunk = hunks.get(file);
     if (isTestFile(file)) {
       if (entry.status === 'D' || entry.status === 'R') {
         testMutations.push({ file, reason: `existing test file ${entry.status === 'D' ? 'deleted' : 'renamed'}` });
-      } else if (entry.status !== 'A' && !isUntracked) {
-        const fileHunk = hunks.get(file);
-        if (fileHunk) {
-          const addedNorm = new Set(
-            fileHunk.added.filter((line) => !COMMENT_ONLY_LINE.test(line)).map(normalizeAssertionLine),
-          );
-          if (fileHunk.removed.some((line) => !COMMENT_ONLY_LINE.test(line)
-            && TEST_REMOVED_ASSERTION.test(line)
-            && !addedNorm.has(normalizeAssertionLine(line)))) {
+      } else if (entry.status !== 'A' && !isUntracked && fileHunk) {
+        const addedAssertions = fileHunk.added.filter((l) => !COMMENT_ONLY_LINE.test(l) && TEST_REMOVED_ASSERTION.test(l));
+        const removedAssertions = fileHunk.removed.filter((l) => !COMMENT_ONLY_LINE.test(l) && TEST_REMOVED_ASSERTION.test(l));
+        const addedNorm = new Set(addedAssertions.map(normalizeAssertionLine));
+        const removedNorm = new Set(removedAssertions.map(normalizeAssertionLine));
+        const unmatchedRemoved = removedAssertions.filter((l) => !addedNorm.has(normalizeAssertionLine(l)));
+        const unmatchedAdded = addedAssertions.filter((l) => !removedNorm.has(normalizeAssertionLine(l)));
+        if (unmatchedRemoved.length > 0) {
+          const isStrong = (l) => STRONG_ASSERTION.test(l) && !WEAK_ASSERTION.test(l);
+          if (unmatchedAdded.length < unmatchedRemoved.length) {
             testMutations.push({ file, reason: 'existing test assertion modified or removed' });
-          } else if (FIXTURE_DIR.test(file) && fileHunk.removed.length > 0) {
-            testMutations.push({ file, reason: 'existing snapshot/golden fixture modified' });
+          } else if (unmatchedRemoved.filter(isStrong).length > unmatchedAdded.filter(isStrong).length) {
+            testMutations.push({ file, reason: 'existing test assertion weakened' });
+          } else {
+            recordAdvisory('test-update', file, 'existing test assertion updated 1-for-1 without weakening');
           }
-          if (fileHunk.added.some((line) => !COMMENT_ONLY_LINE.test(line) && TEST_SKIP_ADDED.test(line))) {
-            testMutations.push({ file, reason: 'test skipped or isolated via .skip/.todo/.only' });
-          }
+        } else if (FIXTURE_DIR.test(file) && fileHunk.removed.length > 0) {
+          testMutations.push({ file, reason: 'existing snapshot/golden fixture modified' });
+        }
+        if (fileHunk.added.some((l) => !COMMENT_ONLY_LINE.test(l) && TEST_SKIP_ADDED.test(l))) {
+          testMutations.push({ file, reason: 'test skipped or isolated via .skip/.todo/.only' });
         }
       }
       continue;
     }
 
-    if (DOC_OR_PROMPT_PATH.test(file) && entry.status !== 'A' && !isUntracked) {
-      const fileHunk = hunks.get(file);
-      if (fileHunk && fileHunk.removed.length) {
-        const countTerms = (lines) => {
-          const map = new Map();
-          for (const line of lines) {
-            for (const m of line.matchAll(DOC_CAVEAT_TERM)) {
-              const token = m[0].toLowerCase().replace(/\s+/g, ' ');
-              map.set(token, (map.get(token) || 0) + 1);
-            }
-          }
-          return map;
-        };
-        const removedTerms = countTerms(fileHunk.removed);
-        const addedTerms = countTerms(fileHunk.added);
-        const dropped = [];
-        for (const [term, count] of removedTerms) {
-          if (count > (addedTerms.get(term) || 0)) dropped.push(term);
+    if (DOC_OR_PROMPT_PATH.test(file) && entry.status !== 'A' && !isUntracked && fileHunk?.removed.length) {
+      const countTerms = (lines) => lines.reduce((m, l) => {
+        for (const x of l.matchAll(DOC_CAVEAT_TERM)) {
+          const tok = x[0].toLowerCase().replace(/\s+/g, ' ');
+          m.set(tok, (m.get(tok) || 0) + 1);
         }
-        if (dropped.length) {
-          caveatRemovals.push({ file, terms: dropped.sort(), reason: `safety/prohibition qualifier removed (${dropped.sort().join(', ')})` });
-        }
-      }
+        return m;
+      }, new Map());
+      const removedTerms = countTerms(fileHunk.removed);
+      const addedTerms = countTerms(fileHunk.added);
+      const dropped = [...removedTerms].filter(([term, c]) => c > (addedTerms.get(term) || 0)).map(([t]) => t).sort();
+      if (dropped.length) caveatRemovals.push({ file, terms: dropped, reason: `safety/prohibition qualifier removed (${dropped.join(', ')})` });
     }
+    if (UNCOUNTED(file) || /^(?:openspec|\.superpowers)(?:\/|$)/.test(file)) continue;
 
-    if (UNCOUNTED(file) || file === 'openspec' || file.startsWith('openspec/') || file === '.superpowers' || file.startsWith('.superpowers/')) {
-      continue;
-    }
-
-    const skipDomainPathOnly = UI_ONLY_PATH.test(file) || PASSIVE_DOMAIN_PATH.test(file);
-    for (const rule of HARD_PATH_RULES) {
-      if (skipDomainPathOnly && UI_PATH_RULE_SKIP.has(rule.riskClass)) continue;
-      if (rule.pattern.test(file)) recordHit(rule.riskClass, file, rule.reason, isUntracked);
-    }
-
-    const fileHunk = hunks.get(file);
-    const changedLines = fileHunk
-      ? [...fileHunk.added, ...fileHunk.removed]
+    const changedLines = fileHunk ? [...fileHunk.added, ...fileHunk.removed]
       : (untrackedContents.has(file) ? String(untrackedContents.get(file)).split(/\r?\n/) : []);
+    let hasHunkRuleMatch = false;
     for (const line of changedLines) {
       if (COMMENT_ONLY_LINE.test(line)) continue;
       for (const rule of HUNK_RULES) {
-        if (rule.pattern.test(line)) recordHit(rule.riskClass, file, rule.reason, isUntracked);
+        if (rule.pattern.test(line)) {
+          hasHunkRuleMatch = true;
+          recordHit(rule.riskClass, file, rule.reason, isUntracked);
+        }
       }
     }
 
+    const nonBehavioralOnly = entry.status === 'M' && !isUntracked && Boolean(fileHunk) && !hasHunkRuleMatch && allChangedLinesNonBehavioral(changedLines);
+    const skipDomainPathOnly = UI_ONLY_PATH.test(file) || PASSIVE_DOMAIN_PATH.test(file);
+    for (const rule of HARD_PATH_RULES) {
+      if ((skipDomainPathOnly && UI_PATH_RULE_SKIP.has(rule.riskClass)) || !rule.pattern.test(file)) continue;
+      if (nonBehavioralOnly) recordAdvisory(rule.riskClass, file, `${rule.reason} (non-behavioral diff only)`, isUntracked);
+      else recordHit(rule.riskClass, file, rule.reason, isUntracked);
+    }
     if (!skipDomainPathOnly) {
       for (const rule of LIGHT_PATH_RULES) {
-        if (seenHardFileClass.has(`${rule.riskClass}:${file}`)) continue;
-        if (rule.pattern.test(file)) recordAdvisory(rule.riskClass, file, rule.reason, isUntracked);
+        if (!seenHardFileClass.has(`${rule.riskClass}:${file}`) && rule.pattern.test(file)) recordAdvisory(rule.riskClass, file, rule.reason, isUntracked);
       }
     }
   }
@@ -280,68 +188,42 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
   const classes = [...new Set(hits.map((h) => h.class))].sort();
   const advisoryClasses = [...new Set(advisoryHits.map((h) => h.class))].sort();
   const reviewRequired = classes.length > 0 || testMutations.length > 0 || caveatRemovals.length > 0;
-  const tierRequired = uniqueSources.length > DEFAULT_LIMIT || scopes.length >= 2 ? 2 : 1;
-  const untrackedOnlyRisk = hits.length > 0
-    && hits.every((h) => h.untracked)
-    && testMutations.length === 0
-    && caveatRemovals.length === 0;
-
   return {
     reviewRequired,
-    tierRequired,
-    classes,
-    hits,
-    advisoryClasses,
-    advisoryHits,
-    testMutations,
-    caveatRemovals,
-    sourceFiles: uniqueSources,
-    scopes,
+    tierRequired: uniqueSources.length > DEFAULT_LIMIT || scopes.length >= 2 ? 2 : 1,
+    classes, hits, advisoryClasses, advisoryHits, testMutations, caveatRemovals,
+    sourceFiles: uniqueSources, scopes,
     untrackedFiles: [...untrackedFiles].sort(),
-    untrackedOnlyRisk,
+    untrackedOnlyRisk: hits.length > 0 && hits.every((h) => h.untracked) && !testMutations.length && !caveatRemovals.length,
   };
 }
 
 function normalizeScanFilter(files) {
   if (!Array.isArray(files) || !files.length) return null;
-  const normalized = files
-    .flatMap((item) => String(item || '').split(','))
-    .map((p) => p.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, ''))
-    .filter(Boolean);
-  return normalized.length ? new Set(normalized) : null;
+  const norm = files.flatMap((i) => String(i || '').split(','))
+    .map((p) => p.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')).filter(Boolean);
+  return norm.length ? new Set(norm) : null;
 }
 
-/** Run git diff + untracked scan in `cwd` comparing `base` to `head` (or working tree). */
 export function scanRepo({ cwd = process.cwd(), base, head = null, workingTree = false, files = null, trackedOnly = false } = {}) {
   if (!base) throw new Error('base ref or SHA is required');
-  const rootRes = runGit(cwd, ['rev-parse', '--show-toplevel']);
-  if (rootRes.status !== 0) throw new Error(`not a git repository: ${cwd}`);
-  const root = rootRes.stdout.trim();
-
-  const verifyBase = runGit(root, ['rev-parse', '--verify', `${base}^{commit}`]);
-  if (verifyBase.status !== 0) throw new Error(`invalid base commit: ${base}`);
-  const baseSha = verifyBase.stdout.trim();
-
-  let headSha = null;
+  const root = repoTopLevel(cwd);
+  if (!root) throw new Error(`not a git repository: ${cwd}`);
+  const baseSha = resolveCommit(root, base);
+  if (!baseSha) throw new Error(`invalid base commit: ${base}`);
   const useWorkingTree = workingTree || !head;
-  if (head) {
-    const verifyHead = runGit(root, ['rev-parse', '--verify', `${head}^{commit}`]);
-    if (verifyHead.status !== 0) throw new Error(`invalid head commit: ${head}`);
-    headSha = verifyHead.stdout.trim();
-  }
+  const headSha = head ? resolveCommit(root, head) : null;
+  if (head && !headSha) throw new Error(`invalid head commit: ${head}`);
 
   const fileFilter = normalizeScanFilter(files);
-  const matchesFilter = (entry) => !fileFilter
-    || fileFilter.has(String(entry.file || '').replace(/\\/g, '/'))
-    || (entry.from && fileFilter.has(String(entry.from).replace(/\\/g, '/')));
+  const matchesFilter = (e) => !fileFilter
+    || fileFilter.has(String(e.file || '').replace(/\\/g, '/'))
+    || (e.from && fileFilter.has(String(e.from).replace(/\\/g, '/')));
 
-  let mergeBaseSha = baseSha;
   const mbRes = runGit(root, ['merge-base', baseSha, headSha || 'HEAD']);
-  if (mbRes.status === 0 && mbRes.stdout.trim()) {
-    mergeBaseSha = mbRes.stdout.trim();
-  }
-
+  const mergeBaseSha = mbRes.status === 0 && mbRes.stdout.trim() ? mbRes.stdout.trim() : baseSha;
   const rangeArgs = useWorkingTree ? [mergeBaseSha] : [mergeBaseSha, headSha];
+
   const nameStatus = runGit(root, ['diff', '--name-status', '-z', ...rangeArgs]);
   if (nameStatus.status !== 0) throw new Error(`git diff --name-status failed: ${nameStatus.stderr}`);
   const entries = parseNameStatusZ(nameStatus.stdout).filter(matchesFilter);
@@ -357,29 +239,20 @@ export function scanRepo({ cwd = process.cwd(), base, head = null, workingTree =
         const normFile = file.replace(/\\/g, '/');
         if (fileFilter && !fileFilter.has(normFile)) continue;
         entries.push({ status: '?', file: normFile });
-        if (!UNCOUNTED(normFile) && !normFile.startsWith('openspec/') && !normFile.startsWith('.superpowers/')) {
+        if (!UNCOUNTED(normFile) && !/^(?:openspec|\.superpowers)\//.test(normFile)) {
           try {
             const full = path.join(root, normFile);
-            if (fs.statSync(full).size <= 512 * 1024) {
-              untrackedContents.set(normFile, fs.readFileSync(full, 'utf8'));
-            }
-          } catch {
-            // Skip unreadable untracked file
-          }
+            if (fs.statSync(full).size <= 512 * 1024) untrackedContents.set(normFile, fs.readFileSync(full, 'utf8'));
+          } catch {}
         }
       }
     }
   }
 
-  const scan = scanChanges({ entries, diffText: diffOut.stdout, untrackedContents });
   return {
-    repo: root,
-    base: baseSha,
-    mergeBase: mergeBaseSha,
-    head: headSha,
-    workingTree: useWorkingTree,
-    trackedOnly: Boolean(trackedOnly),
+    repo: root, base: baseSha, mergeBase: mergeBaseSha, head: headSha,
+    workingTree: useWorkingTree, trackedOnly: Boolean(trackedOnly),
     ...(fileFilter ? { filteredFiles: [...fileFilter].sort() } : {}),
-    ...scan,
+    ...scanChanges({ entries, diffText: diffOut.stdout, untrackedContents }),
   };
 }

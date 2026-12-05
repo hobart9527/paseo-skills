@@ -1,16 +1,9 @@
-// Read-only cleanup listing for a finished change.
-//
-// Discovery is deterministic and read-only: it lists the Paseo workspaces, Git worktrees and
-// branches this change owns, with the exact command a human would run by hand. Nothing here
-// executes anything, so there is no approval gate to get wrong: the operator reads the list,
-// obtains approval for each object, and runs the commands themselves. Objects that look unsafe
-// to delete — a dirty worktree, a branch `git branch -d` would refuse — are annotated so that
-// decision is made with the facts in view.
-
+// Read-only cleanup listing for a finished change (Paseo workspaces, Git worktrees & branches).
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseOptions } from './cli.mjs';
-import { runGit, listWorktrees } from './git.mjs';
+import { runGit, listWorktrees, commonGitDir, resolveCommit } from './git.mjs';
+import { realOrResolved } from './paths.mjs';
 import { listPaseoWorkspaces } from './paseo.mjs';
 import { parseTasks } from './tasks.mjs';
 import { readTasksMarkdown } from './tasks-source.mjs';
@@ -19,136 +12,63 @@ import { readMergeState } from './merge-state.mjs';
 const USAGE = 'usage: pipeline-run.mjs cleanup <change-dir> [--json] [--change <name>]';
 const CHANGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const TASK_ID = String.raw`[A-Za-z][A-Za-z0-9]*-\d+`;
-
-function escapeRe(value) { return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
-
-// The listing's product is a command a human pastes into a shell. A worktree path may contain
-// spaces or `;` and a branch name may contain `$`, backticks or quotes (`git check-ref-format`
-// allows all of them), so every interpolated value is quoted. Values already made only of
-// shell-safe characters stay bare, so an ordinary listing reads exactly as it always did.
+const STAGE_PREFIXES = ['integration', 'author', 'r0', 'final'];
 const SHELL_SAFE = /^[A-Za-z0-9._/+=:@%,-]+$/;
-function shellQuote(value) {
-  const text = String(value);
-  if (text !== '' && SHELL_SAFE.test(text)) return text;
-  return `'${text.replace(/'/g, `'\\''`)}'`;
-}
 
-// macOS reports /private/var for a repo opened through the /var symlink; compare real paths,
-// falling back to the literal path when the target is already gone.
-function realOrResolved(value) {
-  try { return fs.realpathSync(path.resolve(value)); } catch { return path.resolve(value); }
-}
+const escapeRe = (v) => String(v).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const shellQuote = (v) => {
+  const t = String(v);
+  return t && SHELL_SAFE.test(t) ? t : `'${t.replace(/'/g, `'\\''`)}'`;
+};
 
-/**
- * Exactly two directory shapes name a change: the live `.../<change>` directory, or its
- * archived copy `.../archive/<YYYY-MM-DD>-<change>`. Nothing else does — in particular a
- * date prefix is never stripped to guess the name, because a strip would let a `--change`
- * naming one change list another change's objects.
- * @returns {'live'|'archived'|null}
- */
 function changeDirShape(changeDir, change) {
-  // The parent decides, never the basename alone: inside `archive/`, a dated basename is a
-  // directory name and never a change name, even when some later change is literally named
-  // `2026-11-08-chg`.
   if (path.basename(path.dirname(changeDir)) === 'archive') {
     return new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${escapeRe(change)}$`).test(path.basename(changeDir)) ? 'archived' : null;
   }
   return path.basename(changeDir) === change ? 'live' : null;
 }
 
-/**
- * Repository identity for a directory: its realpath-normalized common Git directory, or null.
- * `--git-common-dir` is shared by every worktree of one repository and differs for every other
- * repository. A nested repository or submodule is a different repository even though its path
- * lies inside another one's toplevel, which is why path containment cannot answer this.
- */
-function repoIdentity(dir) {
-  const absolute = runGit(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  if (!absolute.error && absolute.status === 0 && absolute.stdout.trim()) {
-    return realOrResolved(absolute.stdout.trim());
-  }
-  // Older Git has no `--path-format` and prints the common dir relative to `dir`.
-  const relative = runGit(dir, ['rev-parse', '--git-common-dir']);
-  if (relative.error || relative.status !== 0 || !relative.stdout.trim()) return null;
-  const value = relative.stdout.trim();
-  return realOrResolved(path.isAbsolute(value) ? value : path.join(dir, value));
-}
-
-const STAGE_PREFIXES = ['integration', 'author', 'r0', 'final'];
-
 function ownedBranch(branch, change) {
-  if (!branch) return false;
-  if (STAGE_PREFIXES.some((prefix) => branch === `${prefix}/${change}`)) return true;
-  return new RegExp(`^task/${escapeRe(change)}/${TASK_ID}(?:-a\\d+)?$`).test(branch);
+  return Boolean(branch) && (STAGE_PREFIXES.some((p) => branch === `${p}/${change}`)
+    || new RegExp(`^task/${escapeRe(change)}/${TASK_ID}(?:-a\\d+)?$`).test(branch));
 }
 
 function listBranches(cwd, change) {
-  const stageRefs = STAGE_PREFIXES.map((prefix) => `refs/heads/${prefix}/${change}`);
-  const result = runGit(cwd, ['for-each-ref', '--format=%(refname:short)', ...stageRefs, `refs/heads/task/${change}/`]);
-  if (result.error || result.status !== 0) throw new Error(`git for-each-ref failed: ${(result.stderr || result.error?.message || '').trim()}`);
-  return result.stdout.split('\n').map((line) => line.trim()).filter(Boolean).filter((branch) => ownedBranch(branch, change));
+  const stageRefs = STAGE_PREFIXES.map((p) => `refs/heads/${p}/${change}`);
+  const res = runGit(cwd, ['for-each-ref', '--format=%(refname:short)', ...stageRefs, `refs/heads/task/${change}/`]);
+  if (res.error || res.status !== 0) throw new Error(`git for-each-ref failed: ${(res.stderr || res.error?.message || '').trim()}`);
+  return res.stdout.split('\n').map((l) => l.trim()).filter((b) => b && ownedBranch(b, change));
 }
 
-/**
- * The Paseo workspace that owns a worktree path, if any. A stale registration's directory is
- * gone, so `realpath` cannot identify it; only a literal path match against the workspace cwd
- * can, and a workspace whose cwd string differs from the registration path stays unrecognized.
- */
 function ownedWorkspace(byPath, target) {
-  const direct = byPath.get(path.resolve(target));
-  if (direct) return direct;
-  try { return byPath.get(fs.realpathSync(target)); } catch { return undefined; }
+  return byPath.get(path.resolve(target)) || (() => { try { return byPath.get(fs.realpathSync(target)); } catch { return undefined; } })();
 }
 
-/**
- * Read-only deterministic discovery. Returns worktree objects first (in `git worktree list`
- * order), then branch objects. A worktree owned by a Paseo workspace yields exactly one
- * `paseo-workspace` object and never an extra `git-worktree` object for the same path.
- *
- * A stale registration (path gone) is an ordinary `git-worktree` object: `git worktree remove
- * <path>` clears just that registration without force. A registration owned by another change
- * is never offered.
- */
 export function discoverObjects({ cwd, change }) {
   const paseo = listPaseoWorkspaces();
   if (paseo.error) throw Object.assign(new Error(paseo.error), { code: 3 });
   const byPath = new Map();
-  for (const workspace of paseo.workspaces) {
-    if (typeof workspace?.cwd !== 'string' || typeof workspace?.workspaceId !== 'string') continue;
-    byPath.set(path.resolve(workspace.cwd), workspace);
-    byPath.set(realOrResolved(workspace.cwd), workspace);
+  for (const ws of paseo.workspaces) {
+    if (typeof ws?.cwd !== 'string' || typeof ws?.workspaceId !== 'string') continue;
+    byPath.set(path.resolve(ws.cwd), ws);
+    byPath.set(realOrResolved(ws.cwd), ws);
   }
   const objects = [];
   const seen = new Set();
   const trees = listWorktrees(cwd);
-  const prunable = trees.filter((tree) => tree.prunable);
-  if (prunable.length && !prunable.every((tree) => ownedBranch(tree.branch, change))) {
-    const foreign = prunable.filter((tree) => !ownedBranch(tree.branch, change)).map((tree) => tree.path);
-    console.warn(`[pipeline-run] not listing stale registrations owned by other changes: ${foreign.join(', ')}`);
+  const foreignPrunable = trees.filter((t) => t.prunable && !ownedBranch(t.branch, change)).map((t) => t.path);
+  if (foreignPrunable.length) {
+    console.warn(`[pipeline-run] not listing stale registrations owned by other changes: ${foreignPrunable.join(', ')}`);
   }
   for (const tree of trees) {
     if (!ownedBranch(tree.branch, change)) continue;
     const key = realOrResolved(tree.path);
     if (seen.has(key)) continue;
     seen.add(key);
-    const workspace = ownedWorkspace(byPath, tree.path);
-    if (workspace) {
-      objects.push({
-        kind: 'paseo-workspace',
-        id: workspace.workspaceId,
-        branch: tree.branch,
-        path: tree.path,
-        command: `paseo workspace archive ${shellQuote(workspace.workspaceId)}`,
-      });
-    } else {
-      objects.push({
-        kind: 'git-worktree',
-        id: tree.path,
-        branch: tree.branch,
-        path: tree.path,
-        command: `git worktree remove ${shellQuote(tree.path)}`,
-      });
-    }
+    const ws = ownedWorkspace(byPath, tree.path);
+    objects.push(ws
+      ? { kind: 'paseo-workspace', id: ws.workspaceId, branch: tree.branch, path: tree.path, command: `paseo workspace archive ${shellQuote(ws.workspaceId)}` }
+      : { kind: 'git-worktree', id: tree.path, branch: tree.branch, path: tree.path, command: `git worktree remove ${shellQuote(tree.path)}` });
   }
   for (const branch of listBranches(cwd, change)) {
     objects.push({ kind: 'branch', id: branch, branch, path: null, command: `git branch -d ${shellQuote(branch)}` });
@@ -156,74 +76,49 @@ export function discoverObjects({ cwd, change }) {
   return { change, objects, trees };
 }
 
-/**
- * Annotate each object with what a human needs before deleting it. This is reported status,
- * never a gate: a dirty worktree or an unmerged branch is still listed, with the fact attached.
- *
- * `git branch -d` does not consult a base ref. It checks the branch's configured upstream when
- * that resolves, and otherwise the current `HEAD`, and it refuses while any worktree
- * registration — including a stale one whose directory is gone — still holds the branch. The
- * listing reports exactly that reference and those registrations instead of guessing from the
- * base: promising refusal where `-d` succeeds would be as misleading as the reverse.
- */
 function annotate(objects, { cwd, trees }) {
-  const listed = new Set(objects.filter((object) => object.path).map((object) => realOrResolved(object.path)));
-  for (const object of objects) {
-    if (object.kind === 'branch') {
-      const tip = runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${object.branch}^{commit}`]);
-      if (tip.status === 0) object.tip = tip.stdout.trim();
-      // `@{upstream}` fails when none is configured or the configured ref does not resolve;
-      // Git's own delete falls back to HEAD in both cases.
-      const upstream = runGit(cwd, ['rev-parse', '--symbolic-full-name', `${object.branch}@{upstream}`]);
-      const checked = upstream.status === 0 && upstream.stdout.trim() ? upstream.stdout.trim() : 'HEAD';
-      object.deleteCheck = {
-        ref: checked,
-        merged: runGit(cwd, ['merge-base', '--is-ancestor', `refs/heads/${object.branch}`, checked]).status === 0,
-      };
-      object.heldBy = trees
-        .filter((tree) => tree.branch === object.branch)
-        .map((tree) => ({ path: tree.path, stale: !fs.existsSync(tree.path), listed: listed.has(realOrResolved(tree.path)) }));
+  const listed = new Set(objects.filter((o) => o.path).map((o) => realOrResolved(o.path)));
+  for (const obj of objects) {
+    if (obj.kind === 'branch') {
+      const tip = resolveCommit(cwd, `refs/heads/${obj.branch}`);
+      if (tip) obj.tip = tip;
+      const up = runGit(cwd, ['rev-parse', '--symbolic-full-name', `${obj.branch}@{upstream}`]);
+      const checked = up.status === 0 && up.stdout.trim() ? up.stdout.trim() : 'HEAD';
+      obj.deleteCheck = { ref: checked, merged: runGit(cwd, ['merge-base', '--is-ancestor', `refs/heads/${obj.branch}`, checked]).status === 0 };
+      obj.heldBy = trees.filter((t) => t.branch === obj.branch)
+        .map((t) => ({ path: t.path, stale: !fs.existsSync(t.path), listed: listed.has(realOrResolved(t.path)) }));
       continue;
     }
-    if (!object.path) continue;
-    if (!fs.existsSync(object.path)) { object.stale = true; continue; }
-    // `git status` refreshes the index through optional locks, which rewrites `.git/index` in a
-    // worktree whose stat cache is stale. A listing may not touch what it lists.
-    const status = runGit(object.path, ['--no-optional-locks', 'status', '--porcelain']);
-    if (status.error || status.status !== 0) { object.unreadable = true; continue; }
-    object.dirty = status.stdout.trim() !== '';
+    if (!obj.path) continue;
+    if (!fs.existsSync(obj.path)) {
+      obj.stale = true;
+      continue;
+    }
+    const status = runGit(obj.path, ['--no-optional-locks', 'status', '--porcelain']);
+    if (status.error || status.status !== 0) obj.unreadable = true;
+    else obj.dirty = status.stdout.trim() !== '';
   }
 }
 
-/**
- * Task state for the report: which tasks are not Done. The integration copy is authoritative
- * while it exists; after `openspec archive` it no longer holds this path, so fall back to the
- * directory's own copy. Either way this is information, not a precondition.
- */
 function taskStatus(changeDir, change) {
   let markdown;
   let source;
   try { ({ markdown, source } = readTasksMarkdown(changeDir, change)); }
-  catch (error) {
+  catch (err) {
     const file = path.join(changeDir, 'tasks.md');
-    if (!fs.existsSync(file)) return { source: null, ids: [], open: [], errors: [error.message] };
+    if (!fs.existsSync(file)) return { source: null, ids: [], open: [], errors: [err.message] };
     markdown = fs.readFileSync(file, 'utf8');
     source = 'change-dir';
   }
   const { tasks, errors } = parseTasks(markdown);
   return {
     source,
-    ids: tasks.map((task) => task.id),
-    open: tasks.filter((task) => !task.done).map((task) => task.id),
-    errors: errors.map((error) => `${error.code}${error.task ? ` ${error.task}` : ''}: ${error.message}`),
+    ids: tasks.map((t) => t.id),
+    open: tasks.filter((t) => !t.done).map((t) => t.id),
+    errors: errors.map((e) => `${e.code}${e.task ? ` ${e.task}` : ''}: ${e.message}`),
   };
 }
 
-/**
- * Pending merge markers for this change's tasks: inactive refs that block a fresh merge.
- * An unreadable marker is damaged state, not absence: it is collected as an error so the
- * report can say so, because "nothing pending" would be a false all-clear.
- */
 function pendingMerges(cwd, change, taskIds) {
   const pending = [];
   const errors = [];
@@ -231,129 +126,82 @@ function pendingMerges(cwd, change, taskIds) {
     try {
       const state = readMergeState(cwd, change, task);
       if (state?.status === 'pending') pending.push({ task, tip: state.tip });
-    } catch (error) { errors.push({ task, error: error.message }); }
+    } catch (err) { errors.push({ task, error: err.message }); }
   }
   return { pending, errors };
 }
 
-function shape(object) {
-  return {
-    kind: object.kind,
-    id: object.id,
-    branch: object.branch,
-    path: object.path,
-    command: object.command,
-    ...(object.tip ? { tip: object.tip } : {}),
-    ...(object.stale ? { stale: true } : {}),
-    ...(object.dirty ? { dirty: true } : {}),
-    ...(object.unreadable ? { unreadable: true } : {}),
-    ...(object.deleteCheck ? { deleteCheck: object.deleteCheck } : {}),
-    ...(object.heldBy?.length ? { heldBy: object.heldBy } : {}),
-  };
+function shape(o) {
+  const out = { kind: o.kind, id: o.id, branch: o.branch, path: o.path, command: o.command };
+  for (const k of ['tip', 'stale', 'dirty', 'unreadable', 'deleteCheck']) if (o[k]) out[k] = o[k];
+  if (o.heldBy?.length) out.heldBy = o.heldBy;
+  return out;
 }
 
-/** Human-readable annotations, appended to one listed object in text output. */
-function notes(object) {
+function notes(obj) {
   const list = [];
-  if (object.stale) list.push('directory is gone');
-  if (object.dirty) list.push('worktree has uncommitted changes; removal will refuse');
-  if (object.unreadable) list.push('cannot read worktree status');
-  if (object.deleteCheck && !object.deleteCheck.merged) {
-    list.push(`tip is not merged into ${object.deleteCheck.ref}; branch -d will refuse`);
-  }
-  for (const holder of object.heldBy ?? []) {
-    const state = holder.stale ? ', stale registration' : '';
-    // Order matters: the branch cannot be deleted until the holding registration is gone.
-    list.push(`held by worktree ${holder.path}${state}; ${holder.listed
-      ? 'run that worktree\'s listed command first'
-      : 'that registration is not listed here and must be cleared first'}`);
+  if (obj.stale) list.push('directory is gone');
+  if (obj.dirty) list.push('worktree has uncommitted changes; removal will refuse');
+  if (obj.unreadable) list.push('cannot read worktree status');
+  if (obj.deleteCheck && !obj.deleteCheck.merged) list.push(`tip is not merged into ${obj.deleteCheck.ref}; branch -d will refuse`);
+  for (const h of obj.heldBy ?? []) {
+    list.push(`held by worktree ${h.path}${h.stale ? ', stale registration' : ''}; ${h.listed ? 'run that worktree\'s listed command first' : 'that registration is not listed here and must be cleared first'}`);
   }
   return list.length ? ` (${list.join('; ')})` : '';
 }
 
-/**
- * CLI entry point. Always read-only: lists what this change owns with the command a human
- * would run for each object, and exits without touching anything.
- * Exit: 0 listed; 2 usage; 3 unreadable state (the listing is still printed either way).
- */
-export function runCleanup(argv, { cwd = process.cwd(), stdout = (line) => console.log(line), stderr = (line) => console.error(line) } = {}) {
+export function runCleanup(argv, { cwd = process.cwd(), stdout = (l) => console.log(l), stderr = (l) => console.error(l) } = {}) {
+  const fail = (msg, code = 2) => {
+    stderr(`[pipeline-run] ${msg}`);
+    return code;
+  };
   let parsed;
   try { parsed = parseOptions(argv, { json: 'boolean', change: 'value' }); }
-  catch (error) { stderr(`[pipeline-run] ${error.message}`); return 2; }
-  if (parsed.positional.length !== 1) { stderr(`[pipeline-run] cleanup needs <change-dir>\n${USAGE}`); return 2; }
+  catch (err) { return fail(err.message); }
+  if (parsed.positional.length !== 1) return fail(`cleanup needs <change-dir>\n${USAGE}`);
   const changeDir = path.resolve(parsed.positional[0]);
-  if (!fs.existsSync(path.join(changeDir, 'tasks.md'))) { stderr(`[pipeline-run] no tasks.md in ${changeDir}`); return 3; }
+  if (!fs.existsSync(path.join(changeDir, 'tasks.md'))) return fail(`no tasks.md in ${changeDir}`, 3);
   let change = parsed.options.change;
-  if (change !== undefined && !CHANGE_NAME.test(change)) {
-    stderr(`[pipeline-run] --change ${change} is not a valid change name`);
-    return 2;
-  }
-  // `openspec archive` moves the change to `openspec/changes/archive/<date>-<change>/`, so a
-  // basename there is not the change name. Never strip that prefix: require the operator.
+  if (change !== undefined && !CHANGE_NAME.test(change)) return fail(`--change ${change} is not a valid change name`);
   if (change === undefined) {
-    const archived = path.basename(path.dirname(changeDir)) === 'archive'
-      && /^\d{4}-\d{2}-\d{2}-.+$/.test(path.basename(changeDir));
-    if (archived) {
-      stderr(`[pipeline-run] ${changeDir} looks archived; run cleanup before \`openspec archive\`, or pass --change <name>`);
-      return 3;
+    if (path.basename(path.dirname(changeDir)) === 'archive' && /^\d{4}-\d{2}-\d{2}-.+$/.test(path.basename(changeDir))) {
+      return fail(`${changeDir} looks archived; run cleanup before \`openspec archive\`, or pass --change <name>`, 3);
     }
     change = path.basename(changeDir);
   }
-  // A name that does not name this directory would list one change's objects under another
-  // change's identity. Accept only the two shapes the archive step can produce.
   if (!changeDirShape(changeDir, change)) {
-    stderr(`[pipeline-run] --change ${change} does not name ${changeDir}; expected a live \`<change-dir>\` whose basename is \`${change}\`, or an archived \`<archive>/<YYYY-MM-DD>-${change}\`\n${USAGE}`);
-    return 2;
+    return fail(`--change ${change} does not name ${changeDir}; expected a live \`<change-dir>\` whose basename is \`${change}\`, or an archived \`<archive>/<YYYY-MM-DD>-${change}\`\n${USAGE}`);
   }
-  // The shape check only compares basenames, so it cannot tell two repositories' `chg`
-  // directories apart. Identity, not path containment: a nested repository or submodule sits
-  // inside this repository's toplevel yet has its own common Git directory, so a containment
-  // check passes it and would list the nested checkout's objects as this repository's — and
-  // vice versa. Equality of the common directory is the question that distinguishes them.
-  const acting = repoIdentity(cwd);
-  if (!acting) { stderr(`[pipeline-run] cannot determine the repository ${cwd} acts on`); return 3; }
-  const target = repoIdentity(changeDir);
-  if (!target) { stderr(`[pipeline-run] cannot determine the repository for ${changeDir}`); return 3; }
+  const acting = commonGitDir(cwd);
+  if (!acting) return fail(`cannot determine the repository ${cwd} acts on`, 3);
+  const target = commonGitDir(changeDir);
+  if (!target) return fail(`cannot determine the repository for ${changeDir}`, 3);
   if (target !== acting) {
-    stderr(`[pipeline-run] ${changeDir} (${target}) belongs to a different repository than the one this command acts on, ${cwd} (${acting}); run cleanup from that repository's checkout`);
-    return 2;
+    return fail(`${changeDir} (${target}) belongs to a different repository than the one this command acts on, ${cwd} (${acting}); run cleanup from that repository's checkout`);
   }
-  const json = !!parsed.options.json;
 
-  let objects;
-  let trees;
-  try { ({ objects, trees } = discoverObjects({ cwd, change })); }
-  catch (error) { stderr(`[pipeline-run] ${error.message}`); return error.code ?? 3; }
-
+  let discovered;
+  try { discovered = discoverObjects({ cwd, change }); }
+  catch (err) { return fail(err.message, err.code ?? 3); }
+  const { objects, trees } = discovered;
   annotate(objects, { cwd, trees });
   const tasks = taskStatus(changeDir, change);
   const { pending, errors: markerErrors } = pendingMerges(cwd, change, tasks.ids);
-  // A damaged marker or unparseable tasks.md is unreadable state, never a clean pass; the
-  // list is still printed, because the human needs it either way.
   const exit = markerErrors.length || tasks.errors.length ? 3 : 0;
 
-  if (json) {
+  if (parsed.options.json) {
     stdout(JSON.stringify({
-      change,
-      repository: acting,
-      tasks: { source: tasks.source, open: tasks.open, errors: tasks.errors },
-      pendingMerges: pending,
-      pendingMergeErrors: markerErrors,
-      objects: objects.map(shape),
-      exit,
+      change, repository: acting, tasks: { source: tasks.source, open: tasks.open, errors: tasks.errors },
+      pendingMerges: pending, pendingMergeErrors: markerErrors, objects: objects.map(shape), exit,
     }, null, 2));
-  } else {
-    stdout(`${change} (repository ${acting})`);
-    stdout(`tasks: ${tasks.source ?? 'unreadable'}${tasks.open.length ? `, open: ${tasks.open.join(', ')}` : ', all Done'}`);
-    if (tasks.errors.length) stdout(`tasks errors: ${tasks.errors.join('; ')}`);
-    for (const marker of pending) stdout(`pending merge marker: ${marker.task} @ ${marker.tip}`);
-    for (const error of markerErrors) stdout(`unreadable merge marker: ${error.task}: ${error.error}; pending merge state cannot be determined for it`);
-    for (const object of objects) {
-      const location = object.path ? ` ${object.path}` : '';
-      const tip = object.tip ? ` (tip ${object.tip})` : '';
-      stdout(`[${object.kind}] ${object.id}${location} -> ${object.command}${tip}${notes(object)}`);
-    }
-    stdout('read-only: nothing was executed; obtain approval and run each command by hand');
+    return exit;
   }
+  stdout(`${change} (repository ${acting})`);
+  stdout(`tasks: ${tasks.source ?? 'unreadable'}${tasks.open.length ? `, open: ${tasks.open.join(', ')}` : ', all Done'}`);
+  if (tasks.errors.length) stdout(`tasks errors: ${tasks.errors.join('; ')}`);
+  for (const m of pending) stdout(`pending merge marker: ${m.task} @ ${m.tip}`);
+  for (const e of markerErrors) stdout(`unreadable merge marker: ${e.task}: ${e.error}; pending merge state cannot be determined for it`);
+  for (const o of objects) stdout(`[${o.kind}] ${o.id}${o.path ? ` ${o.path}` : ''} -> ${o.command}${o.tip ? ` (tip ${o.tip})` : ''}${notes(o)}`);
+  stdout('read-only: nothing was executed; obtain approval and run each command by hand');
   return exit;
 }

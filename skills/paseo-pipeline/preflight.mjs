@@ -1,195 +1,84 @@
 #!/usr/bin/env node
-// Contract-phase capability probe. Runs BEFORE the contract is authored and never
-// mutates the repository: it only reads manifests, lockfiles, configs and test paths.
-//
-// A UI package with no DOM test environment is the expensive late discovery this
-// catches: the Wave 0 skeleton has to install jsdom/happy-dom and a testing library
-// before any UI task can write a behavioral Red test.
-
+// Contract-phase read-only capability probe: manifests, lockfiles, configs, test paths.
 import fs from 'node:fs';
 import path from 'node:path';
 import { dependencyHint } from './lib/toolchain.mjs';
+import { walkFiles } from './lib/paths.mjs';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
 const strict = args.includes('--strict');
-const positional = args.filter((arg) => !arg.startsWith('--'));
-const repo = path.resolve(positional[0] || '.');
+const repo = path.resolve(args.find((a) => !a.startsWith('--')) || '.');
 if (!fs.existsSync(repo) || !fs.statSync(repo).isDirectory()) {
   console.error('Usage: preflight.mjs <repo> [--json] [--strict]');
   process.exit(2);
 }
 
 const MANIFESTS = ['package.json', 'pyproject.toml', 'requirements.txt', 'setup.py', 'go.mod', 'Cargo.toml'];
-const SKIP_DIRS = new Set([
-  '.git', 'node_modules', '.venv', 'venv', 'env', 'dist', 'build', 'coverage',
-  '.next', '.nuxt', '.cache', 'target', 'vendor', '__pycache__', '.tox', '.mypy_cache',
-]);
-const MAX_DEPTH = 3;
+const SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', 'venv', 'env', 'dist', 'build', 'coverage', '.next', '.nuxt', '.cache', 'target', 'vendor', '__pycache__', '.tox', '.mypy_cache']);
+const UI_DEPS = ['react', 'react-dom', 'vue', 'svelte', 'solid-js', 'preact', '@angular/core', 'lit', 'next', 'nuxt'];
+const DOM_DEPS = ['jsdom', 'happy-dom', '@testing-library/react', '@testing-library/dom', '@testing-library/vue', '@vue/test-utils'];
+const DOM_CONFIG = /(?:environment|testEnvironment)\s*[:=]\s*['"](jsdom|happy-dom)['"]/i;
+const TEST_FILES = { '*.test.*': /\.(?:test|spec)\.(?:mjs|cjs|js|jsx|ts|tsx)$/, 'test_*.py': /^test_.*\.py$/, '*_test.py': /.*_test\.py$/, '*_test.go': /.*_test\.go$/ };
+const LOCKFILES = { node: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'bun.lock'], python: ['requirements.txt', 'pyproject.toml', 'Pipfile', 'poetry.lock', 'uv.lock'], go: ['go.sum', 'go.mod'], cargo: ['Cargo.lock', 'Cargo.toml'] };
 
-function readJson(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
-}
-function exists(...parts) {
-  return fs.existsSync(path.join(...parts));
-}
-function walkFiles(dir, depth, visit, stopAtNodePackages = false) {
-  if (depth > MAX_DEPTH + 2) return;
-  let entries;
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-  if (stopAtNodePackages && depth > 0 && entries.some((entry) => entry.isFile() && entry.name === 'package.json')) return;
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) walkFiles(full, depth + 1, visit, stopAtNodePackages);
-    } else if (entry.isFile()) {
-      visit(entry.name, full);
-    }
-  }
-}
+const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
+const exists = (...p) => fs.existsSync(path.join(...p));
+const hasAny = (dir, files) => files.some((f) => exists(dir, f));
+const depSet = (pkg) => ({ ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}), ...(pkg?.peerDependencies || {}), ...(pkg?.optionalDependencies || {}) });
+const scanTree = (dir, stopAtNodePackages = false) => walkFiles(dir, {
+  skipDirs: SKIP_DIRS, skipSymlinks: true, maxDepth: 5,
+  stopIf: stopAtNodePackages ? (entries) => entries.some((e) => e.isFile() && e.name === 'package.json') : null,
+});
 
-// Package roots: every directory (within depth 3) that owns a manifest. Root always
-// counts, even when empty, so a bare checkout still gets an actionable report.
 function packageDirs() {
   const found = new Set([repo]);
   const visit = (dir, depth) => {
-    if (depth > MAX_DEPTH) return;
+    if (depth > 3) return;
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    if (depth > 0 && entries.some((entry) => entry.isFile() && MANIFESTS.includes(entry.name))) found.add(dir);
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.isSymbolicLink() || SKIP_DIRS.has(entry.name)) continue;
-      visit(path.join(dir, entry.name), depth + 1);
-    }
+    if (depth > 0 && entries.some((e) => e.isFile() && MANIFESTS.includes(e.name))) found.add(dir);
+    for (const e of entries) if (e.isDirectory() && !e.isSymbolicLink() && !SKIP_DIRS.has(e.name)) visit(path.join(dir, e.name), depth + 1);
   };
   visit(repo, 0);
   return [...found].sort((a, b) => (a === repo ? -1 : b === repo ? 1 : a.localeCompare(b)));
 }
 
-const rel = (dir) => (path.relative(repo, dir) || '.');
-
-const UI_DEPS = ['react', 'react-dom', 'vue', 'svelte', 'solid-js', 'preact', '@angular/core', 'lit', 'next', 'nuxt'];
-const DOM_DEPS = ['jsdom', 'happy-dom', '@testing-library/react', '@testing-library/dom', '@testing-library/vue', '@vue/test-utils'];
-const DOM_CONFIG = /(?:environment|testEnvironment)\s*[:=]\s*['"](jsdom|happy-dom)['"]/i;
-const TEST_FILE = {
-  '*.test.*': /\.(?:test|spec)\.(?:mjs|cjs|js|jsx|ts|tsx)$/,
-  'test_*.py': /^test_.*\.py$/,
-  '*_test.py': /.*_test\.py$/,
-  '*_test.go': /.*_test\.go$/,
-};
-
 function testConventions(dir) {
   const patterns = new Set();
-  walkFiles(dir, 0, (name) => {
-    for (const [label, regex] of Object.entries(TEST_FILE)) if (regex.test(name)) patterns.add(label);
-  });
-  for (const dirName of ['test', 'tests', '__tests__', 'e2e', 'fixtures', 'testdata']) {
-    if (fs.existsSync(path.join(dir, dirName))) patterns.add(`${dirName}/`);
+  for (const relFile of scanTree(dir)) {
+    const base = path.posix.basename(relFile);
+    for (const [label, re] of Object.entries(TEST_FILES)) if (re.test(base)) patterns.add(label);
   }
+  for (const d of ['test', 'tests', '__tests__', 'e2e', 'fixtures', 'testdata']) if (exists(dir, d)) patterns.add(`${d}/`);
   return [...patterns].sort();
-}
-
-function depSet(pkg) {
-  return {
-    ...(pkg?.dependencies || {}),
-    ...(pkg?.devDependencies || {}),
-    ...(pkg?.peerDependencies || {}),
-    ...(pkg?.optionalDependencies || {}),
-  };
 }
 
 function domEnvironment(dir, pkg) {
   const deps = depSet(pkg);
-  const evidence = DOM_DEPS.filter((name) => Object.prototype.hasOwnProperty.call(deps, name));
+  const evidence = DOM_DEPS.filter((n) => Object.hasOwn(deps, n));
   if (pkg?.jest?.testEnvironment && /^(jsdom|happy-dom)$/i.test(pkg.jest.testEnvironment)) evidence.push(`jest.testEnvironment=${pkg.jest.testEnvironment}`);
-  for (const config of ['vitest.config.js', 'vitest.config.mjs', 'vitest.config.ts', 'vite.config.js', 'vite.config.mjs', 'vite.config.ts', 'jest.config.js', 'jest.config.mjs', 'jest.config.ts']) {
-    const file = path.join(dir, config);
-    if (!fs.existsSync(file)) continue;
-    try {
-      if (DOM_CONFIG.test(fs.readFileSync(file, 'utf8'))) evidence.push(`${config}: DOM environment`);
-    } catch { /* unreadable config is not a DOM environment */ }
+  for (const cfg of ['vitest.config', 'vite.config', 'jest.config'].flatMap((b) => [`${b}.js`, `${b}.mjs`, `${b}.ts`])) {
+    const file = path.join(dir, cfg);
+    try { if (fs.existsSync(file) && DOM_CONFIG.test(fs.readFileSync(file, 'utf8'))) evidence.push(`${cfg}: DOM environment`); } catch {}
   }
   return { present: evidence.length > 0, evidence };
 }
 
-function isUiPackage(dir, pkg, deps) {
-  if (UI_DEPS.some((name) => Object.prototype.hasOwnProperty.call(deps, name))) return true;
-  let uiSource = false;
-  walkFiles(dir, 0, (name) => {
-    if (/\.(?:jsx|tsx|vue|svelte)$/i.test(name)) uiSource = true;
-  }, true);
-  return uiSource;
-}
-
-function nodeTestRunners(dir, pkg, conventions) {
-  const deps = depSet(pkg);
-  const scripts = pkg?.scripts || {};
-  const testScript = String(scripts.test || '');
-  const runners = new Set();
-  if (/node\s+--test/.test(testScript) || conventions.includes('*.test.*')) runners.add('node --test');
-  if (deps.vitest || /\bvitest\b/.test(testScript) || ['vitest.config.js', 'vitest.config.mjs', 'vitest.config.ts'].some((f) => exists(dir, f))) runners.add('vitest');
-  if (deps.jest || /\bjest\b/.test(testScript) || ['jest.config.js', 'jest.config.mjs', 'jest.config.ts'].some((f) => exists(dir, f))) runners.add('jest');
-  if (deps.mocha || /\bmocha\b/.test(testScript)) runners.add('mocha');
-  if (deps.ava || /\bava\b/.test(testScript)) runners.add('ava');
-  return [...runners].sort();
-}
-
-function pythonRunners(dir, conventions) {
-  const runners = new Set();
-  const configFiles = ['pytest.ini', 'tox.ini', 'setup.cfg', 'pyproject.toml'];
-  const declaresPytest = configFiles.some((file) => {
-    const full = path.join(dir, file);
-    try { return fs.existsSync(full) && /pytest|\btest\b/i.test(fs.readFileSync(full, 'utf8')); } catch { return false; }
-  });
-  if (declaresPytest || conventions.includes('test_*.py') || conventions.includes('*_test.py')) runners.add('pytest');
-  return [...runners].sort();
-}
-
 function packageManager(root) {
-  const has = (file) => fs.existsSync(path.join(root, file));
-  if (has('pnpm-lock.yaml')) return { add: 'pnpm add -D', bootstrap: 'pnpm install --frozen-lockfile' };
-  if (has('yarn.lock')) return { add: 'yarn add -D', bootstrap: 'yarn install --immutable' };
-  if (has('bun.lockb') || has('bun.lock')) return { add: 'bun add -d', bootstrap: 'bun install --frozen-lockfile' };
-  if (has('package-lock.json')) return { add: 'npm install -D', bootstrap: 'npm ci' };
-  return { add: 'npm install -D', bootstrap: 'npm install' };
-}
-
-function hasLockfile(dir, kind) {
-  const has = (file) => fs.existsSync(path.join(dir, file));
-  if (kind === 'node') return ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'bun.lock'].some(has);
-  if (kind === 'python') return ['requirements.txt', 'pyproject.toml', 'Pipfile', 'poetry.lock', 'uv.lock'].some(has);
-  if (kind === 'go') return has('go.sum') || has('go.mod');
-  if (kind === 'cargo') return has('Cargo.lock') || has('Cargo.toml');
-  return false;
-}
-
-function installed(dir, kind) {
-  const has = (name) => fs.existsSync(path.join(dir, name));
-  if (kind === 'node') return has('node_modules') || fs.existsSync(path.join(repo, 'node_modules'));
-  if (kind === 'python') return has('.venv') || has('venv') || fs.existsSync(path.join(repo, '.venv'));
-  return true; // Go/Cargo resolve modules from a shared cache, not a worktree-local tree.
-}
-
-function bootstrapFor(dir, kind) {
-  if (!hasLockfile(dir, kind)) {
-    // A workspace package may rely on the repository root's lockfile.
-    if (dir !== repo && hasLockfile(repo, kind)) return dependencyHint(repo);
-    return null;
-  }
-  return dependencyHint(dir);
+  if (exists(root, 'pnpm-lock.yaml')) return 'pnpm add -D';
+  if (exists(root, 'yarn.lock')) return 'yarn add -D';
+  if (exists(root, 'bun.lockb') || exists(root, 'bun.lock')) return 'bun add -d';
+  return 'npm install -D';
 }
 
 const findings = [];
 const packages = [];
-
 for (const dir of packageDirs()) {
-  const pkgPath = path.join(dir, 'package.json');
-  const pkg = fs.existsSync(pkgPath) ? readJson(pkgPath) : null;
-  const hasGo = fs.existsSync(path.join(dir, 'go.mod'));
-  const hasPython = ['pyproject.toml', 'requirements.txt', 'setup.py'].some((file) => fs.existsSync(path.join(dir, file)));
-  const hasCargo = fs.existsSync(path.join(dir, 'Cargo.toml'));
-  if (!pkg && !hasGo && !hasPython && !hasCargo && dir !== repo) continue;
+  const pkg = exists(dir, 'package.json') ? readJson(path.join(dir, 'package.json')) : null;
+  const hasGo = exists(dir, 'go.mod');
+  const hasPython = hasAny(dir, ['pyproject.toml', 'requirements.txt', 'setup.py']);
+  const hasCargo = exists(dir, 'Cargo.toml');
   if (!pkg && !hasGo && !hasPython && !hasCargo) continue;
 
   const kind = pkg ? 'node' : hasGo ? 'go' : hasPython ? 'python' : 'cargo';
@@ -197,84 +86,68 @@ for (const dir of packageDirs()) {
   const conventions = testConventions(dir);
   const deps = depSet(pkg);
   let runners;
-  if (kind === 'node') runners = nodeTestRunners(dir, pkg, conventions);
-  else if (kind === 'python') runners = pythonRunners(dir, conventions);
-  else if (kind === 'go') runners = ['go test'];
-  else runners = ['cargo test'];
+  if (kind === 'node') {
+    const r = new Set();
+    const ts = String(pkg?.scripts?.test || '');
+    if (/node\s+--test/.test(ts) || conventions.includes('*.test.*')) r.add('node --test');
+    if (deps.vitest || /\bvitest\b/.test(ts) || ['vitest.config.js', 'vitest.config.mjs', 'vitest.config.ts'].some((f) => exists(dir, f))) r.add('vitest');
+    if (deps.jest || /\bjest\b/.test(ts) || ['jest.config.js', 'jest.config.mjs', 'jest.config.ts'].some((f) => exists(dir, f))) r.add('jest');
+    for (const k of ['mocha', 'ava']) if (deps[k] || new RegExp(`\\b${k}\\b`).test(ts)) r.add(k);
+    runners = [...r].sort();
+  } else if (kind === 'python') {
+    const declaresPytest = ['pytest.ini', 'tox.ini', 'setup.cfg', 'pyproject.toml'].some((f) => {
+      try { return exists(dir, f) && /pytest|\btest\b/i.test(fs.readFileSync(path.join(dir, f), 'utf8')); } catch { return false; }
+    });
+    runners = declaresPytest || conventions.includes('test_*.py') || conventions.includes('*_test.py') ? ['pytest'] : [];
+  } else {
+    runners = [`${kind} test`];
+  }
 
   const dom = kind === 'node' ? domEnvironment(dir, pkg) : { present: false, evidence: [] };
-  const ui = kind === 'node' && isUiPackage(dir, pkg, deps);
-  const depsInstalled = installed(dir, kind);
-  const bootstrap = bootstrapFor(dir, kind);
+  const ui = kind === 'node' && (UI_DEPS.some((n) => Object.hasOwn(deps, n)) || scanTree(dir, true).some((f) => /\.(?:jsx|tsx|vue|svelte)$/i.test(f)));
+  const depsInstalled = kind === 'node' ? (exists(dir, 'node_modules') || exists(repo, 'node_modules'))
+    : kind === 'python' ? (exists(dir, '.venv') || exists(dir, 'venv') || exists(repo, '.venv')) : true;
+  const bootstrap = hasAny(dir, LOCKFILES[kind]) ? dependencyHint(dir) : (dir !== repo && hasAny(repo, LOCKFILES[kind]) ? dependencyHint(repo) : null);
 
   const entry = {
-    name,
-    path: rel(dir),
-    kind,
-    testRunners: runners,
-    testConventions: conventions,
-    domEnvironment: dom.present,
-    domEvidence: dom.evidence,
-    ui,
-    dependenciesInstalled: depsInstalled,
-    lockfileImpliesBootstrap: bootstrap,
+    name, path: path.relative(repo, dir) || '.', kind, testRunners: runners, testConventions: conventions,
+    domEnvironment: dom.present, domEvidence: dom.evidence, ui, dependenciesInstalled: depsInstalled, lockfileImpliesBootstrap: bootstrap,
   };
   packages.push(entry);
 
   if (ui && !dom.present) {
-    const manager = packageManager(repo);
-    const extras = ['jsdom'];
-    if (Object.prototype.hasOwnProperty.call(deps, 'react') || Object.prototype.hasOwnProperty.call(deps, 'react-dom')) extras.push('@testing-library/react');
-    if (Object.prototype.hasOwnProperty.call(deps, 'vue')) extras.push('@vue/test-utils');
-    const command = entry.path === '.' ? `${manager.add} ${extras.join(' ')}` : `cd ${entry.path} && ${manager.add} ${extras.join(' ')}`;
+    const extras = ['jsdom', ...(Object.hasOwn(deps, 'react') || Object.hasOwn(deps, 'react-dom') ? ['@testing-library/react'] : []), ...(Object.hasOwn(deps, 'vue') ? ['@vue/test-utils'] : [])];
+    const addCmd = `${packageManager(repo)} ${extras.join(' ')}`;
     findings.push({
-      code: 'WAVE0_BASELINE',
-      package: entry.path,
+      code: 'WAVE0_BASELINE', package: entry.path,
       detail: `UI package "${name}" has no DOM test environment (no jsdom, happy-dom or @testing-library in its dependencies)`,
-      fix: command,
+      fix: entry.path === '.' ? addCmd : `cd ${entry.path} && ${addCmd}`,
     });
   }
-  if (runners.length === 0 && (conventions.length > 0 || String(pkg?.scripts?.test || '').trim())) {
+  if (!runners.length && (conventions.length || String(pkg?.scripts?.test || '').trim())) {
     findings.push({
-      code: 'MISSING_TEST_RUNNER',
-      package: entry.path,
-      detail: `no test runner detected for "${name}"`,
-      fix: kind === 'node'
-        ? 'declare vitest/jest in devDependencies or add a "test" script (node --test)'
-        : 'add a pytest/go/cargo test entry point and a narrow test path',
+      code: 'MISSING_TEST_RUNNER', package: entry.path, detail: `no test runner detected for "${name}"`,
+      fix: kind === 'node' ? 'declare vitest/jest in devDependencies or add a "test" script (node --test)' : 'add a pytest/go/cargo test entry point and a narrow test path',
     });
   }
-  // A workspace aggregator with no dependency tree of its own (only `workspaces`)
-  // is not an install target; the leaf packages are.
-  const declaresDependencies = Object.keys(deps).length > 0;
-  if (!depsInstalled && declaresDependencies) {
+  if (!depsInstalled && Object.keys(deps).length > 0) {
     findings.push({
-      code: 'MISSING_DEPENDENCIES',
-      package: entry.path,
-      detail: `"${name}" has no installed dependency tree in this checkout`,
-      fix: bootstrap
-        ? `install once in this worktree: ${bootstrap}`
-        : `install the workspace dependencies (${dependencyHint(dir)}) before any Verify runs`,
+      code: 'MISSING_DEPENDENCIES', package: entry.path, detail: `"${name}" has no installed dependency tree in this checkout`,
+      fix: bootstrap ? `install once in this worktree: ${bootstrap}` : `install the workspace dependencies (${dependencyHint(dir)}) before any Verify runs`,
     });
   }
 }
 
 const report = { ok: findings.length === 0, packages, findings };
-
-if (json) {
-  console.log(JSON.stringify(report, null, 2));
-} else {
+if (json) console.log(JSON.stringify(report, null, 2));
+else {
   console.log(`[preflight] ${repo}`);
-  for (const pkg of packages) {
-    console.log(`PACKAGE ${pkg.path} (${pkg.kind})${pkg.name ? ` name=${pkg.name}` : ''}`);
-    console.log(`  runners=${pkg.testRunners.join(',') || 'none'} tests=${pkg.testConventions.join(',') || 'none'}`);
-    console.log(`  ui=${pkg.ui ? 'yes' : 'no'} dom=${pkg.domEnvironment ? 'yes' : 'no'} deps=${pkg.dependenciesInstalled ? 'installed' : 'missing'}${pkg.lockfileImpliesBootstrap ? ` bootstrap=${pkg.lockfileImpliesBootstrap}` : ''}`);
+  for (const p of packages) {
+    console.log(`PACKAGE ${p.path} (${p.kind})${p.name ? ` name=${p.name}` : ''}`);
+    console.log(`  runners=${p.testRunners.join(',') || 'none'} tests=${p.testConventions.join(',') || 'none'}`);
+    console.log(`  ui=${p.ui ? 'yes' : 'no'} dom=${p.domEnvironment ? 'yes' : 'no'} deps=${p.dependenciesInstalled ? 'installed' : 'missing'}${p.lockfileImpliesBootstrap ? ` bootstrap=${p.lockfileImpliesBootstrap}` : ''}`);
   }
-  for (const finding of findings) {
-    console.log(`FINDING ${finding.code} ${finding.package}: ${finding.detail}`);
-    console.log(`  fix: ${finding.fix}`);
-  }
+  for (const f of findings) console.log(`FINDING ${f.code} ${f.package}: ${f.detail}\n  fix: ${f.fix}`);
   console.log(report.ok ? 'RESULT preflight ok' : `RESULT ${findings.length} finding(s)${strict ? '; strict mode fails' : ''}`);
 }
-
 process.exit(strict && findings.length ? 1 : 0);

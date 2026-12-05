@@ -6,30 +6,27 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { parseOptions } from './lib/cli.mjs';
-import { runGit, primaryWorktree } from './lib/git.mjs';
+import { runGit, primaryWorktree, gitDirOf, resolveCommit, diffNamesZ } from './lib/git.mjs';
+import { filterDirtyPorcelain, walkFiles } from './lib/paths.mjs';
 import { repoContext } from './lib/tier-gate.mjs';
 import { loadSpecTree, scanScenVerify, analyzeSpecTree, findStaleChanges } from './lib/spec-scan.mjs';
 import { parseTasks, isFileWithinScopes, verifyLegs } from './lib/tasks.mjs';
 import { runVerifyCommand, discoverPackageVerifyCommands } from './lib/verify-runner.mjs';
 import { proveVerifyCommand } from './lib/verify-policy.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
-import { findReviewSignoff, isSignoffOnlyDescendant } from './lib/review-record.mjs';
+import { findReviewSignoff, isSignoffOnlyDescendant, recordReview } from './lib/review-record.mjs';
 import { recordEvent } from './lib/telemetry.mjs';
 
-const usage = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--strict-scope] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
+const usage = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--strict-oracle] [--mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 
 let parsed;
 try {
   parsed = parseOptions(process.argv.slice(2), {
-    'change-dir': 'value',
-    verify: 'repeat',
-    'auto-verify': 'boolean',
-    'strict-scope': 'boolean',
-    cwd: 'value',
-    timeout: 'value',
-    'no-cache': 'boolean',
-    json: 'boolean',
+    'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'working-tree': 'boolean',
+    'strict-scope': 'boolean', 'no-fail-fast': 'boolean', 'red-proof': 'boolean', 'strict-oracle': 'boolean',
+    mutate: 'boolean', 'auto-review': 'boolean', cwd: 'value', timeout: 'value', 'no-cache': 'boolean', json: 'boolean',
   });
 } catch (error) {
   console.error(`[tier2-verify] ${error.message}\n${usage}`);
@@ -50,13 +47,20 @@ if (!ctx) {
   process.exit(2);
 }
 
-const tipRes = runGit(cwd, ['rev-parse', 'HEAD']);
-if (tipRes.status !== 0) {
+const tip = resolveCommit(cwd, 'HEAD');
+if (!tip) {
   console.error('[tier2-verify] cannot resolve HEAD');
   process.exit(2);
 }
-const tip = tipRes.stdout.trim();
-const dirty = runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim();
+const workingTreeMode = Boolean(parsed.options['working-tree']);
+const rawPorcelain = runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout;
+const dirtyState = filterDirtyPorcelain(rawPorcelain);
+const dirty = dirtyState.dirtyText;
+const logDirtyFail = () => {
+  const dirtyLines = dirty.split(/\r?\n/).filter(Boolean);
+  const sample = dirtyLines.slice(0, 5).map((l) => l.trim()).join(', ');
+  console.error(`FAIL: worktree has uncommitted changes (${dirtyLines.length}: ${sample}${dirtyLines.length > 5 ? ', ...' : ''})\nHINT: run \`git status --short\`, commit intended changes (or clean untracked scratch files), then re-run tier2-verify.`);
+};
 
 const verifyCommands = [...(parsed.options.verify ?? [])];
 const missingVerify = [];
@@ -68,7 +72,8 @@ const undeclaredClaims = [];
 const unclaimedScenarios = [];
 const uncheckedTasks = [];
 const scopeDrift = [];
-const advisories = [];
+const advisories = dirtyState.scratchUntracked.length
+  ? [`ADVISORY_EPHEMERAL_SCRATCH: ignoring untracked scratch file(s): ${dirtyState.scratchUntracked.join(', ')}`] : [];
 let contractChecked = false;
 let openSpecStrictExit = null;
 let openSpecStrictError = null;
@@ -79,105 +84,52 @@ let currentChangeName = null;
 const startedAt = Date.now();
 const repoOrigin = primaryWorktree(ctx.root) || ctx.root;
 const isolatedWorktree = !ctx.isPrimary;
-if (!isolatedWorktree || dirty) {
-  const reasonCode = !isolatedWorktree ? 'not_worktree' : 'dirty_worktree';
+const buildReport = ({ verdict, baseRef, staleNames = [], signoff = null, riskReport = null, actions = [], extra = null, empty = false }) => ({
+  verdict, ...(extra ? { mode: extra.mode } : {}), repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base: baseRef, tip,
+  contractChecked: empty ? false : contractChecked, verifyCached: empty ? false : verifyCached,
+  openSpecStrictExit: empty ? null : openSpecStrictExit, openSpecStrictError: empty ? null : openSpecStrictError,
+  specProblems: empty ? [] : specProblems, duplicateScenarios: empty ? [] : duplicateScenarios,
+  collidingScenarios: empty ? [] : collidingScenarios, taskErrors: empty ? [] : taskErrors,
+  undeclaredClaims: empty ? [] : undeclaredClaims, unclaimedScenarios: empty ? [] : unclaimedScenarios,
+  uncheckedTasks: empty ? [] : uncheckedTasks, scopeDrift: empty ? [] : scopeDrift, staleChanges: staleNames,
+  advisories: empty ? [] : advisories, autoDiscoveredVerify: empty ? [] : autoDiscoveredVerify,
+  missingVerify: empty ? [] : missingVerify, unprovableVerify: empty ? [] : unprovableVerify,
+  verifyResults: empty ? [] : verifyResults, ...(extra ? { oracle: extra.oracle, autoReview: extra.autoReview } : {}),
+  reviewSignoff: signoff, risk: riskReport, nextActions: actions,
+});
+const pushUnique = (arr, val) => { if (!arr.includes(val)) arr.push(val); };
+
+if (!isolatedWorktree || (!workingTreeMode && dirty)) {
   recordEvent('tier2_verify', {
-    tier: '2',
-    verdict: 'FAIL',
-    ok: false,
-    durationMs: Date.now() - startedAt,
-    riskClasses: [],
-    unprovableCount: 0,
-    reasonCode,
-    repo: repoOrigin,
-  }, { cwd: ctx.root });
-  const failReport = {
-    verdict: 'FAIL',
-    repo: ctx.root,
-    branch: ctx.branch,
-    isolatedWorktree,
-    clean: !dirty,
-    base,
-    tip,
-    contractChecked: false,
-    verifyCached: false,
-    openSpecStrictExit: null,
-    openSpecStrictError: null,
-    specProblems: [],
-    duplicateScenarios: [],
-    collidingScenarios: [],
-    taskErrors: [],
-    undeclaredClaims: [],
-    unclaimedScenarios: [],
-    uncheckedTasks: [],
-    scopeDrift: [],
-    staleChanges: [],
-    advisories: [],
-    autoDiscoveredVerify: [],
-    missingVerify: [],
-    unprovableVerify: [],
-    verifyResults: [],
-    reviewSignoff: null,
-    risk: null,
-    nextActions: [],
-  };
-  if (parsed.options.json) {
-    console.log(JSON.stringify(failReport, null, 2));
-  } else {
-    console.log(`[tier2-verify] ${ctx.branch || 'detached'} @ ${tip.slice(0, 7)} (base ${base.slice(0, 7)})`);
-    console.log(`isolatedWorktree=${isolatedWorktree} clean=${!dirty} verifies=0 riskReviewRequired=false`);
+    tier: '2', verdict: 'FAIL', ok: false, durationMs: Date.now() - startedAt,
+    riskClasses: [], unprovableCount: 0, reasonCode: !isolatedWorktree ? 'not_worktree' : 'dirty_worktree', repo: repoOrigin,
+  }, { cwd: repoOrigin });
+  const failReport = buildReport({ verdict: 'FAIL', baseRef: base, empty: true });
+  if (parsed.options.json) console.log(JSON.stringify(failReport, null, 2));
+  else {
+    console.log(`[tier2-verify] ${ctx.branch || 'detached'} @ ${tip.slice(0, 7)} (base ${base.slice(0, 7)})\nisolatedWorktree=${isolatedWorktree} clean=${!dirty} verifies=0 riskReviewRequired=false`);
     if (!isolatedWorktree) console.error('FAIL: Tier 2 delivery is on primary checkout instead of a linked worktree');
-    if (dirty) {
-      const dirtyLines = dirty.split(/\r?\n/).filter(Boolean);
-      const sample = dirtyLines.slice(0, 5).map((l) => l.trim()).join(', ');
-      console.error(`FAIL: worktree has uncommitted changes (${dirtyLines.length}: ${sample}${dirtyLines.length > 5 ? ', ...' : ''})\nHINT: run \`git status --short\`, commit intended changes (or clean untracked scratch files), then re-run tier2-verify.`);
-    }
+    if (dirty) logDirtyFail();
     console.log('RESULT tier2-verify: FAIL');
   }
   process.exit(1);
 }
 
 function receiptFile(cwdDir) {
-  const abs = runGit(cwdDir, ['rev-parse', '--path-format=absolute', '--git-dir']);
-  let gitDir = abs.status === 0 ? abs.stdout.trim() : '';
-  if (!gitDir) {
-    const rel = runGit(cwdDir, ['rev-parse', '--git-dir']);
-    if (rel.status === 0 && rel.stdout.trim()) {
-      gitDir = path.isAbsolute(rel.stdout.trim()) ? rel.stdout.trim() : path.resolve(cwdDir, rel.stdout.trim());
-    }
-  }
+  const gitDir = gitDirOf(cwdDir);
   return gitDir ? path.join(gitDir, 'paseo-tier2-verify.json') : null;
 }
 
 function computeContractDigest(dir) {
   if (!dir) return '';
-  const files = [];
-  for (const name of ['.openspec.yaml', 'tasks.md']) {
-    const full = path.join(dir, name);
-    if (fs.existsSync(full)) files.push([name, full]);
-  }
+  const files = ['.openspec.yaml', 'tasks.md'].map((n) => [n, path.join(dir, n)]).filter(([, full]) => fs.existsSync(full));
   const specsDir = path.join(dir, 'specs');
   if (fs.existsSync(specsDir)) {
-    const stack = [specsDir];
-    while (stack.length > 0) {
-      const cur = stack.pop();
-      for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
-        const full = path.join(cur, ent.name);
-        if (ent.isDirectory()) stack.push(full);
-        else if (ent.isFile() && ent.name === 'spec.md') {
-          files.push([path.relative(dir, full).split(path.sep).join('/'), full]);
-        }
-      }
-    }
+    for (const rel of walkFiles(specsDir, { match: (_r, ent) => ent.name === 'spec.md', sort: false })) files.push([`specs/${rel}`, path.join(specsDir, rel)]);
   }
   files.sort((a, b) => a[0].localeCompare(b[0]));
   const hash = crypto.createHash('sha256');
-  for (const [rel, full] of files) {
-    hash.update(rel);
-    hash.update('\0');
-    hash.update(fs.readFileSync(full));
-    hash.update('\0');
-  }
+  for (const [rel, full] of files) hash.update(`${rel}\0`).update(fs.readFileSync(full)).update('\0');
   return hash.digest('hex');
 }
 
@@ -192,99 +144,69 @@ if (changeDir) {
   const tasksFile = path.join(changeDir, 'tasks.md');
   const taskVerifyByScen = new Map();
   const claimedScens = new Set();
-  let hasTasks = false;
   let parsedTasksData = null;
   if (fs.existsSync(tasksFile)) {
     parsedTasksData = parseTasks(fs.readFileSync(tasksFile, 'utf8'));
-    hasTasks = parsedTasksData.tasks.length > 0;
-    // MISSING_VERIFY in tasks.md is allowed when specs/ carries legacy - **Verify:**; missingVerify enforces the union.
-    for (const err of parsedTasksData.errors) {
-      if (err.code !== 'MISSING_VERIFY') taskErrors.push(`${err.code}${err.task ? ` ${err.task}` : ''}: ${err.message}`);
-    }
+    for (const err of parsedTasksData.errors) if (err.code !== 'MISSING_VERIFY') taskErrors.push(`${err.code}${err.task ? ` ${err.task}` : ''}: ${err.message}`);
     for (const task of parsedTasksData.tasks) {
       if (!task.checked) uncheckedTasks.push(task.id);
-      for (const s of task.scope || []) scopeUnion.push(s);
-      for (const scen of task.scenarios) claimedScens.add(scen.toUpperCase());
+      scopeUnion.push(...(task.scope || []));
       const cmd = String(task.verify || '').replace(/^`(.+)`$/, '$1').trim();
-      if (!cmd) continue;
       for (const scen of task.scenarios) {
         const key = scen.toUpperCase();
-        if (!taskVerifyByScen.has(key)) taskVerifyByScen.set(key, []);
-        if (!taskVerifyByScen.get(key).includes(cmd)) taskVerifyByScen.get(key).push(cmd);
+        claimedScens.add(key);
+        if (cmd) pushUnique(taskVerifyByScen.get(key) ?? taskVerifyByScen.set(key, []).get(key), cmd);
       }
     }
   }
   const specTree = loadSpecTree({ repoRoot: ctx.root, changeDir });
   const specAnalysis = analyzeSpecTree({ specTree, changeDir, repoRoot: ctx.root });
-  for (const p of specAnalysis.problems) specProblems.push(p.blocking);
+  specProblems.push(...specAnalysis.problems.map((p) => p.blocking));
   duplicateScenarios.push(...specAnalysis.duplicates);
   collidingScenarios.push(...specAnalysis.collisions);
   advisories.push(...specAnalysis.advisories);
 
-  if (hasTasks && specAnalysis.declared.size > 0 && parsedTasksData) {
-    for (const task of parsedTasksData.tasks) {
-      for (const scen of task.scenarios) {
-        if (!specAnalysis.declared.has(scen.toUpperCase())) undeclaredClaims.push(`${task.id}: ${scen}`);
-      }
-    }
-    for (const [scen, file] of specAnalysis.declared) {
-      if (!claimedScens.has(scen)) unclaimedScenarios.push(`${scen} (${file})`);
-    }
+  if (parsedTasksData?.tasks.length && specAnalysis.declared.size > 0) {
+    for (const task of parsedTasksData.tasks) for (const s of task.scenarios) if (!specAnalysis.declared.has(s.toUpperCase())) undeclaredClaims.push(`${task.id}: ${s}`);
+    for (const [scen, file] of specAnalysis.declared) if (!claimedScens.has(scen)) unclaimedScenarios.push(`${scen} (${file})`);
   }
-
   try {
     const metaPath = path.join(changeDir, '.openspec.yaml');
-    if (fs.existsSync(metaPath) && !fs.existsSync(path.join(changeDir, 'proposal.md'))) {
-      const meta = fs.readFileSync(metaPath, 'utf8');
-      if (/^schema:\s*paseo-pipeline\s*$/m.test(meta)) {
-        advisories.push('ADVISORY_TIER2_SCHEMA: .openspec.yaml uses schema: paseo-pipeline without proposal.md; use schema: paseo-tier2 so openspec status stays clean');
-      }
+    if (fs.existsSync(metaPath) && !fs.existsSync(path.join(changeDir, 'proposal.md')) && /^schema:\s*paseo-pipeline\s*$/m.test(fs.readFileSync(metaPath, 'utf8'))) {
+      advisories.push('ADVISORY_TIER2_SCHEMA: .openspec.yaml uses schema: paseo-pipeline without proposal.md; use schema: paseo-tier2 so openspec status stays clean');
     }
   } catch {}
 
   for (const { file, text } of specTree.current) {
     for (const scen of scanScenVerify(text)) {
       const fromTask = taskVerifyByScen.get(scen.id.toUpperCase()) ?? [];
-      if (fromTask.length > 0) {
-        for (const cmd of fromTask) {
-          if (!verifyCommands.includes(cmd)) verifyCommands.push(cmd);
-        }
-      } else if (scen.verify) {
-        const cleanVerify = scen.verify.replace(/^`(.+)`$/, '$1').trim();
-        if (!verifyCommands.includes(cleanVerify)) verifyCommands.push(cleanVerify);
-      } else {
-        missingVerify.push(`${scen.id} (${path.relative(changeDir, file)})`);
-      }
+      if (fromTask.length > 0) for (const cmd of fromTask) pushUnique(verifyCommands, cmd);
+      else if (scen.verify) pushUnique(verifyCommands, scen.verify.replace(/^`(.+)`$/, '$1').trim());
+      else missingVerify.push(`${scen.id} (${path.relative(changeDir, file)})`);
     }
   }
   const osCheck = spawnSync('openspec', ['validate', currentChangeName, '--strict'], { cwd: ctx.root, encoding: 'utf8' });
-  if (osCheck.error) {
-    openSpecStrictError = osCheck.error.message;
-  } else {
+  if (osCheck.error) openSpecStrictError = osCheck.error.message;
+  else {
     openSpecStrictExit = osCheck.status;
     if (osCheck.status !== 0 && osCheck.stderr) openSpecStrictError = osCheck.stderr.trim();
   }
 } else if (!verifyCommands.length && parsed.options['auto-verify']) {
   autoDiscoveredVerify = discoverPackageVerifyCommands(ctx.root, base);
-  for (const cmd of autoDiscoveredVerify) verifyCommands.push(cmd);
+  verifyCommands.push(...autoDiscoveredVerify);
 }
 
 const stale = findStaleChanges(ctx.root, currentChangeName);
 if (stale.advisory) advisories.push(stale.advisory);
 
 if (changeDir && scopeUnion.length > 0) {
-  const diffRes = runGit(ctx.root, ['diff', '--name-only', '-z', dirty ? base : `${base}...HEAD`]);
-  if (diffRes.status === 0) {
-    const relChangePrefix = `${path.relative(ctx.root, changeDir).split(path.sep).join('/')}/`;
-    const changedFiles = (diffRes.stdout || '').split('\0').filter(Boolean);
-    for (const file of changedFiles) {
-      const normalized = file.replace(/\\/g, '/');
-      if (normalized.startsWith(relChangePrefix)) continue;
-      if (!isFileWithinScopes(normalized, scopeUnion)) scopeDrift.push(normalized);
-    }
-    if (scopeDrift.length > 0) {
-      advisories.push(`ADVISORY_SCOPE_DRIFT: changed file(s) outside tasks.md Write scope: ${scopeDrift.slice(0, 8).join(', ')}`);
-    }
+  const relChangePrefix = `${path.relative(ctx.root, changeDir).split(path.sep).join('/')}/`;
+  for (const file of diffNamesZ(ctx.root, [(workingTreeMode || dirty) ? base : `${base}...HEAD`])) {
+    const normalized = file.replace(/\\/g, '/');
+    if (!normalized.startsWith(relChangePrefix) && !isFileWithinScopes(normalized, scopeUnion)) scopeDrift.push(normalized);
+  }
+  if (scopeDrift.length > 0) {
+    advisories.push(`ADVISORY_SCOPE_DRIFT: changed file(s) outside tasks.md Write scope: ${scopeDrift.slice(0, 8).join(', ')}`);
   }
 }
 
@@ -296,76 +218,53 @@ const RUN_ALL_LEG = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:bash|sh)\s+)?(?:\.
 
 function isBroadLeg(leg) {
   if (leg.broad) return !NARROW_TEST_FILTER.test(leg.command);
-  if (RUN_ALL_LEG.test(leg.command)) {
-    return leg.command.replace(RUN_ALL_LEG, '').trim().length === 0;
-  }
+  if (RUN_ALL_LEG.test(leg.command)) return leg.command.replace(RUN_ALL_LEG, '').trim().length === 0;
   if (leg.paths.length > 0 || NARROW_TEST_FILTER.test(leg.command)) return false;
   const stripped = leg.command.replace(CWD_OPT_RE, ' ').trim();
   if (!NAMESPACED_TEST_LEG.test(stripped)) return false;
-  const rest = stripped.replace(NAMESPACED_TEST_LEG, '').trim();
-  if (!rest) return true;
-  return rest.split(/\s+/).every((tok) => tok.startsWith('-'));
+  const tail = stripped.replace(NAMESPACED_TEST_LEG, '').trim();
+  return !tail || tail.split(/\s+/).every((tok) => tok.startsWith('-'));
 }
 
-function hasBroadTestSuite(cmds) {
-  return cmds.some((cmd) => verifyLegs(cmd).some((leg) => isBroadLeg(leg)));
-}
-
-const risk = scanRepo({ cwd, base, head: tip, workingTree: false });
-if (verifyCommands.length > 0 && !hasBroadTestSuite(verifyCommands) && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)) {
-  const triggers = [];
-  if (risk.classes.includes('persistence')) triggers.push('persistence');
-  if (risk.sourceFiles.length > 10) triggers.push(`${risk.sourceFiles.length} source files`);
-  const trigger = triggers.join(' + ');
+const risk = scanRepo({ cwd, base, head: workingTreeMode ? null : tip, workingTree: workingTreeMode });
+if (verifyCommands.length > 0 && !verifyCommands.some((c) => verifyLegs(c).some(isBroadLeg)) && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)) {
+  const trigger = [...(risk.classes.includes('persistence') ? ['persistence'] : []), ...(risk.sourceFiles.length > 10 ? [`${risk.sourceFiles.length} source files`] : [])].join(' + ');
   for (const cmd of discoverPackageVerifyCommands(ctx.root, base, { files: risk.sourceFiles })) {
     if (!verifyCommands.includes(cmd)) {
       verifyCommands.push(cmd);
-      if (!autoDiscoveredVerify.includes(cmd)) autoDiscoveredVerify.push(cmd);
+      pushUnique(autoDiscoveredVerify, cmd);
       advisories.push(`AUTO_FULL_VERIFY: appended package test suite (${cmd}) because change touches ${trigger}`);
     }
   }
 }
 
-const unprovableVerify = [];
-const provableCommands = [];
+const verifyFastRank = (cmd) => (verifyLegs(cmd).some(isBroadLeg) ? 2 : /(?:^|\s)(?:node\s+--check|tsc\s+--noEmit|ruff\s+check|eslint\b)/.test(cmd) ? 0 : 1);
+const [unprovableVerify, provableCommands] = [[], []];
 for (const cmd of verifyCommands) {
   const proved = proveVerifyCommand(cmd);
   if (!proved.ok) unprovableVerify.push({ command: cmd, reason: proved.reason });
   else provableCommands.push(proved.command);
 }
+const orderedProvableCommands = provableCommands.map((cmd, idx) => ({ cmd, idx, rank: verifyFastRank(cmd) })).sort((a, b) => a.rank - b.rank || a.idx - b.idx).map((i) => i.cmd);
 
 const scopeOk = !parsed.options['strict-scope'] || scopeDrift.length === 0;
-const contractSemanticOk = !specProblems.length && !duplicateScenarios.length && !collidingScenarios.length
-  && !taskErrors.length && !undeclaredClaims.length && !unclaimedScenarios.length && scopeOk;
+const contractSemanticOk = !specProblems.length && !duplicateScenarios.length && !collidingScenarios.length && !taskErrors.length && !undeclaredClaims.length && !unclaimedScenarios.length && scopeOk;
 const contractOk = !contractChecked || (!openSpecStrictError && openSpecStrictExit === 0 && contractSemanticOk);
-const prechecksOk = isolatedWorktree && !dirty && contractOk && missingVerify.length === 0
-  && verifyCommands.length > 0 && unprovableVerify.length === 0;
+const prechecksOk = isolatedWorktree && (workingTreeMode || !dirty) && contractOk && missingVerify.length === 0 && verifyCommands.length > 0 && unprovableVerify.length === 0;
 
 let verifyResults = [];
 let allVerifyPassed = prechecksOk;
 let verifyCached = false;
 const contractDigest = computeContractDigest(changeDir);
-const rFile = receiptFile(cwd);
+const rFile = workingTreeMode ? null : receiptFile(cwd);
 if (prechecksOk) {
   let cachedHit = null;
-  if (!parsed.options['no-cache'] && rFile && fs.existsSync(rFile)) {
+  if (!workingTreeMode && !parsed.options['no-cache'] && rFile && fs.existsSync(rFile)) {
     try {
       const saved = JSON.parse(fs.readFileSync(rFile, 'utf8'));
-      const tipMatches = saved && (
-        saved.tip === tip
-        || isSignoffOnlyDescendant(ctx.root, saved.tip, tip, currentChangeName)
-      );
-      if (
-        saved
-        && tipMatches
-        && saved.contractDigest === contractDigest
-        && JSON.stringify(saved.commands) === JSON.stringify(provableCommands)
-        && saved.allVerifyPassed === true
-        && Array.isArray(saved.verifyResults)
-        && saved.verifyResults.length === provableCommands.length
-      ) {
-        cachedHit = saved;
-      }
+      const tipMatches = saved && (saved.tip === tip || isSignoffOnlyDescendant(ctx.root, saved.tip, tip, currentChangeName));
+      if (saved && tipMatches && saved.contractDigest === contractDigest && JSON.stringify(saved.commands) === JSON.stringify(orderedProvableCommands)
+        && saved.allVerifyPassed === true && saved.verifyResults?.length === orderedProvableCommands.length) cachedHit = saved;
     } catch {}
   }
   if (cachedHit) {
@@ -373,42 +272,101 @@ if (prechecksOk) {
     allVerifyPassed = true;
     verifyCached = true;
   } else {
-    for (const cmd of provableCommands) {
+    for (const cmd of orderedProvableCommands) {
       const res = await runVerifyCommand(cmd, { cwd, timeout, streamToStdout: !parsed.options.json });
-      verifyResults.push({
-        command: cmd,
-        ok: res.ok,
-        status: res.status,
-        dirtyChanged: res.dirtyChanged,
-        durationMs: res.durationMs,
-        missingDependency: res.missingDependency,
-        cached: false,
-      });
-      if (!res.ok) allVerifyPassed = false;
-    }
-    if (allVerifyPassed && rFile) {
-      const stillClean = runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim() === '';
-      if (stillClean) {
-        try {
-          fs.writeFileSync(rFile, JSON.stringify({
-            tip,
-            contractDigest,
-            commands: provableCommands,
-            allVerifyPassed: true,
-            verifyResults,
-            at: Date.now(),
-          }));
-        } catch {}
+      verifyResults.push({ command: cmd, ok: res.ok, status: res.status, dirtyChanged: res.dirtyChanged, durationMs: res.durationMs, missingDependency: res.missingDependency, cached: false });
+      if (!res.ok) {
+        allVerifyPassed = false;
+        if (!parsed.options['no-fail-fast']) break;
       }
+    }
+    if (allVerifyPassed && rFile && !workingTreeMode && filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText === '') {
+      try { fs.writeFileSync(rFile, JSON.stringify({ tip, contractDigest, commands: orderedProvableCommands, allVerifyPassed: true, verifyResults, at: Date.now() })); } catch {}
     }
   }
 }
 
-const reviewSignoff = findReviewSignoff({ cwd, changeDir, sha: tip, mode: 'tier2' });
-const reviewBlocked = reviewSignoff?.verdict === 'BLOCKED';
-const reviewSatisfied = !risk.reviewRequired || ['PASS', 'HUMAN_ACCEPT'].includes(reviewSignoff?.verdict);
-const ok = prechecksOk && allVerifyPassed && !reviewBlocked;
-const verdict = !ok ? 'FAIL' : (reviewSatisfied ? 'PASS' : 'REVIEW_REQUIRED');
+const strictOracle = Boolean(parsed.options['strict-oracle']) || process.env.PIPELINE_ORACLE_MODE === 'strict';
+const [wantRedProof, wantMutate] = [Boolean(parsed.options['red-proof']) || strictOracle, Boolean(parsed.options.mutate)];
+let redProof = null;
+let mutation = null;
+let oracleOk = true;
+if (prechecksOk && allVerifyPassed && ((!workingTreeMode && !parsed.options['no-cache']) || wantRedProof || wantMutate)) {
+  const { runRedProof, runMicroMutation, writeOracleProof, readOracleProof } = await import('./lib/oracle-check.mjs');
+  const oracleProof = (!workingTreeMode && !parsed.options['no-cache']) ? readOracleProof(cwd, tip) : null;
+  redProof = oracleProof?.redProof || (wantRedProof ? await runRedProof({ cwd, base, head: workingTreeMode ? 'HEAD' : tip, verifyCommands: orderedProvableCommands, workingTree: workingTreeMode, timeout }) : null);
+  if (redProof?.tautological) {
+    advisories.push(`TAUTOLOGICAL_ORACLE: new/modified tests pass against ${base.slice(0, 7)} without prod changes (${(redProof.testedFiles || []).join(', ')})`);
+    if (strictOracle) oracleOk = false;
+  }
+  mutation = oracleProof?.mutation || (wantMutate && !workingTreeMode ? await runMicroMutation({ cwd, base, head: tip, verifyCommands: orderedProvableCommands, timeout }) : null);
+  if (!workingTreeMode && (redProof || mutation)) writeOracleProof(cwd, { tip, base, redProof, mutation });
+}
+
+const evalReviewState = () => {
+  const signoff = findReviewSignoff({ cwd, changeDir, sha: tip, mode: 'tier2' });
+  const blocked = signoff?.verdict === 'BLOCKED';
+  const satisfied = !risk.reviewRequired || ['PASS', 'HUMAN_ACCEPT'].includes(signoff?.verdict);
+  const overallOk = prechecksOk && allVerifyPassed && oracleOk && !blocked;
+  return { reviewSignoff: signoff, reviewBlocked: blocked, reviewSatisfied: satisfied, ok: overallOk, verdict: !overallOk ? 'FAIL' : (satisfied ? 'PASS' : 'REVIEW_REQUIRED') };
+};
+let { reviewSignoff, reviewBlocked, reviewSatisfied, ok, verdict } = evalReviewState();
+let autoReview = null;
+
+if (verdict === 'REVIEW_REQUIRED' && parsed.options['auto-review'] && !workingTreeMode) {
+  const { ensureLocalWorkspace, dispatchPaseoAgent, waitPaseoAgent, getPaseoAgentLogs, parseReviewVerdict } = await import('./lib/paseo.mjs');
+  const briefArgs = [path.join(path.dirname(fileURLToPath(import.meta.url)), 'brief.mjs'), 'tier2-review', ...(currentChangeName ? ['--change', currentChangeName] : []), '--base', base, '--repo', ctx.root, '--json'];
+  const briefOut = spawnSync(process.execPath, briefArgs, { cwd: ctx.root, encoding: 'utf8' });
+  let briefPrompt = '';
+  try { briefPrompt = JSON.parse(briefOut.stdout || '{}').prompt || ''; } catch {}
+  if (!briefPrompt) briefPrompt = `Review ${ctx.branch || tip} against ${base} at ${ctx.root} and return PASS or BLOCKED.`;
+
+  let rawText = '';
+  let reviewerId = 'anchasi-auto';
+  let dispatchErr = null;
+  if (process.env.PIPELINE_AUTO_REVIEW_CMD) {
+    const revCmdRes = spawnSync('sh', ['-c', process.env.PIPELINE_AUTO_REVIEW_CMD], {
+      cwd: ctx.root, encoding: 'utf8', input: briefPrompt,
+      env: { ...process.env, PIPELINE_REVIEW_SHA: tip, PIPELINE_REVIEW_BASE: base, PIPELINE_REVIEW_CWD: ctx.root },
+    });
+    if (revCmdRes.status !== 0) dispatchErr = (revCmdRes.stderr || `exit ${revCmdRes.status}`).trim();
+    rawText = (revCmdRes.stdout || '').trim();
+    if (process.env.PIPELINE_AUTO_REVIEW_ID) reviewerId = process.env.PIPELINE_AUTO_REVIEW_ID;
+  } else {
+    const ws = ensureLocalWorkspace(ctx.root, { title: `tier2-review ${ctx.branch || tip.slice(0, 7)}` });
+    const disp = ws.ok ? dispatchPaseoAgent({
+      role: 'anchasi', title: `[Review] tier2 ${ctx.branch || tip.slice(0, 7)}`, prompt: briefPrompt,
+      workspaceId: ws.workspaceId, cwd: ctx.root,
+      labels: { 'pipeline.role': 'anchasi', ...(currentChangeName ? { 'pipeline.change': currentChangeName } : {}) },
+    }) : null;
+    if (!ws.ok) dispatchErr = ws.error;
+    else if (!disp.ok) dispatchErr = disp.error;
+    else {
+      reviewerId = disp.agentId;
+      const waited = waitPaseoAgent(disp.agentId, { timeoutSeconds: Math.min(600, Math.max(60, Math.round(timeout / 1000))) });
+      if (!waited.ok) dispatchErr = waited.error || waited.message;
+      rawText = getPaseoAgentLogs(disp.agentId, { tail: 20, filter: 'text' }).lastText || waited.message || '';
+    }
+  }
+
+  let parsedRev = parseReviewVerdict(rawText);
+  try {
+    const asJson = JSON.parse(rawText);
+    if (asJson && typeof asJson.verdict === 'string') {
+      parsedRev = { verdict: asJson.verdict.toUpperCase(), reason: String(asJson.reason || '') };
+      if (asJson.reviewer) reviewerId = String(asJson.reviewer);
+    }
+  } catch {}
+
+  if (!dispatchErr && ['PASS', 'BLOCKED', 'INCOMPLETE'].includes(parsedRev.verdict)) {
+    recordReview({ cwd: ctx.root, mode: 'tier2', verdict: parsedRev.verdict, reviewer: reviewerId, sha: tip, changeDir: changeDir || undefined, reason: parsedRev.reason || undefined, writeReviewMd: Boolean(changeDir) });
+    autoReview = { ok: true, reviewer: reviewerId, verdict: parsedRev.verdict, reason: parsedRev.reason || '' };
+    ({ reviewSignoff, reviewBlocked, reviewSatisfied, ok, verdict } = evalReviewState());
+  } else {
+    autoReview = { ok: false, reviewer: reviewerId, verdict: parsedRev.verdict, error: dispatchErr || `unparseable reviewer verdict: ${rawText.slice(0, 120)}` };
+  }
+}
+
 const nextActions = [];
 if (verdict === 'REVIEW_REQUIRED') {
   const shortTip = tip.slice(0, 7);
@@ -429,6 +387,17 @@ if (verdict === 'REVIEW_REQUIRED') {
   });
 }
 
+const resolveReasonCode = () => {
+  if (!isolatedWorktree) return 'not_worktree';
+  if (!workingTreeMode && dirty) return 'dirty_worktree';
+  if (unprovableVerify.length) return 'unprovable_verify';
+  if (!scopeOk) return 'scope_drift';
+  if (!contractOk) return collidingScenarios.length ? 'colliding_scen' : (taskErrors.length ? 'tasks_invalid' : 'openspec_invalid');
+  if (!allVerifyPassed) return 'verify_failed';
+  if (!oracleOk) return 'tautological_oracle';
+  return reviewBlocked ? 'review_blocked' : undefined;
+};
+
 recordEvent('tier2_verify', {
   tier: '2',
   verdict,
@@ -437,84 +406,49 @@ recordEvent('tier2_verify', {
   riskClasses: risk.classes,
   unprovableCount: unprovableVerify.length,
   repo: repoOrigin,
-  reasonCode: !isolatedWorktree ? 'not_worktree'
-    : (dirty ? 'dirty_worktree'
-      : (unprovableVerify.length ? 'unprovable_verify'
-        : (!scopeOk ? 'scope_drift'
-          : (!contractOk ? (collidingScenarios.length ? 'colliding_scen' : (taskErrors.length ? 'tasks_invalid' : 'openspec_invalid'))
-            : (!allVerifyPassed ? 'verify_failed'
-              : (reviewBlocked ? 'review_blocked' : undefined)))))),
-}, { cwd: ctx.root });
+  subCode: workingTreeMode ? 'working_tree' : undefined,
+  reasonCode: resolveReasonCode(),
+}, { cwd: repoOrigin });
 
-const report = {
+const report = buildReport({
   verdict,
-  repo: ctx.root,
-  branch: ctx.branch,
-  isolatedWorktree,
-  clean: !dirty,
-  base: risk.base,
-  tip,
-  contractChecked,
-  verifyCached,
-  openSpecStrictExit,
-  openSpecStrictError,
-  specProblems,
-  duplicateScenarios,
-  collidingScenarios,
-  taskErrors,
-  undeclaredClaims,
-  unclaimedScenarios,
-  uncheckedTasks,
-  scopeDrift,
-  staleChanges: stale.names,
-  advisories,
-  autoDiscoveredVerify,
-  missingVerify,
-  unprovableVerify,
-  verifyResults,
-  reviewSignoff,
-  risk,
-  nextActions,
-};
+  baseRef: risk.base,
+  staleNames: stale.names,
+  signoff: reviewSignoff,
+  riskReport: risk,
+  actions: nextActions,
+  extra: { mode: workingTreeMode ? 'working_tree' : 'committed', oracle: (redProof || mutation) ? { redProof, mutation } : null, autoReview },
+});
 
 if (parsed.options.json) {
   console.log(JSON.stringify(report, null, 2));
 } else {
   console.log(`[tier2-verify] ${ctx.branch || 'detached'} @ ${tip.slice(0, 7)} (base ${risk.base.slice(0, 7)})`);
   console.log(`isolatedWorktree=${isolatedWorktree} clean=${!dirty} verifies=${verifyResults.length} riskReviewRequired=${risk.reviewRequired}`);
-  if (!isolatedWorktree) console.error('FAIL: Tier 2 delivery is on primary checkout instead of a linked worktree');
-  if (dirty) {
-    const dirtyLines = dirty.split(/\r?\n/).filter(Boolean);
-    const sample = dirtyLines.slice(0, 5).map((l) => l.trim()).join(', ');
-    console.error(`FAIL: worktree has uncommitted changes (${dirtyLines.length}: ${sample}${dirtyLines.length > 5 ? ', ...' : ''})\nHINT: run \`git status --short\`, commit intended changes (or clean untracked scratch files), then re-run tier2-verify.`);
-  }
-  if (contractChecked && (openSpecStrictError || openSpecStrictExit !== 0)) {
-    console.error(`FAIL: openspec validate --strict failed (exit=${openSpecStrictExit ?? 'unavailable'}${openSpecStrictError ? `: ${openSpecStrictError}` : ''})`);
-  }
-  for (const item of [...specProblems, ...duplicateScenarios, ...collidingScenarios, ...taskErrors]) console.error(`FAIL: ${item}`);
-  if (!scopeOk) console.error(`FAIL: --strict-scope rejected files outside Write scope: ${scopeDrift.join(', ')}`);
-  if (undeclaredClaims.length) console.error(`FAIL: tasks.md claims undeclared scenarios: ${undeclaredClaims.join(', ')}`);
-  if (unclaimedScenarios.length) console.error(`FAIL: specs declare unclaimed scenarios: ${unclaimedScenarios.join(', ')}`);
-  if (missingVerify.length) console.error(`FAIL: scenarios missing **Verify:**: ${missingVerify.join(', ')}`);
-  for (const bad of unprovableVerify) console.error(`FAIL: unprovable Verify command "${bad.command}": ${bad.reason}`);
-  if (!verifyCommands.length) {
-    console.error(`FAIL: no Verify commands supplied or extracted from specs.\nHINT: for Contract: none, pass \`--verify "<cmd>"\` or \`--auto-verify\` (e.g. pipeline-run.mjs tier2-verify ${base} --verify "<cmd>")`);
-  }
+  const failChecks = [
+    [!isolatedWorktree, 'Tier 2 delivery is on primary checkout instead of a linked worktree'],
+    [contractChecked && (openSpecStrictError || openSpecStrictExit !== 0), `openspec validate --strict failed (exit=${openSpecStrictExit ?? 'unavailable'}${openSpecStrictError ? `: ${openSpecStrictError}` : ''})`],
+    ...[...specProblems, ...duplicateScenarios, ...collidingScenarios, ...taskErrors].map((item) => [true, item]),
+    [!scopeOk, `--strict-scope rejected files outside Write scope: ${scopeDrift.join(', ')}`],
+    [undeclaredClaims.length > 0, `tasks.md claims undeclared scenarios: ${undeclaredClaims.join(', ')}`],
+    [unclaimedScenarios.length > 0, `specs declare unclaimed scenarios: ${unclaimedScenarios.join(', ')}`],
+    [missingVerify.length > 0, `scenarios missing **Verify:**: ${missingVerify.join(', ')}`],
+    ...unprovableVerify.map((bad) => [true, `unprovable Verify command "${bad.command}": ${bad.reason}`]),
+    [!verifyCommands.length, `no Verify commands supplied or extracted from specs.\nHINT: for Contract: none, pass \`--verify "<cmd>"\` or \`--auto-verify\` (e.g. pipeline-run.mjs tier2-verify ${base} --verify "<cmd>")`],
+  ];
+  for (const [cond, msg] of failChecks) if (cond) console.error(`FAIL: ${msg}`);
   for (const adv of advisories) console.log(`ADVISE: ${adv}`);
   if (uncheckedTasks.length) console.log(`WARN: unchecked tasks in tasks.md: ${uncheckedTasks.join(', ')} (all ${verifyResults.length} extracted Verify command(s) still executed)`);
   for (const r of verifyResults) console.log(`${r.ok ? 'PASS' : 'FAIL'} verify (${r.durationMs}ms${r.cached ? `, cached @ ${tip.slice(0, 7)}` : ''}): ${r.command}`);
-  if (reviewBlocked) {
-    console.error(`FAIL: Tier 2 review BLOCKED (${reviewSignoff.reviewer}@${tip.slice(0, 7)}${reviewSignoff.reason ? `: ${reviewSignoff.reason}` : ''})`);
-  }
+  if (redProof && !redProof.skipped) console.log(`ORACLE red-proof: ${redProof.verdict} (tests=${(redProof.testedFiles || []).join(', ')})`);
+  if (mutation && !mutation.skipped) console.log(`ORACLE micro-mutation: killed=${mutation.killed}/${mutation.total} (${mutation.scorePct}%)`);
+  if (!oracleOk) console.error('FAIL: TAUTOLOGICAL_ORACLE (--strict-oracle blocked tests that already pass on base without prod changes)');
+  if (reviewBlocked) console.error(`FAIL: Tier 2 review BLOCKED (${reviewSignoff.reviewer}@${tip.slice(0, 7)}${reviewSignoff.reason ? `: ${reviewSignoff.reason}` : ''})`);
   if (!risk.reviewRequired && (risk.advisoryHits || []).length > 0) {
-    for (const adv of risk.advisoryHits) {
-      console.log(`ADVISE [risk-light] [${adv.class}] ${adv.file}: ${adv.reason}`);
-    }
+    for (const adv of risk.advisoryHits) console.log(`ADVISE [risk-light] [${adv.class}] ${adv.file}: ${adv.reason}`);
   }
   if (risk.reviewRequired) {
-    if (reviewSignoff) {
-      console.log(`REVIEW_RECORDED: ${reviewSignoff.verdict} (${reviewSignoff.reviewer}@${tip.slice(0, 7)})`);
-    }
+    if (reviewSignoff) console.log(`REVIEW_RECORDED: ${reviewSignoff.verdict} (${reviewSignoff.reviewer}@${tip.slice(0, 7)})`);
     if (!reviewSatisfied) {
       const action = nextActions.find((a) => a.kind === 'independent_review');
       console.log(`REVIEW_REQUIRED: classes=[${risk.classes.join(', ')}] testMutations=${risk.testMutations.length}`);

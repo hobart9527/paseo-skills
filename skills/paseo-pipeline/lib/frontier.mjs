@@ -114,15 +114,11 @@ export function frontier(tasks, state = {}, options = {}) {
     // the unmet check above; Uses pairs can overlap only when freeze-check allowed it.
     const branch = branches[task.id] || {};
     const ownCommits = branch.ownCommits ?? (branch.attempts ? 1 : 0);
-    const overlap = open.some((other) => other.id !== task.id
+    const conflicting = open.filter((other) => other.id !== task.id
       && !ancestors(task.id).has(other.id) && !ancestors(other.id).has(task.id)
       && scopesOverlap(task, other)
       && (runningWorkers.some((agent) => agent.task === other.id) || (!ownCommits && branches[other.id])));
-    if (overlap) {
-      const conflicting = open.filter((other) => other.id !== task.id
-        && !ancestors(task.id).has(other.id) && !ancestors(other.id).has(task.id)
-        && scopesOverlap(task, other)
-        && (runningWorkers.some((agent) => agent.task === other.id) || (!ownCommits && branches[other.id])));
+    if (conflicting.length) {
       const waitingFor = conflicting.map((other) => other.id).sort();
       heldBy.set(task.id, waitingFor);
       scopeWaiting.push({ task: task.id, on: waitingFor });
@@ -161,23 +157,17 @@ export function frontier(tasks, state = {}, options = {}) {
     }
     // Callers that only pass {attempts, implementationCommits} keep the old meaning: a branch
     // with attempts already carries one of its own commits.
-    if (!branch.attempts) {
+    if (!ownCommits) {
       const scopeHolder = dispatchedWorkerScopes.find((other) => scopesOverlap(task, other));
       if (scopeHolder) {
         scopeWaiting.push({ task: task.id, on: [scopeHolder.id] });
         continue;
       }
-      workerItems.push({ task: task.id, action: needsTester ? 'create-branch+dispatch-tester' : 'create-branch+dispatch-worker', reason: needsTester ? 'strict task; Red tests before implementation' : 'deps Done; scope disjoint' });
-      dispatchedWorkerScopes.push(task);
-    } else if (!ownCommits) {
-      // The branch exists but carries no commit yet: dispatch onto it, do not create a
-      // second branch (that would burn an attempt).
-      const scopeHolder = dispatchedWorkerScopes.find((other) => scopesOverlap(task, other));
-      if (scopeHolder) {
-        scopeWaiting.push({ task: task.id, on: [scopeHolder.id] });
-        continue;
-      }
-      workerItems.push({ task: task.id, action: needsTester ? 'dispatch-tester' : 'dispatch-worker', reason: needsTester ? 'strict task; Red tests before implementation' : 'branch present; no commit yet' });
+      const action = `${branch.attempts ? '' : 'create-branch+'}${needsTester ? 'dispatch-tester' : 'dispatch-worker'}`;
+      const reason = needsTester
+        ? 'strict task; Red tests before implementation'
+        : (branch.attempts ? 'branch present; no commit yet' : 'deps Done; scope disjoint');
+      workerItems.push({ task: task.id, action, reason });
       dispatchedWorkerScopes.push(task);
     } else {
       // `Uses` is a merge edge: the consumer may implement as soon as the interface
@@ -215,14 +205,15 @@ export function frontier(tasks, state = {}, options = {}) {
     }
   }
 
+  const byTask = (a, b) => (a.task < b.task ? -1 : 1);
   return {
     done: [...done].sort(),
     dispatch,
-    waiting: waiting.sort((a, b) => (a.task < b.task ? -1 : 1)),
-    mergeWaiting: mergeWaiting.sort((a, b) => (a.task < b.task ? -1 : 1)),
-    scopeWaiting: scopeWaiting.sort((a, b) => (a.task < b.task ? -1 : 1)),
+    waiting: waiting.sort(byTask),
+    mergeWaiting: mergeWaiting.sort(byTask),
+    scopeWaiting: scopeWaiting.sort(byTask),
     attention: attention.sort((a, b) => `${a.task}${a.kind}`.localeCompare(`${b.task}${b.kind}`)),
-    blocked: blocked.sort((a, b) => (a.task < b.task ? -1 : 1)),
+    blocked: blocked.sort(byTask),
     capacity,
   };
 }

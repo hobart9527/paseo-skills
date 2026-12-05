@@ -2,21 +2,14 @@
 // every number here is an expectation, so two runs on the same contract are identical.
 
 export const DEFAULT_MODEL = {
-  redMin: 20,
-  implMin: { S: 15, M: 25, L: 45 },
+  redMin: 20, implMin: { S: 15, M: 25, L: 45 },
   reviewMin: { strict: 30, standard: 25, deferred: 0, mechanical: 0 },
-  reworkMin: 20,
-  mergeMin: 5,
-  regressionMinPerTask: 2,
-  reviewerCap: 4,
-  writerCap: 6,
+  reworkMin: 20, mergeMin: 5, regressionMinPerTask: 2, reviewerCap: 4, writerCap: 6,
   reworkRate: { strict: 0.35, standard: 0.2, deferred: 0.2, mechanical: 0 },
-  // Advisory reference only; routing uses the human-defined task and wave-width gate.
   minSpeedup: 1.8,
 };
 
-// Planning weights for the current worker/FINAL workflow, not measured durations.
-// DEFAULT_MODEL remains unchanged for historical benchmark simulations.
+export const MIN_WIDE_SPEEDUP = 1.6;
 export const LIVE_MODEL = {
   redMin: 0,
   reviewMin: { strict: 0, standard: 0, deferred: 0, mechanical: 0 },
@@ -25,8 +18,7 @@ export const LIVE_MODEL = {
 
 export function resolveModel(model = {}) {
   return {
-    ...DEFAULT_MODEL,
-    ...model,
+    ...DEFAULT_MODEL, ...model,
     implMin: { ...DEFAULT_MODEL.implMin, ...(model.implMin || {}) },
     reviewMin: { ...DEFAULT_MODEL.reviewMin, ...(model.reviewMin || {}) },
     reworkRate: { ...DEFAULT_MODEL.reworkRate, ...(model.reworkRate || {}) },
@@ -88,8 +80,7 @@ export function nodeCost(task, model) {
 function criticalPath(tasks, depFn, model) {
   const resolved = resolveModel(model);
   const known = byId(tasks);
-  const memo = new Map();
-  const visiting = new Set();
+  const [memo, visiting] = [new Map(), new Set()];
   const solve = (task) => {
     if (memo.has(task.id)) return memo.get(task.id);
     if (visiting.has(task.id)) return { minutes: nodeCost(task, resolved), chain: [task.id] };
@@ -97,9 +88,10 @@ function criticalPath(tasks, depFn, model) {
     let best = { minutes: 0, chain: [] };
     for (const dep of depFn(task, tasks)) {
       const node = known.get(dep);
-      if (!node || node.id === task.id) continue;
-      const sub = solve(node);
-      if (sub.minutes > best.minutes) best = sub;
+      if (node && node.id !== task.id) {
+        const sub = solve(node);
+        if (sub.minutes > best.minutes) best = sub;
+      }
     }
     visiting.delete(task.id);
     const result = { minutes: best.minutes + nodeCost(task, resolved), chain: [...best.chain, task.id] };
@@ -108,15 +100,13 @@ function criticalPath(tasks, depFn, model) {
   };
   let best = { minutes: 0, chain: [] };
   for (const task of tasks) {
-    const result = solve(task);
-    if (result.minutes > best.minutes) best = result;
+    const r = solve(task);
+    if (r.minutes > best.minutes) best = r;
   }
   return best;
 }
 
-export function weightedCriticalPath(tasks, model) {
-  return criticalPath(tasks, dispatchDeps, model);
-}
+export const weightedCriticalPath = (tasks, model) => criticalPath(tasks, dispatchDeps, model);
 
 export function weightedSpeedup(tasks, model) {
   const resolved = resolveModel(model);
@@ -132,13 +122,9 @@ function remainingWeights(tasks, depFn, model, done = new Set()) {
   const known = byId(tasks);
   const dependents = new Map(tasks.map((task) => [task.id, []]));
   for (const task of tasks) {
-    if (done.has(task.id)) continue;
-    for (const dep of depFn(task, tasks)) {
-      if (!done.has(dep) && dependents.has(dep)) dependents.get(dep).push(task.id);
-    }
+    if (!done.has(task.id)) for (const dep of depFn(task, tasks)) if (!done.has(dep) && dependents.has(dep)) dependents.get(dep).push(task.id);
   }
-  const memo = new Map();
-  const visiting = new Set();
+  const [memo, visiting] = [new Map(), new Set()];
   const remaining = (id) => {
     if (memo.has(id)) return memo.get(id);
     if (visiting.has(id)) return 0;
@@ -150,8 +136,7 @@ function remainingWeights(tasks, depFn, model, done = new Set()) {
     memo.set(id, value);
     return value;
   };
-  const values = new Map(tasks.map((task) => [task.id, remaining(task.id)]));
-  return values;
+  return new Map(tasks.map((task) => [task.id, remaining(task.id)]));
 }
 
 export function readyIds(tasks, doneIds, model) {
@@ -168,41 +153,14 @@ export function readyIds(tasks, doneIds, model) {
 
 export const pathWithin = (a, b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 
-/**
- * Which already-Done tasks `merge-task` replays when `task` merges. Single owner: the gate
- * imports this list, and the cost model charges exactly the same count.
- *
- * A prior task is replayed when its Verify can observe something this merge touches. The
- * prior's Verify surface is its Write scope plus `Reads`; the merging side is the changed
- * files plus the merging task's `Reads`.
- *
- * Both halves matter. `Reads` on the prior side catches a Verify that asserts on a file
- * someone else writes. `Reads` on the merging side catches a shared read-only fixture: a
- * spec script both tasks execute may read the merging task's files without naming them in
- * any scope (the `payee-company-scope.mjs` shape), and no Write-scope comparison can see
- * that. Ancestry is deliberately not a trigger: a dependent that writes only its own files
- * cannot break its ancestor's Verify.
- *
- * `changedFiles` defaults to the task's Write scope, which is the model's upper bound; the
- * gate passes the merge's real diff and therefore replays no more than that bound.
- */
 export function regressionReplays(task, doneTasks, changedFiles = null) {
-  const changed = changedFiles ?? task.scope ?? [];
-  const surfaces = [...new Set([...changed, ...(task.reads || [])])].filter(Boolean);
+  const surfaces = [...new Set([...(changedFiles ?? task.scope ?? []), ...(task.reads || [])])].filter(Boolean);
   if (!surfaces.length) return [];
   return doneTasks
-    .filter((prior) => prior.id !== task.id)
-    .filter((prior) => verifyScope(prior).some((a) => surfaces.some((b) => pathWithin(a, b))))
+    .filter((prior) => prior.id !== task.id && verifyScope(prior).some((a) => surfaces.some((b) => pathWithin(a, b))))
     .map((prior) => prior.id);
 }
 
-/**
- * Explicit `Depends on` edges whose only shared surface is a read-only fixture.
- * Dropping one keeps regression detection: both sides list the fixture in `Reads`,
- * so when either one merges `regressionReplays` re-runs the other. What the edge
- * still buys is dispatch order; what it costs is the serial time between them.
- * Freeze-check renders this as ADVISORY_READS_ONLY_EDGE; the author decides at CP-1.
- */
 export function readsOnlyEdges(tasks) {
   const known = byId(tasks);
   const sinks = new Set(tasks
@@ -230,65 +188,38 @@ export function simulate(tasks, { policy = 'legacy', model } = {}) {
   const writerCap = converged ? resolved.writerCap : 4;
   const reviewerCap = converged ? resolved.reviewerCap : 2;
   const remaining = remainingWeights(tasks, depFn, resolved);
-  const done = new Set();
-  const activated = new Set();
-  const workQueue = [];
-  const reviewQueue = [];
-  const mergeQueue = [];
-  const finalBatch = new Set();
-  const phases = [];
-  const running = [];
-  let writerBusy = 0;
-  let reviewerBusy = 0;
-  let mergeFreeAt = 0;
-  let now = 0;
-  let seq = 0;
+  const [done, activated, finalBatch] = [new Set(), new Set(), new Set()];
+  const [workQueue, reviewQueue, mergeQueue, phases, running] = [[], [], [], [], []];
+  const busy = { writer: 0, reviewer: 0 };
+  let [mergeFreeAt, now, seq] = [0, 0, 0];
 
-  const depsDone = (task) => depFn(task, tasks).every((dep) => !known.has(dep) || done.has(dep));
-  const canMerge = (task) => mergeDepFn(task).every((dep) => !known.has(dep) || done.has(dep));
+  const depsReady = (fn, task) => fn(task, tasks).every((dep) => !known.has(dep) || done.has(dep));
   const priority = (id) => (converged && known.get(id)?.kind === 'skeleton' ? -1 : 0);
   const byPriority = (a, b) => (priority(a.id ?? a) - priority(b.id ?? b))
     || (remaining.get(b.id ?? b) - remaining.get(a.id ?? a))
     || (a.id ?? a).localeCompare(b.id ?? b);
 
   const reworkMinutes = (task) => (resolved.reworkRate[reviewOf(task)] ?? 0) * resolved.reworkMin;
-  const advance = (id, stage, minutes) => {
-    if (minutes <= 0) return finishStage(id, stage);
-    phases.push({ at: now, id, phase: stage });
-    writerBusy += 1;
-    running.push({ seq: seq++, id, phase: stage, resource: 'writer', endAt: now + minutes });
-  };
-  const startReview = (id, minutes) => {
-    if (minutes <= 0) return afterReview(id);
-    phases.push({ at: now, id, phase: 'review' });
-    reviewerBusy += 1;
-    running.push({ seq: seq++, id, phase: 'review', resource: 'reviewer', endAt: now + minutes });
+  const enqueue = (resource, id, phase, minutes, onZero) => {
+    if (minutes <= 0) return onZero(id, phase);
+    phases.push({ at: now, id, phase });
+    busy[resource] += 1;
+    running.push({ seq: seq++, id, phase, resource, endAt: now + minutes });
   };
   const enqueueMerge = (id) => {
-    const task = known.get(id);
-    if (converged && ['standard', 'deferred'].includes(reviewOf(task))) finalBatch.add(id);
+    if (converged && ['standard', 'deferred'].includes(reviewOf(known.get(id)))) finalBatch.add(id);
     mergeQueue.push(id);
   };
   const afterReview = (id) => {
-    if (reworkMinutes(known.get(id)) > 0) {
-      workQueue.push({ id, stage: 'rework', minutes: reworkMinutes(known.get(id)) });
-      return;
-    }
-    enqueueMerge(id);
+    const rw = reworkMinutes(known.get(id));
+    if (rw > 0) workQueue.push({ id, stage: 'rework', minutes: rw });
+    else enqueueMerge(id);
   };
   const afterImpl = (id) => {
-    const task = known.get(id);
-    const review = reviewOf(task);
+    const review = reviewOf(known.get(id));
     const reviewMinutes = resolved.reviewMin[review] ?? 0;
-    if (!converged && reviewMinutes > 0) {
-      reviewQueue.push({ id, minutes: reviewMinutes });
-      return;
-    }
-    if (converged && review === 'strict') {
-      reviewQueue.push({ id, minutes: reviewMinutes });
-      return;
-    }
-    afterReview(id);
+    if ((!converged && reviewMinutes > 0) || (converged && review === 'strict')) reviewQueue.push({ id, minutes: reviewMinutes });
+    else afterReview(id);
   };
   const finishStage = (id, stage) => {
     if (stage === 'red') workQueue.push({ id, stage: 'impl', minutes: resolved.implMin[estOf(known.get(id))] ?? resolved.implMin.M });
@@ -298,22 +229,16 @@ export function simulate(tasks, { policy = 'legacy', model } = {}) {
   };
   const activate = () => {
     for (const task of tasks) {
-      if (activated.has(task.id) || !depsDone(task)) continue;
+      if (activated.has(task.id) || !depsReady(depFn, task)) continue;
       activated.add(task.id);
       const first = reviewOf(task) === 'mechanical' ? 'impl' : 'red';
       workQueue.push({ id: task.id, stage: first, minutes: first === 'red' ? resolved.redMin : (resolved.implMin[estOf(task)] ?? resolved.implMin.M) });
     }
   };
-  const dispatchWork = () => {
-    while (writerBusy < writerCap && workQueue.length) {
-      const entry = workQueue.sort(byPriority).shift();
-      advance(entry.id, entry.stage, entry.minutes);
-    }
-  };
-  const dispatchReviews = () => {
-    while (reviewerBusy < reviewerCap && reviewQueue.length) {
-      const entry = reviewQueue.sort(byPriority).shift();
-      startReview(entry.id, entry.minutes);
+  const pumpQueue = (queue, cap, resource, phaseOf, onZero) => {
+    while (busy[resource] < cap && queue.length) {
+      const entry = queue.sort(byPriority).shift();
+      enqueue(resource, entry.id, phaseOf(entry), entry.minutes, onZero);
     }
   };
   const mergeCost = (task) => {
@@ -325,32 +250,27 @@ export function simulate(tasks, { policy = 'legacy', model } = {}) {
   };
   const pumpMerges = () => {
     if (running.some((event) => event.resource === 'merge')) return;
-    while (mergeQueue.length) {
-      const ready = mergeQueue.filter((id) => canMerge(known.get(id)));
-      if (!ready.length) return;
-      const id = ready.sort(byPriority)[0];
-      mergeQueue.splice(mergeQueue.indexOf(id), 1);
-      const start = Math.max(now, mergeFreeAt);
-      const end = start + mergeCost(known.get(id));
-      phases.push({ at: start, id, phase: 'merge' });
-      mergeFreeAt = end;
-      running.push({ seq: seq++, id, phase: 'merge', resource: 'merge', endAt: end });
-      return;
-    }
+    const ready = mergeQueue.filter((id) => depsReady(mergeDepFn, known.get(id)));
+    if (!ready.length) return;
+    const id = ready.sort(byPriority)[0];
+    mergeQueue.splice(mergeQueue.indexOf(id), 1);
+    const start = Math.max(now, mergeFreeAt);
+    mergeFreeAt = start + mergeCost(known.get(id));
+    phases.push({ at: start, id, phase: 'merge' });
+    running.push({ seq: seq++, id, phase: 'merge', resource: 'merge', endAt: mergeFreeAt });
   };
 
   activate();
   while (true) {
-    dispatchWork();
-    dispatchReviews();
+    pumpQueue(workQueue, writerCap, 'writer', (e) => e.stage, finishStage);
+    pumpQueue(reviewQueue, reviewerCap, 'reviewer', () => 'review', (x) => afterReview(x));
     pumpMerges();
     if (!running.length) break;
     now = Math.min(...running.map((event) => event.endAt));
     const finished = running.filter((event) => event.endAt === now).sort((a, b) => a.seq - b.seq);
-    for (const event of finished) running.splice(running.indexOf(event), 1);
     for (const event of finished) {
-      if (event.resource === 'writer') writerBusy -= 1;
-      else if (event.resource === 'reviewer') reviewerBusy -= 1;
+      running.splice(running.indexOf(event), 1);
+      if (event.resource !== 'merge') busy[event.resource] -= 1;
       if (event.phase === 'merge') done.add(event.id);
       else finishStage(event.id, event.phase);
     }

@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-// Derive or update acceptance.md directly from specs/ (SCEN-*) and tasks.md
-// (Scenarios claimants, Verify with:, Entry:, Required:).
-// Preserves existing non-placeholder Entry/Required when tasks.md omits them, and falls back
-// to legacy spec-level **Verify:** when tasks.md has none.
+// Derive or update acceptance.md directly from specs/ (SCEN-*) and tasks.md.
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseTasks, entryForScenario, requiredForScenario } from './lib/tasks.mjs';
@@ -18,59 +15,40 @@ if (positional.length !== 1) {
   process.exit(2);
 }
 
+function fail(msg) {
+  console.error(`[acceptance-sync] ${msg}`);
+  process.exit(1);
+}
 const changeDir = path.resolve(positional[0]);
 const tasksPath = path.join(changeDir, 'tasks.md');
-if (!fs.existsSync(tasksPath)) {
-  console.error(`[acceptance-sync] missing ${tasksPath}`);
-  process.exit(1);
-}
+if (!fs.existsSync(tasksPath)) fail(`missing ${tasksPath}`);
 
 const { tasks, errors } = parseTasks(fs.readFileSync(tasksPath, 'utf8'));
-if (errors.length) {
-  console.error(`[acceptance-sync] invalid tasks.md: ${errors.map((e) => e.message).join('; ')}`);
-  process.exit(1);
-}
+if (errors.length) fail(`invalid tasks.md: ${errors.map((e) => e.message).join('; ')}`);
 
 const tasksByScen = new Map();
-for (const task of tasks) {
-  for (const scen of task.scenarios) {
-    const key = scen.toUpperCase();
-    if (!tasksByScen.has(key)) tasksByScen.set(key, []);
-    tasksByScen.get(key).push(task);
-  }
+for (const t of tasks) for (const s of t.scenarios) {
+  const k = s.toUpperCase();
+  (tasksByScen.get(k) || tasksByScen.set(k, []).get(k)).push(t);
 }
 
-const specTree = loadSpecTree({ repoRoot: null, changeDir });
-const specsScenarios = [];
-for (const { text } of specTree.current) {
-  for (const found of scanScenVerify(text)) {
-    specsScenarios.push(found);
-  }
-}
-
+const specsScenarios = loadSpecTree({ repoRoot: null, changeDir }).current.flatMap(({ text }) => scanScenVerify(text));
 const acceptancePath = path.join(changeDir, 'acceptance.md');
 const existingByScen = new Map();
 if (fs.existsSync(acceptancePath)) {
-  const parsed = parseAcceptanceTable(fs.readFileSync(acceptancePath, 'utf8'));
-  for (const row of parsed.rows) {
+  for (const row of parseAcceptanceTable(fs.readFileSync(acceptancePath, 'utf8')).rows) {
     if (!existingByScen.has(row.scen)) existingByScen.set(row.scen, row);
   }
 }
 
-function escapeTableCell(text) {
-  return String(text || '').replace(/(?<!\\)\|/g, '\\|');
-}
-
-function resolveVerify(scenId, claimantTasks, scenVerify, prevVerify) {
-  const taskVerifies = [...new Set(claimantTasks.map((t) => t.verify.trim()).filter(Boolean))];
-  if (taskVerifies.length === 1) return taskVerifies[0];
-  if (taskVerifies.length > 1) {
-    const composed = taskVerifies.join(' && ');
+const esc = (text) => String(text || '').replace(/(?<!\\)\|/g, '\\|');
+function resolveVerify(scenId, claimants, scenVerify, prevVerify) {
+  const vs = [...new Set(claimants.map((t) => t.verify.trim()).filter(Boolean))];
+  if (vs.length === 1) return vs[0];
+  if (vs.length > 1) {
+    const composed = vs.join(' && ');
     const reason = unprovableVerifyReason(composed);
-    if (reason) {
-      console.error(`[acceptance-sync] cannot compose Verify for ${scenId}: ${reason}`);
-      process.exit(1);
-    }
+    if (reason) fail(`cannot compose Verify for ${scenId}: ${reason}`);
     return composed;
   }
   return scenVerify || prevVerify || '<Verify command>';
@@ -80,22 +58,19 @@ const header = '| Scenario | Entry | Tasks | Verify | Required | Result | Eviden
 const rows = specsScenarios.map((scen) => {
   const key = scen.id.toUpperCase();
   const prev = existingByScen.get(key);
-  const claimantTasks = tasksByScen.get(key) ?? [];
-  const taskEntry = claimantTasks.map((t) => entryForScenario(t, key)).find(Boolean);
+  const claimants = tasksByScen.get(key) ?? [];
+  const taskEntry = claimants.map((t) => entryForScenario(t, key)).find(Boolean);
   const entry = taskEntry || (prev?.entry && !/^<.*>$/.test(prev.entry) ? prev.entry : '<真实入口：route / UI / CLI>');
-  const claimants = claimantTasks.map((t) => t.id).join(',') || '<unclaimed>';
-  const verify = resolveVerify(scen.id, claimantTasks, scen.verify, prev?.verify);
-  const explicitReqs = claimantTasks.map((t) => requiredForScenario(t)).filter(Boolean);
-  const required = explicitReqs.length
-    ? (explicitReqs.includes('yes') ? 'yes' : 'no')
+  const verify = resolveVerify(scen.id, claimants, scen.verify, prev?.verify);
+  const reqs = claimants.map((t) => requiredForScenario(t)).filter(Boolean);
+  const required = reqs.length ? (reqs.includes('yes') ? 'yes' : 'no')
     : (prev?.required && /^(yes|no)$/i.test(prev.required) ? prev.required.toLowerCase() : 'yes');
-  return `| ${scen.id} | ${escapeTableCell(entry)} | ${claimants} | ${escapeTableCell(verify)} | ${required} | PENDING | pending |`;
+  return `| ${scen.id} | ${esc(entry)} | ${claimants.map((t) => t.id).join(',') || '<unclaimed>'} | ${esc(verify)} | ${required} | PENDING | pending |`;
 });
 
 const content = `# Acceptance Matrix\n\n${header}\n${rows.join('\n')}\n`;
-if (dryRun) {
-  process.stdout.write(content);
-} else {
+if (dryRun) process.stdout.write(content);
+else {
   fs.writeFileSync(acceptancePath, content);
   console.log(`[acceptance-sync] wrote ${rows.length} row(s) to ${acceptancePath}`);
 }

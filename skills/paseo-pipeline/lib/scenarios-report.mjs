@@ -1,22 +1,9 @@
 #!/usr/bin/env node
-// Read-only derived view of a change's scenario/task/acceptance relations.
-//
-// The author keeps three sets consistent by hand today: declared SCEN ids (specs/), the task
-// claims (`Scenarios:` in tasks.md) and the acceptance rows. This reports whether they agree
-// right now, in one read of the content, so the author fixes a gap instead of re-deriving the
-// sets from memory. It derives; it never decides.
-//
-// It never executes Verify, writes a file, renumbers an id, changes a claim, invents scope or a
-// dependency, or generates Entry / business expectation / Required. Those stay judgements.
-// Candidates are empty-Tasks scaffolds only before acceptance rows exist; they are not freezable
-// rows, and structural freeze and R0 still decide.
-//
-// Any parse or read error is fatal for the whole report: a partial report could be mistaken for a
-// complete one, and a candidate derived from a half-read table could look valid. Exit: 0 ok,
-// 1 unparseable input, 2 usage.
+// Read-only derived view of a change's scenario/task/acceptance relations. Exit: 0 ok, 1 error, 2 usage.
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGit } from './git.mjs';
+import { repoTopLevel } from './git.mjs';
+import { existingAncestor } from './paths.mjs';
 import { parseTasks, isTaskId } from './tasks.mjs';
 import { loadSpecTree, scanScenarios } from './spec-scan.mjs';
 import { parseAcceptanceTable } from './acceptance.mjs';
@@ -24,15 +11,13 @@ import { parseAcceptanceTable } from './acceptance.mjs';
 const errorOf = (code, message, extra = {}) => ({ code, message, ...extra });
 const failure = (errors) => ({ scenarios: undefined, undeclaredClaims: undefined, undeclaredRows: undefined, errors });
 
-function repoRootOf(changeDir) {
-  let dir = changeDir;
-  while (!fs.existsSync(dir)) {
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
+function readOptionalFile(filePath, errCode, errors) {
+  if (!fs.existsSync(filePath)) return null;
+  try { return fs.readFileSync(filePath, 'utf8'); }
+  catch (error) {
+    errors.push(errorOf(errCode, `${filePath}: ${error.message}`));
+    return null;
   }
-  const result = runGit(dir, ['rev-parse', '--show-toplevel']);
-  return result.status === 0 ? result.stdout.trim() : null;
 }
 
 /**
@@ -45,22 +30,14 @@ function repoRootOf(changeDir) {
  */
 export function buildScenariosReport(changeDir) {
   const errors = [];
-  const repoRoot = repoRootOf(changeDir);
+  const repoRoot = repoTopLevel(existingAncestor(changeDir));
 
-  // tasks.md: the local draft, because that is what the author is about to commit. A missing
-  // file is not a parse error — the specs stage precedes tasks.md — it means "no claims yet".
-  const tasksFile = path.join(changeDir, 'tasks.md');
-  let tasksMarkdown = null;
-  if (fs.existsSync(tasksFile)) {
-    try { tasksMarkdown = fs.readFileSync(tasksFile, 'utf8'); }
-    catch (error) { errors.push(errorOf('UNREADABLE_TASKS', `${tasksFile}: ${error.message}`)); }
-  }
+  const tasksMarkdown = readOptionalFile(path.join(changeDir, 'tasks.md'), 'UNREADABLE_TASKS', errors);
   const parsedTasks = tasksMarkdown === null ? { tasks: [], errors: [] } : parseTasks(tasksMarkdown);
   for (const error of parsedTasks.errors) {
     errors.push(errorOf(error.code, error.message, { task: error.task, line: error.line }));
   }
 
-  // specs/: reuse the gate's own scenario discovery — a second Markdown scanner would drift.
   const specTree = loadSpecTree({ repoRoot, changeDir });
   for (const problem of specTree.problems) errors.push(errorOf('UNREADABLE_SPEC', problem.reason, { file: problem.path }));
 
@@ -78,23 +55,13 @@ export function buildScenariosReport(changeDir) {
     }
   }
 
-  // Acceptance table. `parseAcceptanceTable` is the gate's own reader, so a row this helper shows
-  // is a row freeze-check will judge. A wrong header is a parse error; an absent table is not.
-  const acceptanceFile = path.join(changeDir, 'acceptance.md');
-  let acceptanceMarkdown = null;
-  if (fs.existsSync(acceptanceFile)) {
-    try { acceptanceMarkdown = fs.readFileSync(acceptanceFile, 'utf8'); }
-    catch (error) { errors.push(errorOf('UNREADABLE_ACCEPTANCE', `${acceptanceFile}: ${error.message}`)); }
-  }
+  const acceptanceMarkdown = readOptionalFile(path.join(changeDir, 'acceptance.md'), 'UNREADABLE_ACCEPTANCE', errors);
   const acceptancePresent = acceptanceMarkdown !== null;
   const table = acceptancePresent ? parseAcceptanceTable(acceptanceMarkdown) : { rows: [], malformed: [], headerOk: false };
   for (const malformed of table.malformed) {
     errors.push(errorOf('MALFORMED_ACCEPTANCE_ROW', `${malformed.cells} cells, header has ${malformed.expectedColumns}`, { file: 'acceptance.md', line: malformed.line }));
   }
   if (acceptancePresent && !table.headerOk) {
-    // Same rule as the gate: an acceptance.md that exists must carry the documented header. Rows
-    // alone are still recognisable, so a header-less file previously produced a complete report
-    // with plausible candidates for a package freeze-check rejects outright.
     errors.push(errorOf('BAD_ACCEPTANCE_HEADER', 'acceptance.md needs exactly Scenario, Entry, Tasks, Verify, Required, Result, Evidence in that order', { file: 'acceptance.md' }));
   }
 
@@ -179,24 +146,13 @@ export function buildScenariosReport(changeDir) {
   return { scenarios, undeclaredClaims, undeclaredRows, acceptance: { present: acceptancePresent, headerOk: table.headerOk }, errors: [] };
 }
 
-// Why a declared id is safe or not, without changing collision semantics or scanning archives:
-//   new                     no baseline or active-change declaration exists
-//   baseline-reuse          the id already exists in baseline and this change re-declares it
-//                           under MODIFIED/REMOVED Requirements
-//   baseline-id-unreused    a baseline id re-declared under ADDED — the gate reports a collision
-//   shared-identical        another active change declares byte-identical text (legal, order matters)
-//   conflict                another active change declares a different text for the same id
-// The order of these checks mirrors the gate (`classifyScenCollisions`): a baseline hit only
-// excuses reuse of that identity, never a diverging declaration in another active change, so a
-// conflict is reported even when a baseline hit exists.
 function identityOf(entry, specTree, repoRoot) {
   const same = (hit) => hit.title === entry.title && hit.body === entry.body;
-  const baseline = specTree.baseline.flatMap((source) => scanScenarios(source.text)
+  const collectHits = (sources) => sources.flatMap((source) => scanScenarios(source.text)
     .filter((found) => found.id === entry.id)
     .map((found) => ({ file: source.file, ...found })));
-  const others = specTree.others.flatMap((source) => scanScenarios(source.text)
-    .filter((found) => found.id === entry.id)
-    .map((found) => ({ file: source.file, change: source.change, ...found })));
+  const baseline = collectHits(specTree.baseline);
+  const others = collectHits(specTree.others);
   const files = [...baseline, ...others]
     .map((hit) => (repoRoot ? path.relative(repoRoot, hit.file) : hit.file).split(path.sep).join('/'));
   if (!baseline.length && !others.length) return { kind: 'new', files: [] };

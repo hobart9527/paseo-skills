@@ -15,8 +15,10 @@ function hasSnapFile(sessionId) {
 }
 
 async function main() {
-  const chunks = []; for await (const c of process.stdin) chunks.push(c);
-  let payload; try { payload = JSON.parse(Buffer.concat(chunks).toString()); } catch { return; }
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+  let payload;
+  try { payload = JSON.parse(Buffer.concat(chunks).toString()); } catch { return; }
   if (payload?.stop_hook_active || process.env.PIPELINE_TIER_GATE === 'off') return;
   if (!hasSnapFile(payload?.session_id)) return;
   const { assessStop } = await import('../lib/tier-gate.mjs');

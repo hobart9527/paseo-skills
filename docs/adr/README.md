@@ -42,6 +42,8 @@ flowchart TB
 | [ADR-0006](0006-contract-authoring-isolation-and-single-source.md) | Contract Authoring Isolation, Single-Source Verification & Unified Review | Accepted | Landed (`prepare-author`, `baseline-facts.md`, `tasks.md` `Verify/Entry`, unified `anchasi`) |
 | [ADR-0007](0007-change-entropy-tier3-roi-and-anti-thrashing.md) | Change Entropy Budget, Tier 3 ROI Routing & Anti-Thrashing Controls | Accepted | Landed (partially superseded by [ADR-0008](0008-tier0-cache-hygiene-and-role-late-binding.md)) |
 | [ADR-0008](0008-tier0-cache-hygiene-and-role-late-binding.md) | Tier 0 Zero-Friction Isolation, Cache Hygiene & Role Late Binding | Accepted | Landed (`tool-guard` role late binding, slim `profiles-check`, `tier-reminder` Tier 0 skip) |
+| [ADR-0009](0009-tier3-boundary-hardening-and-roi-fidelity.md) | Tier 3 Boundary Hardening, ROI Fidelity & Acceptance Deduplication | Accepted | Landed (`tool-guard`, `tier-write`, `merge-task`, `freeze-check`, `acceptance-run`, `pipeline-run`) |
+| [ADR-0010](0010-deterministic-supervisor-oracle-fidelity-and-signal-calibration.md) | Deterministic Execution Supervisor, Oracle Fidelity & Signal Calibration | Accepted | Landed (`lib/executor`, `lib/oracle-check`, `lib/code-context`, `freeze-check --light`, calibrated gates) |
 
 ## 5-Question Fitness Gate (Before Any New Rule, Hook, or Script)
 

@@ -1,110 +1,151 @@
 #!/usr/bin/env node
-// Unified CLI facade and deterministic driver for the SDD pipeline (ADR-0001..0005).
-// Exposes all day-to-day commands under one entrypoint while keeping standalone scripts compatible.
-//
-// Usage:
-//   pipeline-run.mjs plan   <change-dir> [--json] [--worker-cap N] [--idle-minutes N]
-//   pipeline-run.mjs merge  <change-dir> <task-id> [--timeout=ms] [--allow-attempt-over]
-//   pipeline-run.mjs status <change-dir>
-//   pipeline-run.mjs cleanup <change-dir> [--json] [--change <name>]
-//   pipeline-run.mjs scenarios <change-dir> [--json]
-//   pipeline-run.mjs inspect <change-dir> [--json]
-//   pipeline-run.mjs freeze <change-dir> [--json] [--explain] [--structural] [--skip-signer-check] [--strict]
-//   pipeline-run.mjs profiles [--skill F] [--config F] [--root R] [--json]
-//   pipeline-run.mjs preflight <repo> [--json] [--strict]
-//   pipeline-run.mjs acceptance run|check|sync <change-dir> ...
-//   pipeline-run.mjs prepare-author <change-dir> [--repo <path>] [--schema paseo-pipeline|paseo-tier2] [--scaffold] [--capability <cap>] [--hydrate] [--base main] [--json]
-//   pipeline-run.mjs prepare-task <change-dir> <task-id> [--worktree-root <dir>] [--workspace-dir <dir>] [--hydrate] [--new-attempt] [--allow-attempt-over] [--json]
-//   pipeline-run.mjs hydrate [<dir>] [--json]
-//   pipeline-run.mjs record-review --mode r0|final|tier2|tier1 --verdict PASS|BLOCKED|INCOMPLETE|HUMAN_ACCEPT --reviewer <id> [--sha <ref>] [--change-dir <dir>] [--write-review-md] [--reason <text>] [--cwd <dir>] [--json]
-//   pipeline-run.mjs cp2-merge <change-dir> [--base main] [--verify <cmd>]... [--timeout ms] [--skip-drift-verify] [--json]
-//   pipeline-run.mjs tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]
-//   pipeline-run.mjs brief <role> --change <name> --repo <path> ...
-//   pipeline-run.mjs worker-check <change-dir> <task-id> [--timeout ms] [--allow-test-infra]
-//   pipeline-run.mjs tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--strict-scope] [--cwd <dir>] [--no-cache] [--json]
-//   pipeline-run.mjs escalate-tier2 [<slug>] [--into <worktree>] [--branch <name>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]
-//   pipeline-run.mjs risk-scan <base> [<head>] [--cwd <dir>] [--working-tree] [--files <p1,p2>] [--tracked-only] [--json] [--require-clean]
-//   pipeline-run.mjs install-hook <worktree> [<worktree>...]
-//   pipeline-run.mjs role-spec <role> [--cwd <dir>] [--config <file>] [--json]
-//   pipeline-run.mjs report [--days N] [--json]
-
+// Unified CLI facade and deterministic driver for the SDD pipeline (ADR-0001..0010).
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseTasks } from './lib/tasks.mjs';
-import { readTasksMarkdown } from './lib/tasks-source.mjs';
-import { parseAcceptanceTable } from './lib/acceptance.mjs';
-import { findStaleChanges, scanScenarios } from './lib/spec-scan.mjs';
-import { runGit, listWorktreesMaybe, worktreeForBranch, primaryWorktree } from './lib/git.mjs';
 import { parseOptions, planOptions } from './lib/cli.mjs';
-import { runCleanup } from './lib/cleanup.mjs';
-import { ROLES, profileIdOf, recommendedWorkerRole } from './lib/roles.mjs';
-import { loadProfiles, profilePair } from './lib/paseo.mjs';
-import { runVerifyCommand, discoverPackageVerifyCommands } from './lib/verify-runner.mjs';
-import { proveVerifyCommand } from './lib/verify-policy.mjs';
-import { recordReview, findReviewSignoff, isSignoffOnlyDescendant } from './lib/review-record.mjs';
-import { scanRepo } from './lib/risk-scan.mjs';
-import { recordEvent, summarizeTelemetry } from './lib/telemetry.mjs';
-import { repoContext } from './lib/tier-gate.mjs';
+import {
+  runGit, gitMaybe, listWorktreesMaybe, worktreeForBranch, primaryWorktree,
+  gitDirOf, commonGitDir, repoTopLevel, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw,
+} from './lib/git.mjs';
+import { realOrResolved, existingAncestor, walkFiles } from './lib/paths.mjs';
 
 const HOME = path.dirname(fileURLToPath(import.meta.url));
+const HOOKS_DIR = path.join(HOME, 'hooks', 'git');
 const [command, ...rest] = process.argv.slice(2);
 
-function die(message, code = 2) {
-  console.error(`[pipeline-run] ${message}`);
+const USAGE_HELP = {
+  plan: 'plan <change-dir> [--json] [--worker-cap N] [--idle-minutes N]',
+  execute: 'execute <change-dir> [--mode auto|light|full] [--worker-cap N] [--max-steers N] [--strict-oracle] [--dry-run] [--once] [--base main] [--json]',
+  merge: 'merge <change-dir> <task-id> [--timeout=ms] [--allow-attempt-over] [--allow-test-infra]',
+  status: 'status <change-dir> [--json]',
+  cleanup: 'cleanup <change-dir> [--json] [--change <name>]',
+  scenarios: 'scenarios <change-dir> [--json]',
+  inspect: 'inspect <change-dir> [--json]',
+  freeze: 'freeze <change-dir> [--json] [--explain] [--structural] [--light] [--skip-signer-check] [--strict]',
+  profiles: 'profiles [--skill F] [--config F] [--root R] [--json]',
+  preflight: 'preflight <repo> [--json] [--strict]',
+  acceptance: 'acceptance run|check|sync <change-dir> [--evidence <file>] [--source <full-sha> --execute --timeout <ms>]',
+  'prepare-author': 'prepare-author <change-dir> [--repo <path>] [--schema paseo-pipeline|paseo-tier2] [--scaffold] [--capability <cap>] [--hydrate] [--base main] [--json]',
+  'prepare-integration': 'prepare-integration <change-dir> [--worktree-root <dir>] [--hydrate] [--replace-hooks] [--json]',
+  'prepare-task': 'prepare-task <change-dir> <task-id> [--worktree-root <dir>] [--workspace-dir <dir>] [--hydrate] [--ensure-integration] [--new-attempt] [--allow-attempt-over] [--replace-hooks] [--json]',
+  hydrate: 'hydrate [<dir>] [--json]',
+  'record-review': 'record-review --mode r0|final|tier2|tier1 --verdict PASS|BLOCKED|INCOMPLETE|HUMAN_ACCEPT --reviewer <id> [--sha <ref>] [--change-dir <dir>] [--write-review-md] [--reason <text>] [--cwd <dir>] [--json]',
+  'cp2-merge': 'cp2-merge <change-dir> [--base main] [--verify <cmd>]... [--timeout ms] [--skip-drift-verify] [--json]',
+  'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
+  brief: 'brief <recon|author|revise|r0|final|tester|worker|reviewer|tier2|tier2-review> --change <name> --repo <path> [--task <id>] [--base <sha>] [--goal <text>] [--json]',
+  'worker-check': 'worker-check <change-dir> <task-id> [--timeout ms] [--allow-test-infra] [--static-check <cmd>]',
+  'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--strict-oracle] [--mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
+  'oracle-check': 'oracle-check <base> [--head HEAD] [--verify <cmd>]... [--mutate] [--max-mutants N] [--strict] [--cwd <dir>] [--json]',
+  'repo-map': 'repo-map [--cwd <dir>] [--write] [--json]',
+  'escalate-tier2': 'escalate-tier2 [<slug>] [--into <worktree>] [--branch <name>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]',
+  'risk-scan': 'risk-scan <base> [<head>] [--cwd <dir>] [--working-tree] [--files <p1,p2>] [--tracked-only] [--json] [--require-clean]',
+  'install-hook': 'install-hook <worktree> [<worktree>...]',
+  'role-spec': 'role-spec <role> [--cwd <dir>] [--config <file>] [--json]',
+  report: 'report [--days N] [--json]',
+};
+
+if (!command || command === '--help' || command === '-h') {
+  console.log('Usage: pipeline-run.mjs <subcommand> [options]\n\nSubcommands:');
+  for (const line of Object.values(USAGE_HELP)) console.log(`  ${line}`);
+  process.exit(0);
+}
+if ((rest.includes('--help') || rest.includes('-h')) && Object.hasOwn(USAGE_HELP, command)) {
+  console.log(`Usage: pipeline-run.mjs ${USAGE_HELP[command]}`);
+  process.exit(0);
+}
+
+const die = (msg, code = 2) => {
+  console.error(`[pipeline-run] ${msg}`);
   process.exit(code);
-}
-
-function resolveWithExistingRealpath(targetPath) {
-  let cur = path.resolve(targetPath || '.');
-  const tail = [];
-  while (!fs.existsSync(cur)) {
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    tail.unshift(path.basename(cur));
-    cur = parent;
-  }
-  const existingReal = fs.existsSync(cur) ? fs.realpathSync(cur) : cur;
-  const resolved = tail.length ? path.join(existingReal, ...tail) : existingReal;
-  let existingDir = existingReal;
-  try {
-    if (!fs.statSync(existingReal).isDirectory()) existingDir = path.dirname(existingReal);
-  } catch {
-    existingDir = process.cwd();
-  }
-  return { resolved, existingDir };
-}
-
-function changeDirOf(arg) {
+};
+const parseOrDie = (schema, argv = rest) => {
+  try { return parseOptions(argv, schema); }
+  catch (err) { die(err.message); }
+};
+const changeDirOf = (arg) => {
   const dir = path.resolve(arg || '.');
   if (!fs.existsSync(path.join(dir, 'tasks.md'))) die(`no tasks.md in ${dir}`, 3);
   return dir;
+};
+const emitOut = (json, payload, renderText) => {
+  if (json) console.log(JSON.stringify(payload, null, 2));
+  else renderText();
+};
+const forward = (scriptName, scriptArgs = rest, cwd = undefined) => {
+  const r = spawnSync(process.execPath, [path.join(HOME, scriptName), ...scriptArgs], { stdio: 'inherit', ...(cwd ? { cwd } : {}) });
+  process.exit(r.status ?? 1);
+};
+const runJsonSub = (scriptName, scriptArgs, cwd = undefined) => {
+  const res = spawnSync(process.execPath, [path.join(HOME, scriptName), ...scriptArgs], { ...(cwd ? { cwd } : {}), encoding: 'utf8' });
+  let data = null;
+  try { data = JSON.parse(res.stdout); } catch {}
+  return { status: res.status ?? 1, data, stdout: (res.stdout || '').trim(), stderr: (res.stderr || '').trim() };
+};
+const parseTimeout = (raw, fallback = '600000') => {
+  const n = Number(raw ?? fallback);
+  if (!Number.isSafeInteger(n) || n < 1) die('--timeout must be a positive integer');
+  return n;
+};
+const relInside = (base, target) => {
+  const rel = path.relative(base, target).split(path.sep).join('/');
+  return !rel || rel.startsWith('..') || path.isAbsolute(rel) ? null : rel;
+};
+const warnHydration = (h) => {
+  if (h?.attempted && !h.ok) console.error(`[pipeline-run] WARN hydration via ${h.tool} failed (exit=${h.status}): ${h.error || 'unknown error'}`);
+};
+const logHydration = (h) => {
+  if (h) console.log(`hydration: attempted=${h.attempted}${h.tool ? ` tool=${h.tool} ok=${h.ok}` : ` reason=${h.skippedReason}`}`);
+};
+const shaOf = (cwd, ref) => runGit(cwd, ['rev-parse', ref]).stdout.trim();
+const headBranchOf = (cwd) => runGit(cwd, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
+const taskAttemptRefs = (cwd, change, taskId) => runGit(cwd, ['for-each-ref', '--format=%(refname:short)', `refs/heads/task/${change}/`]).stdout
+  .split('\n').map((l) => l.trim()).filter((r) => r === `task/${change}/${taskId}` || r.startsWith(`task/${change}/${taskId}-a`))
+  .sort((a, b) => Number(a.match(/-a(\d+)$/)?.[1] ?? 1) - Number(b.match(/-a(\d+)$/)?.[1] ?? 1));
+const writeScaffold = (tplName, destPath, pairs) => {
+  let text = fs.readFileSync(path.join(HOME, 'openspec-schema-tier2', 'templates', tplName), 'utf8');
+  for (const [pat, rep] of pairs) text = text.replace(pat, rep);
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  fs.writeFileSync(destPath, text);
+};
+const ensureBranchWorktree = (root, branch, worktreeRoot, dirName, errLabel) => {
+  let wtPath = worktreeForBranch(root, branch);
+  let created = false;
+  if (!wtPath) {
+    const wtRoot = worktreeRoot ? path.resolve(worktreeRoot) : path.join(primaryWorktree(root) || root, '.claude', 'worktrees');
+    fs.mkdirSync(wtRoot, { recursive: true });
+    wtPath = path.join(wtRoot, dirName);
+    const addWt = runGit(root, ['worktree', 'add', wtPath, branch]);
+    if (addWt.status !== 0) die(`cannot create ${errLabel} ${wtPath}: ${addWt.stderr.trim()}`, 1);
+    created = true;
+  }
+  return { worktreePath: fs.realpathSync(wtPath), created };
+};
+
+function resolveDriftSignoff({ signoffCwd, root, relChangeDir, tipSha, tipRef, driftMarker, mode, findReviewSignoff, branchWt = null, branch = null }) {
+  const lookup = (sha, refArg) => findReviewSignoff({ cwd: signoffCwd, changeDir: relChangeDir, sha, ref: refArg, mode })
+    || (branchWt && branchWt !== root ? findReviewSignoff({ cwd: root, changeDir: relChangeDir, sha, ref: refArg || branch, mode }) : null);
+  const tipSignoff = lookup(tipSha, tipRef);
+  let validSha = ['PASS', 'HUMAN_ACCEPT'].includes(tipSignoff?.verdict) ? tipSha : null;
+  if (!validSha && driftMarker?.signedPreSyncSha && runGit(root, ['merge-base', '--is-ancestor', driftMarker.signedPreSyncSha, tipSha]).status === 0) {
+    if (['PASS', 'HUMAN_ACCEPT'].includes(lookup(driftMarker.signedPreSyncSha, driftMarker.signedPreSyncSha)?.verdict)) {
+      validSha = driftMarker.signedPreSyncSha;
+    }
+  }
+  return { tipSignoff, validSha };
 }
 
-const HOOKS_DIR = path.join(HOME, 'hooks', 'git');
-
-function resolveGitPathDir(dir, flag) {
-  const abs = runGit(dir, ['rev-parse', '--path-format=absolute', flag]);
-  if (abs.status === 0 && abs.stdout.trim()) {
-    try { return fs.realpathSync(abs.stdout.trim()); } catch { return path.resolve(abs.stdout.trim()); }
-  }
-  const rel = runGit(dir, ['rev-parse', flag]);
-  if (rel.status !== 0 || !rel.stdout.trim()) return null;
-  const target = path.isAbsolute(rel.stdout.trim()) ? rel.stdout.trim() : path.resolve(dir, rel.stdout.trim());
-  try { return fs.realpathSync(target); } catch { return path.resolve(target); }
+function resolveWithExistingRealpath(targetPath) {
+  const cur = existingAncestor(targetPath);
+  const relTail = path.relative(cur, path.resolve(targetPath || '.'));
+  const resolved = relTail && !relTail.startsWith('..') && !path.isAbsolute(relTail) ? path.join(realOrResolved(cur), relTail) : realOrResolved(targetPath || '.');
+  return { resolved, existingDir: realOrResolved(cur) };
 }
 
-const commonGitDir = (dir) => resolveGitPathDir(dir, '--git-common-dir');
-const gitDirOf = (dir) => resolveGitPathDir(dir, '--git-dir');
-
-function hydrateWorktree(worktreePath) {
-  if (!fs.existsSync(path.join(worktreePath, 'package.json'))) {
-    return { attempted: false, skippedReason: 'no-package-json' };
-  }
-  if (fs.existsSync(path.join(worktreePath, 'node_modules'))) {
-    return { attempted: false, skippedReason: 'already-present' };
-  }
+function hydrateWorktree(worktreePath, { allowSymlink = true } = {}) {
+  if (!fs.existsSync(path.join(worktreePath, 'package.json'))) return { attempted: false, skippedReason: 'no-package-json' };
+  if (fs.existsSync(path.join(worktreePath, 'node_modules'))) return { attempted: false, skippedReason: 'already-present' };
   const candidates = [
     ['pnpm-lock.yaml', 'pnpm', ['install', '--frozen-lockfile', '--prefer-offline']],
     ['package-lock.json', 'npm', ['ci', '--prefer-offline']],
@@ -112,158 +153,206 @@ function hydrateWorktree(worktreePath) {
     ['bun.lock', 'bun', ['install', '--frozen-lockfile']],
     ['bun.lockb', 'bun', ['install', '--frozen-lockfile']],
   ];
-  const match = candidates.find(([lock]) => fs.existsSync(path.join(worktreePath, lock)));
-  if (!match) return { attempted: false, skippedReason: 'no-lockfile' };
-  const [, tool, toolArgs] = match;
+  const lockMatch = candidates.find(([lock]) => fs.existsSync(path.join(worktreePath, lock)));
+  if (allowSymlink && process.env.PIPELINE_HYDRATE_MODE !== 'install') {
+    const primaryRaw = primaryWorktree(worktreePath);
+    const primaryRoot = primaryRaw ? realOrResolved(primaryRaw) : null;
+    const wtReal = realOrResolved(worktreePath);
+    if (primaryRoot && primaryRoot !== wtReal) {
+      const primaryNm = path.join(primaryRoot, 'node_modules');
+      let nmReady = false;
+      try { nmReady = fs.statSync(primaryNm).isDirectory(); } catch {}
+      const files = lockMatch ? [lockMatch[0], 'package.json'] : ['package.json'];
+      const match = nmReady && files.every((f) => {
+        try { return fs.readFileSync(path.join(primaryRoot, f), 'utf8') === fs.readFileSync(path.join(wtReal, f), 'utf8'); } catch { return false; }
+      });
+      if (match) {
+        const startedAt = Date.now();
+        try {
+          fs.symlinkSync(primaryNm, path.join(wtReal, 'node_modules'), 'dir');
+          const gitCommon = commonGitDir(wtReal);
+          let excludedInGitInfo = false;
+          if (gitCommon) {
+            const exFile = path.join(gitCommon, 'info', 'exclude');
+            try {
+              let raw = '';
+              try { raw = fs.readFileSync(exFile, 'utf8'); } catch {}
+              if (!/^node_modules\r?$/m.test(raw)) {
+                fs.mkdirSync(path.dirname(exFile), { recursive: true });
+                fs.writeFileSync(exFile, `${raw}${raw && !raw.endsWith('\n') ? '\n' : ''}node_modules\n`, 'utf8');
+              }
+              excludedInGitInfo = true;
+            } catch {}
+          }
+          return { attempted: true, tool: 'symlink', ok: true, durationMs: Date.now() - startedAt, excludedInGitInfo };
+        } catch {}
+      }
+    }
+  }
+  if (!lockMatch) return { attempted: false, skippedReason: 'no-lockfile' };
+  const [, tool, toolArgs] = lockMatch;
   const startedAt = Date.now();
   const res = spawnSync(tool, toolArgs, { cwd: worktreePath, encoding: 'utf8', timeout: 120_000 });
   const ok = !res.error && res.status === 0;
-  return {
-    attempted: true,
-    tool,
-    ok,
-    status: res.status ?? 1,
-    durationMs: Date.now() - startedAt,
-    ...(ok ? {} : { error: (res.error?.message || res.stderr || res.stdout || '').trim().slice(0, 240) }),
-  };
+  return { attempted: true, tool, ok, status: res.status ?? 1, durationMs: Date.now() - startedAt, ...(ok ? {} : { error: (res.error?.message || res.stderr || res.stdout || '').trim().slice(0, 240) }) };
 }
 
-function doneVerification(change, tasks, cwd) {
-  const head = runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/integration/${change}`]);
-  if (head.status !== 0) return [];
-  const history = runGit(cwd, ['log', '--first-parent', '--merges', '--format=%H', head.stdout.trim()]);
-  if (history.status !== 0) return tasks.filter((task) => task.done).map((task) => ({ task: task.id, kind: 'DONE_UNVERIFIED', reason: 'cannot read integration first-parent history' }));
-  const merges = history.stdout.split('\n').filter(Boolean).map((sha) => {
-    const task = runGit(cwd, ['show', '-s', '--format=%(trailers:key=Pipeline-Task,valueonly)', sha]);
-    const source = runGit(cwd, ['show', '-s', '--format=%(trailers:key=Pipeline-Source,valueonly)', sha]);
-    return { task: task.status === 0 ? task.stdout.trim() : '', source: source.status === 0 ? source.stdout.trim() : '' };
-  }).filter((commit) => commit.task && commit.source);
-  return tasks.filter((task) => task.done && (runGit(cwd, ['rev-parse', '--verify', '--quiet', `${task.done.source}^{commit}`]).status !== 0
-    || !merges.some((commit) => commit.task === task.id && commit.source.startsWith(task.done.source))))
-    .map((task) => ({ task: task.id, kind: 'DONE_UNVERIFIED', reason: `Done source ${task.done.source} has no matching first-parent merge trailer` }));
+function installHooks(targets, replaceHooks, { quiet = false } = {}) {
+  let failed = false;
+  const errors = [];
+  const reportErr = (msg) => {
+    if (quiet) errors.push(msg);
+    else console.error(msg);
+    failed = true;
+  };
+  for (const target of targets) {
+    const failTarget = (msg) => (quiet ? { ok: false, error: msg, code: 3 } : die(msg, 3));
+    if (!fs.existsSync(target)) return failTarget(`no worktree at ${target}`);
+    if (runGit(target, ['rev-parse', '--is-inside-work-tree']).status !== 0) return failTarget(`not a git worktree: ${target}`);
+    const displaced = [];
+    const current = gitMaybe(target, ['config', '--get', 'core.hooksPath']) || '';
+    if (current && path.resolve(target, current) !== path.resolve(HOOKS_DIR)) displaced.push(`core.hooksPath=${current}`);
+    const cDir = gitMaybe(target, ['rev-parse', '--git-common-dir']);
+    if (cDir) {
+      const dir = path.resolve(target, cDir, 'hooks');
+      for (const name of (fs.existsSync(dir) ? fs.readdirSync(dir) : []).sort()) {
+        if (name.endsWith('.sample')) continue;
+        const file = path.join(dir, name);
+        try {
+          const st = fs.statSync(file);
+          if (st.isFile() && (st.mode & 0o111)) displaced.push(file);
+        } catch {}
+      }
+    }
+    if (displaced.length && !replaceHooks) {
+      reportErr(`${displaced.map((i) => `displaced: ${i}`).join('\n')}\n[pipeline-run] ${target} already has hooks this install would displace: ${displaced.join(', ')}; re-run with --replace-hooks after confirming replacing them is intended`);
+      continue;
+    }
+    let targetFailed = false;
+    for (const [gitArgs, label] of [[['config', 'extensions.worktreeConfig', 'true'], 'enable worktreeConfig'], [['config', '--worktree', 'core.hooksPath', HOOKS_DIR], 'set core.hooksPath']]) {
+      const r = runGit(target, gitArgs);
+      if (r.status !== 0) {
+        reportErr(`[pipeline-run] cannot ${label} in ${target}: ${r.stderr.trim()}`);
+        targetFailed = true;
+        break;
+      }
+    }
+    if (!targetFailed && !quiet) {
+      for (const i of displaced) console.log(`replaced: ${i}`);
+      console.log(`hook installed: ${target}`);
+    }
+  }
+  return { ok: !failed, error: errors.join('\n') };
+}
+
+const ensureBranch = (root, branch, base = 'HEAD') => {
+  const mk = runGit(root, ['branch', branch, base]);
+  if (mk.status !== 0) die(`cannot create branch ${branch}: ${mk.stderr.trim()}`, 1);
+};
+
+const applyHooksAndHydrate = (wtPath, { replaceHooks, hydrate, hookErrPrefix = 'install-hook failed' }) => {
+  const hookRes = installHooks([wtPath], replaceHooks, { quiet: true });
+  if (!hookRes.ok) die(`${hookErrPrefix}:\n${hookRes.error}`, hookRes.code ?? 1);
+  const hydration = hydrate ? hydrateWorktree(wtPath) : null;
+  warnHydration(hydration);
+  return hydration;
+};
+
+function ensureIntegrationCheckout({ dir, root, worktreeRoot = null, hydrate = false, replaceHooks = false }) {
+  const change = path.basename(dir);
+  const branch = `integration/${change}`;
+  const createdBranch = !resolveCommit(root, `refs/heads/${branch}`);
+  if (createdBranch) ensureBranch(root, branch, 'HEAD');
+  const { worktreePath, created: createdWorktree } = ensureBranchWorktree(root, branch, worktreeRoot, `integration-${change}`, 'integration worktree');
+  const hydration = applyHooksAndHydrate(worktreePath, { replaceHooks, hydrate, hookErrPrefix: `install-hook failed on ${worktreePath}` });
+  return { ok: true, change, branch, worktree: worktreePath, createdBranch, createdWorktree, ...(hydration ? { hydration } : {}) };
 }
 
 function hookWarnings(change) {
-  const worktrees = listWorktreesMaybe(undefined);
-  if (!worktrees.length) return [];
-  const warnings = [];
-  for (const tree of worktrees) {
-    if (!tree.branch) continue;
-    if (tree.branch !== `integration/${change}` && !tree.branch.startsWith(`task/${change}/`)) continue;
-    const configured = runGit(undefined, ['-C', tree.path, 'config', '--get', 'core.hooksPath']);
-    const value = configured.status === 0 ? configured.stdout.trim() : '';
-    if (value && path.resolve(value) === path.resolve(HOOKS_DIR)) continue;
-    warnings.push(`WARN ${tree.branch} (${tree.path}) has no author hook: run \`node ${path.join(HOME, 'pipeline-run.mjs')} install-hook ${tree.path}\`, or its worker commits will exit 31`);
-  }
-  return warnings;
+  return listWorktreesMaybe(undefined).flatMap((tree) => {
+    if (!tree.branch || (tree.branch !== `integration/${change}` && !tree.branch.startsWith(`task/${change}/`))) return [];
+    const val = gitMaybe(undefined, ['-C', tree.path, 'config', '--get', 'core.hooksPath']) || '';
+    return val && path.resolve(val) === path.resolve(HOOKS_DIR) ? []
+      : [`WARN ${tree.branch} (${tree.path}) has no author hook: run \`node ${path.join(HOME, 'pipeline-run.mjs')} install-hook ${tree.path}\`, or its worker commits will exit 31`];
+  });
 }
 
-function forward(scriptName, scriptArgs = rest) {
-  const result = spawnSync(process.execPath, [path.join(HOME, scriptName), ...scriptArgs], { stdio: 'inherit' });
-  process.exit(result.status ?? 1);
+function resolveTargetBaseWt({ root, baseBranch, commandName }) {
+  const curBranch = runGit(root, ['symbolic-ref', '--short', 'HEAD']).stdout.trim();
+  const baseWtRaw = worktreeForBranch(root, baseBranch);
+  const raw = baseWtRaw || (curBranch === baseBranch ? root : null);
+  const target = raw ? realOrResolved(raw) : null;
+  if (!target) die(`checkout ${baseBranch} in a clean worktree before ${commandName}`, 3);
+  if (porcelainRaw(target).trim()) die(`${baseBranch} worktree ${target} has uncommitted changes; aborting merge`, 3);
+  return target;
 }
 
-async function runDriftVerifyBatch({ eventName, tier, commands, verifyCwd, baseBranch, targetLabel, timeout, json, emptyMessage }) {
-  const unprovable = commands.map((c) => ({ c, ...proveVerifyCommand(c) })).filter((r) => !r.ok);
-  if (!commands.length || unprovable.length) {
-    recordEvent(eventName, { tier, ok: false, verdict: 'drift_unverified', reasonCode: 'verify_unprovable' });
-    const detail = !commands.length ? emptyMessage : `unprovable Verify command(s): ${unprovable.map((u) => u.c).join(', ')}`;
-    die(`synced ${baseBranch} drift into ${targetLabel}, but refusing to fast-forward ${baseBranch} unverified (${detail}); run Verify in ${verifyCwd} or re-run with --verify "<cmd>"`, 20);
+function readDriftMarker(markerPath) {
+  if (!markerPath || !fs.existsSync(markerPath)) return null;
+  const raw = fs.readFileSync(markerPath, 'utf8').trim();
+  if (!raw) return {};
+  try {
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === 'object' ? obj : { baseSha: raw };
+  } catch {
+    return { baseSha: raw };
   }
-  const results = [];
-  for (const cmd of commands) {
-    const res = await runVerifyCommand(cmd, { cwd: verifyCwd, timeout, streamToStdout: !json });
-    results.push({ command: cmd, ok: res.ok, status: res.status, durationMs: res.durationMs });
-    if (!res.ok) {
-      recordEvent(eventName, { tier, ok: false, verdict: 'drift_verify_failed', reasonCode: 'verify_failed' });
-      die(`synced ${baseBranch} drift into ${targetLabel}, but post-sync Verify failed (command=${cmd}, status=${res.status}); ${baseBranch} was NOT updated — fix in ${verifyCwd} before merging`, 20);
-    }
-  }
-  return results;
 }
 
 async function runVerifiedFastForwardMerge({
-  eventName,
-  tier,
-  branch,
-  baseBranch,
-  branchWt,
-  targetBaseWt,
-  baseShaBefore,
-  pendingDriftMarker,
-  driftMarker,
-  skipDriftVerify,
-  timeout,
-  json,
-  resolveVerifyCommands,
-  buildMarkerPayload,
-  onDriftVerified,
-  emptyVerifyMessage,
-  missingWtMessage,
-  dirtyWtMessage,
-  conflictHint = 'resolve manually and re-run Verify',
+  eventName, tier, branch, baseBranch, branchWt, targetBaseWt, baseShaBefore, pendingDriftMarker, driftMarker,
+  skipDriftVerify, timeout, json, resolveVerifyCommands, buildMarkerPayload, onDriftVerified,
+  emptyVerifyMessage, missingWtMessage, dirtyWtMessage, conflictHint = 'resolve manually and re-run Verify',
 }) {
+  const { recordEvent } = await import('./lib/telemetry.mjs');
+  const failMerge = (verdict, reasonCode, msg, code = 3) => {
+    recordEvent(eventName, { tier, ok: false, verdict, reasonCode });
+    die(msg, code);
+  };
   const drifted = runGit(targetBaseWt, ['merge-base', '--is-ancestor', baseShaBefore, branch]).status !== 0;
   let driftedSynced = Boolean(driftMarker);
   let driftVerified = false;
-  let driftVerifyResults = [];
+  const driftVerifyResults = [];
   if (drifted) {
     if (!branchWt) die(`${baseBranch} advanced past ${branch} base and ${branch} has no checked-out worktree to sync`, 3);
-    if (runGit(branchWt, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim()) {
-      die(`branch worktree ${branchWt} is dirty`, 3);
-    }
-    const syncMerge = runGit(branchWt, ['merge', '--no-ff', '--no-edit', baseBranch]);
-    if (syncMerge.status !== 0) {
+    if (porcelainRaw(branchWt).trim()) die(`branch worktree ${branchWt} is dirty`, 3);
+    if (runGit(branchWt, ['merge', '--no-ff', '--no-edit', baseBranch]).status !== 0) {
       runGit(branchWt, ['merge', '--abort']);
-      recordEvent(eventName, { tier, ok: false, verdict: 'conflict', reasonCode: 'merge_conflict' });
-      die(`${baseBranch} drifted and conflicts with ${branch}; ${conflictHint}`, 10);
+      failMerge('conflict', 'merge_conflict', `${baseBranch} drifted and conflicts with ${branch}; ${conflictHint}`, 10);
     }
     driftedSynced = true;
-    if (pendingDriftMarker) {
-      fs.writeFileSync(pendingDriftMarker, `${JSON.stringify(buildMarkerPayload())}\n`);
-    }
+    if (pendingDriftMarker) fs.writeFileSync(pendingDriftMarker, `${JSON.stringify(buildMarkerPayload())}\n`);
   }
   if (driftedSynced) {
     if (skipDriftVerify) {
       if (pendingDriftMarker && fs.existsSync(pendingDriftMarker)) fs.unlinkSync(pendingDriftMarker);
     } else {
-      if (!branchWt) {
-        recordEvent(eventName, { tier, ok: false, verdict: 'missing_wt', reasonCode: 'missing_wt' });
-        die(missingWtMessage, 3);
-      }
-      if (runGit(branchWt, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim()) {
-        recordEvent(eventName, { tier, ok: false, verdict: 'dirty_wt', reasonCode: 'dirty_wt' });
-        die(dirtyWtMessage, 3);
-      }
+      if (!branchWt) failMerge('missing_wt', 'missing_wt', missingWtMessage);
+      if (porcelainRaw(branchWt).trim()) failMerge('dirty_wt', 'dirty_wt', dirtyWtMessage);
+      const [{ proveVerifyCommand }, { runVerifyCommand }] = await Promise.all([import('./lib/verify-policy.mjs'), import('./lib/verify-runner.mjs')]);
       const cmds = resolveVerifyCommands();
-      driftVerifyResults = await runDriftVerifyBatch({
-        eventName,
-        tier,
-        commands: cmds,
-        verifyCwd: branchWt,
-        baseBranch,
-        targetLabel: branch,
-        timeout,
-        json,
-        emptyMessage: emptyVerifyMessage,
-      });
-      const syncedHead = runGit(branchWt, ['rev-parse', 'HEAD']).stdout.trim();
-      onDriftVerified?.(syncedHead);
+      const unprovable = cmds.map((c) => ({ c, ...proveVerifyCommand(c) })).filter((r) => !r.ok);
+      if (!cmds.length || unprovable.length) {
+        failMerge('drift_unverified', 'verify_unprovable', `synced ${baseBranch} drift into ${branch}, but refusing to fast-forward ${baseBranch} unverified (${!cmds.length ? emptyVerifyMessage : `unprovable Verify command(s): ${unprovable.map((u) => u.c).join(', ')}`}); run Verify in ${branchWt} or re-run with --verify "<cmd>"`, 20);
+      }
+      for (const cmd of cmds) {
+        const res = await runVerifyCommand(cmd, { cwd: branchWt, timeout, streamToStdout: !json });
+        driftVerifyResults.push({ command: cmd, ok: res.ok, status: res.status, durationMs: res.durationMs });
+        if (!res.ok) failMerge('drift_verify_failed', 'verify_failed', `synced ${baseBranch} drift into ${branch}, but post-sync Verify failed (command=${cmd}, status=${res.status}); ${baseBranch} was NOT updated — fix in ${branchWt} before merging`, 20);
+      }
+      onDriftVerified?.(shaOf(branchWt, 'HEAD'));
       if (pendingDriftMarker && fs.existsSync(pendingDriftMarker)) fs.unlinkSync(pendingDriftMarker);
       driftVerified = true;
     }
   }
   const ff = runGit(targetBaseWt, ['merge', '--ff-only', branch]);
-  if (ff.status !== 0) {
-    recordEvent(eventName, { tier, ok: false, verdict: 'ff_failed', reasonCode: 'ff_failed' });
-    die(`fast-forward merge into ${baseBranch} failed: ${ff.stderr}`, 1);
-  }
-  const mergedSha = runGit(targetBaseWt, ['rev-parse', 'HEAD']).stdout.trim();
+  if (ff.status !== 0) failMerge('ff_failed', 'ff_failed', `fast-forward merge into ${baseBranch} failed: ${ff.stderr}`, 1);
+  const mergedSha = shaOf(targetBaseWt, 'HEAD');
   recordEvent(eventName, { tier, ok: true, verdict: driftedSynced ? 'drift_synced' : 'clean', count: driftVerifyResults.length });
   return { rollbackSha: baseShaBefore, mergedSha, driftedSynced, driftVerified, driftVerifyResults };
 }
 
-function scanDirtyPrimary(primaryRoot) {
+function migrateDirtyPrimary(primaryRoot, _wtPath, hydrate) {
   const baseHead = runGit(primaryRoot, ['rev-parse', 'HEAD']);
   if (baseHead.status !== 0) die(`cannot resolve HEAD in ${primaryRoot}: ${baseHead.stderr}`);
   const baseSha = baseHead.stdout.trim();
@@ -284,483 +373,295 @@ function scanDirtyPrimary(primaryRoot) {
     }
     hasTrackedChanges = true;
     if (code[0] === 'R' || code[0] === 'C') {
-      const fromPath = parts[++i];
-      if (code[0] === 'R' && fromPath) deletedSet.add(fromPath);
+      const from = parts[++i];
+      if (code[0] === 'R' && from) deletedSet.add(from);
     }
+    let exists = false;
     try {
       fs.lstatSync(path.join(primaryRoot, filePath));
+      exists = true;
+    } catch {}
+    if (exists) {
       migratedSet.add(filePath);
       deletedSet.delete(filePath);
-    } catch {
+    } else {
       deletedSet.add(filePath);
       migratedSet.delete(filePath);
     }
   }
+  const [migratedFiles, deletedFiles] = [[...migratedSet].sort(), [...deletedSet].sort()];
   return {
-    baseSha,
-    migratedFiles: [...migratedSet].sort(),
-    deletedFiles: [...deletedSet].sort(),
-    untrackedFiles,
-    hasTrackedChanges,
+    baseSha, migratedFiles, deletedFiles,
+    commit: (targetWt) => {
+      for (const rel of migratedFiles) {
+        const [src, dst] = [path.join(primaryRoot, rel), path.join(targetWt, rel)];
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        const st = fs.lstatSync(src);
+        if (st.isSymbolicLink()) {
+          const t = fs.readlinkSync(src);
+          try { fs.unlinkSync(dst); } catch {}
+          fs.symlinkSync(t, dst);
+          if (fs.readlinkSync(dst) !== t) die(`symlink verification failed for ${rel}`, 1);
+        } else {
+          fs.copyFileSync(src, dst);
+          fs.chmodSync(dst, st.mode & 0o777);
+          if (fs.lstatSync(dst).size !== st.size) die(`size verification failed for ${rel}`, 1);
+        }
+      }
+      for (const rel of deletedFiles) {
+        const dst = path.join(targetWt, rel);
+        fs.rmSync(dst, { force: true });
+        let still = true;
+        try { fs.lstatSync(dst); } catch { still = false; }
+        if (still) die(`deletion verification failed for ${rel}`, 1);
+      }
+      for (const rel of untrackedFiles) {
+        const src = path.join(primaryRoot, rel);
+        fs.rmSync(src, { force: true });
+        for (let dir = path.dirname(src); dir.startsWith(`${primaryRoot}${path.sep}`); dir = path.dirname(dir)) {
+          try {
+            if (fs.readdirSync(dir).length) break;
+            fs.rmdirSync(dir);
+          } catch {
+            break;
+          }
+        }
+      }
+      if (hasTrackedChanges) {
+        const reset = runGit(primaryRoot, ['reset', '--hard', '-q', 'HEAD']);
+        if (reset.status !== 0) die(`git reset --hard HEAD failed in primary ${primaryRoot}: ${reset.stderr}`, 1);
+      }
+      const primaryCheck = runGit(primaryRoot, ['status', '--porcelain=v1']);
+      if (primaryCheck.status !== 0 || primaryCheck.stdout.trim() !== '') die(`primary checkout ${primaryRoot} is not clean after migration`, 1);
+      return hydrate ? hydrateWorktree(targetWt) : null;
+    },
   };
 }
 
-function applyPrimaryMigrationToWorktree({ primaryRoot, wtPath, migratedFiles, deletedFiles, untrackedFiles, hasTrackedChanges }) {
-  for (const rel of migratedFiles) {
-    const src = path.join(primaryRoot, rel);
-    const dst = path.join(wtPath, rel);
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    const st = fs.lstatSync(src);
-    if (st.isSymbolicLink()) {
-      const target = fs.readlinkSync(src);
-      try { fs.unlinkSync(dst); } catch {}
-      fs.symlinkSync(target, dst);
-      if (fs.readlinkSync(dst) !== target) die(`symlink verification failed for ${rel}`, 1);
-    } else {
-      fs.copyFileSync(src, dst);
-      fs.chmodSync(dst, st.mode & 0o777);
-      if (fs.lstatSync(dst).size !== st.size) die(`size verification failed for ${rel}`, 1);
-    }
-  }
-  for (const rel of deletedFiles) {
-    const dst = path.join(wtPath, rel);
-    fs.rmSync(dst, { force: true });
-    let stillThere = true;
-    try { fs.lstatSync(dst); } catch { stillThere = false; }
-    if (stillThere) die(`deletion verification failed for ${rel}`, 1);
-  }
-  for (const rel of untrackedFiles) {
-    const src = path.join(primaryRoot, rel);
-    fs.rmSync(src, { force: true });
-    let dir = path.dirname(src);
-    while (dir.startsWith(`${primaryRoot}${path.sep}`)) {
-      try {
-        if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
-        else break;
-      } catch { break; }
-      dir = path.dirname(dir);
-    }
-  }
-  if (hasTrackedChanges) {
-    const reset = runGit(primaryRoot, ['reset', '--hard', '-q', 'HEAD']);
-    if (reset.status !== 0) die(`git reset --hard HEAD failed in primary ${primaryRoot}: ${reset.stderr}`, 1);
-  }
-  const primaryCheck = runGit(primaryRoot, ['status', '--porcelain=v1']);
-  if (primaryCheck.status !== 0 || primaryCheck.stdout.trim() !== '') {
-    die(`primary checkout ${primaryRoot} is not clean after migration`, 1);
-  }
-}
+const FORWARD_SCRIPTS = {
+  brief: 'brief.mjs', 'worker-check': 'worker-check.mjs', 'tier2-verify': 'tier2-verify.mjs',
+  freeze: 'freeze-check.mjs', profiles: 'profiles-check.mjs', preflight: 'preflight.mjs',
+  scenarios: 'scenarios.mjs', 'risk-scan': 'risk-scan.mjs',
+};
 
 if (command === 'acceptance') {
   const [sub, ...subRest] = rest;
   if (sub === 'sync') forward('acceptance-sync.mjs', subRest);
+  if (sub === 'run') {
+    const forwarded = [...rest];
+    let changeIdx = -1;
+    let evidenceIdx = -1;
+    for (let i = 1; i < forwarded.length; i += 1) {
+      const tok = forwarded[i];
+      if (tok === '--evidence' || tok === '--source' || tok === '--timeout') {
+        if (tok === '--evidence' && i + 1 < forwarded.length) evidenceIdx = i + 1;
+        i += 1;
+      } else if (!tok.startsWith('--') && changeIdx === -1) changeIdx = i;
+    }
+    if (changeIdx !== -1 && fs.existsSync(forwarded[changeIdx])) {
+      const absChange = fs.realpathSync(path.resolve(forwarded[changeIdx]));
+      const repoRoot = repoTopLevel(absChange);
+      const relChange = repoRoot ? relInside(repoRoot, absChange) : null;
+      const intBranch = `integration/${path.basename(absChange)}`;
+      const intWtRaw = repoRoot && relChange && headBranchOf(repoRoot) !== intBranch ? worktreeForBranch(repoRoot, intBranch) : null;
+      const intWt = intWtRaw ? fs.realpathSync(intWtRaw) : null;
+      if (intWt && intWt !== repoRoot && fs.existsSync(path.join(intWt, relChange, 'acceptance.md'))) {
+        forwarded[changeIdx] = path.join(intWt, relChange);
+        if (evidenceIdx !== -1) forwarded[evidenceIdx] = path.resolve(forwarded[evidenceIdx]);
+        forward('acceptance-run.mjs', forwarded, intWt);
+      }
+    }
+  }
   forward('acceptance-run.mjs');
-} else if (command === 'brief') {
-  forward('brief.mjs');
-} else if (command === 'worker-check') {
-  forward('worker-check.mjs');
-} else if (command === 'tier2-verify') {
-  forward('tier2-verify.mjs');
-} else if (command === 'freeze') {
-  forward('freeze-check.mjs');
-} else if (command === 'profiles') {
-  forward('profiles-check.mjs');
-} else if (command === 'preflight') {
-  forward('preflight.mjs');
-} else if (command === 'scenarios') {
-  forward('scenarios.mjs');
-} else if (command === 'risk-scan') {
-  forward('risk-scan.mjs');
+} else if (Object.hasOwn(FORWARD_SCRIPTS, command)) {
+  forward(FORWARD_SCRIPTS[command]);
 } else if (command === 'inspect') {
-  let parsed;
-  try { parsed = parseOptions(rest, { json: 'boolean' }); } catch (error) { die(error.message); }
+  const parsed = parseOrDie({ json: 'boolean' });
   if (parsed.positional.length !== 1) die('inspect needs <change-dir>');
   const dir = path.resolve(parsed.positional[0]);
-  const parseChild = (scriptName, childArgs) => {
-    const res = spawnSync(process.execPath, [path.join(HOME, scriptName), ...childArgs], { encoding: 'utf8' });
-    let data = null;
-    try { data = JSON.parse(res.stdout); } catch { data = null; }
-    return { status: res.status ?? 1, data, stderr: res.stderr.trim() };
-  };
-  const ns = parseChild('namespace.mjs', [dir, '--json']);
-  const sc = parseChild('scenarios.mjs', [dir, '--json']);
-  const hs = parseChild('r0-hotspots.mjs', [dir]);
+  const [ns, sc, hs] = [runJsonSub('namespace.mjs', [dir, '--json']), runJsonSub('scenarios.mjs', [dir, '--json']), runJsonSub('r0-hotspots.mjs', [dir])];
   const ok = ns.status === 0 && sc.status === 0 && hs.status === 0;
-  if (parsed.options.json) {
-    console.log(JSON.stringify({
-      change: dir,
-      ok,
-      namespace: { exit: ns.status, ...(ns.data ?? { error: ns.stderr }) },
-      scenarios: { exit: sc.status, ...(sc.data ?? { error: sc.stderr }) },
-      hotspots: { exit: hs.status, ...(hs.data ?? { error: hs.stderr }) },
-    }, null, 2));
-  } else {
+  emitOut(parsed.options.json, {
+    change: dir, ok,
+    namespace: { exit: ns.status, ...(ns.data ?? { error: ns.stderr }) },
+    scenarios: { exit: sc.status, ...(sc.data ?? { error: sc.stderr }) },
+    hotspots: { exit: hs.status, ...(hs.data ?? { error: hs.stderr }) },
+  }, () => {
     console.log(`[inspect] ${dir} (ok=${ok})`);
     console.log(`- namespace: exit=${ns.status} prefixes=${ns.data?.scenarios?.length ?? 0}`);
     console.log(`- scenarios: exit=${sc.status} declared=${sc.data?.scenarios?.length ?? 0} undeclaredClaims=${sc.data?.undeclaredClaims?.length ?? 0}`);
     console.log(`- hotspots: exit=${hs.status} tasks=${hs.data?.tasks?.length ?? 0} requirements=${hs.data?.requirements?.length ?? 0}`);
     for (const sub of [ns, sc, hs]) if (sub.status !== 0 && sub.stderr) console.error(sub.stderr);
-  }
+  });
   process.exit(ok ? 0 : 1);
 } else if (command === 'report') {
-  let parsed;
-  try { parsed = parseOptions(rest, { days: 'value', json: 'boolean' }); } catch (error) { die(error.message); }
+  const parsed = parseOrDie({ days: 'value', json: 'boolean' });
   if (parsed.positional.length > 0) die('report takes no positional arguments');
   const days = parsed.options.days ? Number(parsed.options.days) : 7;
   if (!Number.isFinite(days) || days <= 0) die('--days must be a positive number');
-  const summary = summarizeTelemetry({ days });
-  if (parsed.options.json) {
-    console.log(JSON.stringify(summary, null, 2));
-  } else {
-    console.log(`[report] window=${summary.windowDays}d events=${summary.totalEvents} file=${summary.file}`);
-    console.log(`- tool_guard: rewrite=${summary.hookActions.rewrite} deny=${summary.hookActions.deny} advise=${summary.hookActions.advise}`);
-    console.log(`- tier2_verify: total=${summary.verify.total} pass=${summary.verify.pass} review_required=${summary.verify.reviewRequired} fail=${summary.verify.fail} unprovable=${summary.verify.unprovableRejections}`);
-    console.log(`- worker_check: total=${summary.workerCheck.total} pass=${summary.workerCheck.pass} fail=${summary.workerCheck.fail}`);
-    console.log(`- tier_stop blocks: total=${summary.stopBlocks.total}`);
-    if (summary.tierWrite && (summary.tierWrite.ask || summary.tierWrite.deny)) {
-      console.log(`- tier_write: ask=${summary.tierWrite.ask} deny=${summary.tierWrite.deny}`);
-    }
-    if (summary.freezeCheck?.total) {
-      console.log(`- freeze_check: total=${summary.freezeCheck.total} pipeline=${summary.freezeCheck.pipeline} handoff=${summary.freezeCheck.handoff} failed=${summary.freezeCheck.failed}`);
-    }
-    if (summary.mergeTask?.total) {
-      console.log(`- merge_task: total=${summary.mergeTask.total} pass=${summary.mergeTask.pass} fail=${summary.mergeTask.fail}`);
-    }
-    if (summary.cp2Merge?.total) {
-      console.log(`- cp2_merge: total=${summary.cp2Merge.total} pass=${summary.cp2Merge.pass} fail=${summary.cp2Merge.fail} drift_synced=${summary.cp2Merge.driftSynced}`);
-    }
-    if (summary.reviews?.total) {
-      console.log(`- reviews: total=${summary.reviews.total} pass=${summary.reviews.pass} blocked=${summary.reviews.blocked} incomplete=${summary.reviews.incomplete} human_accept=${summary.reviews.humanAccept}`);
-    }
-    const ns = summary.northStar || {};
-    const nsItems = [
-      ns.tier2PassRate !== null ? `tier2_pass=${ns.tier2PassRate}%` : null,
-      ns.workerFirstPassRate !== null ? `worker_pass=${ns.workerFirstPassRate}%` : null,
-      ns.mergePassRate !== null ? `merge_pass=${ns.mergePassRate}%` : null,
-      ns.tier3HandoffRate !== null ? `tier3_handoff=${ns.tier3HandoffRate}%` : null,
-    ].filter(Boolean);
-    if (nsItems.length) console.log(`- north_star: ${nsItems.join(', ')}`);
-    if (summary.pruneCandidates?.length) {
-      console.log(`- prune_candidates (${summary.windowDays}d 0-hit): ${summary.pruneCandidates.join(', ')}`);
-    }
-    if (summary.topReasonCodes.length) {
-      console.log(`- top reasons: ${summary.topReasonCodes.slice(0, 8).map((r) => `${r.code}=${r.count}`).join(', ')}`);
-    }
-  }
-  process.exit(0);
+  const { summarizeTelemetry } = await import('./lib/telemetry.mjs');
+  const s = summarizeTelemetry({ days });
+  emitOut(parsed.options.json, s, () => {
+    const lines = [
+      `[report] window=${s.windowDays}d events=${s.totalEvents} file=${s.file}`,
+      `- tool_guard: rewrite=${s.hookActions.rewrite} deny=${s.hookActions.deny} advise=${s.hookActions.advise}`,
+      `- tier2_verify: total=${s.verify.total} pass=${s.verify.pass} review_required=${s.verify.reviewRequired} fail=${s.verify.fail} unprovable=${s.verify.unprovableRejections}`,
+      `- worker_check: total=${s.workerCheck.total} pass=${s.workerCheck.pass} fail=${s.workerCheck.fail}`,
+      `- tier_stop blocks: total=${s.stopBlocks.total}`,
+    ];
+    if (s.tierWrite.ask || s.tierWrite.deny) lines.push(`- tier_write: ask=${s.tierWrite.ask} deny=${s.tierWrite.deny}`);
+    if (s.freezeCheck.total) lines.push(`- freeze_check: total=${s.freezeCheck.total} pipeline=${s.freezeCheck.pipeline} handoff=${s.freezeCheck.handoff} failed=${s.freezeCheck.failed}`);
+    if (s.mergeTask.total) lines.push(`- merge_task: total=${s.mergeTask.total} pass=${s.mergeTask.pass} fail=${s.mergeTask.fail}`);
+    if (s.cp2Merge.total) lines.push(`- cp2_merge: total=${s.cp2Merge.total} pass=${s.cp2Merge.pass} fail=${s.cp2Merge.fail} drift_synced=${s.cp2Merge.driftSynced}`);
+    if (s.reviews.total) lines.push(`- reviews: total=${s.reviews.total} pass=${s.reviews.pass} blocked=${s.reviews.blocked} incomplete=${s.reviews.incomplete} human_accept=${s.reviews.humanAccept}`);
+    const ns = s.northStar || {};
+    const nsItems = [['tier2_pass', ns.tier2PassRate], ['worker_pass', ns.workerFirstPassRate], ['merge_pass', ns.mergePassRate], ['tier3_handoff', ns.tier3HandoffRate]].filter(([, v]) => v !== null).map(([k, v]) => `${k}=${v}%`);
+    if (nsItems.length) lines.push(`- north_star: ${nsItems.join(', ')}`);
+    if (s.pruneCandidates?.length) lines.push(`- prune_candidates (${s.windowDays}d 0-hit): ${s.pruneCandidates.join(', ')}`);
+    if (s.topReasonCodes.length) lines.push(`- top reasons: ${s.topReasonCodes.slice(0, 8).map((r) => `${r.code}=${r.count}`).join(', ')}`);
+    for (const l of lines) console.log(l);
+  });
 } else if (command === 'hydrate') {
-  let parsed;
-  try { parsed = parseOptions(rest, { json: 'boolean' }); } catch (error) { die(error.message); }
+  const parsed = parseOrDie({ json: 'boolean' });
   if (parsed.positional.length > 1) die('hydrate accepts at most one <dir>');
   const targetDir = path.resolve(parsed.positional[0] || process.cwd());
   if (!fs.existsSync(targetDir)) die(`missing directory: ${targetDir}`, 3);
-  const topRes = runGit(targetDir, ['rev-parse', '--show-toplevel']);
-  const rootDir = topRes.status === 0 ? fs.realpathSync(topRes.stdout.trim()) : targetDir;
-  const hydration = hydrateWorktree(rootDir);
-  if (parsed.options.json) {
-    console.log(JSON.stringify({ dir: rootDir, ...hydration }, null, 2));
-  } else {
-    console.log(`[hydrate] ${rootDir}: attempted=${hydration.attempted}${hydration.tool ? ` tool=${hydration.tool} ok=${hydration.ok}` : ` reason=${hydration.skippedReason}`}`);
-    if (hydration.attempted && !hydration.ok && hydration.error) console.error(hydration.error);
-  }
-  process.exit(hydration.attempted && !hydration.ok ? 1 : 0);
+  const rootDir = repoTopLevel(targetDir) || targetDir;
+  const h = hydrateWorktree(rootDir);
+  emitOut(parsed.options.json, { dir: rootDir, ...h }, () => {
+    console.log(`[hydrate] ${rootDir}: attempted=${h.attempted}${h.tool ? ` tool=${h.tool} ok=${h.ok}` : ` reason=${h.skippedReason}`}`);
+    if (h.attempted && !h.ok && h.error) console.error(h.error);
+  });
+  process.exit(h.attempted && !h.ok ? 1 : 0);
 } else if (command === 'record-review') {
-  let parsed;
-  try {
-    parsed = parseOptions(rest, {
-      mode: 'value',
-      verdict: 'value',
-      reviewer: 'value',
-      sha: 'value',
-      'change-dir': 'value',
-      'write-review-md': 'boolean',
-      reason: 'value',
-      cwd: 'value',
-      json: 'boolean',
-    });
-  } catch (error) { die(error.message); }
+  const parsed = parseOrDie({ mode: 'value', verdict: 'value', reviewer: 'value', sha: 'value', 'change-dir': 'value', 'write-review-md': 'boolean', reason: 'value', cwd: 'value', json: 'boolean' });
   if (parsed.positional.length > 0) die('record-review takes options only (--mode --verdict --reviewer ...)');
+  const { recordReview } = await import('./lib/review-record.mjs');
   try {
     const out = recordReview({
-      cwd: parsed.options.cwd || process.cwd(),
-      mode: parsed.options.mode,
-      verdict: parsed.options.verdict,
-      reviewer: parsed.options.reviewer,
-      sha: parsed.options.sha || 'HEAD',
-      changeDir: parsed.options['change-dir'] || null,
-      writeReviewMd: Boolean(parsed.options['write-review-md']),
-      reason: parsed.options.reason || '',
+      cwd: parsed.options.cwd || process.cwd(), mode: parsed.options.mode, verdict: parsed.options.verdict,
+      reviewer: parsed.options.reviewer, sha: parsed.options.sha || 'HEAD', changeDir: parsed.options['change-dir'] || null,
+      writeReviewMd: Boolean(parsed.options['write-review-md']), reason: parsed.options.reason || '',
     });
-    if (parsed.options.json) console.log(JSON.stringify(out, null, 2));
-    else console.log(`[record-review] ${out.line} (${out.targets.join(', ')})`);
-    process.exit(0);
-  } catch (error) {
-    die(error.message, 2);
-  }
+    emitOut(parsed.options.json, out, () => {
+      console.log(`[record-review] ${out.line} (${out.targets.join(', ')})`);
+      if (out.budgetExhausted && out.verdict === 'BLOCKED') {
+        console.log(`[record-review] ${out.mode.toUpperCase()} 1+1 review budget exhausted (${out.blockedRounds} BLOCKED rounds); escalate verbatim to human for --verdict HUMAN_ACCEPT or Terminate (see templates/approvals.md).`);
+      }
+    });
+  } catch (err) { die(err.message, 2); }
 } else if (command === 'plan') {
-  let parsed;
-  try { parsed = parseOptions(rest, planOptions); } catch (error) { die(error.message); }
+  const parsed = parseOrDie(planOptions);
   if (parsed.positional.length !== 1) die('plan needs <change-dir>');
   const dir = changeDirOf(parsed.positional[0]);
-  for (const warning of hookWarnings(path.basename(dir))) console.error(`[pipeline-run] ${warning}`);
+  for (const w of hookWarnings(path.basename(dir))) console.error(`[pipeline-run] ${w}`);
   forward('next-actions.mjs');
 } else if (command === 'install-hook') {
-  let parsed;
-  try { parsed = parseOptions(rest, { 'replace-hooks': 'boolean' }); } catch (error) { die(error.message); }
-  const targets = parsed.positional.length ? parsed.positional.map((item) => path.resolve(item)) : [process.cwd()];
-  let failed = false;
-  for (const target of targets) {
-    if (!fs.existsSync(target)) die(`no worktree at ${target}`, 3);
-    const probe = runGit(target, ['rev-parse', '--is-inside-work-tree']);
-    if (probe.status !== 0) die(`not a git worktree: ${target}`, 3);
-    const displaced = [];
-    const configured = runGit(target, ['config', '--get', 'core.hooksPath']);
-    const current = configured.status === 0 ? configured.stdout.trim() : '';
-    if (current && path.resolve(target, current) !== path.resolve(HOOKS_DIR)) {
-      displaced.push(`core.hooksPath=${current}`);
-    }
-    const commonDir = runGit(target, ['rev-parse', '--git-common-dir']);
-    if (commonDir.status === 0) {
-      const dir = path.resolve(target, commonDir.stdout.trim(), 'hooks');
-      const entries = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
-      for (const name of entries.sort()) {
-        if (name.endsWith('.sample')) continue;
-        const file = path.join(dir, name);
-        try {
-          if (fs.statSync(file).isFile() && (fs.statSync(file).mode & 0o111)) displaced.push(file);
-        } catch {}
-      }
-    }
-    if (displaced.length && !parsed.options['replace-hooks']) {
-      for (const item of displaced) console.error(`displaced: ${item}`);
-      console.error(`[pipeline-run] ${target} already has hooks this install would displace: ${displaced.join(', ')}; re-run with --replace-hooks after confirming replacing them is intended`);
-      failed = true;
-      continue;
-    }
-    const enable = runGit(target, ['config', 'extensions.worktreeConfig', 'true']);
-    if (enable.status !== 0) { console.error(`[pipeline-run] cannot enable worktreeConfig in ${target}: ${enable.stderr.trim()}`); failed = true; continue; }
-    const set = runGit(target, ['config', '--worktree', 'core.hooksPath', HOOKS_DIR]);
-    if (set.status !== 0) { console.error(`[pipeline-run] cannot set core.hooksPath in ${target}: ${set.stderr.trim()}`); failed = true; continue; }
-    for (const item of displaced) console.log(`replaced: ${item}`);
-    console.log(`hook installed: ${target}`);
-  }
-  process.exit(failed ? 1 : 0);
+  const parsed = parseOrDie({ 'replace-hooks': 'boolean' });
+  const targets = parsed.positional.length ? parsed.positional.map((i) => path.resolve(i)) : [process.cwd()];
+  process.exit(installHooks(targets, Boolean(parsed.options['replace-hooks'])).ok ? 0 : 1);
 } else if (command === 'merge') {
-  let parsed;
-  try { parsed = parseOptions(rest, { timeout: 'value', 'allow-attempt-over': 'boolean', 'allow-test-infra': 'boolean' }); } catch (error) { die(error.message); }
+  const parsed = parseOrDie({ timeout: 'value', 'allow-attempt-over': 'boolean', 'allow-test-infra': 'boolean' });
   if (parsed.positional.length !== 2) die('merge needs <change-dir> <task-id>');
   const dir = changeDirOf(parsed.positional[0]);
   const taskId = parsed.positional[1];
-  const mergeOptions = [];
-  if (parsed.options.timeout !== undefined) mergeOptions.push(`--timeout=${parsed.options.timeout}`);
-  if (parsed.options['allow-attempt-over']) mergeOptions.push('--allow-attempt-over');
-  if (parsed.options['allow-test-infra']) mergeOptions.push('--allow-test-infra');
+  const mergeOpts = [
+    ...(parsed.options.timeout !== undefined ? [`--timeout=${parsed.options.timeout}`] : []),
+    ...(parsed.options['allow-attempt-over'] ? ['--allow-attempt-over'] : []),
+    ...(parsed.options['allow-test-infra'] ? ['--allow-test-infra'] : []),
+  ];
   const change = path.basename(dir);
-  const refs = runGit(undefined, ['for-each-ref', '--format=%(refname:short)', `refs/heads/task/${change}/`]).stdout
-    .split('\n').map((line) => line.trim()).filter(Boolean);
-  const candidates = refs
-    .filter((ref) => ref === `task/${change}/${taskId}` || ref.startsWith(`task/${change}/${taskId}-a`))
-    .sort((a, b) => Number(a.match(/-a(\d+)$/)?.[1] ?? 1) - Number(b.match(/-a(\d+)$/)?.[1] ?? 1));
-  const branch = candidates.at(-1);
+  const intWt = worktreeForBranch(repoTopLevel(dir) || process.cwd(), `integration/${change}`);
+  const mergeCwd = intWt ? fs.realpathSync(intWt) : undefined;
+  const branch = taskAttemptRefs(mergeCwd, change, taskId).at(-1);
   if (!branch) die(`no branch for ${taskId} under task/${change}/`, 3);
-  forward('merge-task.mjs', [branch, taskId, ...mergeOptions]);
+  forward('merge-task.mjs', [branch, taskId, ...mergeOpts], mergeCwd);
 } else if (command === 'cleanup') {
+  const { runCleanup } = await import('./lib/cleanup.mjs');
   process.exit(runCleanup(rest));
 } else if (command === 'prepare-author') {
-  let parsed;
-  try {
-    parsed = parseOptions(rest, {
-      repo: 'value',
-      schema: 'value',
-      scaffold: 'boolean',
-      capability: 'value',
-      hydrate: 'boolean',
-      base: 'value',
-      json: 'boolean',
-    });
-  } catch (error) { die(error.message); }
+  const parsed = parseOrDie({ repo: 'value', schema: 'value', scaffold: 'boolean', capability: 'value', hydrate: 'boolean', base: 'value', json: 'boolean' });
   if (parsed.positional.length !== 1) die('prepare-author needs <change-dir>');
   const schema = parsed.options.schema || 'paseo-pipeline';
-  if (!['paseo-pipeline', 'paseo-tier2'].includes(schema)) {
-    die(`prepare-author --schema must be paseo-pipeline or paseo-tier2, got "${schema}"`);
-  }
+  if (!['paseo-pipeline', 'paseo-tier2'].includes(schema)) die(`prepare-author --schema must be paseo-pipeline or paseo-tier2, got "${schema}"`);
   const dir = path.resolve(parsed.positional[0]);
   const change = path.basename(dir);
-  const existingAncestor = (target) => {
-    let cur = path.resolve(target);
-    while (!fs.existsSync(cur)) {
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-    return fs.existsSync(cur) ? cur : process.cwd();
-  };
-  const repoProbe = parsed.options.repo ? path.resolve(parsed.options.repo) : existingAncestor(dir);
-  const repoTop = runGit(repoProbe, ['rev-parse', '--show-toplevel']);
-  if (repoTop.status !== 0) die('prepare-author must run inside a git repository', 3);
-  const root = fs.realpathSync(repoTop.stdout.trim());
+  const root = repoTopLevel(parsed.options.repo ? path.resolve(parsed.options.repo) : existingAncestor(dir));
+  if (!root) die('prepare-author must run inside a git repository', 3);
 
   fs.mkdirSync(dir, { recursive: true });
   const openspecYaml = path.join(dir, '.openspec.yaml');
-  if (!fs.existsSync(openspecYaml)) {
-    fs.writeFileSync(openspecYaml, `schema: ${schema}\ncreated: ${new Date().toISOString().slice(0, 10)}\n`);
-  }
+  if (!fs.existsSync(openspecYaml)) fs.writeFileSync(openspecYaml, `schema: ${schema}\ncreated: ${new Date().toISOString().slice(0, 10)}\n`);
 
-  const head = runGit(root, ['rev-parse', 'HEAD']).stdout.trim();
-  const branch = runGit(root, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim() || 'DETACHED';
-  const dirtyLines = runGit(root, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.split('\n').filter(Boolean);
-  const dirtyCount = dirtyLines.length;
-  const baseCandidate = parsed.options.base
-    || ['main', 'master'].find((name) => runGit(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]).status === 0)
-    || null;
-  const revCounts = (left, right) => {
-    const r = runGit(root, ['rev-list', '--left-right', '--count', `${left}...${right}`]);
-    if (r.status !== 0) return null;
-    const [a, b] = r.stdout.trim().split(/\s+/).map((n) => Number.parseInt(n, 10));
-    return Number.isInteger(a) && Number.isInteger(b) ? { behind: a, ahead: b } : null;
+  const head = shaOf(root, 'HEAD');
+  const branch = headBranchOf(root) || 'DETACHED';
+  const dirtyCount = porcelainRaw(root).split('\n').filter(Boolean).length;
+  const baseCandidate = parsed.options.base || defaultBranchOf(root) || null;
+  const revCounts = (l, r) => {
+    const res = runGit(root, ['rev-list', '--left-right', '--count', `${l}...${r}`]);
+    if (res.status !== 0) return null;
+    const [behind, ahead] = res.stdout.trim().split(/\s+/).map((n) => Number.parseInt(n, 10));
+    return Number.isInteger(behind) && Number.isInteger(ahead) ? { behind, ahead } : null;
   };
   const drift = {
     base: baseCandidate,
     headVsBase: baseCandidate ? revCounts(baseCandidate, 'HEAD') : null,
-    originVsBase: baseCandidate && runGit(root, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${baseCandidate}`]).status === 0
-      ? revCounts(baseCandidate, `origin/${baseCandidate}`)
-      : null,
+    originVsBase: baseCandidate && resolveCommit(root, `refs/remotes/origin/${baseCandidate}`) ? revCounts(baseCandidate, `origin/${baseCandidate}`) : null,
   };
-
   const hydration = parsed.options.hydrate ? hydrateWorktree(root) : null;
-  if (hydration?.attempted && !hydration.ok) {
-    console.error(`[pipeline-run] WARN hydration via ${hydration.tool} failed (exit=${hydration.status}): ${hydration.error || 'unknown error'}`);
-  }
-
-  const runJson = (scriptName, scriptArgs) => {
-    const res = spawnSync(process.execPath, [path.join(HOME, scriptName), ...scriptArgs], { cwd: root, encoding: 'utf8' });
-    let data = null;
-    try { data = JSON.parse(res.stdout); } catch { data = null; }
-    return { status: res.status ?? 1, data, stdout: res.stdout.trim(), stderr: res.stderr.trim() };
-  };
-  const preflightRes = runJson('preflight.mjs', [root, '--json']);
-  const namespaceRes = runJson('namespace.mjs', [dir, '--json']);
-
-  const proposalPath = path.join(dir, 'proposal.md');
-  let ruleCount = 0;
-  let capabilityCount = 0;
-  if (fs.existsSync(proposalPath)) {
-    const prop = fs.readFileSync(proposalPath, 'utf8');
-    const what = prop.split(/^##\s+What Changes\s*$/m)[1]?.split(/^##\s+/m)[0] ?? '';
-    ruleCount = (what.match(/^\s*[-*]\s+R\d+\b/gm) || []).length;
-    const caps = prop.split(/^##\s+Capabilities\s*$/m)[1]?.split(/^##\s+/m)[0] ?? '';
-    capabilityCount = (caps.match(/^\s*[-*]\s+`/gm) || []).length;
-  }
+  warnHydration(hydration);
+  const [preflightRes, namespaceRes] = [runJsonSub('preflight.mjs', [root, '--json'], root), runJsonSub('namespace.mjs', [dir, '--json'], root)];
+  const proposalText = fs.existsSync(path.join(dir, 'proposal.md')) ? fs.readFileSync(path.join(dir, 'proposal.md'), 'utf8') : '';
+  const sectionCount = (h, pat) => (proposalText.split(h)[1]?.split(/^##\s+/m)[0]?.match(pat) || []).length;
+  const ruleCount = sectionCount(/^##\s+What Changes\s*$/m, /^\s*[-*]\s+R\d+\b/gm);
   const specsDir = path.join(dir, 'specs');
-  if (fs.existsSync(specsDir)) {
-    const capDirs = new Set();
-    const walk = (p) => {
-      for (const e of fs.readdirSync(p, { withFileTypes: true })) {
-        const full = path.join(p, e.name);
-        if (e.isDirectory()) walk(full);
-        else if (e.name === 'spec.md') {
-          const top = path.relative(specsDir, full).split(path.sep)[0];
-          if (top && top !== 'spec.md') capDirs.add(top);
-        }
-      }
-    };
-    walk(specsDir);
-    capabilityCount = Math.max(capabilityCount, capDirs.size);
-  }
+  const specFiles = walkFiles(specsDir, { match: (name) => name === 'spec.md' });
+  const capabilityCount = Math.max(
+    sectionCount(/^##\s+Capabilities\s*$/m, /^\s*[-*]\s+`/gm),
+    new Set(specFiles.filter((f) => f !== 'spec.md').map((f) => f.split('/')[0])).size,
+  );
+  const { findStaleChanges, scanScenarios } = await import('./lib/spec-scan.mjs');
   const stale = findStaleChanges(root, change);
-  const splitReasons = [];
-  if (ruleCount > 10) splitReasons.push(`rules=${ruleCount}>10`);
-  if (capabilityCount > 2) splitReasons.push(`capabilities=${capabilityCount}>2`);
+  const splitReasons = [...(ruleCount > 10 ? [`rules=${ruleCount}>10`] : []), ...(capabilityCount > 2 ? [`capabilities=${capabilityCount}>2`] : [])];
   const splitRecommended = splitReasons.length > 0;
-
-  const driftLine = (() => {
-    const parts = [];
-    if (drift.headVsBase) parts.push(`HEAD vs ${drift.base}: ahead=${drift.headVsBase.ahead}, behind=${drift.headVsBase.behind}`);
-    if (drift.originVsBase) parts.push(`${drift.base} vs origin/${drift.base}: local_only=${drift.originVsBase.behind}, origin_ahead=${drift.originVsBase.ahead}`);
-    return parts.join('; ') || 'none';
-  })();
-  const preflightSummary = preflightRes.data
-    ? `ok=${preflightRes.status === 0} findings=${preflightRes.data.findings?.length ?? 0}`
-    : `exit=${preflightRes.status}`;
-  const nsSummary = namespaceRes.data?.scenarios?.length
-    ? namespaceRes.data.scenarios.slice(0, 12).map((s) => `SCEN-${s.prefix}(next=${s.next})`).join(', ')
-    : 'none';
+  const driftLine = [
+    drift.headVsBase && `HEAD vs ${drift.base}: ahead=${drift.headVsBase.ahead}, behind=${drift.headVsBase.behind}`,
+    drift.originVsBase && `${drift.base} vs origin/${drift.base}: local_only=${drift.originVsBase.behind}, origin_ahead=${drift.originVsBase.ahead}`,
+  ].filter(Boolean).join('; ') || 'none';
+  const preflightSummary = preflightRes.data ? `ok=${preflightRes.status === 0} findings=${preflightRes.data.findings?.length ?? 0}` : `exit=${preflightRes.status}`;
+  const nsSummary = namespaceRes.data?.scenarios?.length ? namespaceRes.data.scenarios.slice(0, 12).map((s) => `SCEN-${s.prefix}(next=${s.next})`).join(', ') : 'none';
 
   const scaffolded = [];
   let suggestedScenarios = [];
-  const capSlug = String(parsed.options.capability || change)
-    .trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'core';
+  const capSlug = String(parsed.options.capability || change).trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'core';
   if (parsed.options.scaffold && schema === 'paseo-tier2') {
-    const alphaWords = capSlug.split('-').map((w) => w.replace(/[^a-z]/g, '')).filter(Boolean);
-    let prefix = alphaWords.length >= 3
-      ? alphaWords.slice(0, 4).map((w) => w[0]).join('').toUpperCase()
-      : (alphaWords.length === 2
-        ? `${alphaWords[0].slice(0, 2)}${alphaWords[1].slice(0, 2)}`.toUpperCase()
-        : (alphaWords[0] || capSlug.replace(/[^a-z]/g, '') || 'CAP').slice(0, 4).toUpperCase());
+    const aw = capSlug.split('-').map((w) => w.replace(/[^a-z]/g, '')).filter(Boolean);
+    let prefix = aw.length >= 3 ? aw.slice(0, 4).map((w) => w[0]).join('').toUpperCase()
+      : aw.length === 2 ? `${aw[0].slice(0, 2)}${aw[1].slice(0, 2)}`.toUpperCase() : (aw[0] || capSlug.replace(/[^a-z]/g, '') || 'CAP').slice(0, 4).toUpperCase();
     if (prefix.length < 2) prefix = `${prefix}X`.slice(0, 3);
-    const existingPrefix = (namespaceRes.data?.scenarios || []).find((item) => item.prefix === prefix);
+    const existingPrefix = (namespaceRes.data?.scenarios || []).find((i) => i.prefix === prefix);
     const nsNext = existingPrefix ? Math.max(1, Number(existingPrefix.next) || (Number(existingPrefix.max) + 1)) : 1;
     let localMax = 0;
     const scanPrefixText = (text) => {
       for (const found of scanScenarios(text)) {
-        const match = /^SCEN-(.*)-(\d+)$/.exec(found.id);
-        if (match && match[1] === prefix) localMax = Math.max(localMax, Number.parseInt(match[2], 10));
+        const m = /^SCEN-(.*)-(\d+)$/.exec(found.id);
+        if (m && m[1] === prefix) localMax = Math.max(localMax, Number.parseInt(m[2], 10));
       }
-      const rx = /\bSCEN-([A-Z0-9-]+)-(\d+)\b/g;
-      for (const m of String(text || '').matchAll(rx)) {
-        if (m[1] === prefix) localMax = Math.max(localMax, Number.parseInt(m[2], 10));
-      }
+      for (const m of String(text || '').matchAll(/\bSCEN-([A-Z0-9-]+)-(\d+)\b/g)) if (m[1] === prefix) localMax = Math.max(localMax, Number.parseInt(m[2], 10));
     };
-    if (fs.existsSync(specsDir)) {
-      const stack = [specsDir];
-      while (stack.length) {
-        const cur = stack.pop();
-        for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
-          const full = path.join(cur, ent.name);
-          if (ent.isDirectory()) stack.push(full);
-          else if (ent.isFile() && ent.name === 'spec.md') {
-            try { scanPrefixText(fs.readFileSync(full, 'utf8')); } catch {}
-          }
-        }
-      }
-    }
-    const existingTasksPath = path.join(dir, 'tasks.md');
-    if (fs.existsSync(existingTasksPath)) {
-      try { scanPrefixText(fs.readFileSync(existingTasksPath, 'utf8')); } catch {}
-    }
+    for (const rel of specFiles) try { scanPrefixText(fs.readFileSync(path.join(specsDir, rel), 'utf8')); } catch {}
+    try { if (fs.existsSync(path.join(dir, 'tasks.md'))) scanPrefixText(fs.readFileSync(path.join(dir, 'tasks.md'), 'utf8')); } catch {}
     const startNum = Math.max(nsNext, localMax + 1);
-    const scen01 = `SCEN-${prefix}-${String(startNum).padStart(2, '0')}`;
-    const scen02 = `SCEN-${prefix}-${String(startNum + 1).padStart(2, '0')}`;
+    const [scen01, scen02] = [startNum, startNum + 1].map((n) => `SCEN-${prefix}-${String(n).padStart(2, '0')}`);
     suggestedScenarios = [scen01, scen02];
-
-    const tplRoot = path.join(HOME, 'openspec-schema-tier2', 'templates');
-    const hasExistingSpec = (() => {
-      if (!fs.existsSync(specsDir)) return false;
-      const stack = [specsDir];
-      while (stack.length) {
-        const cur = stack.pop();
-        for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
-          if (ent.isFile() && ent.name === 'spec.md') return true;
-          if (ent.isDirectory()) stack.push(path.join(cur, ent.name));
-        }
-      }
-      return false;
-    })();
     const specTarget = path.join(specsDir, capSlug, 'spec.md');
-    if (!fs.existsSync(specTarget) && (parsed.options.capability || !hasExistingSpec)) {
-      fs.mkdirSync(path.dirname(specTarget), { recursive: true });
-      const specTpl = fs.readFileSync(path.join(tplRoot, 'spec.md'), 'utf8')
-        .replace(/SCEN-<CAP>-01/g, scen01)
-        .replace(/SCEN-<CAP>-02/g, scen02);
-      fs.writeFileSync(specTarget, specTpl);
+    if (!fs.existsSync(specTarget) && (parsed.options.capability || !specFiles.length)) {
+      writeScaffold('spec.md', specTarget, [[/SCEN-<CAP>-01/g, scen01], [/SCEN-<CAP>-02/g, scen02]]);
       scaffolded.push(path.relative(dir, specTarget).split(path.sep).join('/'));
     }
     const tasksTarget = path.join(dir, 'tasks.md');
     if (!fs.existsSync(tasksTarget)) {
-      const tasksTpl = fs.readFileSync(path.join(tplRoot, 'tasks.md'), 'utf8')
-        .replace(/SCEN-CAP-01/g, scen01)
-        .replace(/SCEN-CAP-02/g, scen02);
-      fs.writeFileSync(tasksTarget, tasksTpl);
+      writeScaffold('tasks.md', tasksTarget, [[/SCEN-CAP-01/g, scen01], [/SCEN-CAP-02/g, scen02]]);
       scaffolded.push('tasks.md');
     }
   }
@@ -777,345 +678,184 @@ if (command === 'acceptance') {
   ].join('\n');
 
   const factsPath = path.join(dir, 'baseline-facts.md');
-  let preservedBody = [
-    '## Verified Code Facts (Stage 1 — chanpin)',
-    '',
-    '<!-- Append objective path:line facts, real shapes/constraints, and capability gaps only. Keep total file <= 15KB. -->',
-    '',
-    '## Affected Existing Tests',
-    '',
-    '## Capability Gaps & Open Decisions',
-  ].join('\n');
+  let preservedBody = ['## Verified Code Facts (Stage 1 — chanpin)', '', '<!-- Append objective path:line facts, real shapes/constraints, and capability gaps only. Keep total file <= 15KB. -->', '', '## Affected Existing Tests', '', '## Capability Gaps & Open Decisions'].join('\n');
   if (fs.existsSync(factsPath)) {
     const existing = fs.readFileSync(factsPath, 'utf8');
     const endMarker = '<!-- STAGE0:END -->';
     const endIdx = existing.indexOf(endMarker);
-    if (endIdx !== -1) {
-      const tail = existing.slice(endIdx + endMarker.length).trim();
-      if (tail) preservedBody = tail;
-    } else {
-      const stripped = existing.replace(/^#\s+Baseline Facts\s*\r?\n+/i, '').trim();
-      if (stripped) preservedBody = stripped;
-    }
+    const tail = endIdx !== -1 ? existing.slice(endIdx + endMarker.length).trim() : existing.replace(/^#\s+Baseline Facts\s*\r?\n+/i, '').trim();
+    if (tail) preservedBody = tail;
   }
-  const fullFacts = `# Baseline Facts\n\n${stage0Block}\n\n${preservedBody}\n`;
-  fs.writeFileSync(factsPath, fullFacts);
+  fs.writeFileSync(factsPath, `# Baseline Facts\n\n${stage0Block}\n\n${preservedBody}\n`);
 
-  const nextCommands = schema === 'paseo-tier2'
-    ? [
-        `openspec validate ${change} --strict`,
-        `node "$PIPELINE_HOME"/pipeline-run.mjs tier2-verify ${baseCandidate || 'main'} --change-dir openspec/changes/${change}`,
-        `node "$PIPELINE_HOME"/pipeline-run.mjs brief tier2 --change ${change} --repo . --task T-01`,
-      ]
-    : [];
-
+  const nextCommands = schema === 'paseo-tier2' ? [
+    `openspec validate ${change} --strict`,
+    `node "$PIPELINE_HOME"/pipeline-run.mjs tier2-verify ${baseCandidate || 'main'} --change-dir openspec/changes/${change}`,
+    `node "$PIPELINE_HOME"/pipeline-run.mjs brief tier2 --change ${change} --repo . --task T-01`,
+  ] : [];
   const payload = {
-    change,
-    changeDir: dir,
-    schema,
-    repo: root,
-    head,
-    branch,
-    dirtyCount,
-    drift,
-    ...(hydration ? { hydration } : {}),
+    change, changeDir: dir, schema, repo: root, head, branch, dirtyCount, drift, ...(hydration ? { hydration } : {}),
     preflight: { exit: preflightRes.status, ...(preflightRes.data ? { findings: preflightRes.data.findings?.length ?? 0 } : {}) },
     namespace: { exit: namespaceRes.status, prefixes: namespaceRes.data?.scenarios?.length ?? 0 },
     baselineFactsPath: factsPath,
-    ...(scaffolded.length ? { scaffolded } : {}),
-    ...(suggestedScenarios.length ? { suggestedScenarios } : {}),
+    ...(scaffolded.length ? { scaffolded } : {}), ...(suggestedScenarios.length ? { suggestedScenarios } : {}),
     ...(nextCommands.length ? { nextCommands } : {}),
-    splitRecommended,
-    splitReasons,
-    staleChanges: stale.names,
-    ...(stale.advisory ? { staleAdvisory: stale.advisory } : {}),
-    ...(schema === 'paseo-pipeline' && !branch.startsWith('author/')
-      ? { worktreeNote: 'If dispatching hanlin in a separate branch-off worktree, pass/sync baseline-facts.md and remove untracked Stage 0 seeds from the default branch before CP-1 --ff-only merge.' }
-      : {}),
+    splitRecommended, splitReasons, staleChanges: stale.names, ...(stale.advisory ? { staleAdvisory: stale.advisory } : {}),
+    ...(schema === 'paseo-pipeline' && !branch.startsWith('author/') ? { worktreeNote: 'If dispatching hanlin in a separate branch-off worktree, pass/sync baseline-facts.md and remove untracked Stage 0 seeds from the default branch before CP-1 --ff-only merge.' } : {}),
   };
-  if (parsed.options.json) console.log(JSON.stringify(payload, null, 2));
-  else {
+  emitOut(parsed.options.json, payload, () => {
     console.log(`[prepare-author] ${change} (${schema}) @ ${head.slice(0, 7)} (${branch}, dirty=${dirtyCount})`);
     console.log(`- baseline-facts: ${factsPath}`);
     if (scaffolded.length) console.log(`- scaffolded: ${scaffolded.join(', ')} (suggested: ${suggestedScenarios.join(', ')})`);
-    console.log(`- drift: ${driftLine}`);
-    console.log(`- preflight: ${preflightSummary} | namespace prefixes: ${nsSummary}`);
+    console.log(`- drift: ${driftLine}\n- preflight: ${preflightSummary} | namespace prefixes: ${nsSummary}`);
     if (stale.advisory) console.log(`ADVISE ${stale.advisory}`);
     if (splitRecommended) console.log(`SPLIT_RECOMMENDED: ${splitReasons.join(', ')}`);
     if (nextCommands.length) {
       console.log('Next commands:');
-      for (const cmdLine of nextCommands) console.log(`  ${cmdLine}`);
+      for (const l of nextCommands) console.log(`  ${l}`);
     }
     if (payload.worktreeNote) console.log(`- note: ${payload.worktreeNote}`);
-  }
-} else if (command === 'prepare-task') {
-  let parsed;
-  try {
-    parsed = parseOptions(rest, {
-      'worktree-root': 'value',
-      'workspace-dir': 'value',
-      hydrate: 'boolean',
-      json: 'boolean',
-      'replace-hooks': 'boolean',
-      'new-attempt': 'boolean',
-      'allow-attempt-over': 'boolean',
-    });
-  } catch (error) { die(error.message); }
-  if (parsed.positional.length !== 2) die('prepare-task needs <change-dir> <task-id>');
+  });
+} else if (command === 'prepare-integration') {
+  const parsed = parseOrDie({ 'worktree-root': 'value', hydrate: 'boolean', 'replace-hooks': 'boolean', json: 'boolean' });
+  if (parsed.positional.length !== 1) die('prepare-integration needs <change-dir>');
   const dir = changeDirOf(parsed.positional[0]);
-  const taskId = parsed.positional[1];
+  const root = repoTopLevel(dir);
+  if (!root) die('prepare-integration must run inside a git repository', 3);
+  const out = ensureIntegrationCheckout({ dir, root, worktreeRoot: parsed.options['worktree-root'] || null, hydrate: Boolean(parsed.options.hydrate), replaceHooks: Boolean(parsed.options['replace-hooks']) });
+  emitOut(parsed.options.json, out, () => {
+    console.log(`prepared integration: branch=${out.branch} worktree=${out.worktree}`);
+    logHydration(out.hydration);
+  });
+} else if (command === 'prepare-task') {
+  const parsed = parseOrDie({ 'worktree-root': 'value', 'workspace-dir': 'value', hydrate: 'boolean', 'ensure-integration': 'boolean', json: 'boolean', 'replace-hooks': 'boolean', 'new-attempt': 'boolean', 'allow-attempt-over': 'boolean' });
+  if (parsed.positional.length !== 2) die('prepare-task needs <change-dir> <task-id>');
+  const [dir, taskId] = [changeDirOf(parsed.positional[0]), parsed.positional[1]];
   const change = path.basename(dir);
-  const { markdown } = readTasksMarkdown(dir, change);
-  const parsedTasks = parseTasks(markdown);
-  const task = parsedTasks.tasks.find((item) => item.id === taskId);
+  const [{ parseTasks }, { readTasksMarkdown }, { recommendedWorkerRole }] = await Promise.all([
+    import('./lib/tasks.mjs'), import('./lib/tasks-source.mjs'), import('./lib/roles.mjs'),
+  ]);
+  const task = parseTasks(readTasksMarkdown(dir, change).markdown).tasks.find((i) => i.id === taskId);
   if (!task) die(`unknown task ${taskId} in ${dir}`, 3);
-  const repoTop = runGit(dir, ['rev-parse', '--show-toplevel']);
-  if (repoTop.status !== 0) die('prepare-task must run inside a git repository', 3);
-  const root = fs.realpathSync(repoTop.stdout.trim());
-  const integrationRef = `integration/${change}`;
-  const baseCheck = runGit(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${integrationRef}`]);
-  const baseBranch = baseCheck.status === 0 ? integrationRef : 'HEAD';
+  const root = repoTopLevel(dir);
+  if (!root) die('prepare-task must run inside a git repository', 3);
+  if (parsed.options['ensure-integration']) ensureIntegrationCheckout({ dir, root, worktreeRoot: parsed.options['worktree-root'] || null, hydrate: Boolean(parsed.options.hydrate), replaceHooks: Boolean(parsed.options['replace-hooks']) });
 
-  const refs = runGit(root, ['for-each-ref', '--format=%(refname:short)', `refs/heads/task/${change}/`]).stdout
-    .split('\n').map((line) => line.trim()).filter(Boolean)
-    .filter((ref) => ref === `task/${change}/${taskId}` || ref.startsWith(`task/${change}/${taskId}-a`))
-    .sort((a, b) => Number(a.match(/-a(\d+)$/)?.[1] ?? 1) - Number(b.match(/-a(\d+)$/)?.[1] ?? 1));
+  const integrationRef = `integration/${change}`;
+  const baseBranch = resolveCommit(root, `refs/heads/${integrationRef}`) ? integrationRef : 'HEAD';
+  const refs = taskAttemptRefs(root, change, taskId);
   let branch = refs.at(-1) ?? `task/${change}/${taskId}`;
   if (parsed.options['new-attempt'] && refs.length > 0) {
-    const maxAttempt = Math.max(...refs.map((ref) => Number(ref.match(/-a(\d+)$/)?.[1] ?? 1)));
-    const nextAttempt = maxAttempt + 1;
-    if (nextAttempt > 3 && !parsed.options['allow-attempt-over']) {
-      die(`${taskId} attempt -a${nextAttempt} exceeds retry cap 3; record human approval and pass --allow-attempt-over`, 37);
-    }
+    const nextAttempt = Math.max(...refs.map((r) => Number(r.match(/-a(\d+)$/)?.[1] ?? 1))) + 1;
+    if (nextAttempt > 3 && !parsed.options['allow-attempt-over']) die(`${taskId} attempt -a${nextAttempt} exceeds retry cap 3; record human approval and pass --allow-attempt-over`, 37);
     branch = `task/${change}/${taskId}-a${nextAttempt}`;
-    const mkAttempt = runGit(root, ['branch', branch, baseBranch]);
-    if (mkAttempt.status !== 0) die(`cannot create branch ${branch}: ${mkAttempt.stderr.trim()}`, 1);
-  } else if (!refs.length) {
-    const mkBranch = runGit(root, ['branch', branch, baseBranch]);
-    if (mkBranch.status !== 0) die(`cannot create branch ${branch}: ${mkBranch.stderr.trim()}`, 1);
-  }
+    ensureBranch(root, branch, baseBranch);
+  } else if (!refs.length) ensureBranch(root, branch, baseBranch);
 
-  let worktreePath = null;
+  let worktreePath;
   if (parsed.options['workspace-dir']) {
     worktreePath = path.resolve(parsed.options['workspace-dir']);
     if (!fs.existsSync(worktreePath)) die(`no workspace directory at ${worktreePath}`, 3);
-    if (runGit(worktreePath, ['rev-parse', '--is-inside-work-tree']).status !== 0) {
-      die(`workspace is not a git worktree: ${worktreePath}`, 3);
-    }
-    if (commonGitDir(worktreePath) !== commonGitDir(root)) {
-      die(`workspace ${worktreePath} belongs to a different git repository`, 2);
-    }
+    if (runGit(worktreePath, ['rev-parse', '--is-inside-work-tree']).status !== 0) die(`workspace is not a git worktree: ${worktreePath}`, 3);
+    if (commonGitDir(worktreePath) !== commonGitDir(root)) die(`workspace ${worktreePath} belongs to a different git repository`, 2);
     worktreePath = fs.realpathSync(worktreePath);
-    const current = runGit(worktreePath, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
-    if (current !== branch) {
-      if (runGit(worktreePath, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim()) {
-        die(`workspace ${worktreePath} has uncommitted changes on ${current || 'HEAD'}`, 3);
-      }
+    const cur = headBranchOf(worktreePath);
+    if (cur !== branch) {
+      if (porcelainRaw(worktreePath).trim()) die(`workspace ${worktreePath} has uncommitted changes on ${cur || 'HEAD'}`, 3);
       const sw = runGit(worktreePath, ['checkout', branch]);
       if (sw.status !== 0) die(`cannot attach ${worktreePath} to ${branch}: ${sw.stderr.trim()}`, 1);
     }
   } else {
-    worktreePath = worktreeForBranch(root, branch);
-    if (!worktreePath) {
-      const defaultWtRoot = path.join(primaryWorktree(root) || root, '.claude', 'worktrees');
-      const wtRoot = parsed.options['worktree-root']
-        ? path.resolve(parsed.options['worktree-root'])
-        : defaultWtRoot;
-      fs.mkdirSync(wtRoot, { recursive: true });
-      const attemptSuffix = branch.match(/-a\d+$/)?.[0] ?? '';
-      worktreePath = path.join(wtRoot, `task-${change}-${taskId}${attemptSuffix}`);
-      const addWt = runGit(root, ['worktree', 'add', worktreePath, branch]);
-      if (addWt.status !== 0) die(`cannot create worktree ${worktreePath}: ${addWt.stderr.trim()}`, 1);
-    }
+    worktreePath = ensureBranchWorktree(root, branch, parsed.options['worktree-root'] || null, `task-${change}-${taskId}${branch.match(/-a\d+$/)?.[0] ?? ''}`, 'worktree').worktreePath;
   }
 
-  const hookArgs = [path.join(HOME, 'pipeline-run.mjs'), 'install-hook', worktreePath];
-  if (parsed.options['replace-hooks']) hookArgs.push('--replace-hooks');
-  const hookRes = spawnSync(process.execPath, hookArgs, { cwd: root, encoding: 'utf8' });
-  if (hookRes.status !== 0) die(`install-hook failed:\n${hookRes.stderr}${hookRes.stdout}`, hookRes.status ?? 1);
-
-  const hydration = parsed.options.hydrate ? hydrateWorktree(worktreePath) : null;
-  if (hydration?.attempted && !hydration.ok) {
-    console.error(`[pipeline-run] WARN hydration via ${hydration.tool} failed (exit=${hydration.status}): ${hydration.error || 'unknown error'}`);
-  }
-
+  const hydration = applyHooksAndHydrate(worktreePath, { replaceHooks: Boolean(parsed.options['replace-hooks']), hydrate: Boolean(parsed.options.hydrate) });
   const commits = runGit(worktreePath, ['log', '--format=%(trailers:key=Pipeline-Role,valueonly)', '--no-merges', `${baseBranch}..${branch}`]);
-  const hasCeshiCommit = commits.status === 0 && commits.stdout.split(/\r?\n/).some((r) => r.trim().toLowerCase() === 'ceshi');
-  const briefKind = task.review === 'strict' && !hasCeshiCommit ? 'tester' : 'worker';
+  const hasCeshi = commits.status === 0 && commits.stdout.split(/\r?\n/).some((r) => r.trim().toLowerCase() === 'ceshi');
+  const briefKind = task.review === 'strict' && !hasCeshi ? 'tester' : 'worker';
   const role = briefKind === 'tester' ? 'ceshi' : recommendedWorkerRole(task);
-  const briefRes = spawnSync(process.execPath, [path.join(HOME, 'brief.mjs'), briefKind, '--change', change, '--repo', root, '--task', taskId, '--json'], { cwd: root, encoding: 'utf8' });
-  if (briefRes.status !== 0) die(`brief failed:\n${briefRes.stderr}${briefRes.stdout}`, briefRes.status ?? 1);
-  const briefData = JSON.parse(briefRes.stdout);
+  const briefRes = runJsonSub('brief.mjs', [briefKind, '--change', change, '--repo', root, '--task', taskId, '--json'], root);
+  if (briefRes.status !== 0) die(`brief failed:\n${briefRes.stderr}${briefRes.stdout}`, briefRes.status);
   const titleFull = `[Pipeline] ${role} ${branch.slice(`task/${change}/`.length)} ${change}`;
   const out = {
-    change,
-    task: taskId,
-    branch,
-    base: baseBranch,
-    worktree: worktreePath,
-    role,
-    briefKind,
+    change, task: taskId, branch, base: baseBranch, worktree: worktreePath, role, briefKind,
     title: titleFull.length <= 60 ? titleFull : `[Pipeline] ${role} ${branch.slice(`task/${change}/`.length)}`,
-    labels: { 'pipeline.change': change },
-    prompt: briefData.prompt,
-    ...(hydration ? { hydration } : {}),
+    labels: { 'pipeline.change': change }, prompt: briefRes.data.prompt, ...(hydration ? { hydration } : {}),
   };
-  if (parsed.options.json) console.log(JSON.stringify(out, null, 2));
-  else {
+  emitOut(parsed.options.json, out, () => {
     console.log(`prepared ${taskId}: branch=${branch} worktree=${worktreePath} role=${role} briefKind=${briefKind}`);
-    if (hydration) console.log(`hydration: attempted=${hydration.attempted}${hydration.tool ? ` tool=${hydration.tool} ok=${hydration.ok}` : ` reason=${hydration.skippedReason}`}`);
+    logHydration(hydration);
     console.log(`title="${out.title}" label=pipeline.change=${change}`);
-  }
+  });
 } else if (command === 'cp2-merge') {
-  let parsed;
-  try {
-    parsed = parseOptions(rest, {
-      base: 'value',
-      verify: 'repeat',
-      timeout: 'value',
-      'skip-drift-verify': 'boolean',
-      json: 'boolean',
-    });
-  } catch (error) { die(error.message); }
+  const parsed = parseOrDie({ base: 'value', verify: 'repeat', timeout: 'value', 'skip-drift-verify': 'boolean', json: 'boolean' });
   if (parsed.positional.length !== 1) die('cp2-merge needs <change-dir>');
-  const timeout = Number(parsed.options.timeout ?? '600000');
-  if (!Number.isSafeInteger(timeout) || timeout < 1) die('--timeout must be a positive integer');
+  const timeout = parseTimeout(parsed.options.timeout);
   const { resolved: dir, existingDir } = resolveWithExistingRealpath(parsed.positional[0]);
+  const root = repoTopLevel(existingDir);
+  if (!root) die('not a git repository', 3);
+  const relChangeDir = relInside(root, dir);
+  if (!relChangeDir) die(`change directory ${dir} is outside repository ${root}`, 3);
+  const dirtyPrimary = porcelainRaw(root).trim();
+  if (dirtyPrimary) die(`working tree is not clean (${dirtyPrimary.split('\n').length} entries); commit/stash other session work first`, 3);
+
   const change = path.basename(dir);
   const baseBranch = parsed.options.base || 'main';
-  const rootRes = runGit(existingDir, ['rev-parse', '--show-toplevel']);
-  if (rootRes.status !== 0) die('not a git repository', 3);
-  const root = fs.realpathSync(rootRes.stdout.trim());
-  const relChangeDir = path.relative(root, dir).split(path.sep).join('/');
-  if (!relChangeDir || relChangeDir.startsWith('..') || path.isAbsolute(relChangeDir)) {
-    die(`change directory ${dir} is outside repository ${root}`, 3);
-  }
-  const curBranch = runGit(root, ['symbolic-ref', '--short', 'HEAD']).stdout.trim();
-  const dirtyPrimary = runGit(root, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim();
-  if (dirtyPrimary) die(`working tree is not clean (${dirtyPrimary.split('\n').length} entries); commit/stash other session work first`, 3);
   const integrationBranch = `integration/${change}`;
-  if (runGit(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${integrationBranch}`]).status !== 0) {
-    die(`missing branch ${integrationBranch}`, 3);
-  }
+  if (!resolveCommit(root, `refs/heads/${integrationBranch}`)) die(`missing branch ${integrationBranch}`, 3);
   const intWorktree = worktreeForBranch(root, integrationBranch);
-  const baseWorktree = worktreeForBranch(root, baseBranch);
-  const targetBaseWt = baseWorktree || (curBranch === baseBranch ? root : null);
-  if (!targetBaseWt) die(`checkout ${baseBranch} in a clean worktree before cp2-merge`, 3);
-  if (runGit(targetBaseWt, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim()) {
-    die(`${baseBranch} worktree ${targetBaseWt} has uncommitted changes; aborting merge`, 3);
-  }
-  const baseShaBefore = runGit(targetBaseWt, ['rev-parse', baseBranch]).stdout.trim();
-  const integrationTip = runGit(root, ['rev-parse', integrationBranch]).stdout.trim();
-  const readBranchChangeFile = (branchRef, fileName) => {
-    if (branchRef === integrationBranch && intWorktree) {
-      const onDisk = path.join(intWorktree, relChangeDir, fileName);
-      if (fs.existsSync(onDisk)) return fs.readFileSync(onDisk, 'utf8');
-    }
-    const show = runGit(root, ['show', `${branchRef}:${relChangeDir}/${fileName}`]);
-    return show.status === 0 ? show.stdout : null;
+  const targetBaseWt = resolveTargetBaseWt({ root, baseBranch, commandName: 'cp2-merge' });
+  const baseShaBefore = shaOf(targetBaseWt, baseBranch);
+  const integrationTip = shaOf(root, integrationBranch);
+
+  const [{ parseTasks }, { parseAcceptanceTable }, { findReviewSignoff }, { recordEvent }] = await Promise.all([
+    import('./lib/tasks.mjs'), import('./lib/acceptance.mjs'), import('./lib/review-record.mjs'), import('./lib/telemetry.mjs'),
+  ]);
+  const failCp2 = (verdict, reasonCode, msg) => {
+    recordEvent('cp2_merge', { tier: '3', ok: false, verdict, reasonCode });
+    die(msg, 3);
   };
-  const intTasksMd = readBranchChangeFile(integrationBranch, 'tasks.md');
-  if (!intTasksMd) {
-    recordEvent('cp2_merge', { tier: '3', ok: false, verdict: 'incomplete_tasks', reasonCode: 'missing_tasks' });
-    die(`missing tasks.md on ${integrationBranch}; cannot merge unverified change`, 3);
+  let intTasksMd = null;
+  if (intWorktree && fs.existsSync(path.join(intWorktree, relChangeDir, 'tasks.md'))) {
+    intTasksMd = fs.readFileSync(path.join(intWorktree, relChangeDir, 'tasks.md'), 'utf8');
+  } else {
+    const show = runGit(root, ['show', `${integrationBranch}:${relChangeDir}/tasks.md`]);
+    if (show.status === 0) intTasksMd = show.stdout;
   }
-  const parsedIntTasks = parseTasks(intTasksMd);
-  const incompleteTasks = parsedIntTasks.tasks.filter((t) => !t.checked || !t.done);
-  if (parsedIntTasks.errors.length || !parsedIntTasks.tasks.length || incompleteTasks.length) {
-    recordEvent('cp2_merge', { tier: '3', ok: false, verdict: 'incomplete_tasks', reasonCode: 'incomplete_tasks' });
-    const detail = !parsedIntTasks.tasks.length
-      ? 'no tasks found'
-      : parsedIntTasks.errors.length
-        ? `${parsedIntTasks.errors.length} tasks.md error(s)`
-        : `incomplete tasks: ${incompleteTasks.map((t) => t.id).join(', ')}`;
-    die(`refusing cp2-merge: ${integrationBranch} has ${detail} (every task must be checked Done before CP-2)`, 3);
+  if (!intTasksMd) failCp2('incomplete_tasks', 'missing_tasks', `missing tasks.md on ${integrationBranch}; cannot merge unverified change`);
+  const parsedInt = parseTasks(intTasksMd);
+  const incomplete = parsedInt.tasks.filter((t) => !t.checked || !t.done);
+  if (parsedInt.errors.length || !parsedInt.tasks.length || incomplete.length) {
+    const detail = !parsedInt.tasks.length ? 'no tasks found' : parsedInt.errors.length ? `${parsedInt.errors.length} tasks.md error(s)` : `incomplete tasks: ${incomplete.map((t) => t.id).join(', ')}`;
+    failCp2('incomplete_tasks', 'incomplete_tasks', `refusing cp2-merge: ${integrationBranch} has ${detail} (every task must be checked Done before CP-2)`);
   }
 
   const gitCommon = commonGitDir(root);
-  const pendingDriftMarker = gitCommon
-    ? path.join(gitCommon, `paseo-cp2-pending-${change.replace(/[^A-Za-z0-9._-]/g, '_')}`)
-    : null;
-  let driftMarker = null;
-  if (pendingDriftMarker && fs.existsSync(pendingDriftMarker)) {
-    const rawMarker = fs.readFileSync(pendingDriftMarker, 'utf8').trim();
-    if (rawMarker) {
-      try {
-        const obj = JSON.parse(rawMarker);
-        driftMarker = obj && typeof obj === 'object' ? obj : { baseSha: rawMarker };
-      } catch {
-        driftMarker = { baseSha: rawMarker };
-      }
-    } else {
-      driftMarker = {};
-    }
-  }
-  const signoffCwd = intWorktree || root;
-  const tipSignoff = findReviewSignoff({
-    cwd: signoffCwd,
-    changeDir: relChangeDir,
-    sha: integrationTip,
-    ref: intWorktree ? null : integrationBranch,
-    mode: 'final',
+  const pendingDriftMarker = gitCommon ? path.join(gitCommon, `paseo-cp2-pending-${change.replace(/[^A-Za-z0-9._-]/g, '_')}`) : null;
+  const driftMarker = readDriftMarker(pendingDriftMarker);
+  const { tipSignoff, validSha: signedPreSyncSha } = resolveDriftSignoff({
+    signoffCwd: intWorktree || root, root, relChangeDir, tipSha: integrationTip,
+    tipRef: intWorktree ? null : integrationBranch, driftMarker, mode: 'final', findReviewSignoff,
   });
-  if (tipSignoff?.verdict === 'BLOCKED') {
-    recordEvent('cp2_merge', { tier: '3', ok: false, verdict: 'final_blocked', reasonCode: 'final_blocked' });
-    die(`FINAL review is BLOCKED on ${integrationBranch} (${integrationTip.slice(0, 7)})`, 3);
-  }
-  let validFinalSignoff = ['PASS', 'HUMAN_ACCEPT'].includes(tipSignoff?.verdict) ? tipSignoff : null;
-  let signedPreSyncSha = validFinalSignoff ? integrationTip : null;
-  if (!validFinalSignoff && driftMarker?.signedPreSyncSha) {
-    const anc = runGit(root, ['merge-base', '--is-ancestor', driftMarker.signedPreSyncSha, integrationTip]);
-    if (anc.status === 0) {
-      const preSyncSignoff = findReviewSignoff({
-        cwd: signoffCwd,
-        changeDir: relChangeDir,
-        sha: driftMarker.signedPreSyncSha,
-        ref: driftMarker.signedPreSyncSha,
-        mode: 'final',
-      });
-      if (['PASS', 'HUMAN_ACCEPT'].includes(preSyncSignoff?.verdict)) {
-        validFinalSignoff = preSyncSignoff;
-        signedPreSyncSha = driftMarker.signedPreSyncSha;
-      }
-    }
-  }
-  if (!validFinalSignoff) {
-    recordEvent('cp2_merge', { tier: '3', ok: false, verdict: 'missing_final_signoff', reasonCode: 'missing_final_signoff' });
-    die(`refusing cp2-merge: missing valid FINAL signoff (PASS or HUMAN_ACCEPT) for ${integrationBranch} @ ${integrationTip.slice(0, 7)}`, 3);
-  }
+  if (tipSignoff?.verdict === 'BLOCKED') failCp2('final_blocked', 'final_blocked', `FINAL review is BLOCKED on ${integrationBranch} (${integrationTip.slice(0, 7)})`);
+  if (!signedPreSyncSha) failCp2('missing_final_signoff', 'missing_final_signoff', `refusing cp2-merge: missing valid FINAL signoff (PASS or HUMAN_ACCEPT) for ${integrationBranch} @ ${integrationTip.slice(0, 7)}`);
 
   const mergeOut = await runVerifiedFastForwardMerge({
-    eventName: 'cp2_merge',
-    tier: '3',
-    branch: integrationBranch,
-    baseBranch,
-    branchWt: intWorktree,
-    targetBaseWt,
-    baseShaBefore,
-    pendingDriftMarker,
-    driftMarker,
-    skipDriftVerify: Boolean(parsed.options['skip-drift-verify']),
-    timeout,
-    json: parsed.options.json,
+    eventName: 'cp2_merge', tier: '3', branch: integrationBranch, baseBranch, branchWt: intWorktree, targetBaseWt,
+    baseShaBefore, pendingDriftMarker, driftMarker, skipDriftVerify: Boolean(parsed.options['skip-drift-verify']), timeout, json: parsed.options.json,
     buildMarkerPayload: () => ({ baseSha: baseShaBefore, signedPreSyncSha: driftMarker?.signedPreSyncSha || signedPreSyncSha || integrationTip }),
     resolveVerifyCommands: () => {
       const cmds = [...(parsed.options.verify ?? [])];
       const intChangeDir = path.join(intWorktree, 'openspec', 'changes', change);
-      if (!cmds.length) {
-        const accFile = path.join(intChangeDir, 'acceptance.md');
-        if (fs.existsSync(accFile)) {
-          for (const row of parseAcceptanceTable(fs.readFileSync(accFile, 'utf8')).rows) {
-            if (/^yes$/i.test(row.required) && row.verify && !cmds.includes(row.verify)) cmds.push(row.verify);
-          }
+      if (!cmds.length && fs.existsSync(path.join(intChangeDir, 'acceptance.md'))) {
+        for (const row of parseAcceptanceTable(fs.readFileSync(path.join(intChangeDir, 'acceptance.md'), 'utf8')).rows) {
+          if (/^yes$/i.test(row.required) && row.verify && !cmds.includes(row.verify)) cmds.push(row.verify);
         }
       }
-      if (!cmds.length) {
-        const tasksFile = path.join(intChangeDir, 'tasks.md');
-        if (fs.existsSync(tasksFile)) {
-          for (const t of parseTasks(fs.readFileSync(tasksFile, 'utf8')).tasks) {
-            const v = String(t.verify || '').replace(/^`(.+)`$/, '$1').trim();
-            if (v && !cmds.includes(v)) cmds.push(v);
-          }
+      if (!cmds.length && fs.existsSync(path.join(intChangeDir, 'tasks.md'))) {
+        for (const t of parseTasks(fs.readFileSync(path.join(intChangeDir, 'tasks.md'), 'utf8')).tasks) {
+          const v = String(t.verify || '').replace(/^`(.+)`$/, '$1').trim();
+          if (v && !cmds.includes(v)) cmds.push(v);
         }
       }
       return cmds;
@@ -1125,295 +865,142 @@ if (command === 'acceptance') {
     dirtyWtMessage: `integration worktree ${intWorktree} is dirty; commit or clean changes before retrying cp2-merge`,
     conflictHint: `resolve manually in ${intWorktree} and re-run Verify`,
   });
-  const payload = { change, base: baseBranch, ...mergeOut };
-  if (parsed.options.json) console.log(JSON.stringify(payload, null, 2));
-  else console.log(`cp2-merge ok: ${integrationBranch} -> ${baseBranch} @ ${mergeOut.mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${mergeOut.driftedSynced ? `, synced main drift & verified (${mergeOut.driftVerifyResults.length} cmd)` : ''})`);
+  emitOut(parsed.options.json, { change, base: baseBranch, ...mergeOut }, () => {
+    console.log(`cp2-merge ok: ${integrationBranch} -> ${baseBranch} @ ${mergeOut.mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${mergeOut.driftedSynced ? `, synced main drift & verified (${mergeOut.driftVerifyResults.length} cmd)` : ''})`);
+  });
 } else if (command === 'status') {
-  let parsed;
-  try { parsed = parseOptions(rest, { json: 'boolean' }); } catch (error) { die(error.message); }
+  const parsed = parseOrDie({ json: 'boolean' });
   if (parsed.positional.length > 1) die('status accepts one <change-dir>');
   const dir = changeDirOf(parsed.positional[0]);
   const change = path.basename(dir);
+  const [{ parseTasks }, { readTasksMarkdown, doneVerification }] = await Promise.all([import('./lib/tasks.mjs'), import('./lib/tasks-source.mjs')]);
   let markdown;
   let tasksSource;
-  try { ({ markdown, source: tasksSource } = readTasksMarkdown(dir, change)); }
-  catch (error) { die(`cannot read tasks.md: ${error.message}`, 3); }
+  try { ({ markdown, source: tasksSource } = readTasksMarkdown(dir, change)); } catch (err) { die(`cannot read tasks.md: ${err.message}`, 3); }
   const { tasks, errors } = parseTasks(markdown);
   if (!tasks.length) errors.push({ code: 'EMPTY_TASKS', message: 'tasks.md parsed to zero tasks' });
-  if (errors.length) die(`invalid tasks.md (${tasksSource}):\n${errors.map((error) => `${error.code}${error.task ? ` ${error.task}` : ''}: ${error.message}`).join('\n')}`, 3);
-  const done = tasks.filter((task) => task.done);
-  const head = runGit(undefined, ['rev-parse', '--verify', '--quiet', `refs/heads/integration/${change}`]);
-  const headSha = head.status === 0 ? head.stdout.trim() : null;
-  if (parsed.options.json) {
-    console.log(JSON.stringify({
-      change,
-      integrationHead: headSha,
-      tasksSource,
-      done: done.map((task) => task.id),
-      open: tasks.filter((task) => !task.done).map((task) => task.id),
-      attention: doneVerification(change, tasks, dir),
-    }, null, 2));
-  } else {
+  if (errors.length) die(`invalid tasks.md (${tasksSource}):\n${errors.map((e) => `${e.code}${e.task ? ` ${e.task}` : ''}: ${e.message}`).join('\n')}`, 3);
+  const done = tasks.filter((t) => t.done);
+  const headSha = resolveCommit(undefined, `refs/heads/integration/${change}`);
+  const attention = doneVerification(change, tasks, dir, headSha);
+  emitOut(parsed.options.json, {
+    change, integrationHead: headSha, tasksSource,
+    done: done.map((t) => t.id), open: tasks.filter((t) => !t.done).map((t) => t.id), attention,
+  }, () => {
     console.log(`${change}${headSha ? ` @ ${headSha.slice(0, 7)}` : ''} (tasks: ${tasksSource})`);
-    console.log(`done ${done.length}/${tasks.length}: ${done.map((task) => task.id).join(', ') || 'none'}`);
-    for (const task of tasks.filter((item) => !item.done)) console.log(`OPEN ${task.id}: ${task.title}`);
-    for (const item of doneVerification(change, tasks, dir)) console.log(`ATTENTION ${item.task}: ${item.kind} — ${item.reason}`);
-  }
+    console.log(`done ${done.length}/${tasks.length}: ${done.map((t) => t.id).join(', ') || 'none'}`);
+    for (const t of tasks.filter((i) => !i.done)) console.log(`OPEN ${t.id}: ${t.title}`);
+    for (const i of attention) console.log(`ATTENTION ${i.task}: ${i.kind} — ${i.reason}`);
+  });
 } else if (command === 'escalate-tier2') {
-  let parsed;
-  try {
-    parsed = parseOptions(rest, { into: 'value', branch: 'value', path: 'value', cwd: 'value', hydrate: 'boolean', json: 'boolean' });
-  } catch (error) { die(error.message); }
+  const parsed = parseOrDie({ into: 'value', branch: 'value', path: 'value', cwd: 'value', hydrate: 'boolean', json: 'boolean' });
+  const { repoContext } = await import('./lib/tier-gate.mjs');
   const cwd = path.resolve(parsed.options.cwd || process.cwd());
-  if (parsed.options.into) {
-    if (parsed.options.branch || parsed.options.path) {
-      die('--into cannot be combined with --branch or --path');
-    }
-    if (parsed.positional.length > 1) {
-      die('Usage: pipeline-run.mjs escalate-tier2 [<slug>] --into <existing-worktree> [--cwd <dir>] [--hydrate] [--json]');
-    }
+  let [primaryRoot, wtPath, slug, branch, isInto] = [null, null, null, null, Boolean(parsed.options.into)];
+  if (isInto) {
+    if (parsed.options.branch || parsed.options.path) die('--into cannot be combined with --branch or --path');
+    if (parsed.positional.length > 1) die('Usage: pipeline-run.mjs escalate-tier2 [<slug>] --into <existing-worktree> [--cwd <dir>] [--hydrate] [--json]');
     const wtCandidate = path.resolve(cwd, parsed.options.into);
     if (!fs.existsSync(wtCandidate)) die(`target worktree does not exist: ${wtCandidate}`);
     const wtCtx = repoContext(wtCandidate);
     if (!wtCtx) die(`not a git repository: ${wtCandidate}`);
     if (wtCtx.isPrimary) die(`--into target must be a linked worktree, got primary checkout (${wtCtx.root})`);
-    const wtDirty = runGit(wtCtx.root, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim();
-    if (wtDirty) die(`target linked worktree ${wtCtx.root} must be clean before pulling primary changes`, 3);
-    const primaryRaw = primaryWorktree(wtCtx.root);
-    if (!primaryRaw) die(`cannot locate primary checkout for ${wtCtx.root}`);
-    const primaryRoot = fs.realpathSync(primaryRaw);
-
-    const { baseSha, migratedFiles, deletedFiles, untrackedFiles, hasTrackedChanges } = scanDirtyPrimary(primaryRoot);
-    const wtHeadRes = runGit(wtCtx.root, ['rev-parse', 'HEAD']);
-    if (wtHeadRes.status !== 0) die(`cannot resolve HEAD in ${wtCtx.root}: ${wtHeadRes.stderr}`);
-    const wtHead = wtHeadRes.stdout.trim();
-    if (wtHead !== baseSha) {
-      const diffRes = runGit(wtCtx.root, ['diff', '--name-only', '-z', `${baseSha}..${wtHead}`]);
-      if (diffRes.status === 0) {
-        const wtChanged = new Set((diffRes.stdout || '').split('\0').filter(Boolean));
-        const conflicts = [...migratedFiles, ...deletedFiles].filter((rel) => wtChanged.has(rel));
-        if (conflicts.length) {
-          die(`refusing --into migration: target worktree ${wtCtx.branch || wtCtx.root} already modified overlapping file(s): ${conflicts.join(', ')}`);
-        }
-      }
-    }
-
-    applyPrimaryMigrationToWorktree({
-      primaryRoot,
-      wtPath: wtCtx.root,
-      migratedFiles,
-      deletedFiles,
-      untrackedFiles,
-      hasTrackedChanges,
-    });
-
-    const hydrated = parsed.options.hydrate ? hydrateWorktree(wtCtx.root) : null;
-    const result = {
-      ok: true,
-      mode: 'into',
-      slug: parsed.positional[0] || wtCtx.branch || path.basename(wtCtx.root),
-      branch: wtCtx.branch || null,
-      worktree: wtCtx.root,
-      primary: primaryRoot,
-      baseSha,
-      migratedFiles,
-      deletedFiles,
-      hydrated,
-    };
-    if (parsed.options.json) {
-      console.log(JSON.stringify(result, null, 2));
-    } else {
-      console.log(`escalate-tier2 --into ok: ${wtCtx.branch || wtCtx.root} <- ${primaryRoot} (base=${baseSha.slice(0, 7)}, migrated=${migratedFiles.length}, deleted=${deletedFiles.length})`);
-    }
+    if (porcelainRaw(wtCtx.root).trim()) die(`target linked worktree ${wtCtx.root} must be clean before pulling primary changes`, 3);
+    const rawPrimary = primaryWorktree(wtCtx.root);
+    if (!rawPrimary) die(`cannot locate primary checkout for ${wtCtx.root}`);
+    [primaryRoot, wtPath, slug, branch] = [fs.realpathSync(rawPrimary), wtCtx.root, parsed.positional[0] || wtCtx.branch || path.basename(wtCtx.root), wtCtx.branch || null];
   } else {
-    const [slug] = parsed.positional;
+    [slug] = parsed.positional;
     if (!slug || parsed.positional.length > 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug)) {
       die('Usage: pipeline-run.mjs escalate-tier2 <slug> [--branch <name>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]');
     }
     const ctx = repoContext(cwd);
     if (!ctx) die(`not a git repository: ${cwd}`);
     if (!ctx.isPrimary) die(`already in linked worktree (${ctx.root})`);
-
-    const branch = parsed.options.branch || `feat/${slug}`;
-    if (runGit(ctx.root, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).status === 0) {
-      die(`branch already exists: ${branch}`);
-    }
-    const wtPath = path.resolve(
-      parsed.options.path || path.join(path.dirname(ctx.root), `${path.basename(ctx.root)}-wt-${slug}`),
-    );
+    primaryRoot = ctx.root;
+    branch = parsed.options.branch || `feat/${slug}`;
+    if (resolveCommit(ctx.root, `refs/heads/${branch}`)) die(`branch already exists: ${branch}`);
+    wtPath = path.resolve(parsed.options.path || path.join(path.dirname(ctx.root), `${path.basename(ctx.root)}-wt-${slug}`));
     if (fs.existsSync(wtPath)) die(`worktree path already exists: ${wtPath}`);
-
-    const { baseSha, migratedFiles, deletedFiles, untrackedFiles, hasTrackedChanges } = scanDirtyPrimary(ctx.root);
-    const wtAdd = runGit(ctx.root, ['worktree', 'add', '-q', '-b', branch, wtPath, 'HEAD']);
-    if (wtAdd.status !== 0) die(`git worktree add failed: ${wtAdd.stderr || wtAdd.stdout}`, 1);
-
-    applyPrimaryMigrationToWorktree({
-      primaryRoot: ctx.root,
-      wtPath,
-      migratedFiles,
-      deletedFiles,
-      untrackedFiles,
-      hasTrackedChanges,
-    });
-
-    const hydrated = parsed.options.hydrate ? hydrateWorktree(wtPath) : null;
-    const result = {
-      ok: true,
-      slug,
-      branch,
-      worktree: fs.realpathSync(wtPath),
-      primary: ctx.root,
-      baseSha,
-      migratedFiles,
-      deletedFiles,
-      hydrated,
-    };
-    if (parsed.options.json) {
-      console.log(JSON.stringify(result, null, 2));
-    } else {
-      console.log(`escalate-tier2 ok: ${branch} -> ${result.worktree} (base=${baseSha.slice(0, 7)}, migrated=${migratedFiles.length}, deleted=${deletedFiles.length})`);
-    }
   }
+  const mig = migrateDirtyPrimary(primaryRoot, wtPath, Boolean(parsed.options.hydrate));
+  if (isInto) {
+    const wtHeadRes = runGit(wtPath, ['rev-parse', 'HEAD']);
+    if (wtHeadRes.status !== 0) die(`cannot resolve HEAD in ${wtPath}: ${wtHeadRes.stderr}`);
+    const wtHead = wtHeadRes.stdout.trim();
+    if (wtHead !== mig.baseSha) {
+      const wtChanged = new Set(diffNamesZ(wtPath, [`${mig.baseSha}..${wtHead}`]));
+      const conflicts = [...mig.migratedFiles, ...mig.deletedFiles].filter((r) => wtChanged.has(r));
+      if (conflicts.length) die(`refusing --into migration: target worktree ${branch || wtPath} already modified overlapping file(s): ${conflicts.join(', ')}`);
+    }
+  } else {
+    const wtAdd = runGit(primaryRoot, ['worktree', 'add', '-q', '-b', branch, wtPath, 'HEAD']);
+    if (wtAdd.status !== 0) die(`git worktree add failed: ${wtAdd.stderr || wtAdd.stdout}`, 1);
+    wtPath = fs.realpathSync(wtPath);
+  }
+  const hydrated = mig.commit(wtPath);
+  const result = { ok: true, ...(isInto ? { mode: 'into' } : {}), slug, branch, worktree: wtPath, primary: primaryRoot, baseSha: mig.baseSha, migratedFiles: mig.migratedFiles, deletedFiles: mig.deletedFiles, hydrated };
+  emitOut(parsed.options.json, result, () => console.log(
+    `escalate-tier2${isInto ? ' --into' : ''} ok: ${isInto ? `${branch || wtPath} <- ${primaryRoot}` : `${branch} -> ${result.worktree}`} (base=${mig.baseSha.slice(0, 7)}, migrated=${mig.migratedFiles.length}, deleted=${mig.deletedFiles.length})`,
+  ));
 } else if (command === 'tier2-merge') {
-  let parsed;
-  try {
-    parsed = parseOptions(rest, {
-      base: 'value',
-      'change-dir': 'value',
-      verify: 'repeat',
-      'auto-verify': 'boolean',
-      cwd: 'value',
-      timeout: 'value',
-      'skip-drift-verify': 'boolean',
-      json: 'boolean',
-    });
-  } catch (error) { die(error.message); }
+  const parsed = parseOrDie({ base: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', json: 'boolean' });
   if (parsed.positional.length !== 1) die('tier2-merge needs <branch>');
   const branch = parsed.positional[0];
-  const timeout = Number(parsed.options.timeout ?? '600000');
-  if (!Number.isSafeInteger(timeout) || timeout < 1) die('--timeout must be a positive integer');
+  const timeout = parseTimeout(parsed.options.timeout);
   const cwd = path.resolve(parsed.options.cwd || process.cwd());
-  const rootRes = runGit(cwd, ['rev-parse', '--show-toplevel']);
-  if (rootRes.status !== 0) die(`not a git repository: ${cwd}`, 3);
-  const root = fs.realpathSync(rootRes.stdout.trim());
+  const root = repoTopLevel(cwd);
+  if (!root) die(`not a git repository: ${cwd}`, 3);
   const baseBranch = parsed.options.base || 'main';
   if (branch === baseBranch) die(`branch and --base cannot both be ${baseBranch}`);
-  if (runGit(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).status !== 0) {
-    die(`missing branch ${branch}`, 3);
-  }
+  if (!resolveCommit(root, `refs/heads/${branch}`)) die(`missing branch ${branch}`, 3);
   const branchWtRaw = worktreeForBranch(root, branch);
   const branchWt = branchWtRaw ? fs.realpathSync(branchWtRaw) : null;
-  if (branchWt && runGit(branchWt, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim()) {
-    die(`branch worktree ${branchWt} has uncommitted changes; commit/clean and re-run tier2-verify`, 3);
-  }
-  const baseWorktree = worktreeForBranch(root, baseBranch);
-  const curBranch = runGit(root, ['symbolic-ref', '--short', 'HEAD']).stdout.trim();
-  const targetBaseWtRaw = baseWorktree || (curBranch === baseBranch ? root : null);
-  const targetBaseWt = targetBaseWtRaw ? fs.realpathSync(targetBaseWtRaw) : null;
-  if (!targetBaseWt) die(`checkout ${baseBranch} in a clean worktree before tier2-merge`, 3);
-  if (runGit(targetBaseWt, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim()) {
-    die(`${baseBranch} worktree ${targetBaseWt} has uncommitted changes; aborting merge`, 3);
-  }
-
-  const branchTip = runGit(root, ['rev-parse', branch]).stdout.trim();
-  const baseShaBefore = runGit(targetBaseWt, ['rev-parse', baseBranch]).stdout.trim();
+  if (branchWt && porcelainRaw(branchWt).trim()) die(`branch worktree ${branchWt} has uncommitted changes; commit/clean and re-run tier2-verify`, 3);
+  const targetBaseWt = resolveTargetBaseWt({ root, baseBranch, commandName: 'tier2-merge' });
+  const branchTip = shaOf(root, branch);
+  const baseShaBefore = shaOf(targetBaseWt, baseBranch);
   const checkCwd = branchWt || root;
-  let relChangeDir = null;
-  let changeName = null;
-  if (parsed.options['change-dir']) {
-    const absChange = path.resolve(checkCwd, parsed.options['change-dir']);
-    relChangeDir = path.relative(checkCwd, absChange).split(path.sep).join('/');
-    if (!relChangeDir || relChangeDir.startsWith('..') || path.isAbsolute(relChangeDir)) {
-      die(`change directory ${absChange} is outside repository ${checkCwd}`, 3);
-    }
-    changeName = path.basename(absChange);
-  }
+  const absChange = parsed.options['change-dir'] ? path.resolve(checkCwd, parsed.options['change-dir']) : null;
+  const relChangeDir = absChange ? relInside(checkCwd, absChange) : null;
+  if (absChange && !relChangeDir) die(`change directory ${absChange} is outside repository ${checkCwd}`, 3);
+  const changeName = absChange ? path.basename(absChange) : null;
 
+  const [{ findReviewSignoff, isSignoffOnlyDescendant }, { scanRepo }, { recordEvent }, { discoverPackageVerifyCommands }] = await Promise.all([
+    import('./lib/review-record.mjs'), import('./lib/risk-scan.mjs'), import('./lib/telemetry.mjs'), import('./lib/verify-runner.mjs'),
+  ]);
+  const failT2 = (verdict, reasonCode, msg) => {
+    recordEvent('tier2_merge', { tier: '2', ok: false, verdict, reasonCode, repo: root }, { cwd: root });
+    die(msg, 3);
+  };
   const gitCommon = commonGitDir(root);
-  const pendingDriftMarker = gitCommon
-    ? path.join(gitCommon, `paseo-tier2-pending-${branch.replace(/[^A-Za-z0-9._-]/g, '_')}`)
-    : null;
-  let driftMarker = null;
-  if (pendingDriftMarker && fs.existsSync(pendingDriftMarker)) {
-    try {
-      const obj = JSON.parse(fs.readFileSync(pendingDriftMarker, 'utf8'));
-      driftMarker = obj && typeof obj === 'object' ? obj : {};
-    } catch {
-      driftMarker = {};
-    }
-  }
-
+  const pendingDriftMarker = gitCommon ? path.join(gitCommon, `paseo-tier2-pending-${branch.replace(/[^A-Za-z0-9._-]/g, '_')}`) : null;
+  const driftMarker = readDriftMarker(pendingDriftMarker);
   const branchGitDir = branchWt ? gitDirOf(branchWt) : null;
   const rFile = branchGitDir ? path.join(branchGitDir, 'paseo-tier2-verify.json') : null;
   let receipt = null;
-  if (rFile && fs.existsSync(rFile)) {
-    try { receipt = JSON.parse(fs.readFileSync(rFile, 'utf8')); } catch { receipt = null; }
-  }
-  const shaMatchesVerifyReceipt = (saved, shaToCheck) => Boolean(
-    saved
-    && saved.allVerifyPassed === true
-    && saved.tip
-    && (saved.tip === shaToCheck || isSignoffOnlyDescendant(checkCwd, saved.tip, shaToCheck, changeName)),
-  );
-  let validVerifyReceipt = shaMatchesVerifyReceipt(receipt, branchTip);
+  if (rFile && fs.existsSync(rFile)) try { receipt = JSON.parse(fs.readFileSync(rFile, 'utf8')); } catch {}
+  const shaOk = (saved, sha) => Boolean(saved && saved.allVerifyPassed === true && saved.tip && (saved.tip === sha || isSignoffOnlyDescendant(checkCwd, saved.tip, sha, changeName)));
+  let validVerifyReceipt = shaOk(receipt, branchTip);
   let verifiedPreSyncSha = validVerifyReceipt ? receipt.tip : null;
-  if (!validVerifyReceipt && driftMarker?.verifiedPreSyncSha) {
-    const anc = runGit(root, ['merge-base', '--is-ancestor', driftMarker.verifiedPreSyncSha, branchTip]);
-    if (anc.status === 0 && shaMatchesVerifyReceipt(receipt, driftMarker.verifiedPreSyncSha)) {
-      validVerifyReceipt = true;
-      verifiedPreSyncSha = driftMarker.verifiedPreSyncSha;
-    }
+  if (!validVerifyReceipt && driftMarker?.verifiedPreSyncSha && runGit(root, ['merge-base', '--is-ancestor', driftMarker.verifiedPreSyncSha, branchTip]).status === 0 && shaOk(receipt, driftMarker.verifiedPreSyncSha)) {
+    validVerifyReceipt = true;
+    verifiedPreSyncSha = driftMarker.verifiedPreSyncSha;
   }
-  if (!validVerifyReceipt) {
-    recordEvent('tier2_merge', { tier: '2', ok: false, verdict: 'missing_verify_receipt', reasonCode: 'missing_verify_receipt' });
-    die(`refusing tier2-merge: missing or stale tier2-verify PASS receipt for ${branch} @ ${branchTip.slice(0, 7)}; run \`pipeline-run.mjs tier2-verify ${baseBranch}\` in its worktree first`, 3);
-  }
+  if (!validVerifyReceipt) failT2('missing_verify_receipt', 'missing_verify_receipt', `refusing tier2-merge: missing or stale tier2-verify PASS receipt for ${branch} @ ${branchTip.slice(0, 7)}; run \`pipeline-run.mjs tier2-verify ${baseBranch}\` in its worktree first`);
 
-  const findTier2Signoff = (shaToCheck, refArg = null) => {
-    const first = findReviewSignoff({ cwd: checkCwd, changeDir: relChangeDir, sha: shaToCheck, ref: refArg, mode: 'tier2' });
-    if (first || !branchWt || branchWt === root) return first;
-    return findReviewSignoff({ cwd: root, changeDir: relChangeDir, sha: shaToCheck, ref: refArg || branch, mode: 'tier2' });
-  };
-  const tipSignoff = findTier2Signoff(branchTip, branchWt ? null : branch);
-  if (tipSignoff?.verdict === 'BLOCKED') {
-    recordEvent('tier2_merge', { tier: '2', ok: false, verdict: 'review_blocked', reasonCode: 'review_blocked' });
-    die(`Tier 2 review is BLOCKED on ${branch} (${branchTip.slice(0, 7)})`, 3);
-  }
+  const { tipSignoff, validSha: validReviewSha } = resolveDriftSignoff({
+    signoffCwd: checkCwd, root, relChangeDir, tipSha: branchTip,
+    tipRef: branchWt ? null : branch, driftMarker, mode: 'tier2', findReviewSignoff, branchWt, branch,
+  });
+  if (tipSignoff?.verdict === 'BLOCKED') failT2('review_blocked', 'review_blocked', `Tier 2 review is BLOCKED on ${branch} (${branchTip.slice(0, 7)})`);
   const risk = scanRepo({ cwd: checkCwd, base: baseBranch, head: branchTip });
-  let validReviewSha = ['PASS', 'HUMAN_ACCEPT'].includes(tipSignoff?.verdict) ? branchTip : null;
-  if (risk.reviewRequired && !validReviewSha && driftMarker?.signedPreSyncSha) {
-    const anc = runGit(root, ['merge-base', '--is-ancestor', driftMarker.signedPreSyncSha, branchTip]);
-    if (anc.status === 0) {
-      const preSyncSignoff = findTier2Signoff(driftMarker.signedPreSyncSha, driftMarker.signedPreSyncSha);
-      if (['PASS', 'HUMAN_ACCEPT'].includes(preSyncSignoff?.verdict)) {
-        validReviewSha = driftMarker.signedPreSyncSha;
-      }
-    }
-  }
-  if (risk.reviewRequired && !validReviewSha) {
-    recordEvent('tier2_merge', { tier: '2', ok: false, verdict: 'missing_review_signoff', reasonCode: 'missing_review_signoff' });
-    die(`refusing tier2-merge: missing valid Tier 2 review signoff (PASS or HUMAN_ACCEPT) for risky diff on ${branch} @ ${branchTip.slice(0, 7)}`, 3);
-  }
+  if (risk.reviewRequired && !validReviewSha) failT2('missing_review_signoff', 'missing_review_signoff', `refusing tier2-merge: missing valid Tier 2 review signoff (PASS or HUMAN_ACCEPT) for risky diff on ${branch} @ ${branchTip.slice(0, 7)}`);
 
   const mergeOut = await runVerifiedFastForwardMerge({
-    eventName: 'tier2_merge',
-    tier: '2',
-    branch,
-    baseBranch,
-    branchWt,
-    targetBaseWt,
-    baseShaBefore,
-    pendingDriftMarker,
-    driftMarker,
-    skipDriftVerify: Boolean(parsed.options['skip-drift-verify']),
-    timeout,
-    json: parsed.options.json,
-    buildMarkerPayload: () => ({
-      baseSha: baseShaBefore,
-      verifiedPreSyncSha: driftMarker?.verifiedPreSyncSha || verifiedPreSyncSha || branchTip,
-      signedPreSyncSha: driftMarker?.signedPreSyncSha || validReviewSha || branchTip,
-      verifyCommands: receipt?.commands || [],
-    }),
+    eventName: 'tier2_merge', tier: '2', branch, baseBranch, branchWt, targetBaseWt, baseShaBefore,
+    pendingDriftMarker, driftMarker, skipDriftVerify: Boolean(parsed.options['skip-drift-verify']), timeout, json: parsed.options.json,
+    buildMarkerPayload: () => ({ baseSha: baseShaBefore, verifiedPreSyncSha: driftMarker?.verifiedPreSyncSha || verifiedPreSyncSha || branchTip, signedPreSyncSha: driftMarker?.signedPreSyncSha || validReviewSha || branchTip, verifyCommands: receipt?.commands || [] }),
     resolveVerifyCommands: () => {
       let cmds = [...(parsed.options.verify ?? [])];
       if (!cmds.length && Array.isArray(receipt?.commands) && receipt.commands.length) cmds = [...receipt.commands];
@@ -1421,84 +1008,90 @@ if (command === 'acceptance') {
       if (!cmds.length && parsed.options['auto-verify']) cmds = discoverPackageVerifyCommands(branchWt, baseBranch);
       return cmds;
     },
-    onDriftVerified: (syncedHead) => {
-      if (rFile && receipt) {
-        try { fs.writeFileSync(rFile, JSON.stringify({ ...receipt, tip: syncedHead, at: Date.now() })); } catch {}
-      }
-    },
+    onDriftVerified: (syncedHead) => { if (rFile && receipt) try { fs.writeFileSync(rFile, JSON.stringify({ ...receipt, tip: syncedHead, at: Date.now() })); } catch {} },
     emptyVerifyMessage: 'no Verify commands found in receipt, --verify, or --auto-verify',
     missingWtMessage: `pending post-drift Verify requires a checked-out worktree for ${branch}`,
     dirtyWtMessage: `branch worktree ${branchWt} is dirty; commit or clean changes before retrying tier2-merge`,
     conflictHint: `resolve manually in ${branchWt} and re-run tier2-verify`,
   });
-  const payload = { ok: true, branch, base: baseBranch, ...mergeOut };
-  if (parsed.options.json) console.log(JSON.stringify(payload, null, 2));
-  else console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergeOut.mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${mergeOut.driftedSynced ? `, synced drift & verified (${mergeOut.driftVerifyResults.length} cmd)` : ''})`);
+  emitOut(parsed.options.json, { ok: true, branch, base: baseBranch, ...mergeOut }, () => {
+    console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergeOut.mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${mergeOut.driftedSynced ? `, synced drift & verified (${mergeOut.driftVerifyResults.length} cmd)` : ''})`);
+  });
 } else if (command === 'role-spec') {
-  let parsed;
-  try { parsed = parseOptions(rest, { cwd: 'value', config: 'value', json: 'boolean' }); } catch (error) { die(error.message); }
+  const parsed = parseOrDie({ cwd: 'value', config: 'value', json: 'boolean' });
   if (parsed.positional.length !== 1) die('role-spec needs <role> [--cwd <dir>] [--config <file>] [--json]');
+  const [{ ROLES, profileIdOf }, { loadProfiles, profilePair, profileMatchTokens }] = await Promise.all([import('./lib/roles.mjs'), import('./lib/paseo.mjs')]);
   const query = parsed.positional[0].trim();
   const key = query.toLowerCase();
   const mappedId = profileIdOf(key).toLowerCase();
-  const profiles = loadProfiles({ configPath: parsed.options.config || null });
-  const profileTokens = (p) => {
-    const out = [];
-    const pid = String(p?.id || '').trim().toLowerCase();
-    const pname = String(p?.name || '').trim().toLowerCase();
-    if (pid) out.push(pid);
-    if (pid.startsWith('agent_profile_')) out.push(pid.slice('agent_profile_'.length));
-    if (pname) {
-      out.push(pname);
-      const lead = pname.split(/[\s（(]/)[0].trim();
-      if (lead) out.push(lead);
-      for (const m of pname.matchAll(/[（(]([^）)]+)[）)]/g)) {
-        if (m[1].trim()) out.push(m[1].trim());
-      }
-    }
-    return new Set(out);
-  };
-  const matches = profiles.filter((p) => {
-    if (!profilePair(p)) return false;
-    const pid = String(p?.id || '').trim().toLowerCase();
-    return pid === mappedId || profileTokens(p).has(key);
-  });
-  const available = profiles
-    .filter((p) => profilePair(p))
-    .map((p) => `${String(p.id || '').replace(/^agent_profile_/, '')}(${p.name || profilePair(p)})`)
-    .join(', ');
+  const profiles = loadProfiles({ configPath: parsed.options.config || null }).filter((p) => profilePair(p));
+  const matches = profiles.filter((p) => String(p.id || '').trim().toLowerCase() === mappedId || profileMatchTokens(p, { strict: false }).includes(key));
+  const available = profiles.map((p) => `${String(p.id || '').replace(/^agent_profile_/, '')}(${p.name || profilePair(p)})`).join(', ');
   if (matches.length !== 1) {
-    die(matches.length > 1
-      ? `ambiguous role "${query}"; matching profiles: ${matches.map((p) => p.id).join(', ')}`
-      : `unknown role "${query}"${available ? `; available: ${available}` : ''}`);
+    const availMsg = available ? '; available: ' + available : '';
+    die(matches.length > 1 ? `ambiguous role "${query}"; matching profiles: ${matches.map((p) => p.id).join(', ')}` : `unknown role "${query}"${availMsg}`);
   }
   const profile = matches[0];
   const pair = profilePair(profile);
   const pid = String(profile.id || '').trim().toLowerCase();
   const roleEntry = Object.entries(ROLES).find(([r]) => r === key || profileIdOf(r).toLowerCase() === pid);
   const role = roleEntry?.[0] ?? (pid.startsWith('agent_profile_') ? pid.slice('agent_profile_'.length) : query);
-  const cmdParts = ['paseo', 'run', '--provider', profile.provider, '--model', profile.model];
-  if (profile.modeId) cmdParts.push('--mode', profile.modeId);
-  if (parsed.options.cwd) cmdParts.push('--new-workspace', 'local', '--cwd', JSON.stringify(path.resolve(parsed.options.cwd)));
-  const payload = {
-    ok: true,
-    role,
-    profileId: profile.id || null,
-    name: profile.name || null,
-    provider: profile.provider,
-    model: profile.model,
-    pair,
-    modeId: profile.modeId ?? null,
-    thinkingOptionId: profile.thinkingOptionId ?? null,
-    isWriter: Boolean(roleEntry?.[1]?.isWriter),
-    paseoRunCmd: cmdParts.join(' '),
-  };
-  if (parsed.options.json) {
-    console.log(JSON.stringify(payload, null, 2));
-  } else {
-    console.log(`${payload.role} (${payload.name || payload.profileId}): ${payload.pair}${payload.modeId ? ` mode=${payload.modeId}` : ''}${payload.thinkingOptionId ? ` thinking=${payload.thinkingOptionId}` : ''}`);
-    console.log(`cmd: ${payload.paseoRunCmd}`);
+  const cmdParts = ['paseo', 'run', '--provider', profile.provider, '--model', profile.model, ...(profile.modeId ? ['--mode', profile.modeId] : []), ...(parsed.options.cwd ? ['--new-workspace', 'local', '--cwd', JSON.stringify(path.resolve(parsed.options.cwd))] : [])];
+  const payload = { ok: true, role, profileId: profile.id || null, name: profile.name || null, provider: profile.provider, model: profile.model, pair, modeId: profile.modeId ?? null, thinkingOptionId: profile.thinkingOptionId ?? null, isWriter: Boolean(roleEntry?.[1]?.isWriter), paseoRunCmd: cmdParts.join(' ') };
+  emitOut(parsed.options.json, payload, () => {
+    console.log(`${payload.role} (${payload.name || payload.profileId}): ${payload.pair}${payload.modeId ? ` mode=${payload.modeId}` : ''}${payload.thinkingOptionId ? ` thinking=${payload.thinkingOptionId}` : ''}\ncmd: ${payload.paseoRunCmd}`);
+  });
+} else if (command === 'oracle-check') {
+  const parsed = parseOrDie({ head: 'value', verify: 'repeat', mutate: 'boolean', 'max-mutants': 'value', strict: 'boolean', cwd: 'value', timeout: 'value', json: 'boolean' });
+  const base = parsed.positional[0];
+  if (!base || parsed.positional.length > 1) die(`Usage: pipeline-run.mjs ${USAGE_HELP['oracle-check']}`);
+  const [{ runRedProof, runMicroMutation, writeOracleProof }, { discoverPackageVerifyCommands }] = await Promise.all([import('./lib/oracle-check.mjs'), import('./lib/verify-runner.mjs')]);
+  const [checkCwd, head, timeout, maxMutants] = [path.resolve(parsed.options.cwd || process.cwd()), parsed.options.head || 'HEAD', Number(parsed.options.timeout ?? '120000'), Number(parsed.options['max-mutants'] ?? '6')];
+  const cmds = parsed.options.verify?.length ? parsed.options.verify : discoverPackageVerifyCommands(checkCwd, base);
+  const redProof = await runRedProof({ cwd: checkCwd, base, head, verifyCommands: cmds, timeout });
+  const mutation = parsed.options.mutate ? await runMicroMutation({ cwd: checkCwd, base, head, verifyCommands: cmds, maxMutants, timeout }) : null;
+  const tipSha = shaOf(checkCwd, head);
+  if (tipSha) writeOracleProof(checkCwd, { tip: tipSha, base, redProof, mutation });
+  const ok = !parsed.options.strict || !redProof?.tautological;
+  emitOut(parsed.options.json, { ok, base, head: tipSha || head, commands: cmds, redProof, mutation }, () => {
+    console.log(`[oracle-check] base=${base.slice(0, 7)} head=${(tipSha || head).slice(0, 7)} red=${redProof?.skipped ? `skipped(${redProof.reason})` : redProof?.verdict}`);
+    if (mutation) console.log(`[oracle-check] mutation=${mutation.skipped ? `skipped(${mutation.reason})` : `${mutation.killed}/${mutation.total} (${mutation.scorePct}%)`}`);
+  });
+  process.exit(ok ? 0 : 39);
+} else if (command === 'execute') {
+  const parsed = parseOrDie({ mode: 'value', 'worker-cap': 'value', 'max-steers': 'value', 'strict-oracle': 'boolean', 'dry-run': 'boolean', once: 'boolean', base: 'value', 'poll-timeout': 'value', timeout: 'value', json: 'boolean' });
+  const dirArg = parsed.positional[0];
+  if (!dirArg || parsed.positional.length > 1) die(`Usage: pipeline-run.mjs ${USAGE_HELP.execute}`);
+  const { runExecute } = await import('./lib/executor.mjs');
+  const numOpt = (k, def) => (parsed.options[k] !== undefined ? Number(parsed.options[k]) : def);
+  const out = await runExecute({
+    changeDir: dirArg, mode: parsed.options.mode || 'auto', workerCap: parsed.options['worker-cap'] ? Number(parsed.options['worker-cap']) : 3,
+    maxSteers: numOpt('max-steers', 1), dryRun: Boolean(parsed.options['dry-run']), once: Boolean(parsed.options.once),
+    strictOracle: Boolean(parsed.options['strict-oracle']), base: parsed.options.base || 'main',
+    pollTimeoutSec: numOpt('poll-timeout', 600), timeoutMs: numOpt('timeout', 1_800_000),
+  });
+  emitOut(parsed.options.json, out, () => {
+    console.log(`[execute] ${out.change || dirArg} mode=${out.mode} route=${out.route || 'none'} ok=${out.ok}`);
+    if (out.dryRun) console.log(`ready=[${(out.ready || []).join(', ')}] wouldDispatch=[${(out.wouldDispatch || []).join(', ')}]`);
+    else for (const w of out.wavesExecuted || []) console.log(`wave ${w.wave}: dispatched=[${w.dispatched.join(', ')}] merged=[${w.merged.join(', ')}] failed=${w.failed.length}`);
+    if (out.stalledReason) console.error(`[execute] STALLED: ${out.stalledReason}`);
+    for (const b of out.blocking || []) console.error(`BLOCK ${b}`);
+  });
+  process.exit(out.ok ? 0 : 1);
+} else if (command === 'repo-map') {
+  const parsed = parseOrDie({ cwd: 'value', write: 'boolean', json: 'boolean' });
+  if (parsed.positional.length > 0) die(`Usage: pipeline-run.mjs ${USAGE_HELP['repo-map']}`);
+  const { generateRepoMap } = await import('./lib/code-context.mjs');
+  const targetCwd = path.resolve(parsed.options.cwd || process.cwd());
+  const generated = generateRepoMap(targetCwd);
+  const outPath = parsed.options.write ? path.join(targetCwd, 'openspec', 'repo-map.md') : null;
+  if (outPath) {
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, generated.markdown, 'utf8');
   }
+  emitOut(parsed.options.json, { ok: true, outPath, ...generated }, () => {
+    console.log(outPath ? `[repo-map] wrote ${outPath} (${generated.markdown.length}B)` : generated.markdown);
+  });
 } else {
-  die('usage: pipeline-run.mjs plan|prepare-author|prepare-task|hydrate|record-review|merge|cp2-merge|tier2-merge|status|cleanup|inspect|freeze|profiles|preflight|scenarios|acceptance|worker-check|tier2-verify|escalate-tier2|brief|risk-scan|install-hook|role-spec|report ...', 2);
+  die('usage: pipeline-run.mjs plan|execute|prepare-author|prepare-integration|prepare-task|hydrate|record-review|merge|cp2-merge|tier2-merge|status|cleanup|inspect|freeze|profiles|preflight|scenarios|acceptance|worker-check|tier2-verify|oracle-check|repo-map|escalate-tier2|brief|risk-scan|install-hook|role-spec|report ...', 2);
 }

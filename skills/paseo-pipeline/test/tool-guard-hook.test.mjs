@@ -350,6 +350,51 @@ test('create_agent: an omitted mode is filled from the matching profile', (t) =>
   assert.deepEqual(createAgent({ provider: 'codex/gpt', title: 't' }, conflict), {});
 });
 
+test('create_agent: an omitted mode on an unprofiled model pair falls back to the agreed provider mode', (t) => {
+  const PASEO_HOME = profileHome(t);
+  const filled = createAgent({ provider: 'codex/gpt-5.4', title: '[Review] check', settings: { thinkingOptionId: 'high' } }, PASEO_HOME);
+  assert.equal(filled.permissionDecision, 'allow');
+  assert.equal(filled.updatedInput.provider, 'codex/gpt-5.4');
+  assert.deepEqual(filled.updatedInput.settings, { thinkingOptionId: 'high', modeId: 'auto-review' });
+
+  // Blank flat/null modeId also fills and folds top-level SETTINGS into `settings`.
+  const flatBlank = createAgent({ provider: 'codex/gpt-5.4', title: 't', modeId: '', thinkingOptionId: 'high' }, PASEO_HOME);
+  assert.equal(flatBlank.permissionDecision, 'allow');
+  assert.deepEqual(flatBlank.updatedInput.settings, { thinkingOptionId: 'high', modeId: 'auto-review' });
+  assert.equal('modeId' in flatBlank.updatedInput, false);
+  assert.equal('thinkingOptionId' in flatBlank.updatedInput, false);
+
+  const nulled = createAgent({ provider: 'antigravity/other', title: 't', settings: { modeId: null } }, PASEO_HOME);
+  assert.equal(nulled.permissionDecision, 'allow');
+  assert.deepEqual(nulled.updatedInput.settings, { modeId: 'full-access' });
+
+  // Explicit non-blank mode on an unprofiled model pair is left untouched.
+  assert.deepEqual(createAgent({ provider: 'codex/gpt-5.4', title: 't', settings: { modeId: 'auto' } }, PASEO_HOME), {});
+
+  // Multiple same-provider profiles agreeing on one mode fill it cleanly.
+  const agreed = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-home-agreed-'));
+  t.after(() => fs.rmSync(agreed, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(agreed, 'config.json'), JSON.stringify({ daemon: { agentProfiles: [
+    { id: 'ceshi', name: '测试', provider: 'codex', model: 'codex', modeId: 'full-access' },
+    { id: 'anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt', modeId: 'full-access' },
+  ] } }));
+  const agreedOut = createAgent({ provider: 'codex/gpt-5.4', title: 'Audit' }, agreed);
+  assert.equal(agreedOut.permissionDecision, 'allow');
+  assert.deepEqual(agreedOut.updatedInput.settings, { modeId: 'full-access' });
+
+  // Conflicting same-provider modes stay untouched unless title/intro disambiguates a profile.
+  const mixed = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-home-mixed-'));
+  t.after(() => fs.rmSync(mixed, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(mixed, 'config.json'), JSON.stringify({ daemon: { agentProfiles: [
+    { id: 'ceshi', name: '测试', provider: 'codex', model: 'codex', modeId: 'auto' },
+    { id: 'anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt', modeId: 'full-access' },
+  ] } }));
+  assert.deepEqual(createAgent({ provider: 'codex/gpt-5.4', title: 'Audit' }, mixed), {});
+  const disambig = createAgent({ provider: 'codex/gpt-5.4', title: '按察司 Audit' }, mixed);
+  assert.equal(disambig.permissionDecision, 'allow');
+  assert.deepEqual(disambig.updatedInput.settings, { modeId: 'full-access' });
+});
+
 test('create_agent: stale or mismatched mode/thinking/features auto-align to the profile', (t) => {
   const PASEO_HOME = profileHome(t);
   const mode = createAgent({ provider: 'claude/flash', title: 't', settings: { modeId: 'auto-review', thinkingOptionId: 'high' } }, PASEO_HOME);

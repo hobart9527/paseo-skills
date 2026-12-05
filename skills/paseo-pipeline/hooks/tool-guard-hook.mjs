@@ -4,25 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const LIMIT = 2 * 1024 * 1024;
-const TAIL_ANCHOR = 256;
-// The server rejects `branch`/`prNumber`/`forge` together with `mode: "branch-off"` (and with the
-// omitted default, which is branch-off). Denying only produced the same call again — one window
-// logged 48 identical failures — so rewrite it into the call the server accepts.
+const MAX_TAIL_BYTES = 64 * 1024;
+const cacheDir = () => process.env.PIPELINE_TIER_GATE_STATE || path.join(os.tmpdir(), 'paseo-tier-gate');
 const BRANCH_OFF_EXTRAS = ['branch', 'prNumber', 'forge'];
-// An id that is not a `srv_*` handle is never resolvable. Denying it mid-batch loses the call;
-// stripping sends the request to the calling daemon, which is what an omitted serverId means.
-// "srv_invalid" also matches the handle shape, so the placeholder words are named explicitly
-// instead of requiring mixed case; a real id must not be stripped by accident.
 const PLACEHOLDER_SERVER_ID = /^srv[_-]?(?:invalid|unknown|placeholder|none|null|test|dummy|example|fake|todo|x+)?$/i;
 const isPlaceholderServerId = (value) => {
   if (typeof value !== 'string') return false;
   const text = value.trim();
   return text === '' || !/^srv_[A-Za-z0-9]+$/.test(text) || PLACEHOLDER_SERVER_ID.test(text);
 };
-// A near-miss of this host's own id (one dropped or swapped character, seen 4 times in one session)
-// is a typo for "this host"; omitting serverId means exactly that. Distant srv_* ids may be real
-// remote hosts and are left to the server.
 function localServerId(paseoHome) {
   try { return fs.readFileSync(path.join(paseoHome(), 'server-id'), 'utf8').trim(); } catch { return ''; }
 }
@@ -37,82 +27,71 @@ function editDistance(a, b) {
 }
 const isTypoOfLocal = (value, local) => typeof value === 'string' && !!local
   && value.trim() !== local && editDistance(value.trim(), local) <= 2;
-// Words models use for "the caller's workspace"; omitting workspaceId means exactly that.
 const PLACEHOLDER_WORKSPACE_ID = /^(?:|default|local|current|self|this|none|null|x+)$/i;
 const TITLE_MAX = 60;
 const clip = (text) => Array.from(text).slice(0, TITLE_MAX).join('').slice(0, TITLE_MAX);
-/** create_agent: title is required and ≤60 chars; a missing one is derived from the prompt's first line. */
+
 function sanitizedCreateAgent(input) {
   const next = { ...input };
   let changed = false;
   if (typeof next.workspaceId === 'string' && PLACEHOLDER_WORKSPACE_ID.test(next.workspaceId.trim())) {
-    delete next.workspaceId; changed = true;
+    delete next.workspaceId;
+    changed = true;
   }
   const title = typeof next.title === 'string' ? next.title.trim() : '';
   if (!title && typeof next.initialPrompt === 'string') {
     const line = next.initialPrompt.split('\n').map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/\s+/g, ' ').trim()).find(Boolean);
-    if (line) { next.title = clip(line); changed = true; }
+    if (line) next.title = clip(line);
+    if (line) changed = true;
   } else if (title && (title.length > TITLE_MAX || title !== next.title)) {
-    next.title = clip(title); changed = true;
+    next.title = clip(title);
+    changed = true;
   }
   return changed ? next : null;
 }
-const GENERIC_ROLE_PREFIXES = /^(?:兼容入口|测试|开发|审查|调研|架构|协调|攻坚|界面)$/;
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-function profileMatchTokens(profile) {
-  const tokens = new Set();
-  const id = typeof profile?.id === 'string' ? profile.id.trim() : '';
-  if (id) tokens.add(id.toLowerCase());
-  const idMatch = id.match(/^agent_profile_([a-z][a-z0-9-]+)$/i);
-  if (idMatch) tokens.add(idMatch[1].toLowerCase());
-  const name = typeof profile?.name === 'string' ? profile.name.trim() : '';
-  if (name) {
-    tokens.add(name.toLowerCase());
-    for (const m of name.matchAll(/[（(]([^）)]+)[）)]/g)) {
-      const inner = m[1].trim();
-      if (!inner || /[，,]/.test(inner)) continue;
-      if (/^[a-z0-9-]+$/i.test(inner)) {
-        if (inner.length >= 3) tokens.add(inner.toLowerCase());
-      } else if (inner.length >= 2 && inner.length <= 6) {
-        tokens.add(inner);
-      }
-    }
-    const lead = name.split(/[\s（(]/)[0].trim();
-    if (lead.length >= 2 && !GENERIC_ROLE_PREFIXES.test(lead) && (!/^[a-z0-9-]+$/i.test(lead) || lead.length >= 3)) {
-      tokens.add(/^[a-z0-9-]+$/i.test(lead) ? lead.toLowerCase() : lead);
-    }
-  }
-  return [...tokens];
-}
-function tokenMatchesText(text, token) {
-  if (!text || !token) return false;
-  if (/^[a-z0-9-]+$/i.test(token)) {
-    return new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(token)}(?![A-Za-z0-9_])`, 'i').test(text);
-  }
-  return text.toLowerCase().includes(token.toLowerCase());
-}
+
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const tokenMatchesText = (text, token) => Boolean(text && token) && (/^[a-z0-9-]+$/i.test(token)
+  ? new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(token)}(?![A-Za-z0-9_])`, 'i').test(text)
+  : text.toLowerCase().includes(token.toLowerCase()));
+
 /** Pick a unique matching profile from title first, then the first two non-empty prompt lines. */
-function selectProfileByText(candidates, input) {
+function selectProfileByText(candidates, input, profileMatchTokens) {
   if (!candidates.length) return null;
-  const matchText = (text) => candidates.filter((p) => profileMatchTokens(p).some((tok) => tokenMatchesText(text, tok)));
+  const matchText = (text) => candidates.filter((p) => profileMatchTokens(p, { strict: true }).some((tok) => tokenMatchesText(text, tok)));
   const title = typeof input?.title === 'string' ? input.title.trim() : '';
   if (title) {
     const titleHits = matchText(title);
     if (titleHits.length === 1) return titleHits[0];
     if (titleHits.length > 1) return null;
   }
-  const prompt = typeof input?.initialPrompt === 'string' ? input.initialPrompt : '';
-  const intro = prompt.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, 2).join('\n');
-  if (intro) {
-    const introHits = matchText(intro);
-    if (introHits.length === 1) return introHits[0];
-  }
-  return null;
+  const intro = (typeof input?.initialPrompt === 'string' ? input.initialPrompt : '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 2).join('\n');
+  const introHits = intro ? matchText(intro) : [];
+  return introHits.length === 1 ? introHits[0] : null;
 }
+
+function finalizeSettings(next, nextSettings) {
+  if (Object.keys(nextSettings).length > 0) next.settings = nextSettings;
+  else delete next.settings;
+  return next;
+}
+
+function foldSettings(input, nested, stripTop = true) {
+  const nextSettings = nested ? { ...nested } : {};
+  const next = { ...input };
+  if (!nested) {
+    for (const field of SETTINGS) {
+      if (field in input) {
+        nextSettings[field] = input[field];
+        if (stripTop) delete next[field];
+      }
+    }
+  }
+  return { next, nextSettings };
+}
+
 /** Resolve a role name, Chinese alias, or profile ID into its live provider/model and settings. */
-function resolvedRoleProvider(input, profiles, { profileIdOf, profilePair }) {
+function resolvedRoleProvider(input, profiles, { profileIdOf, profilePair, profileMatchTokens }) {
   if (!isPlainObject(input)) return null;
   const raw = typeof input.provider === 'string' ? input.provider.trim() : '';
   if (!raw || raw.includes('/')) return null;
@@ -123,47 +102,29 @@ function resolvedRoleProvider(input, profiles, { profileIdOf, profilePair }) {
     const pid = typeof p.id === 'string' ? p.id.trim().toLowerCase() : '';
     const pname = typeof p.name === 'string' ? p.name.trim().toLowerCase() : '';
     const lead = pname ? pname.split(/[\s（(]/)[0].trim() : '';
-    if (pid && (pid === key || pid === mappedId)) return true;
-    if (pname && (pname === key || lead === key)) return true;
-    return profileMatchTokens(p).some((tok) => tok.toLowerCase() === key);
+    return (pid && (pid === key || pid === mappedId)) || (pname && (pname === key || lead === key))
+      || profileMatchTokens(p, { strict: true }).some((tok) => tok.toLowerCase() === key);
   });
   if (hits.length !== 1) return null;
   const hit = hits[0];
-  const next = { ...input, provider: profilePair(hit) };
+  const { next, nextSettings } = foldSettings(input, isPlainObject(input.settings) ? input.settings : null);
+  next.provider = profilePair(hit);
   delete next.model;
-  const nested = isPlainObject(input.settings) ? input.settings : null;
-  const nextSettings = nested ? { ...nested } : {};
-  if (!nested) {
-    for (const field of SETTINGS) {
-      if (field in input) {
-        nextSettings[field] = input[field];
-        delete next[field];
-      }
-    }
-  }
   delete nextSettings.model;
-  if (typeof hit.modeId === 'string' && hit.modeId && isUnset('modeId', nextSettings.modeId)) {
-    nextSettings.modeId = hit.modeId;
-  }
-  if (typeof hit.thinkingOptionId === 'string' && hit.thinkingOptionId && nextSettings.thinkingOptionId === undefined) {
-    nextSettings.thinkingOptionId = hit.thinkingOptionId;
-  }
+  if (typeof hit.modeId === 'string' && hit.modeId && isUnset('modeId', nextSettings.modeId)) nextSettings.modeId = hit.modeId;
+  if (typeof hit.thinkingOptionId === 'string' && hit.thinkingOptionId && nextSettings.thinkingOptionId === undefined) nextSettings.thinkingOptionId = hit.thinkingOptionId;
   const hitFeatures = profileFeaturesOf(hit);
-  if (hitFeatures && nextSettings.features === undefined) {
-    nextSettings.features = hitFeatures;
-  }
-  if (Object.keys(nextSettings).length > 0) next.settings = nextSettings;
-  else delete next.settings;
-  return { updated: next, matchedProfile: hit };
+  if (hitFeatures && nextSettings.features === undefined) nextSettings.features = hitFeatures;
+  return { updated: finalizeSettings(next, nextSettings), matchedProfile: hit };
 }
+
 /** Rewrite a bare provider only when model is explicit or one profile matches title/intro unambiguously. */
-function resolvedBareProvider(input, profiles, profilePair) {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+function resolvedBareProvider(input, profiles, { profilePair, profileMatchTokens }) {
+  if (!isPlainObject(input)) return null;
   const provider = typeof input.provider === 'string' ? input.provider.trim() : '';
   if (!provider || provider.includes('/')) return null;
-  const nested = input.settings && typeof input.settings === 'object' && !Array.isArray(input.settings) ? input.settings : null;
-  const topModel = typeof input.model === 'string' ? input.model.trim() : '';
-  const nestedModel = typeof nested?.model === 'string' ? nested.model.trim() : '';
+  const nested = isPlainObject(input.settings) ? input.settings : null;
+  const [topModel, nestedModel] = [typeof input.model === 'string' ? input.model.trim() : '', typeof nested?.model === 'string' ? nested.model.trim() : ''];
   if (topModel && nestedModel && topModel.toLowerCase() !== nestedModel.toLowerCase()) return null;
   const explicitModel = topModel || nestedModel;
   if (explicitModel) {
@@ -175,18 +136,15 @@ function resolvedBareProvider(input, profiles, profilePair) {
     if (nested && 'model' in nested) {
       const nextSettings = { ...nested };
       delete nextSettings.model;
-      if (Object.keys(nextSettings).length > 0) next.settings = nextSettings;
-      else delete next.settings;
+      finalizeSettings(next, nextSettings);
     }
     return next;
   }
-  const candidates = profiles.filter(
-    (p) => typeof p?.provider === 'string' && p.provider.trim().toLowerCase() === provider.toLowerCase() && profilePair(p),
-  );
-  const hit = selectProfileByText(candidates, input);
+  const candidates = profiles.filter((p) => typeof p?.provider === 'string' && p.provider.trim().toLowerCase() === provider.toLowerCase() && profilePair(p));
+  const hit = selectProfileByText(candidates, input, profileMatchTokens);
   return hit ? { ...input, provider: profilePair(hit) } : null;
 }
-/** A bare provider ("claude") is ambiguous across profiles, so it cannot be rewritten; name the valid pairs. */
+
 function bareProviderReason(input, profiles, profilePair) {
   const provider = typeof input?.provider === 'string' ? input.provider.trim() : '';
   if (!provider || provider.includes('/')) return null;
@@ -199,7 +157,6 @@ const isPlainObject = (value) => Boolean(value && typeof value === 'object' && !
 const canonical = (value) => JSON.stringify(value, (_, v) => (isPlainObject(v)
   ? Object.fromEntries(Object.keys(v).sort().map((key) => [key, v[key]])) : v));
 const sameValue = (left, right) => canonical(left) === canonical(right);
-// Empty `features` map `{}` carries zero flag overrides, semantically identical to null/undefined.
 const isUnset = (field, value) => value === undefined || value === null
   || (field === 'features' && isPlainObject(value) && Object.keys(value).length === 0);
 const profileFeaturesOf = (profile) => (!isUnset('features', profile?.featureValues)
@@ -207,111 +164,80 @@ const profileFeaturesOf = (profile) => (!isUnset('features', profile?.featureVal
   : (!isUnset('features', profile?.features) ? profile.features : undefined));
 const profileFieldValue = (profile, field) => (field === 'features' ? profileFeaturesOf(profile) : profile?.[field]);
 
-/**
- * Align create_agent settings with the target Paseo profile(s) automatically instead of denying
- * stale or omitted fields. Only deny when multiple conflicting profiles share the pair, the title
- * does not disambiguate them, and a caller-supplied value matches none of the candidates.
- */
-function reconciledAgentSettings(input, profiles, pinnedProfile = null, profilePair = (p) => (p?.provider && p?.model ? `${p.provider}/${p.model}` : null)) {
+function reconciledAgentSettings(input, profiles, pinnedProfile, { profilePair, profileMatchTokens }) {
   if (!isPlainObject(input)) return { updated: null, denyReason: null };
   const provider = typeof input.provider === 'string' ? input.provider.trim() : '';
-  if (!provider.includes('/')) return { updated: null, denyReason: null };
+  const slash = provider.indexOf('/');
+  if (slash <= 0) return { updated: null, denyReason: null };
   const matches = profiles.filter((profile) => profilePair(profile) === provider);
-  if (!matches.length) return { updated: null, denyReason: null };
-
-  const textHit = pinnedProfile || (matches.length > 1 ? selectProfileByText(matches, input) : null);
-  const targets = textHit ? [textHit] : matches;
   const nested = isPlainObject(input.settings) ? input.settings : null;
-  const hasKey = (field) => (nested ? field in nested : field in input);
+  if (!matches.length) {
+    const rawMode = nested ? nested.modeId : input.modeId;
+    if (!(isUnset('modeId', rawMode) || (typeof rawMode === 'string' && rawMode.trim() === ''))) return { updated: null, denyReason: null };
+    const providerKey = provider.slice(0, slash).trim().toLowerCase();
+    const sameProvider = profiles.filter((p) => typeof p?.provider === 'string' && p.provider.trim().toLowerCase() === providerKey);
+    if (!sameProvider.length) return { updated: null, denyReason: null };
+    const textHit = sameProvider.length > 1 ? selectProfileByText(sameProvider, input, profileMatchTokens) : null;
+    const candidates = textHit ? [textHit] : sameProvider;
+    const modes = [...new Set(candidates.map((p) => profileFieldValue(p, 'modeId')).filter((v) => typeof v === 'string' && v.trim() !== ''))];
+    if (modes.length !== 1) return { updated: null, denyReason: null };
+    const { next, nextSettings } = foldSettings(input, nested);
+    nextSettings.modeId = modes[0];
+    return { updated: finalizeSettings(next, nextSettings), denyReason: null };
+  }
+
+  const textHit = pinnedProfile || (matches.length > 1 ? selectProfileByText(matches, input, profileMatchTokens) : null);
+  const targets = textHit ? [textHit] : matches;
   const valueOf = (field) => (nested ? nested[field] : input[field]);
   const agreesValue = (profile, field, val) => {
     const pVal = profileFieldValue(profile, field);
     return isUnset(field, pVal) ? isUnset(field, val) : sameValue(pVal, val);
   };
   const agrees = (profile, field) => agreesValue(profile, field, valueOf(field));
+  const distinctDefs = (field) => [...new Map(targets.map((p) => {
+    const pVal = profileFieldValue(p, field);
+    return isUnset(field, pVal) ? ['__unset__', { set: false, value: undefined }] : [canonical(pVal), { set: true, value: pVal }];
+  })).values()];
 
-  // Distinct canonical definitions across `targets` for a given field.
-  const distinctDefs = (field) => {
-    const map = new Map();
-    for (const profile of targets) {
-      const pVal = profileFieldValue(profile, field);
-      if (isUnset(field, pVal)) map.set('__unset__', { set: false, value: undefined });
-      else map.set(canonical(pVal), { set: true, value: pVal });
-    }
-    return [...map.values()];
-  };
-
-  const modeDefs = distinctDefs('modeId');
-  const definedModes = modeDefs.filter((d) => d.set);
+  const definedModes = distinctDefs('modeId').filter((d) => d.set);
   const needsModeFill = isUnset('modeId', valueOf('modeId')) && definedModes.length === 1;
   const stated = SETTINGS.filter((field) => valueOf(field) !== undefined);
-  if (!needsModeFill && (!stated.length || targets.some((profile) => stated.every((field) => agrees(profile, field))))) {
-    return { updated: null, denyReason: null };
-  }
+  if (!needsModeFill && (!stated.length || targets.some((profile) => stated.every((field) => agrees(profile, field))))) return { updated: null, denyReason: null };
 
-  const nextSettings = nested ? { ...nested } : {};
-  if (!nested) {
-    for (const field of SETTINGS) {
-      if (field in input) nextSettings[field] = input[field];
-    }
-  }
-  const next = { ...input };
+  const { next, nextSettings } = foldSettings(input, nested, false);
   let changed = false;
-  const role = (profile) => String(profile.name ?? profile.id ?? provider).split(/\s/)[0];
-  const formatSetting = (val) => (val === undefined ? 'none' : JSON.stringify(val));
+  const role = (p) => String(p.name ?? p.id ?? provider).split(/\s/)[0];
+  const formatSetting = (v) => (v === undefined ? 'none' : JSON.stringify(v));
+  const setField = (field, hasVal, val) => {
+    if (hasVal) nextSettings[field] = val;
+    else delete nextSettings[field];
+    if (!nested) delete next[field];
+    changed = true;
+  };
 
   for (const field of SETTINGS) {
     const defs = distinctDefs(field);
     const val = valueOf(field);
     if (field === 'modeId' && definedModes.length === 1 && (isUnset(field, val) || !sameValue(val, definedModes[0].value))) {
-      nextSettings[field] = definedModes[0].value;
-      if (!nested) delete next[field];
-      changed = true;
+      setField(field, true, definedModes[0].value);
       continue;
     }
     if (defs.length === 1) {
       const def = defs[0];
-      if (!def.set) {
-        // Profile leaves this setting unset: strip any non-unset override instead of denying.
-        if (hasKey(field) && !isUnset(field, val)) {
-          delete nextSettings[field];
-          if (!nested) delete next[field];
-          changed = true;
-        }
-      } else if (val !== undefined && !sameValue(val, def.value)) {
-        nextSettings[field] = def.value;
-        if (!nested) delete next[field];
-        changed = true;
-      }
+      if (!def.set && (nested ? field in nested : field in input) && !isUnset(field, val)) setField(field, false);
+      else if (def.set && val !== undefined && !sameValue(val, def.value)) setField(field, true, def.value);
       continue;
     }
-
-    // Multiple profiles disagree on this field: keep valid matches, deny only invalid overrides.
     if (val === undefined || targets.some((profile) => agrees(profile, field))) continue;
-    const candidates = targets
-      .map((profile) => `${role(profile)} (${provider}) sets ${field} ${formatSetting(profileFieldValue(profile, field))}`)
-      .join('; ');
-    return {
-      updated: null,
-      denyReason: `create_agent ${field} ${JSON.stringify(val)} matches no profile for ${provider}. Candidates: ${candidates}.`,
-    };
+    const candidates = targets.map((p) => `${role(p)} (${provider}) sets ${field} ${formatSetting(profileFieldValue(p, field))}`).join('; ');
+    return { updated: null, denyReason: `create_agent ${field} ${JSON.stringify(val)} matches no profile for ${provider}. Candidates: ${candidates}.` };
   }
 
-  // Prevent mixing values from incompatible conflicting profiles across caller-stated fields.
   if (targets.length > 1 && stated.length > 1 && !targets.some((profile) => stated.every((field) => agreesValue(profile, field, nextSettings[field])))) {
-    const candidates = targets
-      .map((profile) => `${role(profile)} (${provider}): ${SETTINGS.map((f) => `${f}=${formatSetting(profileFieldValue(profile, f))}`).join(', ')}`)
-      .join('; ');
-    return {
-      updated: null,
-      denyReason: `create_agent settings combine values from incompatible profiles for ${provider}. Candidates: ${candidates}.`,
-    };
+    const candidates = targets.map((p) => `${role(p)} (${provider}): ${SETTINGS.map((f) => `${f}=${formatSetting(profileFieldValue(p, f))}`).join(', ')}`).join('; ');
+    return { updated: null, denyReason: `create_agent settings combine values from incompatible profiles for ${provider}. Candidates: ${candidates}.` };
   }
-
-  if (!changed) return { updated: null, denyReason: null };
-  if (Object.keys(nextSettings).length > 0) next.settings = nextSettings;
-  else delete next.settings;
-  return { updated: next, denyReason: null };
+  return changed ? { updated: finalizeSettings(next, nextSettings), denyReason: null } : { updated: null, denyReason: null };
 }
 
 /** The planner and merge gate find pipeline agents by this label; an unlabelled one is invisible and gets re-dispatched. */
@@ -356,13 +282,15 @@ const WRITE_MODES = new Set(['auto', 'accept-edits', 'acceptedits', 'bypasspermi
 const READ_ONLY_TITLE_RE = /(?:^|\b)(?:review|tier2-review|r0|final|recon|audit)(?:\b|$)|审查|按察司|中书/i;
 const WRITE_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch)(?:\b|$)|工部|刑部|兵部/i;
 /** True when create_agent dispatches a read-only observer rather than a workspace writer; ROLES overrides provider-specific modeId names. */
-function isReadOnlyAgentCall(input, pinnedProfile, profiles, { ROLES, profileIdOf, profilePair }) {
-  let prof = pinnedProfile;
-  if (!prof && typeof input?.provider === 'string' && Array.isArray(profiles)) {
-    const matches = profiles.filter((p) => profilePair(p) === input.provider);
-    if (matches.length === 1) prof = matches[0];
-    else if (matches.length > 1) prof = selectProfileByText(matches, input);
-  }
+function resolveTargetProfile(input, pinnedProfile, profiles, { profilePair, profileMatchTokens }) {
+  if (pinnedProfile) return pinnedProfile;
+  if (typeof input?.provider !== 'string' || !Array.isArray(profiles)) return null;
+  const matches = profiles.filter((p) => profilePair(p) === input.provider);
+  if (matches.length === 1) return matches[0];
+  return matches.length > 1 ? selectProfileByText(matches, input, profileMatchTokens) : null;
+}
+function isReadOnlyAgentCall(input, pinnedProfile, profiles, { ROLES, profileIdOf, profilePair, profileMatchTokens }) {
+  const prof = resolveTargetProfile(input, pinnedProfile, profiles, { profilePair, profileMatchTokens });
   if (prof) {
     const pid = typeof prof.id === 'string' ? prof.id.trim().toLowerCase() : '';
     const wrIds = new Set(Object.entries(ROLES).filter(([, m]) => m.isWriter).map(([k]) => profileIdOf(k).toLowerCase()));
@@ -374,8 +302,37 @@ function isReadOnlyAgentCall(input, pinnedProfile, profiles, { ROLES, profileIdO
   if (STRICT_READ_ONLY_MODES.has(modeId)) return true;
   if (WRITE_MODES.has(modeId)) return false;
   const title = typeof input?.title === 'string' ? input.title : '';
-  if (READ_ONLY_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title)) return true;
+  return READ_ONLY_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title);
+}
+function isSpawnedPipelineWorker(cwd, paseoHome, realOrResolved) {
+  const agentId = String(process.env.PASEO_AGENT_ID || '').trim();
+  if (!agentId || typeof cwd !== 'string' || !cwd.trim()) return false;
+  for (const dir of [...new Set([realOrResolved(cwd), path.resolve(cwd)])]) {
+    const encoded = dir.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
+    let meta;
+    try { meta = JSON.parse(fs.readFileSync(path.join(paseoHome(), 'agents', encoded, `${agentId}.json`), 'utf8')); } catch { continue; }
+    const labels = meta?.labels && typeof meta.labels === 'object' ? meta.labels : {};
+    const title = typeof meta?.title === 'string' ? meta.title : '';
+    const isPipelineChild = Boolean(labels['paseo.parent-agent-id']) && (Boolean(labels['pipeline.change']) || /^\[Pipeline\]/i.test(title));
+    if (isPipelineChild && !/\bshangshu\b|尚书/i.test(title)) return true;
+  }
   return false;
+}
+function tier3PerTaskReviewReason(input, rawProvider, pinnedProfile, profiles, deps) {
+  if (!isPlainObject(input)) return null;
+  const title = typeof input.title === 'string' ? input.title : '';
+  if (/\b(?:R0|FINAL|tier2)\b/i.test(title) || (!hasChangeLabel(input) && !/^\[Pipeline\]/i.test(title))) return null;
+  const prof = resolveTargetProfile(input, pinnedProfile, profiles, deps);
+  const rawKey = typeof rawProvider === 'string' ? rawProvider.trim() : '';
+  const isReviewer = prof?.id === 'agent_profile_anchasi'
+    || /^(?:anchasi|agent_profile_anchasi|按察司|审查)$/i.test(rawKey)
+    || /\banchasi\b|按察司/i.test(title);
+  if (!isReviewer || !/\b[A-Z][A-Z0-9]*-\d+\b/.test(title)) return null;
+  const prompt = typeof input.initialPrompt === 'string' ? input.initialPrompt : '';
+  const hasReviewTitle = /\b(?:review|audit)\b|审查|复核/i.test(title);
+  const targetsTaskBranch = /\btask\/[^/\s]+\/[A-Za-z][A-Za-z0-9]*-\d+\b/.test(prompt) && !/\b(?:R0|FINAL)\b/.test(prompt);
+  if (!hasReviewTitle && !targetsTaskBranch) return null;
+  return 'Tier 3 pipeline does not run per-task anchasi reviews: middle gates are mechanical (`worker-check` + `merge-task`) and `anchasi FINAL` owns integrated independent review.';
 }
 const output = (fields) => console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...fields } }));
 const deny = (reason, reasonCode = 'denied', recordEvent = () => {}) => {
@@ -383,107 +340,41 @@ const deny = (reason, reasonCode = 'denied', recordEvent = () => {}) => {
   output({ permissionDecision: 'deny', permissionDecisionReason: reason });
 };
 
-function cacheDir() {
-  return process.env.PIPELINE_TIER_GATE_STATE || path.join(os.tmpdir(), 'paseo-tier-gate');
-}
-
-function cachePathFor(transcriptFile) {
-  const hash = crypto.createHash('sha1').update(transcriptFile).digest('hex').slice(0, 12);
-  return path.join(cacheDir(), `tg-${hash}.json`);
-}
-
-function readTailHash(fd, offset) {
-  if (offset <= 0) return '';
-  const start = Math.max(0, offset - TAIL_ANCHOR);
-  const len = offset - start;
-  const buf = Buffer.alloc(len);
-  const bytes = fs.readSync(fd, buf, 0, len, start);
-  return crypto.createHash('sha1').update(buf.subarray(0, bytes)).digest('hex').slice(0, 16);
-}
-
-function applyLines(lines, prevCalls = []) {
-  const calls = [...prevCalls];
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    let entry;
-    try { entry = JSON.parse(line); } catch { continue; }
-    const content = entry?.message?.content;
-    if (!Array.isArray(content)) continue;
-    for (const item of content) {
-      if (item.type === 'tool_use') {
-        calls.push({ id: item.id || null, name: item.name, input: canonical(item.input), result: undefined });
-      } else if (item.type === 'tool_result' && item.tool_use_id) {
-        // Reconcile against calls by tool_use_id instead of object reference so JSON cache reload preserves identity.
-        for (let i = calls.length - 1; i >= 0; i -= 1) {
-          if (calls[i].id === item.tool_use_id) {
-            calls[i] = { ...calls[i], result: item.is_error === true };
-            break;
-          }
-        }
-      }
-    }
-  }
-  return calls.slice(-32);
-}
-
 function loadTranscriptCalls(file) {
   if (typeof file !== 'string' || !file) return [];
   let fd;
   try { fd = fs.openSync(file, 'r'); } catch { return []; }
   try {
-    const stat = fs.fstatSync(fd);
-    const size = stat.size;
+    const size = fs.fstatSync(fd).size;
     if (size === 0) return [];
-
-    const cPath = cachePathFor(file);
-    let cached = null;
-    try { cached = JSON.parse(fs.readFileSync(cPath, 'utf8')); } catch { cached = null; }
-
-    const sameInode = cached && cached.ino === stat.ino && typeof cached.offset === 'number' && cached.offset >= 0 && cached.offset <= size;
-    if (sameInode && size === cached.offset && readTailHash(fd, cached.offset) === cached.tailHash) {
-      return cached.calls || [];
-    }
-
-    let prevCalls = [];
-    let readFrom = Math.max(0, size - LIMIT);
-    let dropFirstPartial = readFrom > 0;
-
-    if (sameInode && size > cached.offset && size - cached.offset <= LIMIT && readTailHash(fd, cached.offset) === cached.tailHash) {
-      prevCalls = cached.calls || [];
-      readFrom = cached.offset;
-      dropFirstPartial = false;
-    }
-
+    const readFrom = Math.max(0, size - MAX_TAIL_BYTES);
     const buffer = Buffer.alloc(size - readFrom);
     const bytes = fs.readSync(fd, buffer, 0, buffer.length, readFrom);
     let text = buffer.subarray(0, bytes).toString('utf8');
-    let consumedBytes = bytes;
-    if (dropFirstPartial) {
+    if (readFrom > 0) {
       const nl = text.indexOf('\n');
       text = nl >= 0 ? text.slice(nl + 1) : '';
     }
-    const rawLines = text.split('\n');
-    if (rawLines.length > 0 && rawLines[rawLines.length - 1].trim() !== '') {
-      try { JSON.parse(rawLines[rawLines.length - 1]); }
-      catch {
-        // Hold back trailing incomplete JSON line so next turn parses it whole.
-        const incomplete = rawLines.pop();
-        consumedBytes = Math.max(0, bytes - Buffer.byteLength(incomplete, 'utf8'));
+    const calls = [];
+    const byId = new Map();
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      let entry;
+      try { entry = JSON.parse(line); } catch { continue; }
+      const content = entry?.message?.content;
+      if (!Array.isArray(content)) continue;
+      for (const item of content) {
+        if (item.type === 'tool_use') {
+          const rec = { id: item.id || null, name: item.name, input: canonical(item.input), result: undefined };
+          calls.push(rec);
+          if (rec.id) byId.set(rec.id, rec);
+        } else if (item.type === 'tool_result' && item.tool_use_id) {
+          const hit = byId.get(item.tool_use_id);
+          if (hit) hit.result = item.is_error === true;
+        }
       }
     }
-    const nextCalls = applyLines(rawLines, prevCalls);
-    const newOffset = readFrom + consumedBytes;
-    const tailHash = readTailHash(fd, newOffset);
-    try {
-      fs.mkdirSync(cacheDir(), { recursive: true });
-      fs.writeFileSync(cPath, JSON.stringify({
-        ino: stat.ino,
-        offset: newOffset,
-        tailHash,
-        calls: nextCalls,
-      }));
-    } catch {}
-    return nextCalls;
+    return calls.slice(-32);
   } finally {
     fs.closeSync(fd);
   }
@@ -496,8 +387,6 @@ function repeatedFailures(file, name, input, rewritten = null) {
   return calls.length >= 3 && calls.slice(-3).every((call) => call.name === name && candidates.has(call.input) && call.result === true);
 }
 
-// Say what to change, not just that something failed. The old message ("change args") was read as
-// "retry the same call", which is how a denial loop forms.
 function repeatedFailureReason(name) {
   if (name === 'mcp__paseo__create_workspace') {
     return 'This exact create_workspace call failed 3 times. Read the error, then change the fields: for mode "branch-off" (the default) remove branch、prNumber、forge and keep only branchName+baseBranch (plus optional worktreeSlug/path).';
@@ -505,43 +394,28 @@ function repeatedFailureReason(name) {
   return 'This exact call failed 3 times. Read the error text and change the specific field it names before retrying; if the error does not name a field, report to the user instead of repeating the call.';
 }
 
-/** Strip fields the server rejects for the mode being used; returns null when nothing changes. */
 function sanitizedPaseoInput(name, input) {
-  if (name !== 'mcp__paseo__create_workspace') return null;
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  if (name !== 'mcp__paseo__create_workspace' || !isPlainObject(input)) return null;
   const mode = typeof input.mode === 'string' ? input.mode.trim().toLowerCase() : 'branch-off';
-  if (mode !== 'branch-off') return null;
-  if (!BRANCH_OFF_EXTRAS.some((field) => field in input)) return null;
+  if (mode !== 'branch-off' || !BRANCH_OFF_EXTRAS.some((field) => field in input)) return null;
   const next = { ...input };
   for (const field of BRANCH_OFF_EXTRAS) delete next[field];
   return next;
 }
 
-function realOrResolved(target) {
-  try { return fs.realpathSync(target); } catch { return path.resolve(target); }
-}
-
-function inside(parent, child) {
-  const rel = path.relative(parent, child);
-  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
-}
-
-function primaryRootForWorktree(cwd, repoContext, runGit) {
+function primaryRootForWorktree(cwd, repoContext, commonGitDir, realOrResolved) {
   if (typeof cwd !== 'string' || !cwd) return null;
   const ctx = repoContext(cwd);
   if (!ctx || ctx.isPrimary) return null;
-  const common = runGit(ctx.root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  const commonRaw = common.status === 0 && common.stdout.trim()
-    ? common.stdout.trim()
-    : runGit(ctx.root, ['rev-parse', '--git-common-dir']).stdout.trim();
+  const commonRaw = commonGitDir(ctx.root);
   if (!commonRaw) return null;
-  const commonAbs = realOrResolved(path.isAbsolute(commonRaw) ? commonRaw : path.resolve(ctx.root, commonRaw));
+  const commonAbs = realOrResolved(commonRaw);
   if (path.basename(commonAbs) !== '.git') return null;
   const primaryRoot = path.dirname(commonAbs);
   return primaryRoot === ctx.root ? null : { ctx, primaryRoot };
 }
 
-function targetsPrimary(cwd, ctx, primaryRoot, command, regex, skipDash = false) {
+function targetsPrimary(cwd, ctx, primaryRoot, command, regex, { realOrResolved, isInsideDir }, skipDash = false) {
   for (const match of command.matchAll(regex)) {
     const rawTarget = (match[1] ?? match[2] ?? match[3] ?? '').trim();
     if (!rawTarget || rawTarget.startsWith('$') || (skipDash && rawTarget === '-')) continue;
@@ -552,30 +426,68 @@ function targetsPrimary(cwd, ctx, primaryRoot, command, regex, skipDash = false)
       continue;
     }
     const resolved = realOrResolved(path.isAbsolute(expandedTarget) ? expandedTarget : path.resolve(cwd, expandedTarget));
-    if (inside(primaryRoot, resolved) && !inside(ctx.root, resolved)) return true;
+    if (isInsideDir(primaryRoot, resolved) && !isInsideDir(ctx.root, resolved)) return true;
   }
   return false;
 }
 
-function primaryCheckoutWarning(cwd, command, repoContext, runGit) {
+const READ_ONLY_GIT_SUBCMDS = new Set([
+  'status', 'log', 'diff', 'show', 'rev-parse', 'merge-base', 'ls-files', 'cat-file',
+  'for-each-ref', 'describe', 'shortlog', 'blame', 'grep', 'ls-tree', 'rev-list', 'name-rev', 'symbolic-ref',
+]);
+
+function isMutatingPrimaryGitC(command) {
+  for (const match of command.matchAll(/(?:^|[;&|(\s])git\s+(?:[^\n;&|]*?\s)?-C\s+(?:"[^"\n]+"|'[^'\n]+'|[^\s;&|()]+)\s+([^\s;&|()]+)(?:\s+([^\n;&|()]+))?/g)) {
+    const sub = (match[1] || '').trim().toLowerCase();
+    const rest = (match[2] || '').trim();
+    if (READ_ONLY_GIT_SUBCMDS.has(sub)) continue;
+    if (sub === 'worktree' && /^list(?:\s|$)/i.test(rest)) continue;
+    if (sub === 'branch' && (!rest || /^-(?:-list|-show-current|[alrv]+)(?:\s|$)/i.test(rest)) && !/-[dDmMcC]\b/.test(rest)) continue;
+    return true;
+  }
+  return false;
+}
+
+function shouldEmitCdPrimaryWarning(sessionId, wtRoot, isMutating) {
+  if (isMutating || typeof sessionId !== 'string' || !sessionId.trim()) return true;
+  const key = crypto.createHash('sha1').update(`${sessionId}\0${wtRoot}`).digest('hex').slice(0, 12);
+  const statePath = path.join(cacheDir(), `tg-cd-${key}.json`);
+  if (fs.existsSync(statePath)) return false;
+  try {
+    fs.mkdirSync(cacheDir(), { recursive: true });
+    fs.writeFileSync(statePath, JSON.stringify({ sessionId, wtRoot, ts: Date.now() }));
+  } catch {}
+  return true;
+}
+
+function primaryCheckoutWarning(cwd, command, deps) {
   const hasCd = /\bcd\b/.test(command);
   const hasGitC = /\bgit\b[^;&|\n]*\s-C\s/.test(command);
   if (!hasCd && !hasGitC) return null;
-  const info = primaryRootForWorktree(cwd, repoContext, runGit);
+  const info = primaryRootForWorktree(cwd, deps.repoContext, deps.commonGitDir, deps.realOrResolved);
   if (!info) return null;
   const { ctx, primaryRoot } = info;
+  const suffix = ' (For Tier 3 `pipeline-run.mjs merge`/`cp2-merge`, run from primary checkout directly; `ExitWorktree` only applies to `EnterWorktree` sessions.)';
 
-  if (hasCd && targetsPrimary(cwd, ctx, primaryRoot, command, /(?:^|[;&|(\s])cd\s+(?:-P\s+|-L\s+)?(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;&|()]+))/g, true)) {
-    return `You are in a linked worktree (${ctx.root}); avoid \`cd\` into the shared primary checkout (${primaryRoot}). Use absolute paths for reads, or call \`ExitWorktree\` (\`action: "keep"\`) before running git writes in the primary checkout.`;
+  if (hasCd && targetsPrimary(cwd, ctx, primaryRoot, command, /(?:^|[;&|(\s])cd\s+(?:-P\s+|-L\s+)?(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;&|()]+))/g, deps, true)) {
+    return {
+      wtRoot: ctx.root,
+      isMutating: false,
+      text: `You are in a linked worktree (${ctx.root}); avoid \`cd\` into the shared primary checkout (${primaryRoot}). Use absolute paths for reads, or call \`ExitWorktree\` (\`action: "keep"\`) before running git writes in the primary checkout.${suffix}`,
+    };
   }
-  if (hasGitC && targetsPrimary(cwd, ctx, primaryRoot, command, /(?:^|[;&|(\s])git\s+(?:[^\n;&|]*?\s)?-C\s+(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;&|()]+))/g)) {
-    return `Avoid \`git -C\` mutating the primary checkout (${primaryRoot}) from a worktree. Call \`ExitWorktree\` (\`action: "keep"\`) first to return to ${primaryRoot} (or if \`ExitWorktree\` is no-op, keep primary access read-only or delegate writes to a Paseo agent rooted there).`;
+  if (hasGitC && targetsPrimary(cwd, ctx, primaryRoot, command, /(?:^|[;&|(\s])git\s+(?:[^\n;&|]*?\s)?-C\s+(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;&|()]+))/g, deps)) {
+    return {
+      wtRoot: ctx.root,
+      isMutating: isMutatingPrimaryGitC(command),
+      text: `Avoid \`git -C\` mutating the primary checkout (${primaryRoot}) from a worktree. Call \`ExitWorktree\` (\`action: "keep"\`) first to return to ${primaryRoot} (or if \`ExitWorktree\` is no-op, keep primary access read-only or delegate writes to a Paseo agent rooted there).${suffix}`,
+    };
   }
   return null;
 }
 
 function builtinAgentReviewReason(input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  if (!isPlainObject(input)) return null;
   const subType = typeof input.subagent_type === 'string' ? input.subagent_type.trim() : '';
   const desc = typeof input.description === 'string' ? input.description : '';
   const prompt = typeof input.prompt === 'string' ? input.prompt : '';
@@ -591,7 +503,8 @@ function builtinAgentReviewReason(input) {
 }
 
 async function main() {
-  const chunks = []; for await (const chunk of process.stdin) chunks.push(chunk);
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
   let payload;
   try { payload = JSON.parse(Buffer.concat(chunks).toString()); } catch { return; }
   const name = payload?.tool_name;
@@ -607,6 +520,15 @@ async function main() {
   }
   if (name === 'Bash' && typeof input?.command === 'string') {
     const command = input.command;
+    const standaloneSleep = command.trim().match(/^sleep\s+(\d+(?:\.\d+)?)(?:\s*&&\s*(?:echo|true|date)\b[^\n]*)?$/i);
+    if (/\b(?:pgrep|ps)\b[^\n]*\bsleep\b/i.test(command) || (standaloneSleep && Number(standaloneSleep[1]) >= 15) || /\b(?:while|until)\b[^\n]*\bsleep\b/i.test(command)) {
+      const { recordEvent } = await import('../lib/telemetry.mjs');
+      return deny(
+        'Do not busy-wait with shell sleep/pgrep loops: Paseo delivers child completion callbacks automatically when you end your turn. Ensure at most one */15 create_heartbeat backstop is active, then end your turn.',
+        'busy_wait_polling',
+        (ev, fields) => recordEvent(ev, fields, { cwd: hookCwd }),
+      );
+    }
     const needsPaseoWait = /\bpaseo\s+(?:run|send)\b/.test(command) && !/(?:^|\s)--wait(?:\s|=|$)/.test(command) && !/\bpaseo\s+wait\b/.test(command);
     const hasCdOrGitC = /\bcd\b/.test(command) || /\bgit\b[^;&|\n]*\s-C\s/.test(command);
     if (!needsPaseoWait && !hasCdOrGitC) return;
@@ -619,15 +541,14 @@ async function main() {
       contexts.push('CLI dispatch registers no completion callback; ending this turn will not wake the parent. Use MCP create_agent, or immediately start paseo wait <id> --timeout 540 in the background.');
     }
     if (hasCdOrGitC) {
-      const [{ repoContext }, { runGit }] = await Promise.all([
-        import('../lib/tier-gate.mjs'),
-        import('../lib/git.mjs'),
+      const [{ repoContext }, { commonGitDir }, { realOrResolved, isInsideDir }] = await Promise.all([
+        import('../lib/tier-gate.mjs'), import('../lib/git.mjs'), import('../lib/paths.mjs'),
       ]);
-      const cdWarn = primaryCheckoutWarning(payload?.cwd, command, repoContext, runGit);
-      if (cdWarn) {
+      const cdWarn = primaryCheckoutWarning(payload?.cwd, command, { repoContext, commonGitDir, realOrResolved, isInsideDir });
+      if (cdWarn && shouldEmitCdPrimaryWarning(payload?.session_id, cdWarn.wtRoot, cdWarn.isMutating)) {
         if (!recordEventFn) ({ recordEvent: recordEventFn } = await import('../lib/telemetry.mjs'));
         recordEventFn('tool_guard', { action: 'advise', reasonCode: 'worktree_cd_primary' }, { cwd: hookCwd });
-        contexts.push(cdWarn);
+        contexts.push(cdWarn.text);
       }
     }
     if (contexts.length) output({ additionalContext: contexts.join('\n') });
@@ -640,87 +561,71 @@ async function main() {
   let changed = false;
   let roleLateBound = false;
   let sanitizedError = false;
+  const sanitizeSubCodes = [];
+  const applySanitize = (next, subCode) => {
+    if (!next) return;
+    updated = next;
+    changed = true;
+    sanitizedError = true;
+    if (subCode) sanitizeSubCodes.push(subCode);
+  };
   if (name.startsWith('mcp__paseo__')) {
-    const [{ paseoHome, loadProfiles, profilePair }, { ROLES, profileIdOf }, { repoContext }] = await Promise.all([
-      import('../lib/paseo.mjs'),
-      import('../lib/roles.mjs'),
-      import('../lib/tier-gate.mjs'),
+    const [{ paseoHome, loadProfiles, profilePair, profileMatchTokens }, { ROLES, profileIdOf }, { repoContext }, { realOrResolved }] = await Promise.all([
+      import('../lib/paseo.mjs'), import('../lib/roles.mjs'), import('../lib/tier-gate.mjs'), import('../lib/paths.mjs'),
     ]);
     const isObject = isPlainObject(updated);
     if (isObject && (isPlaceholderServerId(updated.serverId) || isTypoOfLocal(updated.serverId, localServerId(paseoHome)))) {
-      updated = { ...updated };
-      delete updated.serverId;
-      changed = true;
-      sanitizedError = true;
+      const next = { ...updated };
+      delete next.serverId;
+      applySanitize(next, isPlaceholderServerId(updated.serverId) ? 'placeholder_server_id' : 'typo_server_id');
     }
-    const sanitized = sanitizedPaseoInput(name, updated);
-    if (sanitized) {
-      updated = sanitized;
-      changed = true;
-      sanitizedError = true;
-    }
+    applySanitize(sanitizedPaseoInput(name, updated), 'branch_off_extras');
     if (isObject && name === 'mcp__paseo__create_agent') {
       const profiles = loadProfiles();
+      const profileDeps = { profilePair, profileMatchTokens };
       let pinnedProfile = null;
-      const roleMatch = resolvedRoleProvider(updated, profiles, { profileIdOf, profilePair });
+      const roleMatch = resolvedRoleProvider(updated, profiles, { profileIdOf, ...profileDeps });
       if (roleMatch) {
         updated = roleMatch.updated;
         pinnedProfile = roleMatch.matchedProfile;
         changed = true;
         roleLateBound = true;
       }
-      const resolvedProvider = resolvedBareProvider(updated, profiles, profilePair);
-      if (resolvedProvider) {
-        updated = resolvedProvider;
-        changed = true;
-        sanitizedError = true;
-      }
+      applySanitize(resolvedBareProvider(updated, profiles, profileDeps), 'bare_provider_resolved');
       const bare = bareProviderReason(updated, profiles, profilePair);
-      if (bare) { deny(bare, 'bare_provider', logEvent); return; }
-      const { updated: reconciled, denyReason } = reconciledAgentSettings(updated, profiles, pinnedProfile, profilePair);
-      if (denyReason) { deny(denyReason, 'settings_mismatch', logEvent); return; }
-      if (reconciled) {
-        updated = reconciled;
-        changed = true;
-        sanitizedError = true;
-      }
-      const labelled = withPipelineLabel(updated, payload?.cwd, repoContext);
-      if (labelled) {
-        updated = labelled;
-        changed = true;
-        sanitizedError = true;
-      }
+      if (bare) return deny(bare, 'bare_provider', logEvent);
+      const { updated: reconciled, denyReason } = reconciledAgentSettings(updated, profiles, pinnedProfile, profileDeps);
+      if (denyReason) return deny(denyReason, 'settings_mismatch', logEvent);
+      applySanitize(reconciled, 'settings_reconciled');
+      applySanitize(withPipelineLabel(updated, payload?.cwd, repoContext), 'pipeline_label_added');
       const unlabelled = pipelineLabelReason(updated);
-      if (unlabelled) { deny(unlabelled, 'missing_pipeline_label', logEvent); return; }
+      if (unlabelled) return deny(unlabelled, 'missing_pipeline_label', logEvent);
+      const beforeWs = 'workspaceId' in updated;
       const agent = sanitizedCreateAgent(updated);
-      if (agent) {
-        updated = agent;
-        changed = true;
-        sanitizedError = true;
-      }
+      if (agent) applySanitize(agent, beforeWs && !('workspaceId' in agent) ? 'placeholder_workspace_id' : 'agent_title');
       const cwdCtx = typeof payload?.cwd === 'string' && payload.cwd ? repoContext(payload.cwd) : null;
+      if ((cwdCtx && !cwdCtx.isPrimary && /^task\/[^/]+\/[A-Za-z][A-Za-z0-9]*-\d+(?:-a\d+)?$/.test(cwdCtx.branch || ''))
+        || isSpawnedPipelineWorker(cwdCtx?.root || payload?.cwd, paseoHome, realOrResolved)) {
+        return deny('Tier 3 task workers must never call create_agent or spawn nested reviewers/subagents. Middle gates are mechanical (`worker-check` + `merge-task`) and `anchasi FINAL` owns integrated review; run `worker-check`, commit, and report to the orchestrator.', 'worker_nested_dispatch', logEvent);
+      }
+      const perTaskReview = tier3PerTaskReviewReason(updated, input?.provider, pinnedProfile, profiles, profileDeps);
+      if (perTaskReview) return deny(perTaskReview, 'tier3_per_task_review', logEvent);
       const hasWorkspaceId = typeof updated.workspaceId === 'string' && updated.workspaceId.trim().length > 0;
-      if (cwdCtx && !cwdCtx.isPrimary && !hasWorkspaceId && !isReadOnlyAgentCall(updated, pinnedProfile, profiles, { ROLES, profileIdOf, profilePair })) {
-        deny([
+      if (cwdCtx && !cwdCtx.isPrimary && !hasWorkspaceId && !isReadOnlyAgentCall(updated, pinnedProfile, profiles, { ROLES, profileIdOf, ...profileDeps })) {
+        return deny([
           `You are running inside linked worktree (${cwdCtx.root}), but create_agent omitted a valid workspaceId.`,
           'Without workspaceId, Paseo spawns the child agent in the caller primary checkout instead of this worktree.',
           `Call mcp__paseo__create_workspace({ path: "${cwdCtx.root}", isolation: "local" }) (or find it via mcp__paseo__list_workspaces) first, then pass its workspaceId to create_agent.`,
         ].join(' '), 'worktree_missing_workspace_id', logEvent);
-        return;
       }
     }
   }
-  if (repeatedFailures(payload.transcript_path, name, input, changed ? updated : null)) {
-    deny(repeatedFailureReason(name), 'repeated_failure', logEvent);
-    return;
-  }
+  if (repeatedFailures(payload.transcript_path, name, input, changed ? updated : null)) return deny(repeatedFailureReason(name), 'repeated_failure', logEvent);
   if (changed) {
-    const reasonCode = name === 'mcp__paseo__create_workspace'
-      ? 'sanitize_workspace'
-      : (roleLateBound && !sanitizedError ? 'role_late_bind' : 'sanitize_paseo');
-    logEvent('tool_guard', { action: 'rewrite', reasonCode });
+    const reasonCode = name === 'mcp__paseo__create_workspace' ? 'sanitize_workspace' : (roleLateBound && !sanitizedError ? 'role_late_bind' : 'sanitize_paseo');
+    const subCode = sanitizeSubCodes.length ? [...new Set(sanitizeSubCodes)].slice(0, 2).join('+') : (roleLateBound ? 'role_late_bind' : undefined);
+    logEvent('tool_guard', { action: 'rewrite', reasonCode, ...(subCode ? { subCode } : {}) });
     output({ permissionDecision: 'allow', updatedInput: updated });
-    return;
   }
 }
 

@@ -9,35 +9,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseTasks, parseTaskLine, isFileWithinScopes, graphErrors, taskErrorsFor, verifyLegs, auditTestInfra } from './lib/tasks.mjs';
 import { mergeDeps, regressionReplays } from './lib/schedule.mjs';
-import { runGit } from './lib/git.mjs';
+import {
+  runGit, primaryWorktree, defaultBranchOf, diffNamesZ, repoTopLevel, resolveCommit, commitTrailers,
+} from './lib/git.mjs';
 import { writeMergeState, clearMergeState } from './lib/merge-state.mjs';
-import { patchIdOf as patchIdFor, samePatchCommits as samePatchCommitsFor } from './lib/provenance.mjs';
+import { patchIdOf as patchIdFor, samePatchCommits as samePatchCommitsFor, scanWriterCommits } from './lib/provenance.mjs';
 import { missingDependency, dependencyMessage } from './lib/toolchain.mjs';
-import { WRITER_ROLES } from './lib/roles.mjs';
 import { runShell } from './lib/verify-runner.mjs';
+import { resolveTaskStaticCheck } from './lib/verify-policy.mjs';
 import { recordEvent } from './lib/telemetry.mjs';
 const usage = 'Usage: merge-task.mjs <branch> <task-id> [<legacy-review-tag>] [--timeout ms] [--allow-test-infra]';
+const repoOrigin = primaryWorktree(process.cwd()) || process.cwd();
+const REASONS = {
+  2: 'usage', 3: 'state_error', 10: 'merge_conflict', 20: 'verify_failed', 21: 'regression_failed',
+  30: 'scope_violation', 31: 'provenance_error', 34: 'base_drift', 35: 'dep_not_done',
+  36: 'missing_deps', 37: 'retry_cap', 38: 'oracle_tampering',
+};
 let mergeState = null;
-function fail(message, code = 1) {
+function fail(message, code = 1, reasonOverride = null) {
   if (mergeState) {
     try { writeMergeState(undefined, mergeState.change, mergeState.task, { tip: mergeState.tip, status: 'failed', code }); }
     catch (error) { console.error(`[merge-task] cannot record failure: ${error.message}`); }
   }
-  const reasonByCode = {
-    2: 'usage',
-    3: 'state_error',
-    10: 'merge_conflict',
-    20: 'verify_failed',
-    21: 'regression_failed',
-    30: 'scope_violation',
-    31: 'provenance_error',
-    34: 'base_drift',
-    35: 'dep_not_done',
-    36: 'missing_deps',
-    37: 'retry_cap',
-    38: 'oracle_tampering',
-  };
-  recordEvent('merge_task', { tier: '3', ok: false, exit: code, reasonCode: reasonByCode[code] || 'merge_failed' });
+  recordEvent('merge_task', { tier: '3', ok: false, exit: code, reasonCode: reasonOverride || REASONS[code] || 'merge_failed', repo: repoOrigin }, { cwd: repoOrigin });
   console.error(`[merge-task] Error: ${message}`);
   process.exit(code);
 }
@@ -48,61 +42,36 @@ function git(args) {
   if (result.status !== 0) fail(`git ${args.join(' ')} failed\n${result.stdout}${result.stderr}`);
   return result.stdout.trim();
 }
-
-function gitMaybe(args) {
-  return runGit(undefined, args);
-}
-
-function mergeHead() {
-  const result = gitMaybe(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD']);
-  return result.status === 0 ? result.stdout.trim() : null;
-}
-
-function requireOwnedMerge() {
-  const current = mergeHead();
-  if (current && current !== tip) fail('MERGE_HEAD is not owned by this merge; stop and reconcile integration state', 3);
-}
-
+const mergeHead = () => {
+  const r = runGit(undefined, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD']);
+  return r.status === 0 ? r.stdout.trim() : null;
+};
 // Anomaly guard only; this does not provide mutual exclusion.
 function abortOwnedMerge() {
   const current = mergeHead();
   if (current && current !== tip) fail('MERGE_HEAD is not owned by this merge; stop and reconcile integration state', 3);
-  if (current === tip) gitMaybe(['merge', '--abort']);
+  if (current === tip) runGit(undefined, ['merge', '--abort']);
 }
-
 function requirePreMergeHead() {
-  requireOwnedMerge();
+  const current = mergeHead();
+  if (current && current !== tip) fail('MERGE_HEAD is not owned by this merge; stop and reconcile integration state', 3);
   if (git(['rev-parse', 'HEAD']) !== preMergeHead) fail('integration HEAD changed during merge; stop and reconcile integration state', 3);
 }
 
-function filesInCommit(commit) {
-  const result = gitMaybe(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit]);
-  if (result.status !== 0) fail(`cannot inspect files in commit ${commit.slice(0, 7)}`, 31);
-  return result.stdout.split('\0').filter(Boolean);
-}
-
-function trailers(commit, key) {
-  return git(['show', '-s', `--format=%(trailers:key=${key},valueonly)`, commit]).split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
-}
-
-// Provenance across cherry-picks. A picked commit keeps its original author trailers only if the
-// hook preserved them (conflict-continue) or git did (clean pick); a hand-recreated commit has the
-// same patch but a fresh author. (cherry picked from commit <sha>) is the authoritative marker.
 const CHERRY_PICK = /\(cherry picked from commit ([0-9a-f]{7,64})\)/i;
-const authorKey = (commit) => trailers(commit, 'Pipeline-Author').map((id) => id.toLowerCase()).sort().join(',');
+const authorKey = (commit) => commitTrailers(undefined, commit, 'Pipeline-Author').map((id) => id.toLowerCase()).sort().join(',');
 const gitAdapter = (cwd, args, options) => runGit(cwd, args, options);
 const patchIdOf = (commit) => patchIdFor(commit, { git: gitAdapter });
 const samePatchCommits = (commit) => samePatchCommitsFor(commit, { git: gitAdapter });
+const s7 = (sha) => sha.slice(0, 7);
 
-// Wall-clock per merge phase, recorded in run-log.md. The merge is a serial critical
-// section, so these numbers decide whether it is worth optimising before anyone guesses.
 const timing = {};
 const startedAt = Date.now();
-// --allow-attempt-over: a human approved attempts beyond the -a3 circuit breaker.
 let parsedArgs;
 try { parsedArgs = parseOptions(process.argv.slice(2), { timeout: 'value', 'allow-attempt-over': 'boolean', 'allow-test-infra': 'boolean' }); }
 catch (error) { fail(error.message, 2); }
 const allowAttemptOver = !!parsedArgs.options['allow-attempt-over'];
+const allowTestInfra = !!parsedArgs.options['allow-test-infra'];
 const timeoutRaw = parsedArgs.options.timeout ?? '1800000';
 const timeout = Number(timeoutRaw);
 if (!/^\d+$/.test(timeoutRaw) || !Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2147483647) fail('--timeout needs a positive integer in milliseconds (maximum 2147483647)', 2);
@@ -120,8 +89,6 @@ if (git(['branch', '--show-current']) !== `integration/${change}`) fail(`current
 const preMergeHead = git(['rev-parse', 'HEAD']);
 const tip = git(['rev-parse', '--verify', `${branch}^{commit}`]);
 if (mergeHead()) fail('MERGE_HEAD is not owned by this merge; stop and reconcile integration state', 3);
-// A clean committed Done state can survive a crash before the pending marker clears.
-// Never overwrite that evidence when a caller retries the completed task.
 const doneFile = path.join('openspec', 'changes', change, 'tasks.md');
 if (git(['status', '--porcelain']) === '' && fs.existsSync(doneFile)) {
   const prior = parseTasks(fs.readFileSync(doneFile, 'utf8'));
@@ -149,153 +116,117 @@ if (taskErrors.length) fail(`invalid task ${taskId}:\n${taskErrors.map((x) => `$
 if (task.done) fail(`${taskId} is already Done (${task.done.source}); do not re-dispatch`);
 for (const dep of mergeDeps(task)) {
   const parent = parsed.tasks.find((item) => item.id === dep);
-  if (!parent?.done) {
-    const edge = task.depends.includes(dep) ? 'dependency' : 'Uses';
-    fail(`${taskId} ${edge} ${dep} is not Done`, 35);
-  }
+  if (!parent?.done) fail(`${taskId} ${task.depends.includes(dep) ? 'dependency' : 'Uses'} ${dep} is not Done`, 35);
 }
 
-// Base is the task's fork point. A legacy review tag named the contract commit
-// explicitly; keep it as a hint so an older caller still binds the same range.
-let base;
-if (baseHint) {
-  const tagged = String(baseHint).match(/@([0-9a-f]{7,40})\/([0-9a-f]{7,40})\)$/);
-  base = git(['rev-parse', '--verify', `${tagged ? tagged[2] : baseHint}^{commit}`]);
-} else {
-  base = git(['merge-base', preMergeHead, tip]);
-}
+const base = baseHint
+  ? git(['rev-parse', '--verify', `${(String(baseHint).match(/@([0-9a-f]{7,40})\/([0-9a-f]{7,40})\)$/)?.[2] || baseHint)}^{commit}`])
+  : git(['merge-base', preMergeHead, tip]);
 for (const [ref, label] of [[base, 'base'], [tip, 'tip']]) {
-  if (gitMaybe(['merge-base', '--is-ancestor', base, ref]).status !== 0) fail(`${label} is inconsistent`, 34);
+  if (runGit(undefined, ['merge-base', '--is-ancestor', base, ref]).status !== 0) fail(`${label} is inconsistent`, 34);
 }
-if (gitMaybe(['merge-base', '--is-ancestor', base, preMergeHead]).status !== 0) {
-  fail('base is not an ancestor of integration HEAD; rebase the task branch', 34);
-}
+if (runGit(undefined, ['merge-base', '--is-ancestor', base, preMergeHead]).status !== 0) fail('base is not an ancestor of integration HEAD; rebase the task branch', 34);
 
-const files = gitMaybe(['diff', '--name-only', '-z', '--no-renames', `${base}..${tip}`]).stdout.split('\0').filter(Boolean);
+const files = diffNamesZ(undefined, ['--no-renames', `${base}..${tip}`]);
 const testInfra = auditTestInfra(files);
-if (testInfra.length && !parsedArgs.options['allow-test-infra']) {
-  fail(`test infrastructure changes require human approval (--allow-test-infra): ${testInfra.join(', ')}`, 38);
-}
-for (const file of files) {
-  if (!isFileWithinScopes(file, task.scope)) fail(`${file} is outside ${taskId} Write scope`, 30);
-}
+if (testInfra.length && !allowTestInfra) fail(`test infrastructure changes require human approval (--allow-test-infra): ${testInfra.join(', ')}`, 38);
+for (const file of files) if (!isFileWithinScopes(file, task.scope)) fail(`${file} is outside ${taskId} Write scope`, 30);
 
 const commits = git(['rev-list', '--reverse', `${base}..${tip}`]).split(/\r?\n/).filter(Boolean);
 if (!commits.length) fail('task branch has no commits', 31);
-const authors = new Set();
-const ceshiFiles = new Set();
+const callerAgentId = String(process.env.PASEO_AGENT_ID || '').trim().toLowerCase();
+const prov = scanWriterCommits({ cwd: undefined, commits, allowTestInfra, callerAgentId });
+if (!prov.ok) {
+  if (prov.kind === 'self_author') fail(`${s7(prov.commit)} was authored by the calling orchestrator (${callerAgentId.slice(0, 8)}); main session must never edit or commit task code — dispatch the task worker instead`, 31, 'orchestrator_self_author');
+  if (prov.kind === 'bad_commit_files') fail(`cannot inspect files in commit ${s7(prov.commit)}`, 31);
+  if (prov.kind === 'ceshi_tampered') fail(`${s7(prov.commit)} modifies ceshi Red-test path(s) (${prov.tampered.join(', ')}); pass --allow-test-infra after human ruling`, 38);
+  fail(`${s7(prov.commit)} lacks valid writer Pipeline-Role/Pipeline-Author trailers`, 31);
+}
+const authors = prov.authors;
 for (const commit of commits) {
-  const roles = trailers(commit, 'Pipeline-Role').map((x) => x.toLowerCase());
-  const ids = trailers(commit, 'Pipeline-Author');
-  if (!roles.length || roles.some((role) => !WRITER_ROLES.has(role)) || !ids.length) {
-    fail(`${commit.slice(0, 7)} lacks valid writer Pipeline-Role/Pipeline-Author trailers`, 31);
-  }
-  const commitFiles = filesInCommit(commit);
-  if (roles.includes('ceshi')) {
-    commitFiles.forEach((f) => ceshiFiles.add(f));
-  } else if (!parsedArgs.options['allow-test-infra']) {
-    const tampered = commitFiles.filter((f) => ceshiFiles.has(f));
-    if (tampered.length) {
-      fail(`${commit.slice(0, 7)} modifies ceshi Red-test path(s) (${tampered.join(', ')}); pass --allow-test-infra after human ruling`, 38);
-    }
-  }
-  // Cherry-pick provenance. A clean pick keeps the original trailers; a conflict-continue pick
-  // relies on the commit-msg hook preserving them. A hand-recreated commit has the same patch but a
-  // fresh author, so it must carry the marker or it is rejected here.
-  const message = git(['show', '-s', '--format=%B', commit]);
-  const picked = message.match(CHERRY_PICK);
+  const picked = git(['show', '-s', '--format=%B', commit]).match(CHERRY_PICK);
   if (picked) {
-    const source = picked[1];
-    if (gitMaybe(['rev-parse', '--verify', '--quiet', `${source}^{commit}`]).status !== 0) {
-      fail(`${commit.slice(0, 7)} claims cherry picked from ${source}, which does not exist`, 31);
-    }
-    const sourceSha = git(['rev-parse', `${source}^{commit}`]);
-    if (patchIdOf(commit) !== patchIdOf(sourceSha)) {
-      fail(`${commit.slice(0, 7)} cherry-pick patch-id differs from ${sourceSha.slice(0, 7)}; the pick changed the diff`, 31);
-    }
-    if (authorKey(commit) !== authorKey(sourceSha)) {
-      fail(`${commit.slice(0, 7)} cherry-pick Pipeline-Author (${authorKey(commit) || 'none'}) differs from ${sourceSha.slice(0, 7)} (${authorKey(sourceSha) || 'none'})`, 31);
-    }
+    const sourceSha = resolveCommit(undefined, `${picked[1]}^{commit}`);
+    if (!sourceSha) fail(`${s7(commit)} claims cherry picked from ${picked[1]}, which does not exist`, 31);
+    if (patchIdOf(commit) !== patchIdOf(sourceSha)) fail(`${s7(commit)} cherry-pick patch-id differs from ${s7(sourceSha)}; the pick changed the diff`, 31);
+    if (authorKey(commit) !== authorKey(sourceSha)) fail(`${s7(commit)} cherry-pick Pipeline-Author (${authorKey(commit) || 'none'}) differs from ${s7(sourceSha)} (${authorKey(sourceSha) || 'none'})`, 31);
   } else {
     const samePatch = samePatchCommits(commit);
-    if (samePatch === null) {
-      fail(`${commit.slice(0, 7)}: cannot verify cherry-pick provenance (git log/patch-id failed or the history scan exceeded its buffer); refusing to merge an unverified commit`, 31);
-    }
+    if (samePatch === null) fail(`${s7(commit)}: cannot verify cherry-pick provenance (git log/patch-id failed or the history scan exceeded its buffer); refusing to merge an unverified commit`, 31);
     const other = samePatch.find((sha) => authorKey(sha) !== authorKey(commit));
-    if (other) {
-      fail(`${commit.slice(0, 7)} restates ${other.slice(0, 7)} but Pipeline-Author differs and no "(cherry picked from commit ...)" marker is present; replay with git cherry-pick -x`, 31);
-    }
+    if (other) fail(`${s7(commit)} restates ${s7(other)} but Pipeline-Author differs and no "(cherry picked from commit ...)" marker is present; replay with git cherry-pick -x`, 31);
   }
-  ids.forEach((id) => authors.add(id.toLowerCase()));
 }
 
 if (base !== preMergeHead) {
-  const integrationFiles = new Set(gitMaybe(['diff', '--no-renames', '--name-only', '-z', `${base}..${preMergeHead}`]).stdout.split('\0').filter(Boolean));
+  const integrationFiles = new Set(diffNamesZ(undefined, ['--no-renames', `${base}..${preMergeHead}`]));
   if (files.some((file) => integrationFiles.has(file))) fail('integration drift overlaps task files; re-run after rebasing', 34);
 }
-
-// The integration branch is cut from main and reviewed against it; if main moved on this task's
-// files since they diverged, the Verify ran on a stale picture. Fail-open when neither
-// default branch exists locally (fixtures, detached setups).
-{
-  const defaultBranch = ['main', 'master'].find((name) => gitMaybe(['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]).status === 0);
-  if (defaultBranch) {
-    const mainFiles = gitMaybe(['diff', '--no-renames', '--name-only', '-z', `HEAD...${defaultBranch}`]).stdout.split('\0').filter(Boolean);
-    const clash = mainFiles.filter((file) => isFileWithinScopes(file, task.scope) || files.includes(file));
-    if (clash.length) fail(`${defaultBranch} advanced on task scope (${clash.join(', ')}); sync integration/${change} with \`git merge --no-ff ${defaultBranch}\` and re-verify`, 34);
-  }
+const defaultBranch = defaultBranchOf(undefined);
+if (defaultBranch) {
+  const clash = diffNamesZ(undefined, ['--no-renames', `HEAD...${defaultBranch}`]).filter((f) => isFileWithinScopes(f, task.scope) || files.includes(f));
+  if (clash.length) fail(`${defaultBranch} advanced on task scope (${clash.join(', ')}); sync integration/${change} with \`git merge --no-ff ${defaultBranch}\` and re-verify`, 34);
 }
 
-const merge = gitMaybe(['merge', '--no-ff', '--no-commit', tip]);
-if (merge.status !== 0) {
+if (runGit(undefined, ['merge', '--no-ff', '--no-commit', tip]).status !== 0) {
   abortOwnedMerge();
   fail('merge conflict', 10);
 }
-const before = git(['status', '--porcelain=v1', '--untracked-files=all']);
-const verifyStart = Date.now();
-const result = await runShell(task.verify, { timeout, capture: true, streamToStdout: true });
-timing.verify = Date.now() - verifyStart;
-const after = git(['status', '--porcelain=v1', '--untracked-files=all']);
-const verifyChanged = after !== before;
-// Missing dependency first: it produces a non-zero exit that would otherwise be read as
-// a plain Verify failure (exit 20) and send the operator hunting for a test bug.
-if (!verifyChanged && result.status !== 0) {
-  const verifyMissing = missingDependency(result.output);
-  if (verifyMissing) {
+const porcelain = () => git(['status', '--porcelain=v1', '--untracked-files=all']);
+const before = porcelain();
+
+async function runGateCheck(cmd, timingKey, label, reasonOverride) {
+  const t0 = Date.now();
+  const res = await runShell(cmd, { timeout, capture: true, streamToStdout: true });
+  timing[timingKey] = Date.now() - t0;
+  const dirtyChanged = porcelain() !== before;
+  if (!dirtyChanged && res.status !== 0) {
+    const missing = missingDependency(res.output);
+    if (missing) {
+      abortOwnedMerge();
+      fail(`${label}: ${dependencyMessage(missing)}`, 36);
+    }
+  }
+  if (res.error || res.status !== 0 || res.signal || res.timedOut || res.overflow || dirtyChanged) {
     abortOwnedMerge();
-    fail(`frozen Verify: ${dependencyMessage(verifyMissing)}`, 36);
+    fail(`${label} failed or changed worktree: ${cmd}`, 20, reasonOverride);
   }
 }
-if (result.error || result.status !== 0 || result.signal || result.timedOut || result.overflow || verifyChanged) {
-  abortOwnedMerge();
-  fail(`frozen Verify failed or changed worktree: ${task.verify}`, 20);
+
+await runGateCheck(task.verify, 'verify', 'frozen Verify');
+const staticCfg = resolveTaskStaticCheck(task.verify, { repoRoot: repoTopLevel(undefined) });
+if (staticCfg) {
+  if (!staticCfg.valid) {
+    abortOwnedMerge();
+    fail(`static_check is unprovable: ${staticCfg.reason || staticCfg.command}`, 20, 'static_check_unprovable');
+  }
+  await runGateCheck(staticCfg.command, 'staticCheck', 'static_check', 'static_check_failed');
 }
 
-// Cross-task regression: with the merge applied, every already-Done task whose Verify can
-// observe a file this merge changed must still pass its narrow Verify. Broad (whole-suite)
-// legs are skipped here; they belong to the sink and final acceptance.
 requirePreMergeHead();
-const changedFiles = git(['diff', '--no-renames', '--name-only', '-z', 'HEAD']).split('\0').filter(Boolean);
-const replayIds = new Set(regressionReplays(task, parsed.tasks.filter((item) => item.done && item.verify), changedFiles));
+const changedFiles = diffNamesZ(undefined, ['--no-renames', 'HEAD']);
+const doneTasks = parsed.tasks.filter((item) => item.done && item.verify);
+const replayIds = new Set(regressionReplays(task, doneTasks, changedFiles));
 const regressionStart = Date.now();
 let replayed = 0;
-for (const prior of parsed.tasks.filter((item) => item.done && item.id !== taskId && item.verify)) {
-  if (!replayIds.has(prior.id)) continue;
+for (const prior of doneTasks) {
+  if (prior.id === taskId || !replayIds.has(prior.id)) continue;
   const legs = verifyLegs(prior.verify).filter((leg) => !leg.broad);
   if (!legs.length) continue;
   replayed += 1;
-  const regression = await runShell(legs.map((leg) => leg.command).join(' && '), { timeout, capture: false });
+  const regCmd = legs.map((leg) => leg.command).join(' && ');
+  const regression = await runShell(regCmd, { timeout, capture: false });
   if (regression.error || regression.status !== 0 || regression.signal || regression.timedOut || regression.overflow) {
     abortOwnedMerge();
     // A replay failure has two causes and the gate cannot tell them apart: a real regression from
     // this merge, or an environment the Verify needed (a service, a port, a package) that is not
     // present here. Naming both stops the operator from "fixing" a test that is not broken.
-    fail(`merge would regress already-Done ${prior.id}: ${legs.map((leg) => leg.command).join(' && ')}\n`
+    fail(`merge would regress already-Done ${prior.id}: ${regCmd}\n`
       + '  If the replay failed because the environment it needs is absent (service, port, package, env var),\n'
       + '  fix the environment and re-run merge. Do not edit the Verify command or the tests.', 21);
   }
 }
-if (git(['status', '--porcelain=v1', '--untracked-files=all']) !== before) {
+if (porcelain() !== before) {
   abortOwnedMerge();
   fail('regression check changed worktree', 21);
 }
@@ -320,7 +251,12 @@ git(['commit', '-m', `merge(${taskId}): ${branch}`, '-m', [
   ...[...authors].sort().map((id) => `Pipeline-Author: ${id}`),
   `Pipeline-Role: ${task.review === 'mechanical' ? 'mechanical' : task.review}`,
 ].join('\n')]);
-try { clearMergeState(undefined, change, taskId); mergeState = null; }
-catch (error) { console.error(`[merge-task] merged, but cannot clear merge state: ${error.message}`); process.exit(3); }
-recordEvent('merge_task', { tier: '3', ok: true, exit: 0, durationMs: timing.total, count: replayed });
-console.log(`[merge-task] merged ${taskId} from ${tip.slice(0, 7)} as ${git(['rev-parse', 'HEAD']).slice(0, 7)}`);
+try {
+  clearMergeState(undefined, change, taskId);
+  mergeState = null;
+} catch (error) {
+  console.error(`[merge-task] merged, but cannot clear merge state: ${error.message}`);
+  process.exit(3);
+}
+recordEvent('merge_task', { tier: '3', ok: true, exit: 0, durationMs: timing.total, count: replayed, repo: repoOrigin }, { cwd: repoOrigin });
+console.log(`[merge-task] merged ${taskId} from ${s7(tip)} as ${s7(git(['rev-parse', 'HEAD']))}`);

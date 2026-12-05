@@ -34,21 +34,14 @@ function fileSig(target) {
 function fastLinkedWorktreeTarget(target) {
   let current = path.resolve(target);
   const tail = [];
-  while (true) {
-    try {
-      if (fs.statSync(current).isDirectory()) break;
-    } catch {}
+  for (;;) {
+    try { if (fs.statSync(current).isDirectory()) break; } catch {}
     const parent = path.dirname(current);
     if (parent === current) return null;
     tail.unshift(path.basename(current));
     current = parent;
   }
-  let resolvedReal = current;
-  try {
-    resolvedReal = path.join(fs.realpathSync(current), ...tail);
-  } catch {
-    resolvedReal = path.join(current, ...tail);
-  }
+  const resolvedReal = path.join(realOrResolved(current), ...tail);
   for (;;) {
     const dotGit = path.join(current, '.git');
     try {
@@ -57,14 +50,9 @@ function fastLinkedWorktreeTarget(target) {
       if (st.isFile()) {
         const line = fs.readFileSync(dotGit, 'utf8').trim();
         const gitDirRaw = line.slice(7).trim();
-        if (!line.startsWith('gitdir:') || !/(?:^|[\\/])worktrees[\\/]/.test(gitDirRaw)) {
-          return null;
-        }
-        let wtRoot = current;
-        try { wtRoot = fs.realpathSync(current); } catch {}
-        const gitDir = path.resolve(current, gitDirRaw);
-        const rel = path.relative(wtRoot, resolvedReal).split(path.sep).join('/');
-        return { wtRoot, rel, resolved: resolvedReal, gitDir };
+        if (!line.startsWith('gitdir:') || !/(?:^|[\\/])worktrees[\\/]/.test(gitDirRaw)) return null;
+        const wtRoot = realOrResolved(current);
+        return { wtRoot, rel: path.relative(wtRoot, resolvedReal).split(path.sep).join('/'), resolved: resolvedReal, gitDir: path.resolve(current, gitDirRaw) };
       }
     } catch {}
     const parent = path.dirname(current);
@@ -96,25 +84,97 @@ function isHeavyWorktreeExempt(rel) {
   return rel.toLowerCase().endsWith('.md');
 }
 
+function realOrResolved(target) {
+  try { return fs.realpathSync(target); } catch { return path.resolve(target); }
+}
+
+function inside(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+function readWorktreeBranch(gitDir) {
+  if (!gitDir) return null;
+  try {
+    const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+    return head.startsWith('ref: refs/heads/') ? head.slice('ref: refs/heads/'.length).trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function primaryRootFromGitDir(gitDir) {
+  if (!gitDir) return null;
+  try {
+    const commondirPath = path.join(gitDir, 'commondir');
+    if (fs.existsSync(commondirPath)) {
+      const rel = fs.readFileSync(commondirPath, 'utf8').trim();
+      const common = fs.realpathSync(path.resolve(gitDir, rel));
+      if (path.basename(common) === '.git') return path.dirname(common);
+    }
+  } catch {}
+  const parent = path.dirname(path.dirname(gitDir));
+  return path.basename(parent) === '.git' ? path.dirname(parent) : null;
+}
+
+const readJsonObject = (filePath) => {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch { return null; }
+};
+
+function isTopLevelSessionOnIntegration(wtInfo) {
+  const agentId = String(process.env.PASEO_AGENT_ID || '').trim();
+  if (!agentId) return false;
+  const pHome = process.env.PASEO_HOME || path.join(os.homedir(), '.paseo');
+  const primary = primaryRootFromGitDir(wtInfo.gitDir);
+  for (const dir of [primary, wtInfo.wtRoot].filter(Boolean)) {
+    for (const candidate of [dir, realOrResolved(dir)]) {
+      const encoded = candidate.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
+      const meta = readJsonObject(path.join(pHome, 'agents', encoded, `${agentId}.json`));
+      if (meta) return !(meta.labels && typeof meta.labels === 'object' ? meta.labels : {})['paseo.parent-agent-id'];
+    }
+  }
+  return false;
+}
+
+function emitPreToolDecision(permissionDecision, permissionDecisionReason) {
+  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision, permissionDecisionReason } }));
+}
+
+async function denyTier3(wtRoot, reasonCode, msg) {
+  const { recordEvent } = await import('../lib/telemetry.mjs');
+  recordEvent('tier_write', { tier: '3', action: 'deny', reasonCode }, { cwd: wtRoot });
+  emitPreToolDecision('deny', msg);
+  return true;
+}
+
+async function assessTier3WorktreeBoundary(wtInfo, payload) {
+  if (isHeavyWorktreeExempt(wtInfo.rel)) return false;
+  const wtBranch = readWorktreeBranch(wtInfo.gitDir);
+  if (!wtBranch) return false;
+  const isTaskBranch = /^task\/[^/]+\/[A-Za-z][A-Za-z0-9]*-\d+(?:-a\d+)?$/.test(wtBranch);
+  const isIntegrationBranch = /^integration\/[^/]+$/.test(wtBranch);
+  if (!isTaskBranch && !isIntegrationBranch) return false;
+  if (typeof payload?.cwd === 'string' && payload.cwd && !inside(wtInfo.wtRoot, realOrResolved(payload.cwd))) {
+    return denyTier3(wtInfo.wtRoot, 'cross_worktree_product_edit', `[tier-gate] Cross-worktree product/test edit blocked: your session cwd (${payload.cwd}) is outside Tier 3 worktree ${wtInfo.wtRoot} (${wtBranch}). Dispatch or message the worktree's worker via send_agent_prompt / create_agent instead of editing code directly.`);
+  }
+  if (isIntegrationBranch && isTopLevelSessionOnIntegration(wtInfo)) {
+    return denyTier3(wtInfo.wtRoot, 'orchestrator_integration_edit', `[tier-gate] Top-level orchestrator must not directly edit product/test files on ${wtBranch}. Dispatch a dedicated worker (e.g., gaogong/gongbu) rooted in ${wtInfo.wtRoot} instead.`);
+  }
+  return false;
+}
+
 async function assessHeavyWorktreeWrite(wtInfo, sessionId) {
   if (isHeavyWorktreeExempt(wtInfo.rel)) return;
   const limit = inlineCompactLimit();
-  if (limit <= 0) return;
-  const sFile = inlineStateFile(sessionId);
-  let state;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(sFile, 'utf8'));
-    state = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return;
-  }
+  const sFile = limit > 0 ? inlineStateFile(sessionId) : null;
+  const state = sFile ? readJsonObject(sFile) : null;
   const meta = state?.__meta && typeof state.__meta === 'object' && !Array.isArray(state.__meta) ? state.__meta : null;
   const count = Number.isInteger(meta?.compactCount) ? meta.compactCount : 0;
-  if (count < limit) return;
-  if (hasHandoffProgress(wtInfo, meta?.compactAt)) return;
-
-  const approvedCount = Number(meta.compactApproved?.[wtInfo.wtRoot] ?? 0);
-  if (approvedCount > 0) return;
+  if (!meta || count < limit || hasHandoffProgress(wtInfo, meta.compactAt)) return;
+  if (Number(meta.compactApproved?.[wtInfo.wtRoot] ?? 0) > 0) return;
 
   const prevAsked = meta.compactAsked?.[wtInfo.wtRoot];
   if (prevAsked && prevAsked.count <= count && typeof prevAsked.file === 'string' && fileSig(prevAsked.file) !== prevAsked.sig) {
@@ -135,42 +195,53 @@ async function assessHeavyWorktreeWrite(wtInfo, sessionId) {
   } catch {}
   const { recordEvent } = await import('../lib/telemetry.mjs');
   recordEvent('tier_write', { tier: '2', action: 'ask', reasonCode: 'worktree_compact_heavy', count }, { cwd: wtInfo.wtRoot });
-  const reason = [
+  emitPreToolDecision('ask', [
     `[tier-gate] 当前 worktree 会话已累计压缩 ${count} 次（≥${limit} 次重上下文红线），正试图继续修改源码 \`${wtInfo.rel}\`。`,
     '重/已压缩会话禁止无契约硬扩或连写业务代码；请先暂停业务编码：',
     '- 若有未收口需求/增量：先把进展写入 `handoff-progress.md`，冻结或更新 OpenSpec Tier 2 契约（`openspec/changes/<change>/specs/...` + `tasks.md`）并过 `openspec validate <change> --strict`。',
     `- 使用 \`node "${PIPELINE_HOME}/pipeline-run.mjs" brief tier2 ...\`，配合 \`mcp__paseo__create_workspace(path: "${wtInfo.wtRoot}", isolation: "local")\` 与 \`mcp__paseo__create_agent(provider: "gongbu", workspaceId: "<id>")\` 把切片交由干净上下文的 \`gongbu\` 执行。`,
     '- 只有用户在确认框明确放行时，才继续在本重上下文中写入源码（`openspec/` 与 `*.md` 交接/契约文件随时放行）。',
-  ].join('\n');
-  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason } }));
+  ].join('\n'));
+}
+
+function measureEditSpan(toolName, rawInput) {
+  const toolInput = rawInput && typeof rawInput === 'object' ? rawInput : {};
+  const countSpanLines = (text) => (typeof text === 'string' && text.length > 0 ? text.split(/\r?\n/).length : 0);
+  if (toolName === 'Write') return { isFullWrite: true, editLines: undefined };
+  if (toolName === 'Edit') {
+    const maxLen = Math.max(countSpanLines(toolInput.old_string), countSpanLines(toolInput.new_string));
+    return { isFullWrite: false, editLines: maxLen > 0 ? maxLen : undefined };
+  }
+  if (toolName === 'MultiEdit' && Array.isArray(toolInput.edits) && toolInput.edits.length > 0) {
+    const total = toolInput.edits.reduce((acc, item) => acc + Math.max(countSpanLines(item?.old_string), countSpanLines(item?.new_string)), 0);
+    return { isFullWrite: false, editLines: total > 0 ? total : undefined };
+  }
+  return { isFullWrite: false, editLines: undefined };
 }
 
 async function main() {
-  const chunks = []; for await (const c of process.stdin) chunks.push(c);
-  let payload; try { payload = JSON.parse(Buffer.concat(chunks).toString()); } catch { return; }
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+  let payload;
+  try { payload = JSON.parse(Buffer.concat(chunks).toString()); } catch { return; }
   if (!WRITE_TOOLS.has(payload?.tool_name)) return;
   const target = payload?.tool_input?.file_path ?? payload?.tool_input?.notebook_path;
   if (typeof target !== 'string' || !target) return;
   if (process.env.PIPELINE_TIER_GATE === 'off' || typeof payload.session_id !== 'string' || !payload.session_id) return;
   const wtInfo = fastLinkedWorktreeTarget(target);
   if (wtInfo) {
+    if (await assessTier3WorktreeBoundary(wtInfo, payload)) return;
     await assessHeavyWorktreeWrite(wtInfo, payload.session_id);
     return;
   }
+  const { editLines, isFullWrite } = measureEditSpan(payload?.tool_name, payload?.tool_input);
   const { assessTierGate } = await import('../lib/tier-gate.mjs');
-  const verdict = assessTierGate({
-    target,
-    sessionId: payload.session_id,
-  });
+  const verdict = assessTierGate({ target, sessionId: payload.session_id, editLines, isFullWrite });
   const eventCwd = verdict.root || payload?.cwd || path.dirname(target);
-  if (verdict.verdict === 'deny') {
+  if (verdict.verdict === 'deny' || verdict.verdict === 'ask') {
     const { recordEvent } = await import('../lib/telemetry.mjs');
-    recordEvent('tier_write', { tier: '1', action: 'deny', reasonCode: verdict.reasonCode || 'tier1_limit' }, { cwd: eventCwd });
-    console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: verdict.reason } }));
-  } else if (verdict.verdict === 'ask') {
-    const { recordEvent } = await import('../lib/telemetry.mjs');
-    recordEvent('tier_write', { tier: '1', action: 'ask', reasonCode: verdict.reasonCode || 'tier1_limit' }, { cwd: eventCwd });
-    console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: `[tier-gate] ${verdict.reason}` } }));
+    recordEvent('tier_write', { tier: '1', action: verdict.verdict, reasonCode: verdict.reasonCode || 'tier1_limit' }, { cwd: eventCwd });
+    emitPreToolDecision(verdict.verdict, verdict.verdict === 'ask' ? `[tier-gate] ${verdict.reason}` : verdict.reason);
   }
 }
 try { await main(); } catch (err) {

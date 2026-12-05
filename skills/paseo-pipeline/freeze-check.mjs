@@ -4,52 +4,55 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { listAgents, inspectAgent, findAgents, nameOf } from './lib/paseo.mjs';
-import { parseTaskLine, parseTasks, graphErrors, computeWaves, normalizeScope, isFileWithinScopes, isTestPath, isTaskId, legPaths, verifyLegs, FULL_SUITE_LEG } from './lib/tasks.mjs';
-import { dispatchDeps, weightedSpeedup, weightedCriticalPath, verifyScope, readsOnlyEdges, pathWithin, resolveModel, LIVE_MODEL } from './lib/schedule.mjs';
-import { runGit } from './lib/git.mjs';
+import { parseTaskLine, parseTasks, graphErrors, computeWaves, normalizeScope, isFileWithinScopes, isTestPath, isTaskId, verifyLegs } from './lib/tasks.mjs';
+import { dispatchDeps, weightedSpeedup, weightedCriticalPath, verifyScope, readsOnlyEdges, pathWithin, resolveModel, LIVE_MODEL, MIN_WIDE_SPEEDUP } from './lib/schedule.mjs';
+import { runGit, primaryWorktree, repoTopLevel, defaultBranchOf, diffNamesZ, resolveCommit } from './lib/git.mjs';
+import { realOrResolved } from './lib/paths.mjs';
 import { loadSpecTree, visibleLines, scanRequirements, analyzeSpecTree } from './lib/spec-scan.mjs';
 import { parseAcceptanceTable } from './lib/acceptance.mjs';
 import { R0_ROLES } from './lib/roles.mjs';
-import { FIXTURE_DIR, NON_SUBSTANTIVE_SCOPE } from './lib/paths.mjs';
-import { verifyTestPath, testScript, fixtureOnlyLeg, legProves, unprovableVerifyReason } from './lib/verify-policy.mjs';
+import { NON_SUBSTANTIVE_SCOPE } from './lib/paths.mjs';
+import { legProves, unprovableVerifyReason } from './lib/verify-policy.mjs';
 import { recordEvent } from './lib/telemetry.mjs';
 
 const args = process.argv.slice(2);
-// One pass over argv. Any token that is `--stage` or starts with it is stage syntax: its value is
-// consumed with it and a spelling like `--stage=specs`, `--stagefoo` or a repeat is rejected.
-const flags = new Set(); const positional = []; const stageTokens = [];
+const flags = new Set();
+const positional = [];
+const stageTokens = [];
 for (let index = 0; index < args.length; index += 1) {
-  if (args[index].startsWith('--stage')) { stageTokens.push(args[index], args[index + 1]); index += 1; }
-  else if (args[index].startsWith('--')) flags.add(args[index]);
+  if (args[index].startsWith('--stage')) {
+    stageTokens.push(args[index], args[index + 1]);
+    index += 1;
+  } else if (args[index].startsWith('--')) flags.add(args[index]);
   else positional.push(args[index]);
 }
 const json = flags.has('--json');
 const explain = flags.has('--explain');
-// --structural: validate the contract the authors wrote, before hanlin reviews it. The R0
-// sign-off is the output of that review, so requiring it here would deadlock the entry flow.
 const structural = flags.has('--structural');
-// Valid staged syntax is exactly `--stage specs` with `--structural`; anything else is a usage error.
 const validStage = stageTokens.length === 2 && stageTokens[0] === '--stage' && stageTokens[1] === 'specs' && structural;
 if (stageTokens.length && !validStage) {
   console.error('Usage: freeze-check.mjs <change-dir> --structural --stage specs [--json]');
   process.exit(2);
 }
 const stage = stageTokens.length ? 'specs' : null;
-// --skip-signer-check: offline escape hatch; the R0 signer uuid is then format-checked only.
 const skipSignerCheck = flags.has('--skip-signer-check');
-// --strict: promote drift advisories (currently: frozen base behind the default branch) to blocks.
 const strict = flags.has('--strict');
+const lightFlag = flags.has('--light');
 const changeDir = positional[0];
 if (!changeDir) {
-  console.error('Usage: freeze-check.mjs <change-dir> [--json] [--explain] [--structural] [--skip-signer-check] [--strict]');
+  console.error('Usage: freeze-check.mjs <change-dir> [--json] [--explain] [--structural] [--light] [--skip-signer-check] [--strict]');
   process.exit(2);
 }
-
-// Non-spec inputs only; spec files go through `loadSpecTree`, which reports an unreadable one.
 function read(file) {
   try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
 }
+const rawMetaForLight = read(path.join(changeDir, '.openspec.yaml')) || '';
+const autoLight = /^schema:\s*paseo-tier2\s*$/m.test(rawMetaForLight)
+  && !fs.existsSync(path.join(changeDir, 'proposal.md'))
+  && !fs.existsSync(path.join(changeDir, 'acceptance.md'));
+const light = lightFlag || autoLight;
+const gitIn = (dir, gitArgs) => runGit(dir, gitArgs);
+const nulList = (result) => (result.stdout || '').split('\0').filter(Boolean);
 
 // One concrete fix per blocking rule, printed by --explain.
 const RULE_FIXES = {
@@ -95,11 +98,16 @@ const RULE_FIXES = {
   R0_HUMAN_ACCEPT_UNRECORDED: 'record the human approval verbatim in run-log.md for the exact reviewed SHA, or get an anchasi pass',
   UNDECIDED_HARD_DECISION: 'get the user decision, record it with `Decided:` in proposal.md, and re-run freeze-check',
   MISSING_SCEN_VERIFY: 'add one `- **Verify:** <command>` line under the scenario, before the next heading',
+  CONTRACT: 'fix the field named in the message; see openspec-schema/templates/tasks.md for the exact shape',
+  SCOPE_CONFLICT: 'add a Depends on edge between the pair, or give each task its own files',
+  INTERFACE_NOT_READY: 'connect the actual skeleton owner to dispatch readiness, or use Depends on when implementation is required',
+  USES_SCOPE_OVERLAP: 'add a Depends on edge between the producer and consumer, or split the overlapping Write scope',
+  INTERFACE_UNOWNED: 'move the interface file into a Kind: skeleton task Write scope, or declare the skeleton that owns it',
+  VERIFY_FULL_SUITE_NON_SINK: 'replace the full-suite leg with a narrow test path, and leave the suite to the sink',
+  VERIFY_NOT_NARROW: 'name a runnable test path inside Write scope or Reads, or add that anchor to Reads (Reads never authorises edits)',
 };
 
 const tasksMarkdown = read(path.join(changeDir, 'tasks.md'));
-// The staged specs check runs exactly when tasks.md does not exist yet; any other mode still
-// requires it.
 if (tasksMarkdown === null && stage !== 'specs') {
   if (json) console.log(JSON.stringify({ error: 'tasks.md not found' }));
   else console.error('[freeze-check] tasks.md not found');
@@ -110,12 +118,24 @@ const { tasks, errors } = parseTasks(tasksMarkdown ?? '');
 const blocking = errors.map((error) => `${error.code}${error.task ? ` ${error.task}` : ''}: ${error.message}`);
 const advisories = [];
 const fixes = new Map();
-if (blocking.length) fixes.set('CONTRACT', 'fix the field named in the message; see openspec-schema/templates/tasks.md for the exact shape');
+const blockWithFix = (msg, fix) => {
+  blocking.push(msg);
+  if (fix) fixes.set(msg.match(/^([A-Z][A-Z0-9_]*)/)[1], fix);
+};
 
-// One snapshot of every spec this run reads (own, baseline, other active changes). `loadSpecTree` is
-// the only spec I/O and never throws; the policy for its problems is here, at the caller.
-const toplevel = gitIn(changeDir, ['rev-parse', '--show-toplevel']);
-const repoRoot = toplevel.status === 0 ? toplevel.stdout.trim() : null;
+function emitFreezeResult(summary, { verdict, count, afterText = null }) {
+  recordEvent('freeze_check', {
+    tier: '3',
+    ok: summary.blocking.length === 0,
+    verdict,
+    reasonCode: summary.blocking[0]?.match(/^([A-Z0-9_]+)/)?.[1]?.toLowerCase(),
+    count,
+  }, { cwd: primaryWorktree(summary.change) || summary.change });
+  if (json) console.log(JSON.stringify(summary, null, 2));
+  else afterText(summary);
+  process.exit(summary.blocking.length ? 1 : 0);
+}
+const repoRoot = repoTopLevel(changeDir);
 const specTree = loadSpecTree({ repoRoot, changeDir });
 
 const specAnalysis = analyzeSpecTree({ specTree, changeDir, repoRoot });
@@ -124,109 +144,71 @@ for (const message of specAnalysis.duplicates) blocking.push(message);
 
 const claimed = new Map(tasks.flatMap((task) => task.scenarios.map((scen) => [scen.toUpperCase(), task.id])));
 for (const task of tasks) {
-  for (const scen of task.scenarios) {
-    if (!declared.has(scen.toUpperCase())) blocking.push(`UNKNOWN_SCEN ${task.id}: ${scen} is not declared`);
-  }
+  for (const scen of task.scenarios) if (!declared.has(scen.toUpperCase())) blocking.push(`UNKNOWN_SCEN ${task.id}: ${scen} is not declared`);
 }
-for (const [scen, file] of declared) {
-  if (!claimed.has(scen)) blocking.push(`UNCLAIMED_SCEN: ${scen} (${file}) has no task`);
-}
-
+for (const [scen, file] of declared) if (!claimed.has(scen)) blocking.push(`UNCLAIMED_SCEN: ${scen} (${file}) has no task`);
 for (const problem of specAnalysis.problems) {
   blocking.push(problem.blocking);
   console.error(`[freeze-check] unreadable spec ${problem.path}: ${problem.reason}`);
 }
-for (const message of specAnalysis.collisions) {
-  blocking.push(message);
-  fixes.set('COLLIDING_SCEN', 'choose a new SCEN id, or re-declare a baseline id under MODIFIED/REMOVED Requirements in this change');
-}
-for (const message of specAnalysis.advisories) advisories.push(message);
+blocking.push(...specAnalysis.collisions);
+advisories.push(...specAnalysis.advisories);
 
-// Requirement overlap: another active change already adds, modifies or removes a requirement
-// this change modifies or removes. Structural misses it because each side is a valid delta alone;
-// the merge gives the capability two intentions for one requirement. Shared by both run modes.
+// Requirement overlap: another active change already touches a requirement we modify/remove.
 const reqOverlapAdvisories = [];
 if (repoRoot) {
-  const current = { ADDED: new Set(), MODIFIED: new Set(), REMOVED: new Set(), RENAMED: new Set() };
-  for (const { text } of specTree.current) {
-    for (const found of scanRequirements(text)) current[found.section]?.add(found.name);
-  }
-  // Unreadable sources are already blocking (see the collision block above) and are absent from
-  // the snapshot, so this pass never treats them as requirements-free files.
+  const sections = ['ADDED', 'MODIFIED', 'REMOVED', 'RENAMED'];
+  const current = Object.fromEntries(sections.map((s) => [s, new Set()]));
+  for (const { text } of specTree.current) for (const f of scanRequirements(text)) current[f.section]?.add(f.name);
   const external = new Map();
   for (const { change, text } of specTree.others) {
-    for (const found of scanRequirements(text)) {
-      if (!['ADDED', 'MODIFIED', 'REMOVED', 'RENAMED'].includes(found.section)) continue;
-      if (!external.has(found.name)) external.set(found.name, new Map());
-      if (!external.get(found.name).has(change)) external.get(found.name).set(change, new Set());
-      external.get(found.name).get(change).add(found.section);
+    for (const f of scanRequirements(text)) {
+      if (!current[f.section]) continue;
+      const byChange = external.get(f.name) ?? external.set(f.name, new Map()).get(f.name);
+      (byChange.get(change) ?? byChange.set(change, new Set()).get(change)).add(f.section);
     }
   }
-  const touched = [...new Set([...current.MODIFIED, ...current.REMOVED])].sort();
-  for (const name of touched) {
+  for (const name of [...new Set([...current.MODIFIED, ...current.REMOVED])].sort()) {
     const mine = current.MODIFIED.has(name) ? 'MODIFIED' : 'REMOVED';
-    for (const [other, sections] of [...(external.get(name) ?? new Map()).entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-      const theirs = ['ADDED', 'MODIFIED', 'REMOVED', 'RENAMED'].filter((section) => sections.has(section));
-      if (!theirs.length) continue;
-      reqOverlapAdvisories.push(`ADVISORY_REQ_OVERLAP ${name}: this change ${mine} it, and ${other} also ${theirs.join('/')} it`);
+    for (const [other, set] of [...(external.get(name) ?? new Map()).entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const theirs = sections.filter((s) => set.has(s));
+      if (theirs.length) reqOverlapAdvisories.push(`ADVISORY_REQ_OVERLAP ${name}: this change ${mine} it, and ${other} also ${theirs.join('/')} it`);
     }
   }
 }
 
-// With --stage specs, only the declaration rules run: duplicates, cross-change collisions and an
-// empty scenario set. Full-run rules that need tasks.md, acceptance.md and design.md are skipped
-// because those artifacts do not exist yet.
 if (stage === 'specs') {
-  const specBlocking = [];
-  for (const message of blocking) {
-    const code = message.match(/^([A-Z][A-Z0-9_]*)/)?.[1] ?? '';
-    if (['DUPLICATE_SCEN', 'COLLIDING_SCEN', 'NO_SPEC_SCEN', 'UNREADABLE_SPEC'].includes(code)) specBlocking.push(message);
-  }
-  // Same OPEN-DECISION rule as the full run, applied to the only reference source that exists
-  // before tasks.md: this change's spec text. Without this the first package passed while every
-  // hard decision it consumed was still open.
+  const specCodes = new Set(['DUPLICATE_SCEN', 'COLLIDING_SCEN', 'NO_SPEC_SCEN', 'UNREADABLE_SPEC']);
+  const specBlocking = blocking.filter((message) => specCodes.has(message.match(/^([A-Z][A-Z0-9_]*)/)?.[1] ?? ''));
   const stageDecision = openDecisionFindings({
     proposal: read(path.join(changeDir, 'proposal.md')),
     tasks: '',
     specText: specTree.current.map((spec) => spec.text).join('\n'),
   });
-  for (const message of stageDecision.blocking) specBlocking.push(message);
+  specBlocking.push(...stageDecision.blocking);
   for (const message of stageDecision.advisories) advisories.push(message);
-  // A specs-only change that declares scenarios is fine; one that declares none is not. The name
-  // says what is wrong without borrowing the task-level NO_SCEN rule.
   if (declared.size === 0) specBlocking.push('NO_SPEC_SCEN: specs/ declares no SCEN scenario; every capability delta needs at least one');
-  const stageAdvisories = advisories.filter((message) => /^(?:ADVISORY_SHARED_SCEN|ADVISORY_OPEN_DECISION)\b/.test(message));
-  // Requirement overlap: another active change already adds, modifies or removes a requirement
-  // this change modifies or removes. Structural misses it because each side is a valid delta alone;
-  // the merge gives the capability two intentions for one requirement.
-  for (const message of reqOverlapAdvisories) stageAdvisories.push(message);
+  const stageAdvisories = [
+    ...advisories.filter((message) => /^(?:ADVISORY_SHARED_SCEN|ADVISORY_OPEN_DECISION)\b/.test(message)),
+    ...reqOverlapAdvisories,
+  ];
   const summary = { change: path.resolve(changeDir), stage: 'specs', blocking: [...new Set(specBlocking)], advisories: [...new Set(stageAdvisories)] };
-  recordEvent('freeze_check', {
-    tier: '3',
-    ok: summary.blocking.length === 0,
+  emitFreezeResult(summary, {
     verdict: 'stage_specs',
-    reasonCode: summary.blocking[0]?.match(/^([A-Z0-9_]+)/)?.[1]?.toLowerCase(),
     count: declared.size,
+    afterText: (s) => {
+      console.log(`[freeze-check] ${s.change} (stage specs)`);
+      for (const item of s.advisories) console.log(`ADVISE ${item}`);
+      for (const item of s.blocking) console.error(`BLOCK ${item}`);
+      console.log(s.blocking.length ? `RESULT specs rejected (${s.blocking.length})` : 'RESULT specs ok');
+    },
   });
-  if (json) console.log(JSON.stringify(summary, null, 2));
-  else {
-    console.log(`[freeze-check] ${summary.change} (stage specs)`);
-    for (const item of summary.advisories) console.log(`ADVISE ${item}`);
-    for (const item of summary.blocking) console.error(`BLOCK ${item}`);
-    console.log(summary.blocking.length ? `RESULT specs rejected (${summary.blocking.length})` : 'RESULT specs ok');
-  }
-  process.exit(summary.blocking.length ? 1 : 0);
 }
 
 for (const message of reqOverlapAdvisories) advisories.push(message);
 
-// Dispatch-dependency wave width is a planning heuristic, not exact maximum concurrency.
-// Runtime dispatch follows the ready frontier, without wave barriers.
 const graphValid = tasks.length > 0 && graphErrors(errors).length === 0;
 const waves = graphValid ? computeWaves(tasks) : new Map();
-// A sink is a task nothing consumes. `Uses` is a merge edge too (the consumer merges
-// after the producer), so a producer read only through Uses is still not a sink; counting
-// `depends` alone falsely marked such producers as sinks and rejected their deferred review.
 const sinkIds = new Set(tasks
   .filter((task) => !tasks.some((other) => (other.depends || []).includes(task.id) || (other.uses || []).includes(task.id)))
   .map((task) => task.id));
@@ -235,65 +217,33 @@ const maxWidth = graphValid ? waveList.reduce((max, item) => Math.max(max, item.
 
 const scopesClash = (left, right) => left.scope.some((scope) => right.scope.some((other) => pathWithin(normalizeScope(scope), normalizeScope(other))));
 
-// Frontier scheduling runs any two tasks concurrently unless one transitively depends on the other,
-// so scope overlap is checked on every unordered pair, not only within a wave.
 const byId = new Map(tasks.map((task) => [task.id, task]));
-const ancestors = new Map();
-const dispatchAncestors = (task) => {
+const collectReachable = (startId, edgeFn, cache) => {
+  if (cache?.has(startId)) return cache.get(startId);
   const seen = new Set();
-  const stack = [...dispatchDeps(task, tasks)];
+  const stack = [...edgeFn(byId.get(startId))];
   while (stack.length) {
     const id = stack.pop();
     if (seen.has(id)) continue;
     seen.add(id);
-    const dependency = byId.get(id);
-    if (dependency) stack.push(...dispatchDeps(dependency, tasks));
+    const node = byId.get(id);
+    if (node) stack.push(...edgeFn(node));
   }
+  cache?.set(startId, seen);
   return seen;
 };
-const ancestorsOf = (id, trail = new Set()) => {
-  if (ancestors.has(id)) return ancestors.get(id);
-  const out = new Set();
-  if (!trail.has(id)) {
-    trail.add(id);
-    for (const dep of byId.get(id)?.depends ?? []) { out.add(dep); ancestorsOf(dep, trail).forEach((x) => out.add(x)); }
-  }
-  ancestors.set(id, out);
-  return out;
-};
-// A Uses edge makes the consumer wait for the producer's merge, so it serialises a pair exactly
-// like Depends on does — including the skeleton exemption below.
-const orderedPair = (left, right) => ancestorsOf(left.id).has(right.id) || ancestorsOf(right.id).has(left.id)
-  || left.uses?.includes(right.id) || right.uses?.includes(left.id);
-// Walking the whole edge set matters: a task that depends on a skeleton consumer still cannot
-// start before the skeleton merged, so only a task with no path at all is a real writer race.
-const reaches = (from, target) => {
-  const stack = [...(byId.get(from)?.depends || []), ...(byId.get(from)?.uses || [])];
-  const seen = new Set();
-  while (stack.length) {
-    const id = stack.pop();
-    if (seen.has(id)) continue;
-    seen.add(id);
-    if (id === target) return true;
-    const node = byId.get(id);
-    if (node) stack.push(...(node.depends || []), ...(node.uses || []));
-  }
-  return false;
-};
-const skeletonCovers = (skeleton, other) => skeleton.kind === 'skeleton' && other.id !== skeleton.id
-  && reaches(other.id, skeleton.id);
+const dispatchAncestors = (task) => collectReachable(task.id, (n) => (n ? dispatchDeps(n, tasks) : []));
+const ancestorsCache = new Map();
+const ancestorsOf = (id) => collectReachable(id, (n) => n?.depends || [], ancestorsCache);
+const reachCache = new Map();
+const reaches = (from, target) => collectReachable(from, (n) => [...(n?.depends || []), ...(n?.uses || [])], reachCache).has(target);
+const orderedPair = (left, right) => ancestorsOf(left.id).has(right.id) || ancestorsOf(right.id).has(left.id) || left.uses?.includes(right.id) || right.uses?.includes(left.id);
+const skeletonCovers = (skeleton, other) => skeleton.kind === 'skeleton' && other.id !== skeleton.id && reaches(other.id, skeleton.id);
 for (let i = 0; i < tasks.length; i += 1) {
   for (let j = i + 1; j < tasks.length; j += 1) {
-    const left = tasks[i];
-    const right = tasks[j];
-    if (orderedPair(left, right)) continue;
-    // The skeleton owns the interface files every consumer imports; consumers depend on it, so
-    // their overlap is serialised by the dependency rather than a hidden race.
-    if (skeletonCovers(left, right) || skeletonCovers(right, left)) continue;
-    if (scopesClash(left, right)) {
-      blocking.push(`SCOPE_CONFLICT ${left.id} and ${right.id}: scopes overlap and neither depends on the other; add Depends on or split scope`);
-      fixes.set('SCOPE_CONFLICT', 'add a Depends on edge between the pair, or give each task its own files');
-    }
+    const [left, right] = [tasks[i], tasks[j]];
+    if (orderedPair(left, right) || skeletonCovers(left, right) || skeletonCovers(right, left)) continue;
+    if (scopesClash(left, right)) blocking.push(`SCOPE_CONFLICT ${left.id} and ${right.id}: scopes overlap and neither depends on the other; add Depends on or split scope`);
   }
 }
 
@@ -304,193 +254,97 @@ const dependsBetween = (a, b) => ancestorsOf(a).has(b) || ancestorsOf(b).has(a);
 const skeletons = tasks.filter((task) => task.kind === 'skeleton');
 for (const task of tasks) {
   for (const used of task.uses || []) {
-    if (used === task.id || !byId.has(used)) {
-      continue;
-    }
+    if (used === task.id || !byId.has(used)) continue;
     const target = byId.get(used);
-    if (!target.interface.length) {
-      blocking.push(`USES_WITHOUT_INTERFACE ${task.id}: Uses ${used} but ${used} declares no Interface; freeze the symbol on the producer`);
-      fixes.set('USES_WITHOUT_INTERFACE', `add Interface: <path>#<symbol> to ${used}, or use Depends on if the implementation is required`);
-    }
+    if (!target.interface.length) blockWithFix(`USES_WITHOUT_INTERFACE ${task.id}: Uses ${used} but ${used} declares no Interface; freeze the symbol on the producer`, `add Interface: <path>#<symbol> to ${used}, or use Depends on if the implementation is required`);
     const ready = dispatchAncestors(task);
     for (const entry of target.interface) {
       const owners = skeletons.filter((skeleton) => isFileWithinScopes(entry.split('#')[0], skeleton.scope));
-      if (owners.length && !owners.some((owner) => ready.has(owner.id))) {
-        blocking.push(`INTERFACE_NOT_READY ${task.id}: Uses ${used} but Interface ${entry} has no skeleton owner in its dispatch dependencies`);
-        fixes.set('INTERFACE_NOT_READY', 'connect the actual skeleton owner to dispatch readiness, or use Depends on when implementation is required');
-      }
+      if (owners.length && !owners.some((owner) => ready.has(owner.id))) blocking.push(`INTERFACE_NOT_READY ${task.id}: Uses ${used} but Interface ${entry} has no skeleton owner in its dispatch dependencies`);
     }
-    if (scopesClash(task, target) && !dependsBetween(task.id, target.id)) {
-      blocking.push(`USES_SCOPE_OVERLAP ${task.id} and ${used}: Write scopes overlap but no Depends on edge exists; Uses only skips the implementation wait`);
-      fixes.set('USES_SCOPE_OVERLAP', 'add a Depends on edge between the producer and consumer, or split the overlapping Write scope');
-    }
+    if (scopesClash(task, target) && !dependsBetween(task.id, target.id)) blocking.push(`USES_SCOPE_OVERLAP ${task.id} and ${used}: Write scopes overlap but no Depends on edge exists; Uses only skips the implementation wait`);
   }
   for (const entry of task.interface || []) {
-    const interfacePath = entry.split('#')[0];
-    if (!skeletons.some((skeleton) => isFileWithinScopes(interfacePath, skeleton.scope))) {
-      blocking.push(`INTERFACE_UNOWNED ${task.id}: Interface ${entry} is not inside any Kind: skeleton Write scope`);
-      fixes.set('INTERFACE_UNOWNED', 'move the interface file into a Kind: skeleton task Write scope, or declare the skeleton that owns it');
-    }
+    if (!skeletons.some((s) => isFileWithinScopes(entry.split('#')[0], s.scope))) blocking.push(`INTERFACE_UNOWNED ${task.id}: Interface ${entry} is not inside any Kind: skeleton Write scope`);
   }
-  if (task.kind === 'skeleton' && task.review !== 'mechanical') {
-    blocking.push(`SKELETON_NOT_MECHANICAL ${task.id}: Kind: skeleton requires Review: mechanical`);
-    fixes.set('SKELETON_NOT_MECHANICAL', `set Review: mechanical on ${task.id}`);
-  }
+  if (task.kind === 'skeleton' && task.review !== 'mechanical') blockWithFix(`SKELETON_NOT_MECHANICAL ${task.id}: Kind: skeleton requires Review: mechanical`, `set Review: mechanical on ${task.id}`);
   if (task.review === 'deferred') {
-    if (sinkIds.has(task.id)) {
-      blocking.push(`DEFERRED_NOT_STANDARD ${task.id}: the sink cannot use Review: deferred under the compatibility rule`);
-      fixes.set('DEFERRED_NOT_STANDARD', 'use Review: standard or strict on the sink; only non-sink standard tasks may defer');
-    }
-    if (task.riskSurface.some((risk) => risk === 'persistence' || risk === 'security')) {
-      blocking.push(`DEFERRED_NOT_STANDARD ${task.id}: Risk-surface ${task.riskSurface.join(', ')} cannot use Review: deferred; use Review: standard (strict only when an independent Red is wanted)`);
-      fixes.set('DEFERRED_NOT_STANDARD', 'use Review: standard for persistence/security surfaces (strict only for an independent Red); deferred is only for standard tasks');
-    }
+    if (sinkIds.has(task.id)) blockWithFix(`DEFERRED_NOT_STANDARD ${task.id}: the sink cannot use Review: deferred under the compatibility rule`, 'use Review: standard or strict on the sink; only non-sink standard tasks may defer');
+    if (task.riskSurface.some((risk) => risk === 'persistence' || risk === 'security')) blockWithFix(`DEFERRED_NOT_STANDARD ${task.id}: Risk-surface ${task.riskSurface.join(', ')} cannot use Review: deferred; use Review: standard (strict only when an independent Red is wanted)`, 'use Review: standard for persistence/security surfaces (strict only for an independent Red); deferred is only for standard tasks');
   }
 }
 
-// A scope permits a forward reference but does not establish file existence or readiness.
-// Authors and R0 must check that each worker can complete its Verify in its own branch.
-{
-  const toplevel = gitIn(changeDir, ['rev-parse', '--show-toplevel']);
-  if (toplevel.status === 0) {
-    const repoRoot = toplevel.stdout.trim();
-    for (const task of tasks) {
-      for (const read of task.reads) {
-        const baseline = gitIn(repoRoot, ['ls-tree', '-r', '--name-only', 'HEAD', '--', read]);
-        if (baseline.status === 0 && baseline.stdout.trim()) continue;
-        const writers = tasks.filter((other) => isFileWithinScopes(read, other.scope));
-        if (!writers.length) {
-          blocking.push(`MISSING_READS_PATH ${task.id}: Reads ${read} does not exist in the repository`);
-          continue;
+if (repoRoot) {
+  for (const task of tasks) {
+    for (const readPath of task.reads) {
+      const baseline = gitIn(repoRoot, ['ls-tree', '-r', '--name-only', 'HEAD', '--', readPath]);
+      if (baseline.status === 0 && baseline.stdout.trim()) continue;
+      const writers = tasks.filter((other) => isFileWithinScopes(readPath, other.scope));
+      if (!writers.length) {
+        blocking.push(`MISSING_READS_PATH ${task.id}: Reads ${readPath} does not exist in the repository`);
+        continue;
+      }
+      for (const writer of writers) {
+        if (writer.id !== task.id && !dispatchAncestors(task).has(writer.id) && !dispatchAncestors(writer).has(task.id)) {
+          blocking.push(`READ_BEFORE_WRITE ${task.id}: Reads ${readPath}, which is written by concurrent ${writer.id}; order reader and writer with Depends on`);
         }
-        for (const writer of writers) {
-          if (writer.id === task.id) continue;
-          if (!dispatchAncestors(task).has(writer.id) && !dispatchAncestors(writer).has(task.id)) {
-            blocking.push(`READ_BEFORE_WRITE ${task.id}: Reads ${read}, which is written by concurrent ${writer.id}; order reader and writer with Depends on`);
-          }
-        }
+      }
+    }
+  }
+
+  const CLAIMABLE_FILE = /\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|swift|php|sh|bash)$/i;
+  const seen = new Set();
+  for (const task of tasks) {
+    for (const scope of task.scope) {
+      const testFile = path.join(repoRoot, scope);
+      if (seen.has(testFile) || !isTestPath(scope) || !fs.existsSync(testFile) || !fs.statSync(testFile).isFile()) continue;
+      seen.add(testFile);
+      const body = read(testFile) ?? '';
+      for (const match of body.matchAll(/(['"`])((?:\.{0,2}\/)?[A-Za-z0-9_.@/-]+\.[A-Za-z0-9]+)\1/g)) {
+        const raw = match[2];
+        if (/^[a-z]+:\/\//i.test(raw)) continue;
+        const prefix = body.slice(Math.max(0, match.index - 200), match.index).trimEnd();
+        if (/(?:^|[^\w$.])(?:from|import)$|\brequire\s*\($|\bimport\s*\($/.test(prefix)) continue;
+        const resolved = raw.startsWith('.') ? path.relative(repoRoot, path.resolve(path.dirname(testFile), raw)) : raw.replace(/^\.\//, '');
+        if (!CLAIMABLE_FILE.test(resolved) || resolved.startsWith('..') || resolved.split('/').includes('node_modules')) continue;
+        if (!fs.existsSync(path.join(repoRoot, resolved)) || tasks.some((other) => isFileWithinScopes(resolved, other.scope))) continue;
+        blockWithFix(`TEST_FILE_UNOWNED ${task.id}: ${scope} asserts on ${resolved}, which is outside every task Write scope; add it to the owning task's Write scope or remove the assertion`, `add ${resolved} to the Write scope of the task that changes it, or narrow the test so it does not reference it`);
       }
     }
   }
 }
 
-// A test the contract writes may assert on files the contract does not own: a fixture, a script,
-// a config. If the assertion names a file outside every task Write scope, no task is allowed to
-// change it and the merge scope gate deadlocks later. Catch that at freeze.
-// Only existing code/shell files are claims: a greenfield module, a missing relative import, a
-// manifest or a doc cannot be resolved into an owner, so it is skipped rather than guessed.
-const CLAIMABLE_FILE = /\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|swift|php|sh|bash)$/i;
-{
-  const toplevel = gitIn(changeDir, ['rev-parse', '--show-toplevel']);
-  if (toplevel.status === 0) {
-    const repoRoot = toplevel.stdout.trim();
-    const seen = new Set();
-    for (const task of tasks) {
-      for (const scope of task.scope) {
-        const testFile = path.join(repoRoot, scope);
-        if (seen.has(testFile) || !isTestPath(scope) || !fs.existsSync(testFile) || !fs.statSync(testFile).isFile()) continue;
-        seen.add(testFile);
-        const body = read(testFile) ?? '';
-        for (const match of body.matchAll(/(['"`])((?:\.{0,2}\/)?[A-Za-z0-9_.@/-]+\.[A-Za-z0-9]+)\1/g)) {
-          const raw = match[2];
-          if (/^[a-z]+:\/\//i.test(raw)) continue;
-          // An import/export specifier is a dependency, not an assertion target: a shared setup
-          // module or a helper loaded for side effects is not "changed by this contract". Only
-          // explicit reads (readFileSync, loops, fixtures) claim ownership of another file.
-          // Judge only what directly precedes the specifier (it may sit on the line after `from`):
-          // `import fs from 'node:fs'; fs.readFileSync('x')` has `import` earlier on the line, but the
-          // text right before 'x' is a call, so that is still an explicit read.
-          // Conservative: only whitespace may precede the specifier. A comment, or a string holding
-          // `import //`, is unresolved and gets reported; a false positive costs one Write-scope line,
-          // a missed one bypasses the gate.
-          const prefix = body.slice(Math.max(0, match.index - 200), match.index).trimEnd();
-          if (/(?:^|[^\w$.])(?:from|import)$|\brequire\s*\($|\bimport\s*\($/.test(prefix)) continue;
-          const resolved = raw.startsWith('.')
-            ? path.relative(repoRoot, path.resolve(path.dirname(testFile), raw))
-            : raw.replace(/^\.\//, '');
-          if (!CLAIMABLE_FILE.test(resolved) || resolved.startsWith('..') || resolved.split('/').includes('node_modules')) continue;
-          if (!fs.existsSync(path.join(repoRoot, resolved))) continue;
-          if (tasks.some((other) => isFileWithinScopes(resolved, other.scope))) continue;
-          blocking.push(`TEST_FILE_UNOWNED ${task.id}: ${scope} asserts on ${resolved}, which is outside every task Write scope; add it to the owning task's Write scope or remove the assertion`);
-          fixes.set('TEST_FILE_UNOWNED', `add ${resolved} to the Write scope of the task that changes it, or narrow the test so it does not reference it`);
-        }
-      }
-    }
-  }
-}
-
-// Narrow verification. A leg is narrow when its paths all sit inside the task
-// Write scope (or its reads-only anchors); a leg without paths must not invoke a
-// whole-suite runner. A sink may run one full-suite leg per package/runner it
-// regresses (a monorepo sink runs each package suite explicitly); final acceptance
-// always runs on integration HEAD.
 const SHELL_CONSTRUCT = /\b(?:for|while|if|case|until)\b/;
-// A reserved word anywhere in the string is not a shell construct: `echo if` and
-// `node --test test/if.test.mjs` are ordinary commands, and treating them as loops skipped the very
-// pipe checks that catch a masked failure. Control syntax is a shape — the command begins with a
-// control keyword, or it closes a `do`…`done` / `then`…`fi` block. `||` is handled separately: its
-// right side must be `exit`, so `a || exit 1` still propagates a red left leg.
-const SHELL_CONTROL_SHAPE = /^(?:for|while|until|if|case)\s/;
-const SHELL_BLOCK = (words) => (words.has('do') && words.has('done')) || (words.has('then') && words.has('fi'));
-// A pipe that masks a red leg is a single `|`; `||` is logical-or and is judged on its own.
-const PIPE = /(?<!\|)\|(?!\|)/;
-// `set -e; cmd` and `a || exit 1` are shell setup, not verify legs. commandParts
-// splits them into legs that prove nothing; name the real cause instead of the
-// downstream VERIFY_NOT_NARROW.
 const CONTROL_LEG = /^(?:set(?:\s|$)|exit(?:\s|$)|true$|false$|do(?:\s|$)|done$|fi$|else$|then$|esac$)/;
-// Provable test helpers (verifyTestPath, testScript, fixtureOnlyLeg, legProves) live in ./lib/verify-policy.mjs.
 for (const task of tasks) {
   const legs = verifyLegs(task.verify);
   const broadLegs = legs.filter((leg) => leg.broad).length;
-  const proves = legProves;
   const allowed = verifyScope(task);
-  const unscoped = legs.filter((leg) => !leg.broad && (!proves(leg) || leg.paths.some((path) => !isFileWithinScopes(path, allowed))));
-  // Shell loops are legitimate (a sink iterating `scripts/specs/*.mjs`), but the
-  // leg splitter cannot see inside them; report that instead of inventing legs.
+  const unscoped = legs.filter((leg) => !leg.broad && (!legProves(leg) || leg.paths.some((p) => !isFileWithinScopes(p, allowed))));
   if (SHELL_CONSTRUCT.test(task.verify)) {
     advisories.push(`ADVISORY_SHELL_VERIFY ${task.id}: Verify uses shell control syntax; freeze-check splits legs naively, so only whole-command checks apply`);
   } else {
     const junk = legs.filter((leg) => CONTROL_LEG.test(leg.command));
-    if (junk.length) {
-      blocking.push(`VERIFY_JUNK_LEG ${task.id}: ${junk.map((leg) => `"${leg.command}"`).join(', ')} is shell setup, not a verify leg`);
-    }
-    if (/\|\|/.test(task.verify)) {
-      blocking.push(`VERIFY_JUNK_LEG ${task.id}: \`||\` is split into two mandatory legs; use \`&&\` or \`bash -c '...'\``);
-    }
+    if (junk.length) blocking.push(`VERIFY_JUNK_LEG ${task.id}: ${junk.map((leg) => `"${leg.command}"`).join(', ')} is shell setup, not a verify leg`);
+    if (/\|\|/.test(task.verify)) blocking.push(`VERIFY_JUNK_LEG ${task.id}: \`||\` is split into two mandatory legs; use \`&&\` or \`bash -c '...'\``);
   }
-  if (broadLegs && !sinkIds.has(task.id)) {
-    blocking.push(`VERIFY_FULL_SUITE_NON_SINK ${task.id}: full-suite command is reserved for the sole sink`);
-    fixes.set('VERIFY_FULL_SUITE_NON_SINK', 'replace the full-suite leg with a narrow test path, and leave the suite to the sink');
-  }
-  // A sink with no full-suite leg is just a task: its Verify must be narrow too (mechanical tasks may run any check).
+  if (broadLegs && !sinkIds.has(task.id)) blocking.push(`VERIFY_FULL_SUITE_NON_SINK ${task.id}: full-suite command is reserved for the sole sink`);
   const mustBeNarrow = !sinkIds.has(task.id) || (broadLegs === 0 && task.review !== 'mechanical');
   if (mustBeNarrow && (legs.length === 0 || unscoped.length > 0 || broadLegs > 0)) {
     blocking.push(`VERIFY_NOT_NARROW ${task.id}: every Verify leg must name a test/spec path inside Write scope${unscoped.length ? ` (outside: ${unscoped.map((leg) => leg.command).join(', ')})` : ''}`);
-    fixes.set('VERIFY_NOT_NARROW', 'name a runnable test path inside Write scope or Reads, or add that anchor to Reads (Reads never authorises edits)');
   }
-  // A sink may mix full-suite legs (one per package) with narrow checks; broad-free sinks
-  // still fall under VERIFY_NOT_NARROW above like any other task.
 }
-// Vertical slices: behavior tasks must claim a SCEN and own production code, not only tests.
 for (const task of tasks) {
-  // A test-only sink is not proof of a missing assembly owner: the DAG sink is defined by graph
-  // edges, not by who wires the pieces together. Upstream behavior slices may already own the real
-  // production entry, and a final integration verification task may legitimately write tests only.
-  // A block here would force a fabricated production path, so this is an advisory for R0 to judge.
-  if (sinkIds.has(task.id) && task.scope.length && task.scope.every((scope) => isTestPath(scope))) {
+  const testOnly = task.scope.length && task.scope.every((scope) => isTestPath(scope));
+  if (sinkIds.has(task.id) && testOnly) {
     advisories.push(`ADVISORY_SINK_TEST_ONLY ${task.id}: sink Write scope has only test paths; check that an upstream scenario task owns the assembly/wiring entry and that this sink's integration verification is legitimate test-only work`);
   }
   if (task.review === 'mechanical') continue;
   if (!task.scenarios.length) blocking.push(`NO_SCEN ${task.id}: non-mechanical task must claim at least one SCEN (or be Review: mechanical)`);
-  if (!sinkIds.has(task.id) && task.scope.length && task.scope.every((scope) => isTestPath(scope))) {
+  if (!sinkIds.has(task.id) && testOnly) {
     blocking.push(`FIXTURE_ONLY_TASK ${task.id}: scope has only test paths; fold fixtures into the behavior task that breaks them`);
   }
 }
-
-// Baseline reconciliation lives beside each rule (path:line in the spec or decision it
-// justifies) since the minimal-contract convergence; there is no digest or alignment
-// table to check here. Whether a rule actually matches the baseline is semantic: the
-// author brief makes the author the first reader of colliding rules, and R0 checks it.
 
 
 const fullSuiteSinks = tasks.filter((task) => verifyLegs(task.verify).some((leg) => leg.broad));
@@ -526,144 +380,80 @@ const shortEntry = (cell) => {
   return text.length > 60 ? `${text.slice(0, 57)}...` : text;
 };
 const acceptanceMarkdown = read(path.join(changeDir, 'acceptance.md'));
-if (!acceptanceMarkdown) blocking.push('MISSING_ACCEPTANCE: acceptance.md not found');
-else {
+if (!acceptanceMarkdown) {
+  if (!light) blocking.push('MISSING_ACCEPTANCE: acceptance.md not found');
+} else {
   const acceptanceScenarios = new Set();
   const requiredRows = [];
-  // Tasks cells actually read, so tasks.md and acceptance.md must agree in both directions.
   const rowsByScen = new Map();
-  const claimsByScen = new Map(tasks.flatMap((task) => task.scenarios.map((scen) => [scen.toUpperCase(), task.id]))
-    .reduce((acc, [scen, id]) => { if (!acc.has(scen)) acc.set(scen, new Set()); acc.get(scen).add(id); return acc; }, new Map()));
-  // Column parsing lives in lib/acceptance.mjs so the read-only `scenarios` helper reads exactly
-  // the same rows this gate judges; the rules and messages below stay here, unchanged.
-  const parsedTable = parseAcceptanceTable(acceptanceMarkdown);
-  if (!parsedTable.headerOk) {
-    blocking.push('BAD_ACCEPTANCE_HEADER: acceptance.md needs exactly Scenario, Entry, Tasks, Verify, Required, Result, Evidence in that order');
+  const claimsByScen = new Map();
+  for (const task of tasks) {
+    for (const scen of task.scenarios) {
+      const k = scen.toUpperCase();
+      (claimsByScen.get(k) ?? claimsByScen.set(k, new Set()).get(k)).add(task.id);
+    }
   }
-  // One pass in file order: base reported a malformed row where it stood, not after every valid
-  // row's diagnostics, and it echoed the id as written. Grouping or uppercasing here would change
-  // the output of an invalid package without changing any verdict.
+  const parsedTable = parseAcceptanceTable(acceptanceMarkdown);
+  if (!parsedTable.headerOk) blocking.push('BAD_ACCEPTANCE_HEADER: acceptance.md needs exactly Scenario, Entry, Tasks, Verify, Required, Result, Evidence in that order');
   for (const entry of parsedTable.entries) {
     if (entry.malformed) {
-      const malformed = entry.malformed;
-      blocking.push(`MALFORMED_ACCEPTANCE_ROW acceptance.md:${malformed.line}: ${malformed.cells} cells, header has ${malformed.expectedColumns}; a literal \`|\` must be written \`\\|\``);
+      const m = entry.malformed;
+      blocking.push(`MALFORMED_ACCEPTANCE_ROW acceptance.md:${m.line}: ${m.cells} cells, header has ${m.expectedColumns}; a literal \`|\` must be written \`\\|\``);
       continue;
     }
     const row = entry.row;
-    const rowNumber = row.line;
-    const scen = row.scen;
-    const scenLabel = row.scenRaw;
+    const { line: rowNumber, scen, scenRaw: scenLabel, tasksRaw: rawTasks } = row;
     acceptanceScenarios.add(scen);
     if (!/^(yes|no)$/i.test(row.required)) {
       blocking.push(`BAD_ACCEPTANCE_REQUIRED acceptance.md:${rowNumber}: ${scenLabel} Required must be yes or no`);
       continue;
     }
-    // Column 3 is the Tasks cell; the old parser never read it, so the two files could
-    // assign the same SCEN to different tasks (or acceptance could omit a scenario entirely).
-    const rawTasks = row.tasksRaw;
     const listed = rawTasks.split(',').map((item) => item.trim()).filter(Boolean);
-    const ids = listed.filter((item) => isTaskId(item));
-    const required = /^yes$/i.test(row.required);
-    // Tasks is a required projection of tasks.md claims; malformed tokens and blank cells must
-    // not silently fall back to a separately derived owner list.
+    const ids = listed.filter(isTaskId);
     const bad = listed.filter((item) => !isTaskId(item));
-    if (rawTasks && !listed.length) {
-      blocking.push(`BAD_ACCEPTANCE_TASKS acceptance.md:${rowNumber} ${scenLabel}: Tasks cell ${rawTasks} names no task id`);
-    }
-    if (bad.length) {
-      blocking.push(`BAD_ACCEPTANCE_TASKS acceptance.md:${rowNumber} ${scenLabel}: Tasks token ${bad.join(', ')} is not a task id`);
-    }
-    for (const id of ids) {
-      if (!byId.has(id)) blocking.push(`UNKNOWN_ACCEPTANCE_TASK ${scenLabel}: ${id} is not a task in tasks.md`);
-    }
-    const claims = claimsByScen.get(scen) ?? new Set();
-    if (!rawTasks) blocking.push(`BAD_ACCEPTANCE_TASKS acceptance.md:${rowNumber} ${scenLabel}: Tasks cell is empty; list claiming task id(s): ${[...claims].join(', ') || '(none)'}`);
-    const owners = ids;
-    if (!rowsByScen.has(scen)) rowsByScen.set(scen, []);
-    rowsByScen.get(scen).push({ ids, owners, entry: row.entry, line: rowNumber });
-    if (required) requiredRows.push({ scen: scenLabel, verify: row.verify, result: row.result });
+    if (rawTasks && !listed.length) blocking.push(`BAD_ACCEPTANCE_TASKS acceptance.md:${rowNumber} ${scenLabel}: Tasks cell ${rawTasks} names no task id`);
+    if (bad.length) blocking.push(`BAD_ACCEPTANCE_TASKS acceptance.md:${rowNumber} ${scenLabel}: Tasks token ${bad.join(', ')} is not a task id`);
+    for (const id of ids) if (!byId.has(id)) blocking.push(`UNKNOWN_ACCEPTANCE_TASK ${scenLabel}: ${id} is not a task in tasks.md`);
+    if (!rawTasks) blocking.push(`BAD_ACCEPTANCE_TASKS acceptance.md:${rowNumber} ${scenLabel}: Tasks cell is empty; list claiming task id(s): ${[...(claimsByScen.get(scen) ?? [])].join(', ') || '(none)'}`);
+    (rowsByScen.get(scen) ?? rowsByScen.set(scen, []).get(scen)).push({ ids, owners: ids, entry: row.entry, line: rowNumber });
+    if (/^yes$/i.test(row.required)) requiredRows.push({ scen: scenLabel, verify: row.verify, result: row.result });
   }
-  for (const scenario of acceptanceScenarios) {
-    if (!declared.has(scenario)) blocking.push(`UNKNOWN_ACCEPTANCE_SCEN: ${scenario} is not declared`);
-  }
-  // Symmetric with UNCLAIMED_SCEN: every declared scenario needs a row, not only the
-  // ones acceptance happens to mention.
-  for (const [scen, file] of declared) {
-    if (!acceptanceScenarios.has(scen)) blocking.push(`UNACCEPTED_SCEN ${scen} (${file}): every declared SCEN needs an acceptance row`);
-  }
-  // Ownership is checked per row, not on the union across rows: a Required=no row naming the real
-  // owner must not excuse a Required=yes row that assigns the scenario to a task which does not
-  // claim it. Applied to every row that lists ids — a Tasks cell means "these tasks carry this
-  // scenario" whatever the Required value, and Required=no rows name owners too.
+  for (const scenario of acceptanceScenarios) if (!declared.has(scenario)) blocking.push(`UNKNOWN_ACCEPTANCE_SCEN: ${scenario} is not declared`);
+  for (const [scen, file] of declared) if (!acceptanceScenarios.has(scen)) blocking.push(`UNACCEPTED_SCEN ${scen} (${file}): every declared SCEN needs an acceptance row`);
   for (const [scen, rows] of rowsByScen) {
     const union = new Set(rows.flatMap((row) => row.owners));
     const claims = claimsByScen.get(scen);
     for (const row of rows) {
-      // Every id in the cell is a claim about that id, so one real owner cannot carry a fabricated
-      // one. Naming the id also covers the "none of them claim it" case: it reports each offender.
-      for (const id of row.ids) {
-        if (!(claims && claims.has(id))) blocking.push(`UNOWNED_ACCEPTANCE_SCEN ${scen}: ${id} does not claim it in tasks.md Scenarios`);
-      }
-    }
-    // ... and every task claiming a SCEN must appear in that SCEN's Tasks cell, so a
-    // second owner cannot be silently dropped from acceptance.
-    for (const id of claims ?? []) {
-      if (!union.has(id)) blocking.push(`UNACCEPTED_TASK_SCEN ${id}: ${scen} is claimed but no acceptance row lists ${id}`);
-    }
-    // A row can name the right owner and still observe the wrong entry: a component task whose
-    // acceptance Entry is assembled by an unrelated downstream task passes the checks above
-    // (D4: a component claimed the form scenario whose Entry was ExpenseBillForm.tsx). Only
-    // file-path tokens are judged; route/CLI entries and unchanged baseline files stay with R0.
-    for (const row of rows) {
+      for (const id of row.ids) if (!(claims && claims.has(id))) blocking.push(`UNOWNED_ACCEPTANCE_SCEN ${scen}: ${id} does not claim it in tasks.md Scenarios`);
       for (const token of entryFileTokens(row.entry)) {
         const writers = entryWriters(token);
-        if (!writers.length) continue;
-        const covered = row.owners.some((owner) => writers.includes(owner) || writers.some((writer) => reaches(owner, writer)));
-        if (!covered) blocking.push(`ENTRY_OWNER_UNCLAIMED ${scen} acceptance.md:${row.line}: Entry ${token} is written by ${writers.join(', ')} but no row owner writes it or depends on its writer`);
+        if (writers.length && !row.owners.some((owner) => writers.includes(owner) || writers.some((writer) => reaches(owner, writer)))) {
+          blocking.push(`ENTRY_OWNER_UNCLAIMED ${scen} acceptance.md:${row.line}: Entry ${token} is written by ${writers.join(', ')} but no row owner writes it or depends on its writer`);
+        }
+      }
+      if (isUserEntry(row.entry)) {
+        const owners = row.owners.map((id) => byId.get(id)).filter(Boolean);
+        if (owners.length) {
+          const production = owners.flatMap((owner) => owner.scope.filter((scope) => !isTestPath(scope)));
+          if (!production.some((scope) => !isHelperOnly(scope))) {
+            advisories.push(`ADVISORY_ENTRY_NOT_EXERCISED ${scen} acceptance.md:${row.line}: Entry ${shortEntry(row.entry)} is a user entry, but ${owners.map((o) => o.id).join(', ')} ${owners.length > 1 ? 'write' : 'writes'} only ${production.join(', ') || '(test paths only)'}; the Verify cannot reach the entry, so name an owner that writes the component or route serving it`);
+          }
+        }
       }
     }
-    // ... and a row can name the right owner and still have no way to reach a user entry: the
-    // owner writes only helper modules, so its Verify exercises isolated logic while the user
-    // path stays untested (D8: the totals control was owned by a pure util). Which code serves an
-    // Entry is a judgment, so this points at the row instead of rejecting the package.
-    for (const row of rows) {
-      if (!isUserEntry(row.entry)) continue;
-      const owners = row.owners.map((id) => byId.get(id)).filter(Boolean);
-      if (!owners.length) continue;
-      const production = owners.flatMap((owner) => owner.scope.filter((scope) => !isTestPath(scope)));
-      if (production.some((scope) => !isHelperOnly(scope))) continue;
-      const ownerIds = owners.map((owner) => owner.id).join(', ');
-      advisories.push(`ADVISORY_ENTRY_NOT_EXERCISED ${scen} acceptance.md:${row.line}: Entry ${shortEntry(row.entry)} is a user entry, but ${ownerIds} ${owners.length > 1 ? 'write' : 'writes'} only ${production.join(', ') || '(test paths only)'}; the Verify cannot reach the entry, so name an owner that writes the component or route serving it`);
-    }
+    for (const id of claims ?? []) if (!union.has(id)) blocking.push(`UNACCEPTED_TASK_SCEN ${id}: ${scen} is claimed but no acceptance row lists ${id}`);
   }
   if (!requiredRows.length) blocking.push('MISSING_REQUIRED_ACCEPTANCE: acceptance.md has no Required=yes row');
   for (const row of requiredRows) {
     if (row.result !== 'PENDING') blocking.push(`ACCEPTANCE_NOT_FROZEN ${row.scen}: Result must start PENDING`);
     if (/^`?\s*(?:!|manual|手工|自然语言)/i.test(row.verify)) blocking.push(`BAD_ACCEPTANCE_VERIFY ${row.scen}: Required=yes needs one executable command`);
     else {
-      // The acceptance executor judges the command's own exit status. A pipeline reports only its
-      // last leg's status (`node --test x | tail` is green when the tests are red), and `||` makes
-      // one of two legs mandatory in an order nobody reads. Both are the same defects the task
-      // Verify rules name, and a leg that proves nothing proves nothing here either. A pipe inside
-      // quotes is an argument, not a pipeline, so it is masked before both judgements.
-      const command = row.verify.replace(/^`+|`+$/g, '').trim();
-      const reason = unprovableVerifyReason(command);
-      if (reason) {
-        blocking.push(`BAD_ACCEPTANCE_VERIFY ${row.scen}: ${reason}; put the check in a script whose name starts with \`test\` (e.g. \`bash scripts/test-<name>.sh\`) or that lives under a test path, and run that — the script returns its own status`);
-      }
+      const reason = unprovableVerifyReason(row.verify.replace(/^`+|`+$/g, '').trim());
+      if (reason) blocking.push(`BAD_ACCEPTANCE_VERIFY ${row.scen}: ${reason}; put the check in a script whose name starts with \`test\` (e.g. \`bash scripts/test-<name>.sh\`) or that lives under a test path, and run that — the script returns its own status`);
     }
   }
 }
 
-// design.md names decisions, tasks name task ids. design is written before tasks, so it cannot
-// cite task ids without becoming circular: a decision is `- **D-01 <title>**` under `## Decisions`,
-// and tasks.md points back at it with `Implements:`. Only ids declared in tasks.md are matched, so
-// unrelated prose numbers are not mistaken for tasks.
-// The design template asks every decision to write `影响模块/路径: a/b.ts, c/d/`. This reads that
-// shape only: a heading without the marker declares nothing, which keeps packages written before
-// this rule silent, and lets a decision that constrains behavior without touching a module opt out
-// by not writing the marker. The marker may sit on the heading line or on a continuation line under
-// it, which is how the D9 and schema-template forms both read.
 const AFFECTS_MARKER = '影响模块/路径';
 const AFFECTS_PATH = /(?:^|[\s`(（,，、:：])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\/?)/g;
 const designAffects = (visible) => {
@@ -671,72 +461,42 @@ const designAffects = (visible) => {
   let current = null;
   for (const line of visible.split('\n')) {
     const heading = line.match(/^\s*[-*]\s*\*\*(D-\d+)\b/);
-    if (heading) {
-      current = { id: heading[1], lines: [line] };
-      out.push(current);
-    } else if (current) {
-      current.lines.push(line);
-    }
+    if (heading) out.push(current = { id: heading[1], lines: [line] });
+    else if (current) current.lines.push(line);
   }
   return out.map((entry) => {
     const carrier = entry.lines.find((line) => line.includes(AFFECTS_MARKER));
     if (!carrier) return null;
-    const list = carrier.slice(carrier.indexOf(AFFECTS_MARKER) + AFFECTS_MARKER.length);
-    const paths = [...list.matchAll(AFFECTS_PATH)].map((match) => match[1].replace(/\/+$/, '')).filter(Boolean);
+    const paths = [...carrier.slice(carrier.indexOf(AFFECTS_MARKER) + AFFECTS_MARKER.length).matchAll(AFFECTS_PATH)].map((m) => m[1].replace(/\/+$/, '')).filter(Boolean);
     return paths.length ? [entry.id, paths] : null;
   }).filter(Boolean);
 };
-// A decision may name a directory or a file, and a task may write either, in either nesting order.
 const covers = (scope, target) => {
-  const normalized = normalizeScope(target);
-  const base = normalizeScope(scope);
-  if (!normalized || !base) return false;
-  return normalized === base || normalized.startsWith(`${base}/`) || base.startsWith(`${normalized}/`);
+  const [normalized, base] = [normalizeScope(target), normalizeScope(scope)];
+  return Boolean(normalized && base) && (normalized === base || normalized.startsWith(`${base}/`) || base.startsWith(`${normalized}/`));
 };
 {
   const designMarkdown = read(path.join(changeDir, 'design.md'));
-  // With no design.md there are no decision headings, so every Implements id is unresolved. This
-  // runs outside the `if` so the ids are not silently accepted just because design.md is missing.
   if (!designMarkdown) {
-    for (const task of tasks) {
-      for (const decision of task.implements) blocking.push(`UNKNOWN_DECISION ${task.id}: Implements ${decision} is not a decision heading in design.md`);
-    }
+    for (const task of tasks) for (const d of task.implements) blocking.push(`UNKNOWN_DECISION ${task.id}: Implements ${d} is not a decision heading in design.md`);
   } else {
-    // Only visible prose counts: the scaffold's HTML comment explains the rule with an example task
-    // id, and a fenced example is not a claim about this package.
     const designVisible = visibleLines(designMarkdown).map((entry) => entry.text).join('\n');
     const decisions = new Set([...designVisible.matchAll(/^\s*[-*]\s*\*\*(D-\d+)\b/gm)].map((match) => match[1]));
     for (const task of tasks) {
       const pattern = new RegExp(`(^|[^A-Za-z0-9_-])${task.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-])`);
-      if (pattern.test(designVisible)) {
-        blocking.push(`DESIGN_NAMES_TASK ${task.id}: design.md must not name task ids; name decisions and let tasks.md declare Implements:`);
-      }
-      for (const decision of task.implements) {
-        if (!decisions.has(decision)) blocking.push(`UNKNOWN_DECISION ${task.id}: Implements ${decision} is not a decision heading in design.md`);
-      }
+      if (pattern.test(designVisible)) blocking.push(`DESIGN_NAMES_TASK ${task.id}: design.md must not name task ids; name decisions and let tasks.md declare Implements:`);
+      for (const decision of task.implements) if (!decisions.has(decision)) blocking.push(`UNKNOWN_DECISION ${task.id}: Implements ${decision} is not a decision heading in design.md`);
     }
-    // The other direction of the same cross-check the design template promises. `Implements:` proves
-    // a decision has a consumer; it does not prove the modules that decision says it touches are
-    // written by anyone. D9 named `packages/server/src/routes/master-data-routes.ts` under D-03 and
-    // no task claimed it, so R0 found a live 越权 read path with no owner (F7). Which module serves a
-    // decision is a judgment, so this points at the decision instead of rejecting the package.
     const scopes = tasks.flatMap((task) => task.scope);
-    for (const [heading, declared] of designAffects(designVisible)) {
-      for (const token of declared) {
-        if (scopes.some((scope) => covers(scope, token))) continue;
-        advisories.push(`ADVISORY_DECISION_UNOWNED ${heading} design.md: "${token}" is named as affected, but no task writes it; give a task that path in Write scope, or drop it from the decision`);
-      }
+    for (const [heading, dPaths] of designAffects(designVisible)) {
+      for (const token of dPaths) if (!scopes.some((s) => covers(s, token))) advisories.push(`ADVISORY_DECISION_UNOWNED ${heading} design.md: "${token}" is named as affected, but no task writes it; give a task that path in Write scope, or drop it from the decision`);
     }
   }
 }
 
 const proposalMarkdown = read(path.join(changeDir, 'proposal.md'));
-if (!proposalMarkdown) blocking.push('MISSING_PROPOSAL: proposal.md not found');
+if (!proposalMarkdown && !light) blocking.push('MISSING_PROPOSAL: proposal.md not found');
 
-// OPEN-DECISION ids are hard gates only where delivery consumes them. A task block or any
-// current-change spec file is the reference; proposal/design/history prose is not. One parse and
-// one classification, called by the staged check and by the full run, so the two can never diverge:
-// the staged run has no tasks.md, so `tasks` is the empty string there and only spec text refers.
 function openDecisionFindings({ proposal, tasks, specText }) {
   const hardClasses = new Set(['money', 'auth', 'external-write']);
   const blocking = [];
@@ -744,7 +504,10 @@ function openDecisionFindings({ proposal, tasks, specText }) {
   const entries = [];
   let inOpen = false;
   let current = null;
-  const close = () => { if (current) entries.push(current); current = null; };
+  const close = () => {
+    if (current) entries.push(current);
+    current = null;
+  };
   for (const { text: line } of visibleLines(proposal ?? '')) {
     if (/^##\s+/.test(line)) {
       close();
@@ -760,35 +523,29 @@ function openDecisionFindings({ proposal, tasks, specText }) {
   }
   close();
   const taskBlocks = [];
-  {
-    let currentId = null;
-    let block = [];
-    for (const line of String(tasks ?? '').split(/\r?\n/)) {
-      const task = parseTaskLine(line);
-      if (task) {
-        if (currentId) taskBlocks.push(block.join('\n'));
-        currentId = task.id;
-        block = [line];
-      } else if (currentId) block.push(line);
-    }
-    if (currentId) taskBlocks.push(block.join('\n'));
+  let currentId = null;
+  let block = [];
+  for (const line of String(tasks ?? '').split(/\r?\n/)) {
+    const task = parseTaskLine(line);
+    if (task) {
+      if (currentId) taskBlocks.push(block.join('\n'));
+      currentId = task.id;
+      block = [line];
+    } else if (currentId) block.push(line);
   }
+  if (currentId) taskBlocks.push(block.join('\n'));
   const referenced = (id) => {
     const token = new RegExp(`(?:^|[^A-Za-z0-9_-])${id}(?![A-Za-z0-9_-])`);
-    return token.test(specText) || taskBlocks.some((block) => token.test(block));
+    return token.test(specText) || taskBlocks.some((b) => token.test(b));
   };
   for (const { id, body } of entries) {
     const text = body.join('\n');
-    // Fail closed: every entry without an explicit `Decided:` is still open, even when the
-    // D10 author omitted `Status:` entirely.
     if (/(?:^|[;\s])Decided:/im.test(text)) continue;
     const decisionClass = text.match(/(?:^|[;\s])Class:\s*(money|auth|external-write|product)\b/im)?.[1]?.toLowerCase() ?? 'missing';
     if (hardClasses.has(decisionClass) || decisionClass === 'missing') {
       if (referenced(id)) blocking.push(`UNDECIDED_HARD_DECISION ${id}: referenced open hard decision (Class: ${decisionClass}; open)`);
       else advisories.push(`ADVISORY_OPEN_DECISION ${id}: unreferenced open hard decision (Class: ${decisionClass}; open)`);
-    } else {
-      advisories.push(`ADVISORY_OPEN_DECISION ${id}: open product decision (Class: ${decisionClass}; open)`);
-    }
+    } else advisories.push(`ADVISORY_OPEN_DECISION ${id}: open product decision (Class: ${decisionClass}; open)`);
   }
   return { blocking, advisories };
 }
@@ -796,36 +553,20 @@ const decisionFindings = openDecisionFindings({ proposal: proposalMarkdown, task
 for (const message of decisionFindings.blocking) blocking.push(message);
 for (const message of decisionFindings.advisories) advisories.push(message);
 
-// R0 sign-off: the contract package must be reviewed before CP-1. Two recorded forms exist, and
-// they are not interchangeable. `R0: pass(<reviewer-uuid>@<sha>)` is an independent hanlin
-// verdict. `R0: human-accept(@<sha>)` records that the human knowingly accepted the residual risk
-// after R0 stopped with blockers; it requires the approval in run-log.md and never counts as a
-// reviewer pass. hanlin is read-only and returns its line as text; the main session records it in
-// review.md. The LAST sign-off line of either kind wins, so a post-CP-1 contract delta is re-signed
-// by appending a line instead of deadlocking, and a later reviewer pass supersedes an earlier
-// human exception. The sha is the commit that was signed, so any contract edit after it voids it.
-// --structural skips this: it runs before the review exists.
-function gitIn(dir, gitArgs) {
-  return runGit(dir, gitArgs);
-}
-const nulList = (result) => (result.stdout || '').split('\0').filter(Boolean);
-if (!structural) {
+if (!structural && !light) {
   const reviewMarkdown = read(path.join(changeDir, 'review.md'));
   const signoffs = reviewMarkdown ? [
-    ...[...reviewMarkdown.matchAll(/^R0:\s*pass\(([^@)]+)@([a-f0-9]{7,40})\)/gim)]
-      .map((match) => ({ kind: 'pass', signer: match[1].trim(), sha: match[2], index: match.index })),
-    ...[...reviewMarkdown.matchAll(/^R0:\s*human-accept\(@([a-f0-9]{7,40})\)/gim)]
-      .map((match) => ({ kind: 'human-accept', sha: match[1], index: match.index })),
+    ...[...reviewMarkdown.matchAll(/^R0:\s*pass\(([^@)]+)@([a-f0-9]{7,40})\)/gim)].map((m) => ({ kind: 'pass', signer: m[1].trim(), sha: m[2], index: m.index })),
+    ...[...reviewMarkdown.matchAll(/^R0:\s*human-accept\(@([a-f0-9]{7,40})\)/gim)].map((m) => ({ kind: 'human-accept', sha: m[1], index: m.index })),
   ].sort((a, b) => a.index - b.index) : [];
   const r0Match = signoffs.at(-1);
+  const inWorkTree = gitIn(changeDir, ['rev-parse', '--is-inside-work-tree']).status === 0;
+  const shaCommit = r0Match && inWorkTree ? resolveCommit(changeDir, `${r0Match.sha}^{commit}`) : null;
   if (!r0Match) {
     blocking.push('MISSING_R0_SIGNOFF: review.md must contain `R0: pass(<reviewer-uuid>@<sha>)` — run anchasi R0 review before freeze — or `R0: human-accept(@<sha>)` when the human accepted the residual risk');
   } else if (r0Match.kind === 'human-accept') {
-    // A human exception is legitimate only when the human's words are on record; it is never
-    // rewritten as a pass, so the two approval kinds stay distinguishable after the fact.
     const runLog = read(path.join(changeDir, 'run-log.md'));
-    const approval = new RegExp(`^Approval: R0 residual risk accepted for ${r0Match.sha}\\s*[-—:]\\s*\\S`, 'm');
-    if (!runLog || !approval.test(runLog)) {
+    if (!runLog || !new RegExp(`^Approval: R0 residual risk accepted for ${r0Match.sha}\\s*[-—:]\\s*\\S`, 'm').test(runLog)) {
       blocking.push(`R0_HUMAN_ACCEPT_UNRECORDED: review.md records \`R0: human-accept(@${r0Match.sha})\` but run-log.md has no matching \`Approval: R0 residual risk accepted for ${r0Match.sha} — <reason>\` line; record the human approval verbatim before freezing`);
     } else {
       advisories.push(`R0_HUMAN_EXCEPTION: freeze relies on a human risk acceptance at ${r0Match.sha}, not an independent anchasi pass; the open items and reasons must be recorded in rulings.md`);
@@ -833,90 +574,63 @@ if (!structural) {
       if (!rulings || !/^(?:[-*]\s+)?R0-\d+-/m.test(rulings)) advisories.push('R0_HUMAN_EXCEPTION_UNRULED: rulings.md has no `R0-<round>-<n>` entries; record each open item and why it was accepted');
     }
   } else {
-    // A pass minted by the contract's own author is not a review. Every commit that wrote this
-    // change directory up to the signed sha carries `Pipeline-Author` (see hooks/git/commit-msg);
-    // if the signer is one of them the R0 gate has reviewed itself. Git-only, so it also runs
-    // under --skip-signer-check, which skips the Paseo identity lookup, not this.
-    if (gitIn(changeDir, ['rev-parse', '--is-inside-work-tree']).status === 0
-      && gitIn(changeDir, ['rev-parse', '--verify', '--quiet', `${r0Match.sha}^{commit}`]).status === 0) {
+    if (shaCommit) {
       const signed = gitIn(changeDir, ['log', '--format=%H%x00%(trailers:key=Pipeline-Author,valueonly,separator=%x2C)', r0Match.sha, '--', '.']);
       const signer = r0Match.signer.trim().toLowerCase();
       const sameAgent = (author) => {
-        const candidate = author.trim().toLowerCase();
-        return !!candidate && (candidate === signer
-          || (candidate.length >= 7 && signer.startsWith(candidate)) || (signer.length >= 7 && candidate.startsWith(signer)));
+        const c = author.trim().toLowerCase();
+        return !!c && (c === signer || (c.length >= 7 && signer.startsWith(c)) || (signer.length >= 7 && c.startsWith(signer)));
       };
       const authors = (signed.stdout || '').split('\n').filter(Boolean).flatMap((line) => line.split('\0')[1]?.split(',') ?? []).filter(Boolean);
       if (signed.status === 0 && authors.some(sameAgent)) {
         blocking.push(`R0_SELF_REVIEW: signer ${r0Match.signer} is a Pipeline-Author of a contract commit reachable at ${r0Match.sha}; the contract author cannot mint its own R0 pass — dispatch an independent anchasi R0 review`);
       }
     }
-    // The signer must be a real Paseo agent, so a made-up uuid cannot satisfy the gate. Role is not
-    // exposed by `paseo ls`; a name without `hanlin` is only an advisory — the merge gate no longer
-    // inspects reviewer identity, so this is the only heterogeneous-R0 check.
     if (!skipSignerCheck) {
+      const { listAgents, inspectAgent, findAgents, nameOf } = await import('./lib/paseo.mjs');
       const signer = r0Match.signer;
       const { agents, error } = listAgents();
-      // Unreachable Paseo is advisory, not a block: it says nothing about the signer, and
-      // the sign-off sha check below still proves the package did not change afterwards.
       if (error) advisories.push(`R0_SIGNER_UNVERIFIED: ${error}; signer ${signer} was not checked against Paseo`);
       else {
         const hits = findAgents(signer, agents);
         const resolved = hits.length === 1 ? hits[0] : hits.length === 0 ? inspectAgent(signer) : null;
-        const r0Pattern = new RegExp(`(?:${R0_ROLES.join('|')})`, 'i');
         if (hits.length > 1) blocking.push(`R0_SIGNER_UNKNOWN: signer ${signer} matches ${hits.length} agents; use the full agent uuid`);
         else if (!resolved) blocking.push(`R0_SIGNER_UNKNOWN: signer ${signer} is not a Paseo agent`);
-        else if (!r0Pattern.test(nameOf(resolved))) advisories.push(`R0_SIGNER_NOT_R0: signer name "${nameOf(resolved)}" does not match an R0 reviewer role (${R0_ROLES.join('/')}); confirm the R0 reviewer identity`);
+        else if (!new RegExp(`(?:${R0_ROLES.join('|')})`, 'i').test(nameOf(resolved))) advisories.push(`R0_SIGNER_NOT_R0: signer name "${nameOf(resolved)}" does not match an R0 reviewer role (${R0_ROLES.join('/')}); confirm the R0 reviewer identity`);
       }
     }
   }
-  if (r0Match && gitIn(changeDir, ['rev-parse', '--is-inside-work-tree']).status === 0) {
+  if (r0Match && inWorkTree) {
     const sha = r0Match.sha;
-    if (gitIn(changeDir, ['rev-parse', '--verify', '--quiet', `${sha}^{commit}`]).status !== 0) {
-      blocking.push(`STALE_R0_SIGNOFF: reviewed commit ${sha} does not exist in this repository`);
-    } else {
-      // Working tree (staged, unstaged, untracked) vs the reviewed commit; review.md is written after the review.
+    if (!shaCommit) blocking.push(`STALE_R0_SIGNOFF: reviewed commit ${sha} does not exist in this repository`);
+    else {
       const diff = gitIn(changeDir, ['diff', '--no-renames', '--name-only', '-z', sha, '--', '.']);
       const untracked = gitIn(changeDir, ['ls-files', '--others', '--exclude-standard', '--full-name', '-z', '--', '.']);
-      // baseline-facts.md, review.md, rulings.md and run-log.md are non-contract reference/sign-off records.
-      const repositoryRoot = fs.realpathSync(gitIn(changeDir, ['rev-parse', '--show-toplevel']).stdout.trim());
-      const changeRoot = path.relative(repositoryRoot, fs.realpathSync(changeDir));
+      const changeRoot = path.relative(realOrResolved(repoRoot || changeDir), realOrResolved(changeDir));
       const exemptRecords = new Set(['baseline-facts.md', 'review.md', 'rulings.md', 'run-log.md'].map((file) => path.join(changeRoot, file)));
-      const drift = [...new Set([...nulList(diff), ...nulList(untracked)])]
-        .filter((file) => !exemptRecords.has(file));
+      const drift = [...new Set([...nulList(diff), ...nulList(untracked)])].filter((file) => !exemptRecords.has(file));
       if (diff.status !== 0) blocking.push(`STALE_R0_SIGNOFF: cannot diff contract against reviewed commit ${sha}`);
       else if (drift.length) blocking.push(`STALE_R0_SIGNOFF: contract changed after R0 reviewed ${sha}: ${drift.slice(0, 5).join(', ')} — re-run anchasi R0`);
-      // A frozen base can be valid and still predate main: the contract was written on an older
-      // tree, so a task's Reads/Interfaces may cite files main has since moved. That is a rebase
-      // decision for the author, not a contract defect, so it only blocks under --strict.
-      const base = ['main', 'master'].find((name) => gitIn(changeDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]).status === 0);
+      const base = defaultBranchOf(changeDir);
       if (base && gitIn(changeDir, ['merge-base', '--is-ancestor', sha, base]).status === 0) {
         const behind = gitIn(changeDir, ['rev-list', '--count', `${sha}..${base}`]);
         const count = Number.parseInt(behind.stdout.trim(), 10);
         if (behind.status === 0 && count > 0) {
           const message = `${base} has ${count} commit(s) since the frozen base ${sha} (git rev-list --count ${sha}..${base}); rebase the contract or re-verify it against ${base} before dispatch`;
-          if (strict) blocking.push(`FROZEN_BEHIND_MAIN: ${message}`);
-          else advisories.push(`ADVISORY_FROZEN_BEHIND: ${message}`);
+          (strict ? blocking : advisories).push(`${strict ? 'FROZEN_BEHIND_MAIN' : 'ADVISORY_FROZEN_BEHIND'}: ${message}`);
         }
       }
     }
   }
 }
 
-// Cross-change overlap: another change's integration branch that already touches files in this
-// change's Write scope will collide at CP-2. Advisory only (docs/history/LESSONS.md §12): never blocks, any git
-// error or non-repo is silently skipped. Runs in both modes.
 {
   const refs = gitIn(changeDir, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/integration/']);
-  const defaultBranch = refs.status === 0
-    ? ['main', 'master'].find((name) => gitIn(changeDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]).status === 0)
-    : undefined;
+  const defaultBranch = refs.status === 0 ? defaultBranchOf(changeDir) : null;
   if (defaultBranch) {
     const own = `integration/${path.basename(path.resolve(changeDir))}`;
-    for (const branch of refs.stdout.split('\n').map((line) => line.trim()).filter((line) => line && line !== own)) {
-      const diff = gitIn(changeDir, ['diff', '--no-renames', '--name-only', '-z', `${defaultBranch}...${branch}`]);
-      if (diff.status !== 0) continue;
-      const changed = nulList(diff);
+    for (const branch of refs.stdout.split('\n').map((l) => l.trim()).filter((l) => l && l !== own)) {
+      const changed = diffNamesZ(changeDir, ['--no-renames', `${defaultBranch}...${branch}`]);
       for (const task of tasks) {
         const overlap = changed.filter((file) => isFileWithinScopes(file, task.scope));
         if (overlap.length) advisories.push(`CROSS_CHANGE_SCOPE_OVERLAP ${task.id} vs ${branch}: ${overlap.slice(0, 5).join(', ')}`);
@@ -926,19 +640,8 @@ if (!structural) {
 }
 
 if (tasks.length === 0) blocking.push('EMPTY_TASKS: tasks.md parsed to zero tasks');
-// Expected speedup of running the DAG concurrently vs one task at a time, weighted by the
-// cost model in lib/schedule.mjs (hand-set defaults, overridable per call; not measured from
-// this repository). `speedup` retains the wave ratio for existing consumers; the weighted
-// estimate is advisory and does not determine the route.
 const speedup = graphValid ? Number((tasks.length / waveList.length).toFixed(2)) : null;
 const weighted = graphValid ? weightedSpeedup(tasks, LIVE_MODEL) : null;
-// Critical chain: the longest path by the same weighted cost model the scheduler uses
-// (lib/schedule.mjs); historical benchmarks use a separate model. The wave-based chain counted edges,
-// not weights, so it could point removable-edge advice at a different path. Neither path
-// is a measured makespan or accounts for coordination and merge gates.
-// Each edge is tagged by why it exists: `scope` (shared files, forced), `uses` (an
-// interface target), `reads` (only a shared read-only fixture connects the pair), or
-// `logical` (author choice; the only removable kind).
 const criticalChain = [];
 if (graphValid) {
   const weightedChain = weightedCriticalPath(tasks, LIVE_MODEL).chain;
@@ -958,12 +661,6 @@ if (graphValid) {
   }
 }
 const policy = resolveModel();
-// weightedSpeedup remains in --json for historical comparisons; noisy ADVISORY_LOW_SPEEDUP is retired.
-void policy;
-// A dependency whose only shared surface is a read-only fixture is a candidate for removal:
-// `merge-task` replays every Done task whose Verify scope overlaps the changed files, so the
-// fixture is re-run against the merged tree whether or not the author serialised the pair.
-// Advisory only — dropping the edge is a contract decision the author records in design.md.
 if (graphValid) {
   const chainIds = new Set(criticalChain.map((step) => step.id));
   const edges = readsOnlyEdges(tasks);
@@ -973,58 +670,69 @@ if (graphValid) {
     advisories.push(`ADVISORY_READS_ONLY_EDGE ${rendered.join('; ')}: the pair shares only a read-only fixture and Write scopes do not overlap; merge-task replays it after either side merges. Record in design.md whether the edge is still needed before CP-1.`);
   }
 }
-function isSubstantiveTask(task) {
-  const scopes = Array.isArray(task?.scope) ? task.scope : [];
-  return scopes.some((s) => !NON_SUBSTANTIVE_SCOPE.test(String(s).trim()));
-}
+const isSubstantiveTask = (task) => (Array.isArray(task?.scope) ? task.scope : [])
+  .some((s) => !NON_SUBSTANTIVE_SCOPE.test(String(s).trim()));
 const substantiveIds = new Set(tasks.filter(isSubstantiveTask).map((t) => t.id));
-let substantiveMaxWidth = 0;
-if (graphValid) {
-  for (const wave of waveList) {
-    const count = wave.ids.filter((id) => substantiveIds.has(id)).length;
-    if (count > substantiveMaxWidth) substantiveMaxWidth = count;
-  }
-}
-const pseudoTier3 = graphValid && maxWidth >= 2 && tasks.length >= 4 && (substantiveIds.size < 4 || substantiveMaxWidth < 2);
-if (pseudoTier3) {
+const substantiveMaxWidth = graphValid
+  ? waveList.reduce((max, wave) => Math.max(max, wave.ids.filter((id) => substantiveIds.has(id)).length), 0)
+  : 0;
+if (graphValid && maxWidth >= 2 && tasks.length >= 4 && (substantiveIds.size < 4 || substantiveMaxWidth < 2)) {
   advisories.push(`ADVISORY_PSEUDO_TIER3_PADDING: only ${substantiveIds.size} substantive code/test tasks (substantiveMaxWidth=${substantiveMaxWidth}) after excluding doc/run-log-only tasks; routing to Tier 2 handoff`);
 }
-const openHardDecisionBlock = blocking.some((item) => item.startsWith('UNDECIDED_HARD_DECISION '));
-const roiMet = substantiveIds.size >= 4
-  && (substantiveMaxWidth >= 3 || (substantiveMaxWidth >= 2 && (weighted ?? 0) >= policy.minSpeedup));
-if (graphValid && !openHardDecisionBlock && substantiveIds.size >= 4 && substantiveMaxWidth === 2 && (weighted ?? 0) < policy.minSpeedup) {
-  advisories.push(`ADVISORY_LOW_ROI_HANDOFF: substantiveMaxWidth=2 with weightedSpeedup=${weighted} (< ${policy.minSpeedup}); routing to Tier 2 handoff (use Tier 2 slices (serial, or <=2 disjoint vertical slices with frozen/no shared interfaces) or widen parallelism to >=3 / >=${policy.minSpeedup}x)`);
-}
 const specsDirRoot = path.join(changeDir, 'specs');
-const capabilityCount = new Set(
-  specTree.current
-    .map((entry) => path.relative(specsDirRoot, entry.file).split(path.sep)[0])
-    .filter(Boolean),
-).size;
-const distinctSourceScopes = new Set(
-  tasks.flatMap((task) => task.scope).filter((scope) => !isTestPath(scope) && !NON_SUBSTANTIVE_SCOPE.test(String(scope).trim())),
-).size;
+const capabilityCount = new Set(specTree.current.map((e) => path.relative(specsDirRoot, e.file).split(path.sep)[0]).filter(Boolean)).size;
+const distinctSourceScopes = new Set(tasks.flatMap((t) => t.scope).filter((s) => !isTestPath(s) && !NON_SUBSTANTIVE_SCOPE.test(String(s).trim()))).size;
 const ruleCount = (() => {
   if (!proposalMarkdown) return 0;
   const whatSection = proposalMarkdown.split(/^##\s+What Changes\s*$/m)[1]?.split(/^##\s+/m)[0] ?? '';
-  return (whatSection.match(/^\s*[-*]\s+R\d+\b/gm) || []).length;
+  const explicitRules = (whatSection.match(/^\s*[-*]\s+R\d+\b/gm) || []).length;
+  return explicitRules > 0 ? explicitRules : (whatSection.match(/^\s*[-*]\s+\S/gm) || []).length;
 })();
+const totalScenarios = declared.size;
 if (capabilityCount > 2 || ruleCount > 10 || distinctSourceScopes > 12 || tasks.length > 8) {
   advisories.push(`ADVISORY_ENTROPY_SPLIT: change exceeds single-package entropy budget (capabilities=${capabilityCount}/2, rules=${ruleCount}/10, sourceScopes=${distinctSourceScopes}/12, tasks=${tasks.length}/8); split into smaller vertical changes unless explicitly overridden by human`);
 }
-const route = graphValid ? (openHardDecisionBlock ? null : (roiMet ? 'pipeline' : 'handoff')) : null;
-const summaryBlocking = (items) => [...new Set(items)].map((item) => {
+if (capabilityCount >= 4 || distinctSourceScopes > 24 || totalScenarios > 40) {
+  const rulingsMarkdown = read(path.join(changeDir, 'rulings.md')) || '';
+  const openSection = String(proposalMarkdown || '').split(/^##\s+OPEN-DECISION\s*$/m)[1]?.split(/^##\s+/m)[0] ?? '';
+  const hasProposalEntropyDecision = /(?:entropy|split|capabilit|single-package)/i.test(openSection) && /(?:^|[;\s])Decided:\s*\S+/im.test(openSection);
+  const hasRulingsEntropyOverride = /(?:R0-ADV|Decided:)/i.test(rulingsMarkdown) && /(?:entropy|split|capabilit)/i.test(rulingsMarkdown);
+  if (!hasProposalEntropyDecision && !hasRulingsEntropyOverride) {
+    blocking.push(`UNDECIDED_HARD_DECISION ENTROPY_SPLIT: severe single-package entropy (capabilities=${capabilityCount}/2, sourceScopes=${distinctSourceScopes}/12, scenarios=${totalScenarios}); split into smaller vertical changes or record explicit human decision (\`Decided: <user words, date>\`) in proposal.md OPEN-DECISION`);
+  }
+}
+for (const task of tasks) {
+  const taskSrcScopes = task.scope.filter((scope) => !isTestPath(scope) && !NON_SUBSTANTIVE_SCOPE.test(String(scope).trim())).length;
+  if (task.scenarios.length > 10 || taskSrcScopes > 10) {
+    advisories.push(`ADVISORY_OVERSIZED_TASK ${task.id}: ${task.scenarios.length} scenarios / ${taskSrcScopes} source scopes (>10); split slice or use Review: strict (ceshi Red) on risky surfaces`);
+  }
+}
+const openHardDecisionBlock = blocking.some((item) => item.startsWith('UNDECIDED_HARD_DECISION '));
+const lightParallelMet = graphValid && !openHardDecisionBlock && substantiveIds.size >= 2 && substantiveMaxWidth >= 2;
+const roiMet = substantiveIds.size >= 4
+  && ((substantiveMaxWidth >= 3 && (weighted ?? 0) >= MIN_WIDE_SPEEDUP)
+    || (substantiveMaxWidth >= 2 && (weighted ?? 0) >= policy.minSpeedup));
+if (!light && graphValid && !openHardDecisionBlock && substantiveIds.size >= 4
+  && ((substantiveMaxWidth === 2 && (weighted ?? 0) < policy.minSpeedup)
+    || (substantiveMaxWidth >= 3 && (weighted ?? 0) < MIN_WIDE_SPEEDUP))) {
+  const reqSpeedup = substantiveMaxWidth >= 3 ? MIN_WIDE_SPEEDUP : policy.minSpeedup;
+  advisories.push(`ADVISORY_LOW_ROI_HANDOFF: substantiveMaxWidth=${substantiveMaxWidth} with weightedSpeedup=${weighted} (< ${reqSpeedup}); routing to Tier 2 handoff (use Tier 2 slices (serial, or <=2 disjoint vertical slices with frozen/no shared interfaces) or widen parallelism to >=${reqSpeedup}x)`);
+}
+const route = graphValid
+  ? (openHardDecisionBlock ? null : (light ? (lightParallelMet ? 'parallel-tier2' : 'handoff') : (roiMet ? 'pipeline' : 'handoff')))
+  : null;
+const openspecMeta = read(path.join(changeDir, '.openspec.yaml')) || '';
+if (!light && /^schema:\s*paseo-pipeline\s*$/m.test(openspecMeta) && route === 'pipeline' && !fs.existsSync(path.join(changeDir, 'baseline-facts.md'))) {
+  advisories.push('ADVISORY_MISSING_BASELINE_FACTS: baseline-facts.md is missing for paseo-pipeline change; run Stage 0 prepare-author + Stage 1 chanpin recon before Stage 2 hanlin authoring (ADR-0006)');
+}
+const explanations = [...new Set(blocking)].map((item) => {
   const match = item.match(/^([A-Z][A-Z0-9_]*)\b(?:\s+[^:]*)?:\s*(.*)$/);
   const code = match?.[1] ?? item;
-  return {
-    code,
-    reason: match?.[2] ?? item,
-    fix: fixes.get(code) ?? RULE_FIXES[code] ?? 'correct the contract field named in the reason and re-run freeze-check',
-  };
+  return { code, reason: match?.[2] ?? item, fix: fixes.get(code) ?? RULE_FIXES[code] ?? 'correct the contract field named in the reason and re-run freeze-check' };
 });
-const explanations = summaryBlocking(blocking);
 const summary = {
   change: path.resolve(changeDir),
+  ...(light ? { mode: 'light' } : {}),
   tasks: tasks.length,
   waves: waveList,
   maxWidth,
@@ -1039,26 +747,21 @@ const summary = {
   advisories,
   explanations,
 };
-if (json) console.log(JSON.stringify(summary, null, 2));
-else {
-  console.log(`[freeze-check] ${summary.change}`);
-  if (graphValid) {
-    console.log(`tasks=${tasks.length} waves=${waveList.length} maxWidth=${maxWidth} criticalPath=${waveList.length}`);
-    console.log('maxWidth is a wave-width heuristic, not exact maximum concurrency; weighted estimates are unmeasured.');
-    console.log(`[ROUTE] ${route}${openHardDecisionBlock ? ': undecided hard decision; resolve OPEN-DECISION' : route === 'pipeline' ? ': wave-width gate met' : ': wave-width/task-count gate not met; use Tier 2 handoff'}`);
-    for (const wave of waveList) console.log(`WAVE ${wave.wave}: ${wave.ids.join(', ')}`);
-    console.log(`CRITICAL ${criticalChain.map((step) => (step.via ? `-${step.via}-> ` : '') + step.id).join(' ')}`);
-  } else console.log(`[ROUTE] invalid: task graph invalid; fix graph errors before routing`);
-  for (const item of summary.advisories) console.log(`ADVISE ${item}`);
-  for (const item of summary.blocking) console.error(`BLOCK ${item}`);
-if (explain) for (const item of summary.explanations) console.error(`EXPLAIN ${item.code}: ${item.reason}\n  fix: ${item.fix}`);
-  console.log(summary.blocking.length ? `RESULT freeze rejected (${summary.blocking.length})` : 'RESULT freeze ok');
-}
-recordEvent('freeze_check', {
-  tier: '3',
-  ok: summary.blocking.length === 0,
+emitFreezeResult(summary, {
   verdict: route || 'invalid',
-  reasonCode: summary.blocking[0]?.match(/^([A-Z0-9_]+)/)?.[1]?.toLowerCase(),
   count: tasks.length,
+  afterText: (s) => {
+    console.log(`[freeze-check] ${s.change}${light ? ' (light)' : ''}`);
+    if (graphValid) {
+      console.log(`tasks=${tasks.length} waves=${waveList.length} maxWidth=${maxWidth} criticalPath=${waveList.length}`);
+      console.log('maxWidth is a wave-width heuristic, not exact maximum concurrency; weighted estimates are unmeasured.');
+      console.log(`[ROUTE] ${route}${openHardDecisionBlock ? ': undecided hard decision; resolve OPEN-DECISION' : route === 'pipeline' ? ': wave-width gate met' : route === 'parallel-tier2' ? ': light parallel Tier 2 gate met' : ': wave-width/task-count gate not met; use Tier 2 handoff'}`);
+      for (const wave of waveList) console.log(`WAVE ${wave.wave}: ${wave.ids.join(', ')}`);
+      console.log(`CRITICAL ${criticalChain.map((step) => (step.via ? `-${step.via}-> ` : '') + step.id).join(' ')}`);
+    } else console.log('[ROUTE] invalid: task graph invalid; fix graph errors before routing');
+    for (const item of s.advisories) console.log(`ADVISE ${item}`);
+    for (const item of s.blocking) console.error(`BLOCK ${item}`);
+    if (explain) for (const item of s.explanations) console.error(`EXPLAIN ${item.code}: ${item.reason}\n  fix: ${item.fix}`);
+    console.log(s.blocking.length ? `RESULT freeze rejected (${s.blocking.length})` : 'RESULT freeze ok');
+  },
 });
-process.exit(summary.blocking.length ? 1 : 0);

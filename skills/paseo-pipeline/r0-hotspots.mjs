@@ -14,27 +14,26 @@ if (!((args.length === 1 || (args.length === 3 && args[1] === '--final')) && !ar
 
 try {
   if (args[1] === '--final') {
+    const noReplaceEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' };
     const git = (...argv) => {
-      const result = spawnSync('git', argv, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' } });
-      if (result.error || result.status !== 0) throw new Error(`git ${argv[0]} failed: ${result.error?.message || result.stderr.trim()}`);
-      return result.stdout;
+      const res = spawnSync('git', argv, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: noReplaceEnv });
+      if (res.error || res.status !== 0) throw new Error(`git ${argv[0]} failed: ${res.error?.message || res.stderr.trim()}`);
+      return res.stdout;
     };
     const repo = fs.realpathSync(git('rev-parse', '--show-toplevel').trim());
     const relative = path.relative(repo, fs.realpathSync(path.resolve(args[0]))).split(path.sep).join('/');
     const match = /^openspec\/changes\/([A-Za-z0-9][A-Za-z0-9._-]*)$/.exec(relative);
     if (!match || match[1].includes('..')) throw new Error('FINAL change path must be openspec/changes/<name> in the current repository');
-    const format = git('rev-parse', '--show-object-format').trim();
     const sha = args[2];
-    const length = format === 'sha1' ? 40 : format === 'sha256' ? 64 : 0;
-    if (!length || sha.length !== length || !/^[0-9a-f]+$/.test(sha)) throw new Error('FINAL requires a full lowercase commit SHA');
+    const len = { sha1: 40, sha256: 64 }[git('rev-parse', '--show-object-format').trim()] || 0;
+    if (!len || sha.length !== len || !/^[0-9a-f]+$/.test(sha)) throw new Error('FINAL requires a full lowercase commit SHA');
     if (git('rev-parse', '--verify', `${sha}^{commit}`).trim() !== sha) throw new Error('SHA must identify a commit');
     const ref = `refs/heads/integration/${match[1]}`;
-    const tip = spawnSync('git', ['rev-parse', '--verify', '--quiet', ref], { encoding: 'utf8', env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' } });
+    const tip = spawnSync('git', ['rev-parse', '--verify', '--quiet', ref], { encoding: 'utf8', env: noReplaceEnv });
     if (tip.status !== 0) throw new Error(`local branch ${ref} does not exist; FINAL summary needs the integration branch`);
     if (tip.stdout.trim() !== sha) throw new Error(`reviewed SHA must equal ${ref} tip`);
     const source = `${relative}/tasks.md`;
-    const entry = git('ls-tree', '-z', sha, '--', source);
-    const treeEntry = /^(100644|100755) blob ([0-9a-f]+)\t([^\0]+)\0$/.exec(entry);
+    const treeEntry = /^(100644|100755) blob ([0-9a-f]+)\t([^\0]+)\0$/.exec(git('ls-tree', '-z', sha, '--', source));
     if (!treeEntry || treeEntry[3] !== source) throw new Error(`commit lacks regular file ${source}`);
     const { tasks, errors } = parseTasks(git('cat-file', 'blob', treeEntry[2]));
     console.log(JSON.stringify({
@@ -46,39 +45,36 @@ try {
     }, null, 2));
     if (errors.length) process.exitCode = 1;
   } else {
-  const root = path.resolve(args[0]);
-  const tasksPath = path.join(root, 'tasks.md');
-  if (!fs.lstatSync(tasksPath).isFile()) throw new Error('tasks.md must be a regular file');
-  const { tasks, errors } = parseTasks(fs.readFileSync(tasksPath, 'utf8'));
-  const specsRoot = path.join(root, 'specs');
-  if (!fs.lstatSync(specsRoot).isDirectory()) throw new Error('specs must be a directory');
-  const files = [];
-  function walk(dir) {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
-      const file = path.join(dir, entry.name);
-      if (entry.isSymbolicLink()) throw new Error(`symlink in specs: ${path.relative(root, file)}`);
-      if (entry.isDirectory()) walk(file);
-      else if (entry.isFile() && entry.name === 'spec.md') files.push(file);
-    }
-  }
-  walk(specsRoot);
-  if (!files.length) throw new Error('no specs/**/spec.md found');
-  const requirements = [];
-  for (const file of files) {
-    const rel = path.relative(root, file).split(path.sep).join('/');
-    for (const req of scanRequirements(fs.readFileSync(file, 'utf8'))) {
-      if (req.section === 'MODIFIED' || req.section === 'REMOVED') {
-        requirements.push({ file: rel, line: req.line + 1, change: req.section, requirement: req.name });
+    const root = path.resolve(args[0]);
+    const tasksPath = path.join(root, 'tasks.md');
+    if (!fs.lstatSync(tasksPath).isFile()) throw new Error('tasks.md must be a regular file');
+    const { tasks, errors } = parseTasks(fs.readFileSync(tasksPath, 'utf8'));
+    const specsRoot = path.join(root, 'specs');
+    if (!fs.lstatSync(specsRoot).isDirectory()) throw new Error('specs must be a directory');
+    const files = [];
+    const walk = (dir) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const file = path.join(dir, e.name);
+        if (e.isSymbolicLink()) throw new Error(`symlink in specs: ${path.relative(root, file)}`);
+        if (e.isDirectory()) walk(file);
+        else if (e.isFile() && e.name === 'spec.md') files.push(file);
+      }
+    };
+    walk(specsRoot);
+    if (!files.length) throw new Error('no specs/**/spec.md found');
+    const requirements = [];
+    for (const file of files) {
+      const rel = path.relative(root, file).split(path.sep).join('/');
+      for (const req of scanRequirements(fs.readFileSync(file, 'utf8'))) {
+        if (req.section === 'MODIFIED' || req.section === 'REMOVED') requirements.push({ file: rel, line: req.line + 1, change: req.section, requirement: req.name });
       }
     }
-  }
-  console.log(JSON.stringify({
-    notice: 'Unbound worktree draft, not tied to any commit. Declared metadata only; not complete analysis, call-site discovery, validation or a substitute for R0.',
-    tasks: tasks.map(({ id, title, line, uses, interface: interfaces, riskSurface, verify }) => ({ id, title, line, uses, interface: interfaces, riskSurface, verify })),
-    requirements,
-    errors,
-  }, null, 2));
-  if (errors.length) process.exitCode = 1;
+    console.log(JSON.stringify({
+      notice: 'Unbound worktree draft, not tied to any commit. Declared metadata only; not complete analysis, call-site discovery, validation or a substitute for R0.',
+      tasks: tasks.map(({ id, title, line, uses, interface: interfaces, riskSurface, verify }) => ({ id, title, line, uses, interface: interfaces, riskSurface, verify })),
+      requirements, errors,
+    }, null, 2));
+    if (errors.length) process.exitCode = 1;
   }
 } catch (error) {
   console.error(`r0-hotspots: ${error.message}`);

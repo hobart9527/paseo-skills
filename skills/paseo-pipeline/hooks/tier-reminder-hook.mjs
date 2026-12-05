@@ -3,17 +3,11 @@
 // UserPromptSubmit hook：仅在需要动手改代码的新会话段首次提醒分级红线；
 // 纯问答/调研/排障提问与已提醒过的活跃会话段跳过上下文注入，仍保留 Stop 基线快照。
 import fs from 'node:fs';
-import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { realOrResolved } from '../lib/paths.mjs';
 import {
-  TIER_RULES,
-  tierGateIdleMs,
-  readSessionMeta,
-  writeSessionMeta,
-  repoContext,
-  takeSnapshot,
-  skipInjection,
-  logHookError,
+  TIER_RULES, tierGateIdleMs, readSessionMeta, writeSessionMeta,
+  repoContext, takeSnapshot, skipInjection, logHookError,
 } from '../lib/tier-gate.mjs';
 
 export const REMINDER = [
@@ -49,8 +43,7 @@ export function shouldRemind(prompt) {
 function normalizedCwd(cwd, precomputedCtx = undefined) {
   const target = typeof cwd === 'string' && cwd.trim() ? cwd : process.cwd();
   const ctx = precomputedCtx === undefined ? repoContext(target) : precomputedCtx;
-  if (ctx?.root) return ctx.root;
-  try { return fs.realpathSync(target); } catch { return path.resolve(target); }
+  return ctx?.root || realOrResolved(target);
 }
 
 function markReminded(sessionId, cwdKey, now = Date.now()) {
@@ -85,42 +78,24 @@ async function main() {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   let payload;
-  try {
-    payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    return 0;
-  }
+  try { payload = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return 0; }
   const cwd = payload?.cwd ?? process.cwd();
   const sessionId = payload?.session_id;
   const ctx = typeof cwd === 'string' && cwd.trim() ? repoContext(cwd) : null;
-  // 每条用户消息都给 Stop 核对留一份基线（斜杠命令与问答同样可能意外写文件）。
-  try {
-    takeSnapshot({
-      cwd,
-      sessionId,
-      isHumanTurn: !isSystemNotification(payload?.prompt),
-      ctx,
-    });
-  } catch (err) {
-    logHookError('tier-reminder-hook/snapshot', err);
-  }
-  if (!shouldRemind(payload?.prompt)) return 0;
-  if (skipInjection(payload?.cwd, ctx)) return 0;
+  try { takeSnapshot({ cwd, sessionId, isHumanTurn: !isSystemNotification(payload?.prompt), ctx }); }
+  catch (err) { logHookError('tier-reminder-hook/snapshot', err); }
+  if (!shouldRemind(payload?.prompt) || skipInjection(payload?.cwd, ctx)) return 0;
   const cwdKey = normalizedCwd(cwd, ctx);
   const now = Date.now();
   if (refreshIfActive(sessionId, cwdKey, now)) return 0;
   markReminded(sessionId, cwdKey, now);
-  fs.writeSync(1, `${JSON.stringify({
-    hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: REMINDER },
-  })}\n`);
+  fs.writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: REMINDER } })}\n`);
   return 0;
 }
 
-// 被测试 import 时不执行 main。
 if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
-  try {
-    process.exitCode = await main();
-  } catch (err) {
+  try { process.exitCode = await main(); }
+  catch (err) {
     logHookError('tier-reminder-hook', err);
     process.exitCode = 0;
   }

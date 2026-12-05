@@ -7,6 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { scanRepo } from '../../skills/paseo-pipeline/lib/risk-scan.mjs';
+import { runRedProof, runMicroMutation } from '../../skills/paseo-pipeline/lib/oracle-check.mjs';
+import { runExecute } from '../../skills/paseo-pipeline/lib/executor.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
@@ -135,7 +138,7 @@ function setupFixture(tmp) {
   return { stateDir, paseoHome, repo, wt, env };
 }
 
-function runSuite() {
+async function runSuite() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-tier-sandbox-'));
   try {
     const { repo, wt, env } = setupFixture(tmp);
@@ -326,6 +329,185 @@ function runSuite() {
       actual: `light=${vLight.json?.verdict}(adv=${(vLight.json?.risk?.advisoryClasses || []).join(',')})/hard=${vHard.json?.verdict}`,
     });
 
+    // ---- Rigor checks 11..17: Harness v4 calibration, deterministic oracles, JIT signatures, light parallel execute ----
+    // 11. Ephemeral untracked scratch does not trigger false dirty_worktree
+    fs.writeFileSync(path.join(wtReal, 'handoff-progress.md'), '# in-flight progress\n');
+    const vScratch = runCli(HOOKS.verify, ['main', '--verify', 'node --test test/core.test.mjs', '--cwd', wtReal, '--json'], wtReal, env);
+    fs.rmSync(path.join(wtReal, 'handoff-progress.md'), { force: true });
+    rigor.push({
+      id: 'ephemeral_scratch_no_false_dirty',
+      passed: vScratch.status === 0 && vScratch.json?.verdict === 'PASS'
+        && (vScratch.json?.advisories || []).some((a) => a.includes('ADVISORY_EPHEMERAL_SCRATCH')),
+      actual: `status=${vScratch.status} verdict=${vScratch.json?.verdict}`,
+    });
+
+    // 12. Surgical Edit on >=800-line file allowed once within <=25/<=40 budget while Write still asks
+    const rSurg = invokeJson(HOOKS.write, {
+      tool_name: 'Edit',
+      tool_input: { file_path: path.join(repo, 'src/core/big.mjs'), old_string: 'line 1\nline 2', new_string: 'line 1\nline 2 updated' },
+      cwd: repo,
+      session_id: 't1-surg-v4',
+    }, env);
+    const rSurgWrite = invokeJson(HOOKS.write, {
+      tool_name: 'Write',
+      tool_input: { file_path: path.join(repo, 'src/core/big.mjs'), content: 'full replace' },
+      cwd: repo,
+      session_id: 't1-surg-v4-full',
+    }, env);
+    rigor.push({
+      id: 'surgical_large_file_tolerance',
+      passed: !rSurg.out?.hookSpecificOutput?.permissionDecision
+        && rSurgWrite.out?.hookSpecificOutput?.permissionDecision === 'ask',
+      actual: `edit=${rSurg.out?.hookSpecificOutput?.permissionDecision || 'allow'}/write=${rSurgWrite.out?.hookSpecificOutput?.permissionDecision}`,
+    });
+
+    // 13. Modified hard-path file with comment+import-only diff downgrades to advisoryHits
+    const wtCalib = path.join(tmp, 'wt-calib');
+    sh(repo, 'worktree', 'add', '-q', '-b', 'feat/t2-calib', wtCalib, 'main');
+    const wtCalibReal = fs.realpathSync(wtCalib);
+    const authToken = path.join(wtCalibReal, 'src', 'auth', 'session.mjs');
+    fs.mkdirSync(path.dirname(authToken), { recursive: true });
+    fs.writeFileSync(authToken, 'export const verify = (t) => Boolean(t);\n');
+    sh(wtCalibReal, 'add', '.');
+    sh(wtCalibReal, 'commit', '-qm', 'base auth session');
+    const baseCalib = sh(wtCalibReal, 'rev-parse', 'HEAD');
+    fs.writeFileSync(authToken, "// clarify session contract\nimport type { Opts } from './types.ts';\nexport const verify = (t) => Boolean(t);\n");
+    sh(wtCalibReal, 'add', '.');
+    sh(wtCalibReal, 'commit', '-qm', 'non-behavioral comment and type import');
+    const scanCalib = scanRepo({ cwd: wtCalibReal, base: baseCalib, head: 'HEAD' });
+    rigor.push({
+      id: 'risk_scan_precision_calibration',
+      passed: scanCalib.reviewRequired === false && scanCalib.advisoryClasses.includes('auth'),
+      actual: `review=${scanCalib.reviewRequired} adv=${scanCalib.advisoryClasses.join(',')}`,
+    });
+
+    // 14 & 15. Red-Proof catches tautological tests & Micro-Mutation separates strong vs weak oracles
+    const wtOracle = path.join(tmp, 'wt-oracle');
+    sh(repo, 'worktree', 'add', '-q', '-b', 'feat/t2-oracle', wtOracle, 'main');
+    const wtOracleReal = fs.realpathSync(wtOracle);
+    const baseOr = sh(wtOracleReal, 'rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(wtOracleReal, 'src', 'core', 'gate.mjs'), 'export const allow = (x) => x === 42;\n');
+    fs.writeFileSync(path.join(wtOracleReal, 'test', 'taut.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; test("taut", () => assert.equal(2, 2));\n');
+    sh(wtOracleReal, 'add', '.');
+    sh(wtOracleReal, 'commit', '-qm', 'add tautological test');
+    const prevTel = process.env.PIPELINE_TELEMETRY;
+    process.env.PIPELINE_TELEMETRY = 'off';
+    const redRes = await runRedProof({ cwd: wtOracleReal, base: baseOr, head: 'HEAD', verifyCommands: ['node --test test/taut.test.mjs'] });
+    const mutWeak = await runMicroMutation({ cwd: wtOracleReal, base: baseOr, head: 'HEAD', verifyCommands: ['node --test test/taut.test.mjs'] });
+    if (prevTel === undefined) delete process.env.PIPELINE_TELEMETRY;
+    else process.env.PIPELINE_TELEMETRY = prevTel;
+    rigor.push({
+      id: 'red_proof_catches_tautological_oracle',
+      passed: redRes.tautological === true && redRes.verdict === 'TAUTOLOGICAL_ORACLE',
+      actual: `${redRes.verdict}(taut=${redRes.tautological})`,
+    });
+    rigor.push({
+      id: 'micro_mutation_catches_weak_oracle',
+      passed: mutWeak.skipped === false && mutWeak.total >= 1 && mutWeak.killed === 0,
+      actual: `killed=${mutWeak.killed}/${mutWeak.total}(score=${mutWeak.scorePct}%)`,
+    });
+
+    // 16. brief.mjs compiles real exported signatures from upstream dependencies
+    const depSha = sh(wtCalibReal, 'rev-parse', 'HEAD');
+    const chJit = path.join(repo, 'openspec', 'changes', 'jit-sbx');
+    fs.mkdirSync(path.join(chJit, 'specs', 's1'), { recursive: true });
+    fs.writeFileSync(path.join(chJit, '.openspec.yaml'), 'schema: paseo-tier2\n');
+    fs.writeFileSync(path.join(chJit, 'specs', 's1', 'spec.md'), '## Purpose\nValidate JIT signatures for dependent downstream worker slices in sandbox.\n## ADDED Requirements\n### Requirement: JIT Signature\nThe system SHALL pass upstream signatures.\n#### Scenario: SCEN-JIT-01 Inline signature\n- **WHEN** downstream worker runs brief\n- **THEN** upstream export appears\n');
+    fs.writeFileSync(path.join(chJit, 'tasks.md'), [
+      '- [x] 1.1 T-01 Export verify',
+      '  - Depends on: none',
+      '  - Write scope: src/auth/session.mjs',
+      `  - Done: source=${depSha} review=worker`,
+      '  - Verify with: `node --test test/core.test.mjs`',
+      '  - Scenarios: SCEN-JIT-01',
+      '- [ ] 1.2 T-02 Consume verify',
+      '  - Depends on: T-01',
+      '  - Write scope: src/core/f1.mjs',
+      '  - Verify with: `node --test test/core.test.mjs`',
+      '  - Scenarios: SCEN-JIT-01',
+    ].join('\n'));
+    // Point change dir directly in wtCalibReal for brief
+    const chCalib = path.join(wtCalibReal, 'openspec', 'changes', 'jit-sbx');
+    fs.mkdirSync(path.join(chCalib, 'specs', 's1'), { recursive: true });
+    fs.copyFileSync(path.join(chJit, '.openspec.yaml'), path.join(chCalib, '.openspec.yaml'));
+    fs.copyFileSync(path.join(chJit, 'specs', 's1', 'spec.md'), path.join(chCalib, 'specs', 's1', 'spec.md'));
+    fs.copyFileSync(path.join(chJit, 'tasks.md'), path.join(chCalib, 'tasks.md'));
+    const jitBrief2 = runCli(path.join(pipelineDir, 'brief.mjs'), ['worker', '--change', 'jit-sbx', '--repo', wtCalibReal, '--task', 'T-02', '--base', baseCalib, '--json'], wtCalibReal, env);
+    const jitPrompt = jitBrief2.json?.prompt || '';
+    rigor.push({
+      id: 'jit_code_signature_compilation',
+      passed: jitBrief2.status === 0 && /export const verify\s*=/.test(jitPrompt),
+      actual: /export const verify\s*=/.test(jitPrompt) ? 'signature_inlined' : `status=${jitBrief2.status}`,
+    });
+
+    // 17. Light parallel DAG execution via execute supervisor with auto-steer recovery
+    const repoExec = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'exec-')));
+    sh(repoExec, 'init', '-q', '-b', 'main');
+    sh(repoExec, 'config', 'user.email', 'sandbox@example.com');
+    sh(repoExec, 'config', 'user.name', 'Sandbox Runner');
+    fs.mkdirSync(path.join(repoExec, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repoExec, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repoExec, 'src', 'x.mjs'), 'export const x = () => 1;\n');
+    fs.writeFileSync(path.join(repoExec, 'src', 'y.mjs'), 'export const y = () => 2;\n');
+    fs.writeFileSync(path.join(repoExec, 'test', 'x.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { x } from "../src/x.mjs"; test("x", () => assert.equal(x(), 1));\n');
+    fs.writeFileSync(path.join(repoExec, 'test', 'y.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { y } from "../src/y.mjs"; test("y", () => assert.equal(y(), 2));\n');
+    const chExec = path.join(repoExec, 'openspec', 'changes', 'p2-light');
+    fs.mkdirSync(path.join(chExec, 'specs', 's1'), { recursive: true });
+    fs.writeFileSync(path.join(chExec, '.openspec.yaml'), 'schema: paseo-tier2\n');
+    fs.writeFileSync(path.join(chExec, 'specs', 's1', 'spec.md'), '## Purpose\nRun light parallel Tier 2 tracks cleanly via deterministic supervisor.\n## ADDED Requirements\n### Requirement: Parallel Tracks\nThe system SHALL execute x and y.\n#### Scenario: SCEN-S1-01 X and Y\n- **WHEN** x and y run\n- **THEN** outputs match\n');
+    fs.writeFileSync(path.join(chExec, 'tasks.md'), [
+      '- [ ] 1.1 T-01 Track X',
+      '  - Depends on: none',
+      '  - Write scope: src/x.mjs, test/x.test.mjs',
+      '  - Entry: src/x.mjs',
+      '  - Review: mechanical',
+      '  - Verify with: `node --test test/x.test.mjs`',
+      '  - Scenarios: SCEN-S1-01',
+      '- [ ] 1.2 T-02 Track Y',
+      '  - Depends on: none',
+      '  - Write scope: src/y.mjs, test/y.test.mjs',
+      '  - Entry: src/y.mjs',
+      '  - Review: mechanical',
+      '  - Verify with: `node --test test/y.test.mjs`',
+      '  - Scenarios: SCEN-S1-01',
+    ].join('\n'));
+    sh(repoExec, 'add', '.');
+    sh(repoExec, 'commit', '-qm', 'init light parallel repo');
+
+    const prevTel2 = process.env.PIPELINE_TELEMETRY;
+    process.env.PIPELINE_TELEMETRY = 'off';
+    const execRes = await runExecute({
+      changeDir: chExec,
+      mode: 'light',
+      workerCap: 2,
+      maxSteers: 1,
+      base: 'main',
+      driver: {
+        async runTask({ task, worktree, attempt }) {
+          const id = task.id === 'T-01' ? 'x' : 'y';
+          const val = task.id === 'T-01' ? (attempt === 1 ? 0 : 10) : 20;
+          const targetVal = task.id === 'T-01' ? 10 : 20;
+          fs.writeFileSync(path.join(worktree, 'src', `${id}.mjs`), `export const ${id} = () => ${val};\n`);
+          fs.writeFileSync(path.join(worktree, 'test', `${id}.test.mjs`), `import test from "node:test"; import assert from "node:assert/strict"; import { ${id} } from "../src/${id}.mjs"; test("${id}", () => assert.equal(${id}(), ${targetVal}));\n`);
+          sh(worktree, 'add', '.');
+          execFileSync('git', ['commit', '-qm', `${task.id} a${attempt}`, '-m', 'Pipeline-Role: gongbu'], {
+            cwd: worktree,
+            env: { ...process.env, PASEO_AGENT_ID: '11111111-1111-4111-8111-111111111111' },
+          });
+          return { ok: true };
+        },
+      },
+    });
+    if (prevTel2 === undefined) delete process.env.PIPELINE_TELEMETRY;
+    else process.env.PIPELINE_TELEMETRY = prevTel2;
+    rigor.push({
+      id: 'execute_light_parallel_with_auto_steer',
+      passed: execRes.ok === true && execRes.route === 'parallel-tier2'
+        && execRes.taskOutcomes.some((o) => o.taskId === 'T-01' && o.steered === 1)
+        && execRes.closure?.verdict === 'PASS',
+      actual: `ok=${execRes.ok} route=${execRes.route} closure=${execRes.closure?.verdict}`,
+    });
+
     // ---- Tier 3 reference ----
     const t3Bench = runCli(path.join(here, 'benchmark.mjs'), ['--json'], root, env);
     const tier3 = {
@@ -380,7 +562,7 @@ function runSuite() {
   }
 }
 
-const report = runSuite();
+const report = await runSuite();
 if (json) {
   console.log(JSON.stringify(report, null, 2));
 } else {

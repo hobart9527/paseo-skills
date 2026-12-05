@@ -1,7 +1,8 @@
 // Cherry-pick provenance: a hand-recreated commit has the same patch as the commit it copies but
 // a fresh author, so `merge-task` compares patch-ids. This module owns that lookup; the caller owns
 // the trailers and the exit code.
-import { runGit } from './git.mjs';
+import { commitFilesZ, commitTrailers, runGit } from './git.mjs';
+import { WRITER_ROLES } from './roles.mjs';
 
 // git log -p over the touched paths is buffered whole. Above this the scan is refused rather than
 // silently skipped: an unverified commit must not merge.
@@ -41,4 +42,30 @@ export function samePatchCommits(commit, { git = runGit, cwd = undefined, limit 
     if (match && match[1] === target && match[2] !== commit) out.push(match[2]);
   }
   return out;
+}
+
+export function scanWriterCommits({ cwd, commits, allowTestInfra = false, callerAgentId = '' }) {
+  const authors = new Set();
+  const ceshiFiles = new Set();
+  const callerLower = String(callerAgentId || '').trim().toLowerCase();
+  for (const commit of commits) {
+    const roles = commitTrailers(cwd, commit, 'Pipeline-Role').map((x) => x.toLowerCase());
+    const ids = commitTrailers(cwd, commit, 'Pipeline-Author');
+    if (!roles.length || roles.some((role) => !WRITER_ROLES.has(role)) || !ids.length) {
+      return { ok: false, kind: 'missing_trailers', commit, authors, ceshiFiles };
+    }
+    if (callerLower && ids.some((id) => id.toLowerCase() === callerLower)) {
+      return { ok: false, kind: 'self_author', commit, authors, ceshiFiles };
+    }
+    for (const id of ids) authors.add(id.toLowerCase());
+    const commitFiles = commitFilesZ(cwd, commit);
+    if (commitFiles === null) return { ok: false, kind: 'bad_commit_files', commit, authors, ceshiFiles };
+    if (roles.includes('ceshi')) {
+      for (const f of commitFiles) ceshiFiles.add(f);
+    } else if (!allowTestInfra) {
+      const tampered = commitFiles.filter((f) => ceshiFiles.has(f));
+      if (tampered.length) return { ok: false, kind: 'ceshi_tampered', commit, tampered, authors, ceshiFiles };
+    }
+  }
+  return { ok: true, authors, ceshiFiles };
 }

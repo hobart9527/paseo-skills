@@ -20,6 +20,8 @@ import {
   isTestPath,
   scopeKey,
   resolveScopedPath,
+  realOrResolved,
+  existingAncestor,
 } from './paths.mjs';
 import { scanRepo } from './risk-scan.mjs';
 import { findReviewSignoff } from './review-record.mjs';
@@ -36,12 +38,12 @@ const PROTECTED_BRANCHES = new Set(['main', 'master']);
 
 // 规则正本是 ~/.claude/CLAUDE.md；这里只放必须看到的精简摘要，阈值与正本一致。
 export const TIER_RULES = [
-  `仅代码改动任务先只读探查定档（问答/排障/诊断直接按目标执行）：Tier 1 ≤${DEFAULT_LIMIT} 个源文件、单一作用域 → 主 checkout 做；Tier 2 >${DEFAULT_LIMIT} 个源文件、跨作用域、${DEFAULT_LARGE_FILE_LINES}+ 行或>${DEFAULT_TEST_FILE_LIMIT} 测试 → 进 linked worktree（收口必跑 tier2-verify）；Tier 3 ≥4 实质任务且 maxWidth≥3（或 maxWidth≥2 且加速比≥1.8）→ /paseo-pipeline。`,
+  `仅代码改动任务先只读探查定档（问答/排障/诊断直接按目标执行）：Tier 1 ≤${DEFAULT_LIMIT} 个源文件、单一作用域 → 主 checkout 做；Tier 2 >${DEFAULT_LIMIT} 个源文件、跨作用域、${DEFAULT_LARGE_FILE_LINES}+ 行或>${DEFAULT_TEST_FILE_LIMIT} 测试 → 进 linked worktree（收口必跑 tier2-verify）；Tier 3 ≥4 实质任务且 maxWidth≥3 且加速比≥1.6（或 maxWidth≥2 且加速比≥1.8）→ /paseo-pipeline。`,
   '边界：仅风险操作（部署、生产写入、迁移、push）要用户原话授权与回滚方案，只读诊断默认放开；风险代码（鉴权、并发幂等、schema、资金、外部写入或改弱既有测试）须过 risk-scan + 1 个独立 reviewer（1+1 上限），不升档、不需授权。其余见 ~/.claude/CLAUDE.md。',
 ].join('\n');
 
 const TIER_2_DEFINITION = `Tier 2：>${DEFAULT_LIMIT} 个源文件、跨作用域、≥${DEFAULT_LARGE_FILE_LINES} 行或>${DEFAULT_TEST_FILE_LIMIT} 测试 → 先隔离到 linked worktree；轻会话可自改，重/已压缩/慢规划会话冻结契约后交 gongbu（brief.mjs tier2 / /tier2-handoff → /paseo-handoff，无未冻结共享接口的 ≤2 路不相交垂直切片可并行再合并），收口必跑 tier2-verify。`;
-const TIER_3_DEFINITION = 'Tier 3：主会话粗画 DAG 有 ≥4 个实质任务且 maxWidth≥3（或 maxWidth≥2 且加权加速比≥1.8）→ /paseo-pipeline。';
+const TIER_3_DEFINITION = 'Tier 3：主会话粗画 DAG 有 ≥4 个实质任务且 maxWidth≥3 且加权加速比≥1.6（或 maxWidth≥2 且加权加速比≥1.8）→ /paseo-pipeline。';
 
 export function tierGateStateDir() {
   return process.env.PIPELINE_TIER_GATE_STATE || path.join(os.tmpdir(), 'paseo-tier-gate');
@@ -64,38 +66,34 @@ function git(cwd, args) {
   }).trim();
 }
 
+function inspectDotGit(dotGitPath, baseDir) {
+  let st = null;
+  try { st = fs.lstatSync(dotGitPath); } catch { return null; }
+  if (st.isDirectory()) return { isDir: true, gitDir: dotGitPath, commonDir: dotGitPath };
+  if (!st.isFile()) return null;
+  const content = fs.readFileSync(dotGitPath, 'utf8').trim();
+  if (!content.startsWith('gitdir:')) return null;
+  const gitDir = path.resolve(baseDir, content.slice(7).trim());
+  let commonDir = gitDir;
+  try {
+    const rel = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+    if (rel) commonDir = path.resolve(gitDir, rel);
+  } catch {}
+  return { isDir: false, gitDir, commonDir };
+}
+
 function readHeadSha(root) {
   try {
-    const dotGit = path.join(root, '.git');
-    const st = fs.lstatSync(dotGit);
-    let gitDir = null;
-    let commonDir = null;
-    if (st.isDirectory()) {
-      gitDir = dotGit;
-      commonDir = dotGit;
-    } else if (st.isFile()) {
-      const content = fs.readFileSync(dotGit, 'utf8').trim();
-      if (content.startsWith('gitdir:')) {
-        gitDir = path.resolve(root, content.slice(7).trim());
+    const info = inspectDotGit(path.join(root, '.git'), root);
+    const headText = info ? fs.readFileSync(path.join(info.gitDir, 'HEAD'), 'utf8').trim() : '';
+    if (/^[0-9a-f]{40,64}$/i.test(headText)) return headText;
+    if (info && headText.startsWith('ref: ')) {
+      const refPath = headText.slice(5).trim();
+      for (const base of new Set([info.gitDir, info.commonDir])) {
         try {
-          const commonRel = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
-          commonDir = commonRel ? path.resolve(gitDir, commonRel) : gitDir;
-        } catch {
-          commonDir = gitDir;
-        }
-      }
-    }
-    if (gitDir) {
-      const headText = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
-      if (/^[0-9a-f]{40,64}$/i.test(headText)) return headText;
-      if (headText.startsWith('ref: ')) {
-        const refPath = headText.slice(5).trim();
-        for (const base of new Set([gitDir, commonDir])) {
-          try {
-            const refSha = fs.readFileSync(path.join(base, refPath), 'utf8').trim();
-            if (/^[0-9a-f]{40,64}$/i.test(refSha)) return refSha;
-          } catch {}
-        }
+          const refSha = fs.readFileSync(path.join(base, refPath), 'utf8').trim();
+          if (/^[0-9a-f]{40,64}$/i.test(refSha)) return refSha;
+        } catch {}
       }
     }
   } catch {}
@@ -103,104 +101,51 @@ function readHeadSha(root) {
 }
 
 function deepestExistingDir(target) {
-  let current = path.resolve(target);
-  for (;;) {
-    try {
-      if (fs.statSync(current).isDirectory()) return current;
-    } catch {}
-    const parent = path.dirname(current);
-    if (parent === current) return current;
-    current = parent;
-  }
+  let current = existingAncestor(target);
+  try { if (!fs.statSync(current).isDirectory()) current = path.dirname(current); } catch {}
+  return current;
 }
 
 function branchFromGitDir(startDir, gitDir) {
-  let branch = '';
   try {
     const headText = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
-    if (headText.startsWith('ref: refs/heads/')) {
-      branch = headText.slice('ref: refs/heads/'.length);
-    } else if (/^[0-9a-f]{40,64}$/i.test(headText) || headText.startsWith('ref: ')) {
-      branch = '';
-    } else {
-      try {
-        branch = git(startDir, ['symbolic-ref', '--short', '-q', 'HEAD']);
-      } catch {
-        branch = '';
-      }
-    }
-  } catch {
-    try {
-      branch = git(startDir, ['symbolic-ref', '--short', '-q', 'HEAD']);
-    } catch {
-      branch = '';
-    }
-  }
-  return branch;
+    if (headText.startsWith('ref: refs/heads/')) return headText.slice('ref: refs/heads/'.length);
+    if (/^[0-9a-f]{40,64}$/i.test(headText) || headText.startsWith('ref: ')) return '';
+  } catch {}
+  try { return git(startDir, ['symbolic-ref', '--short', '-q', 'HEAD']); } catch { return ''; }
 }
 
 export function repoContext(target) {
   try {
     const dir = deepestExistingDir(target);
+    const build = (rootRaw, gitRaw, commonRaw, isDirFlag = null) => {
+      const [root, gitDir] = [fs.realpathSync(rootRaw), fs.realpathSync(gitRaw)];
+      const commonDir = isDirFlag ? gitDir : fs.realpathSync(commonRaw);
+      const branch = branchFromGitDir(dir, gitDir);
+      const isPrimary = Boolean(isDirFlag) || gitDir === commonDir;
+      return { root, isPrimary, isPrimaryOnProtected: isPrimary && PROTECTED_BRANCHES.has(branch), branch };
+    };
     if (!process.env.GIT_DIR && !process.env.GIT_WORK_TREE) {
-      let cur = dir;
-      for (;;) {
-        const dotGit = path.join(cur, '.git');
-        let st = null;
-        try { st = fs.lstatSync(dotGit); } catch {}
-        if (st?.isDirectory()) {
-          const root = fs.realpathSync(cur);
-          const gitDir = fs.realpathSync(dotGit);
-          const branch = branchFromGitDir(dir, gitDir);
-          return { root, isPrimary: true, isPrimaryOnProtected: PROTECTED_BRANCHES.has(branch), branch };
-        }
-        if (st?.isFile()) {
-          const content = fs.readFileSync(dotGit, 'utf8').trim();
-          if (content.startsWith('gitdir:')) {
-            const root = fs.realpathSync(cur);
-            const gitDir = fs.realpathSync(path.resolve(cur, content.slice(7).trim()));
-            let commonDir = gitDir;
-            try {
-              const commonRel = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
-              if (commonRel) commonDir = fs.realpathSync(path.resolve(gitDir, commonRel));
-            } catch {}
-            const branch = branchFromGitDir(dir, gitDir);
-            const isPrimary = gitDir === commonDir;
-            return { root, isPrimary, isPrimaryOnProtected: isPrimary && PROTECTED_BRANCHES.has(branch), branch };
-          }
-        }
-        const parent = path.dirname(cur);
-        if (parent === cur) return null;
-        cur = parent;
+      for (let cur = dir; ; cur = path.dirname(cur)) {
+        const info = inspectDotGit(path.join(cur, '.git'), cur);
+        if (info) return build(cur, info.gitDir, info.commonDir, info.isDir);
+        if (path.dirname(cur) === cur) return null;
       }
     }
     const lines = git(dir, ['rev-parse', '--show-toplevel', '--git-dir', '--git-common-dir']).split(/\r?\n/).filter(Boolean);
-    if (lines.length < 3) return null;
-    const root = fs.realpathSync(lines[0]);
-    const gitDir = fs.realpathSync(path.resolve(dir, lines[1]));
-    const commonDir = fs.realpathSync(path.resolve(dir, lines[2]));
-    const branch = branchFromGitDir(dir, gitDir);
-    const isPrimary = gitDir === commonDir;
-    return { root, isPrimary, isPrimaryOnProtected: isPrimary && PROTECTED_BRANCHES.has(branch), branch };
+    return lines.length < 3 ? null : build(lines[0], path.resolve(dir, lines[1]), path.resolve(dir, lines[2]));
   } catch {
     return null;
   }
 }
 
 function relativeInRepo(target, root) {
-  let resolved = path.resolve(target);
-  const rest = [];
-  for (;;) {
-    try {
-      resolved = path.join(fs.realpathSync(resolved), ...rest);
-      break;
-    } catch {
-      const parent = path.dirname(resolved);
-      if (parent === resolved) return null;
-      rest.unshift(path.basename(resolved));
-      resolved = parent;
-    }
-  }
+  const abs = path.resolve(target);
+  const anc = existingAncestor(abs);
+  const tail = path.relative(anc, abs);
+  const resolved = tail && !tail.startsWith('..') && !path.isAbsolute(tail)
+    ? path.join(realOrResolved(anc), tail)
+    : realOrResolved(abs);
   const rel = path.relative(root, resolved);
   if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return null;
   return rel.split(path.sep).join('/');
@@ -223,10 +168,7 @@ export function writeSessionMeta(sessionId, patch) {
   const state = readState(file);
   const prevMeta = state.__meta && typeof state.__meta === 'object' && !Array.isArray(state.__meta) ? state.__meta : {};
   const nextMeta = { ...prevMeta, ...patch };
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ ...state, __meta: nextMeta }));
-  } catch {}
+  writeSegment(file, state, '__meta', nextMeta);
   return nextMeta;
 }
 
@@ -255,44 +197,21 @@ function readState(file) {
   }
 }
 
-function limitFromEnv() {
-  const raw = Number.parseInt(process.env.PIPELINE_TIER_GATE_LIMIT ?? '', 10);
-  return Number.isInteger(raw) && raw >= 1 ? raw : DEFAULT_LIMIT;
+function envInt(name, fallback, min = 1) {
+  const raw = Number.parseInt(process.env[name] ?? '', 10);
+  return Number.isInteger(raw) && raw >= min ? raw : fallback;
 }
-
-export function tierGateIdleMs() {
-  const raw = Number.parseInt(process.env.PIPELINE_TIER_GATE_IDLE_MS ?? '', 10);
-  return Number.isInteger(raw) && raw >= 0 ? raw : DEFAULT_IDLE_MS;
-}
-const idleFromEnv = tierGateIdleMs;
-
-function turnsFromEnv() {
-  const raw = Number.parseInt(process.env.PIPELINE_TIER_GATE_TURNS ?? '', 10);
-  return Number.isInteger(raw) && raw >= 1 ? raw : DEFAULT_TURNS;
-}
-
-function largeFileLinesFromEnv() {
-  const raw = Number.parseInt(process.env.PIPELINE_TIER_GATE_LARGE_FILE_LINES ?? '', 10);
-  return Number.isInteger(raw) && raw >= 1 ? raw : DEFAULT_LARGE_FILE_LINES;
-}
-
-function testFileLimitFromEnv() {
-  const raw = Number.parseInt(process.env.PIPELINE_TIER_GATE_TEST_FILE_LIMIT ?? '', 10);
-  return Number.isInteger(raw) && raw >= 1 ? raw : DEFAULT_TEST_FILE_LIMIT;
-}
+export const tierGateIdleMs = () => envInt('PIPELINE_TIER_GATE_IDLE_MS', DEFAULT_IDLE_MS, 0);
 
 function existingFileLineCount(target) {
   try {
     const st = fs.statSync(target);
     if (!st.isFile() || st.size === 0 || st.size > MAX_LINE_SCAN_BYTES) return 0;
-    const content = fs.readFileSync(target, 'utf8');
-    return content.split(/\r?\n/).length;
+    return fs.readFileSync(target, 'utf8').split(/\r?\n/).length;
   } catch {
     return 0;
   }
 }
-
-// Path and scope matchers live in ./paths.mjs (re-exported above).
 
 function targetSig(target) {
   try {
@@ -303,42 +222,32 @@ function targetSig(target) {
   }
 }
 
-function isControlArtifact(rel) {
-  return rel === 'openspec' || rel.startsWith('openspec/')
-    || rel === '.superpowers' || rel.startsWith('.superpowers/');
-}
+const isControlArtifact = (rel) => rel === 'openspec' || rel.startsWith('openspec/')
+  || rel === '.superpowers' || rel.startsWith('.superpowers/');
 
-function sigMap(value) {
+function typedMap(value, pred) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (typeof v === 'string') out[k] = v;
-  }
-  return out;
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => pred(v)));
 }
 
 function segment(entry, now = Date.now()) {
   const legacy = Array.isArray(entry);
   const strings = (value) => (Array.isArray(value) ? value : []).filter((v) => typeof v === 'string');
   const at = !legacy && typeof entry?.at === 'number' ? entry.at : 0;
-  const fresh = !legacy && at > 0 && now - at >= idleFromEnv();
+  const fresh = !legacy && at > 0 && now - at >= tierGateIdleMs();
+  const strMap = (v) => (fresh || legacy ? {} : typedMap(v, (x) => typeof x === 'string'));
+  const list = (v) => (fresh ? [] : strings(legacy ? [] : v));
   return {
-    legacy,
-    at,
-    fresh,
+    legacy, at, fresh,
     files: fresh ? [] : strings(legacy ? entry : entry?.files),
-    asked: fresh ? [] : strings(legacy ? [] : entry?.asked),
-    askedSigs: fresh || legacy ? {} : sigMap(entry?.askedSigs),
-    askedRules: fresh || legacy ? {} : sigMap(entry?.askedRules),
-    approved: fresh ? [] : strings(legacy ? [] : entry?.approved),
-    approvedRules: fresh ? [] : strings(legacy ? [] : entry?.approvedRules),
-    stopFiles: fresh ? [] : strings(legacy ? [] : entry?.stopFiles),
-    reported: fresh ? [] : strings(legacy ? [] : entry?.reported),
-    testFiles: fresh ? [] : strings(legacy ? [] : entry?.testFiles),
+    asked: list(entry?.asked), askedSigs: strMap(entry?.askedSigs), askedRules: strMap(entry?.askedRules),
+    approved: list(entry?.approved), approvedRules: list(entry?.approvedRules),
+    surgicalEdits: fresh || legacy ? {} : typedMap(entry?.surgicalEdits, (v) => typeof v === 'number' && Number.isFinite(v) && v > 0),
+    stopFiles: list(entry?.stopFiles), reported: list(entry?.reported), testFiles: list(entry?.testFiles),
     turns: fresh ? 0 : (!legacy && Number.isInteger(entry?.turns) ? entry.turns : 0),
     churnReported: fresh ? false : (!legacy && entry?.churnReported === true),
     riskReported: fresh ? false : (!legacy && entry?.riskReported === true),
-    riskReportedFiles: fresh ? [] : strings(legacy ? [] : entry?.riskReportedFiles),
+    riskReportedFiles: list(entry?.riskReportedFiles),
   };
 }
 
@@ -397,10 +306,10 @@ function testBlastReason(rel, limit, testFiles) {
 }
 
 /**
- * 判定一次写入。主 checkout 仅允许 Tier 1（≤3 源文件、单一作用域，且避开 ≥800 行大文件与 >5 个测试文件爆炸），超限触发 ask/deny。
- * @param {{target: string, sessionId?: string}} input
+ * 判定一次写入。主 checkout 仅允许 Tier 1（≤3 源文件、单一作用域，且避开 ≥800 行大文件与 >5 个测试文件爆炸），超限触发 ask/deny；单文件 ≤25 行、累计 ≤40 行的精细 Edit 可豁免 large_file。
+ * @param {{target: string, sessionId?: string, editLines?: number, isFullWrite?: boolean}} input
  */
-export function assessTierGate({ target, sessionId }) {
+export function assessTierGate({ target, sessionId, editLines, isFullWrite = false }) {
   if (process.env.PIPELINE_TIER_GATE === 'off') return { verdict: 'allow', note: 'gate off' };
   if (typeof sessionId !== 'string' || sessionId === '') return { verdict: 'allow', note: 'no session id' };
   if (typeof target !== 'string' || target === '') return { verdict: 'allow', note: 'no target' };
@@ -411,8 +320,7 @@ export function assessTierGate({ target, sessionId }) {
 
   const rel = relativeInRepo(target, ctx.root);
   if (rel === null) return { verdict: 'allow', note: 'outside repo' };
-  if (rel === 'openspec' || rel.startsWith('openspec/')) return { verdict: 'allow', note: 'openspec artifact' };
-  if (rel === '.superpowers' || rel.startsWith('.superpowers/')) return { verdict: 'allow', note: 'gitignored scratch artifact' };
+  if (isControlArtifact(rel)) return { verdict: 'allow', note: rel.startsWith('openspec') ? 'openspec artifact' : 'gitignored scratch artifact' };
 
   const file = stateFile(sessionId);
   const state = readState(file);
@@ -437,81 +345,73 @@ export function assessTierGate({ target, sessionId }) {
       const rule = askedRules[prevRel];
       delete askedRules[prevRel];
       if (!approved.includes(prevRel)) approved = [...approved, prevRel];
-      if ((rule === 'file_limit' || rule === 'scope_cross') && !approvedRules.includes(rule)) {
-        approvedRules = [...approvedRules, rule];
-      }
+      if ((rule === 'file_limit' || rule === 'scope_cross' || rule === 'large_file') && !approvedRules.includes(rule)) approvedRules = [...approvedRules, rule];
       if (UNCOUNTED(prevRel)) {
         if (isTestPath(prevRel) && !testFiles.includes(prevRel)) testFiles = [...testFiles, prevRel];
-      } else if (!counted.includes(prevRel)) {
-        counted = [...counted, prevRel];
-      }
+      } else if (!counted.includes(prevRel)) counted = [...counted, prevRel];
       promotedAny = true;
       if (prevRel === rel) promotedThisCall = true;
     }
   }
 
+  let surgicalEdits = { ...seg.surgicalEdits };
   const keep = {
-    turns: seg.turns,
-    reported: seg.reported,
-    churnReported: seg.churnReported,
-    riskReported: seg.riskReported,
-    riskReportedFiles: seg.riskReportedFiles,
-    stopFiles: seg.stopFiles,
-    testFiles,
-    askedSigs,
-    askedRules,
-    approved,
-    approvedRules,
+    turns: seg.turns, reported: seg.reported, churnReported: seg.churnReported,
+    riskReported: seg.riskReported, riskReportedFiles: seg.riskReportedFiles,
+    stopFiles: seg.stopFiles, testFiles, askedSigs, askedRules, approved, approvedRules, surgicalEdits,
+  };
+  const saveSeg = (extra = {}) => writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked, ...extra });
+  const askFor = (rule, reason) => {
+    askedSigs[rel] = targetSig(target);
+    askedRules[rel] = rule;
+    saveSeg({ asked: asked.includes(rel) ? asked : [...asked, rel], askedSigs, askedRules });
+    return { verdict: 'ask', reasonCode: rule, root: ctx.root, reason };
   };
 
   if (UNCOUNTED(rel)) {
     if (isTestPath(rel) && !testFiles.includes(rel)) {
-      const testLimit = testFileLimitFromEnv();
-      if (testFiles.length >= testLimit) {
-        askedSigs[rel] = targetSig(target);
-        askedRules[rel] = 'test_blast';
-        writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked: asked.includes(rel) ? asked : [...asked, rel], askedSigs, askedRules });
-        return { verdict: 'ask', reasonCode: 'test_blast', root: ctx.root, reason: testBlastReason(rel, testLimit, testFiles) };
-      }
+      const testLimit = envInt('PIPELINE_TIER_GATE_TEST_FILE_LIMIT', DEFAULT_TEST_FILE_LIMIT);
+      if (testFiles.length >= testLimit) return askFor('test_blast', testBlastReason(rel, testLimit, testFiles));
       testFiles = [...testFiles, rel];
-      writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked, testFiles });
-    } else if (promotedAny) {
-      writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked });
-    }
+      saveSeg({ testFiles });
+    } else if (promotedAny) saveSeg();
     return { verdict: 'allow', note: promotedThisCall ? 'already approved' : 'test/doc file not counted' };
   }
 
+  const limit = envInt('PIPELINE_TIER_GATE_LIMIT', DEFAULT_LIMIT);
+  const largeFileLines = envInt('PIPELINE_TIER_GATE_LARGE_FILE_LINES', DEFAULT_LARGE_FILE_LINES);
+  const known = [...new Set([...counted, ...asked.filter((filePath) => !EXEMPT(filePath))])];
+  const surgicalSingleFile = known.length === 0 || (known.length === 1 && known[0] === rel);
+  const checkLargeFile = (filesToWrite) => {
+    const lineCount = existingFileLineCount(target);
+    if (lineCount < largeFileLines || approvedRules.includes('large_file')) return null;
+    const prevUsed = surgicalEdits[rel] || 0;
+    if (!isFullWrite && typeof editLines === 'number' && Number.isFinite(editLines) && editLines > 0
+      && editLines <= 25 && surgicalSingleFile && prevUsed + editLines <= 40) {
+      keep.surgicalEdits = surgicalEdits = { ...surgicalEdits, [rel]: prevUsed + editLines };
+      saveSeg({ files: filesToWrite });
+      return { verdict: 'allow', note: 'surgical_large_file_edit' };
+    }
+    return askFor('large_file', largeFileReason(rel, lineCount, largeFileLines));
+  };
+
   if (counted.includes(rel)) {
-    if (promotedAny) writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked });
+    if ((surgicalEdits[rel] || 0) > 0 && !approved.includes(rel)) {
+      const hit = checkLargeFile(counted);
+      if (hit) return hit;
+    }
+    if (promotedAny) saveSeg();
     return { verdict: 'allow', note: promotedThisCall ? 'already approved' : 'already counted' };
   }
 
-  const limit = limitFromEnv();
-  const known = [...new Set([...counted, ...asked.filter((filePath) => !EXEMPT(filePath))])];
   const scopes = [...new Set([...known.map(scopeKey), scopeKey(rel)])].sort();
-  if (known.length > 0 && scopes.length >= 2 && !approvedRules.includes('scope_cross')) {
-    askedSigs[rel] = targetSig(target);
-    askedRules[rel] = 'scope_cross';
-    writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked: asked.includes(rel) ? asked : [...asked, rel], askedSigs, askedRules });
-    return { verdict: 'ask', reasonCode: 'scope_cross', root: ctx.root, reason: denyReason(known.length, limit, known, scopes) };
-  }
-  if (counted.length >= limit && !approvedRules.includes('file_limit')) {
-    askedSigs[rel] = targetSig(target);
-    askedRules[rel] = 'file_limit';
-    writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked: asked.includes(rel) ? asked : [...asked, rel], askedSigs, askedRules });
-    return { verdict: 'ask', reasonCode: 'file_limit', root: ctx.root, reason: denyReason(counted.length, limit, counted) };
-  }
+  if (known.length > 0 && scopes.length >= 2 && !approvedRules.includes('scope_cross')) return askFor('scope_cross', denyReason(known.length, limit, known, scopes));
+  if (counted.length >= limit && !approvedRules.includes('file_limit')) return askFor('file_limit', denyReason(counted.length, limit, counted));
 
-  const largeFileLines = largeFileLinesFromEnv();
-  const lineCount = existingFileLineCount(target);
-  if (lineCount >= largeFileLines) {
-    askedSigs[rel] = targetSig(target);
-    askedRules[rel] = 'large_file';
-    writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked: asked.includes(rel) ? asked : [...asked, rel], askedSigs, askedRules });
-    return { verdict: 'ask', reasonCode: 'large_file', root: ctx.root, reason: largeFileReason(rel, lineCount, largeFileLines) };
-  }
+  const largeHit = checkLargeFile([...counted, rel]);
+  if (largeHit) return largeHit;
 
-  writeSegment(file, state, ctx.root, { ...keep, files: [...counted, rel], at: now, asked });
+  saveSeg({ files: [...counted, rel] });
   return { verdict: 'allow' };
 }
 
@@ -556,7 +456,7 @@ export function takeSnapshot({ cwd, sessionId, isHumanTurn = true, ctx: precompu
   let effectivePrev = prev;
   if (isHumanTurn && prev && !Array.isArray(prev)) {
     const inspected = prev.churnReported === true
-      || (Number.isInteger(prev.turns) && prev.turns >= turnsFromEnv());
+      || (Number.isInteger(prev.turns) && prev.turns >= envInt('PIPELINE_TIER_GATE_TURNS', DEFAULT_TURNS));
     const resetRisk = prev.riskReported === true;
     if (inspected || resetRisk) {
       effectivePrev = {
@@ -592,11 +492,11 @@ export function otherSessionsClaimedFiles(dir, currentSessionId, root, now = Dat
       const entry = state[root];
       if (!entry || Array.isArray(entry)) continue;
       const at = typeof entry.at === 'number' ? entry.at : 0;
-      if (at > 0 && now - at < idleFromEnv() && (sinceAt <= 0 || at >= sinceAt - CLAIM_RACE_GRACE_MS)) {
-        const files = Array.isArray(entry.files) ? entry.files : [];
-        const asked = Array.isArray(entry.asked) ? entry.asked : [];
-        for (const f of files) claimed.add(f);
-        for (const f of asked) claimed.add(f);
+      if (at > 0 && now - at < tierGateIdleMs() && (sinceAt <= 0 || at >= sinceAt - CLAIM_RACE_GRACE_MS)) {
+        for (const field of ['files', 'asked', 'testFiles', 'stopFiles']) {
+          const list = Array.isArray(entry[field]) ? entry[field] : [];
+          for (const f of list) claimed.add(f);
+        }
       }
     }
   } catch {}
@@ -657,19 +557,23 @@ export function assessStop({ cwd, sessionId }) {
   const approved = new Set(seg.approved);
   const sinceAt = typeof snap.at === 'number' && snap.at > 0 ? snap.at : 0;
   const claimedByOthers = otherSessionsClaimedFiles(stateDir(), sessionId, ctx.root, Date.now(), sinceAt);
-  const selfOwned = new Set([...seg.files, ...seg.stopFiles]);
+  const selfOwned = new Set([...seg.files, ...seg.stopFiles, ...seg.testFiles, ...seg.approved]);
   const isOtherClaim = (rel) => claimedByOthers.has(rel) && !selfOwned.has(rel);
-  const business = (rel) => !EXEMPT(rel) && !UNCOUNTED(rel) && !asked.has(rel) && !approved.has(rel) && !isOtherClaim(rel);
-  const round = [...changed].filter(business).sort();
+  const ownChanged = new Set([...changed].filter((rel) => !isOtherClaim(rel)));
+  if (ownChanged.size === 0) {
+    return { verdict: 'ok', files: [] };
+  }
+  const business = (rel) => !EXEMPT(rel) && !UNCOUNTED(rel) && !asked.has(rel) && !approved.has(rel);
+  const round = [...ownChanged].filter(business).sort();
   const combined = [...new Set([...seg.files, ...seg.stopFiles, ...round])].filter(business).sort();
-  const limit = limitFromEnv();
+  const limit = envInt('PIPELINE_TIER_GATE_LIMIT', DEFAULT_LIMIT);
   const reportedBefore = new Set(seg.reported);
   const unreported = combined.filter((rel) => !reportedBefore.has(rel));
   const fileLimitBlock = ctx.isPrimary && !seg.approvedRules.includes('file_limit') && combined.length > limit && unreported.length > 0;
   const scopes = [...new Set([...combined, ...seg.asked.filter((rel) => !EXEMPT(rel))].map(scopeKey))].sort();
   const scopeBlock = ctx.isPrimary && !seg.approvedRules.includes('scope_cross') && !fileLimitBlock && combined.length > 0 && scopes.length >= 2 && unreported.length > 0;
 
-  const largeFileLines = largeFileLinesFromEnv();
+  const largeFileLines = envInt('PIPELINE_TIER_GATE_LARGE_FILE_LINES', DEFAULT_LARGE_FILE_LINES);
   const knownBefore = new Set([...seg.files, ...seg.stopFiles, ...seg.asked, ...seg.approved, ...seg.reported]);
   const stopLargeHits = ctx.isPrimary
     ? round
@@ -679,17 +583,17 @@ export function assessStop({ cwd, sessionId }) {
     : [];
   const largeFileBlock = ctx.isPrimary && !fileLimitBlock && !scopeBlock && stopLargeHits.length > 0;
 
-  const testLimit = testFileLimitFromEnv();
+  const testLimit = envInt('PIPELINE_TIER_GATE_TEST_FILE_LIMIT', DEFAULT_TEST_FILE_LIMIT);
   const changedTestFiles = ctx.isPrimary
-    ? [...changed].filter((rel) => !isControlArtifact(rel) && isTestPath(rel) && !asked.has(rel) && !approved.has(rel) && !isOtherClaim(rel)).sort()
+    ? [...ownChanged].filter((rel) => !isControlArtifact(rel) && isTestPath(rel) && !asked.has(rel) && !approved.has(rel)).sort()
     : [];
   const unapprovedNewTests = changedTestFiles.filter((rel) => !seg.testFiles.includes(rel) && !reportedBefore.has(rel));
   const allTestFiles = [...new Set([...seg.testFiles, ...changedTestFiles])].filter((rel) => !asked.has(rel) && !approved.has(rel)).sort();
   const testBlastBlock = ctx.isPrimary && allTestFiles.length > testLimit && unapprovedNewTests.length > 0;
 
-  const turnLimit = turnsFromEnv();
-  const churnBusiness = (rel) => !EXEMPT(rel) && !UNCOUNTED(rel) && !isOtherClaim(rel);
-  const churnRound = [...changed].filter((rel) => churnBusiness(rel) && churnTouched.has(rel) && !CHURN_EXEMPT(rel));
+  const turnLimit = envInt('PIPELINE_TIER_GATE_TURNS', DEFAULT_TURNS);
+  const churnBusiness = (rel) => !EXEMPT(rel) && !UNCOUNTED(rel);
+  const churnRound = [...ownChanged].filter((rel) => churnBusiness(rel) && churnTouched.has(rel) && !CHURN_EXEMPT(rel));
   const previouslyTouched = Array.isArray(snap.knownFiles)
     ? new Set(snap.knownFiles)
     : new Set([...seg.files, ...seg.stopFiles, ...seg.asked]);
@@ -705,8 +609,8 @@ export function assessStop({ cwd, sessionId }) {
     : null;
   const tier1Satisfied = ['PASS', 'HUMAN_ACCEPT'].includes(tier1Signoff?.verdict);
   const reportedRiskFiles = new Set(seg.riskReportedFiles);
-  const shouldFlagRisk = (filePath) => changed.has(filePath) && !(reportedRiskFiles.has(filePath) && !churnTouched.has(filePath));
-  if (ctx.isPrimary && !fileLimitBlock && !scopeBlock && !largeFileBlock && !testBlastBlock && !churnBlock && !seg.riskReported && changed.size > 0 && !tier1Satisfied) {
+  const shouldFlagRisk = (filePath) => ownChanged.has(filePath) && !(reportedRiskFiles.has(filePath) && !churnTouched.has(filePath));
+  if (ctx.isPrimary && !fileLimitBlock && !scopeBlock && !largeFileBlock && !testBlastBlock && !churnBlock && !seg.riskReported && ownChanged.size > 0 && !tier1Satisfied) {
     try {
       const scan = scanRepo({ cwd: ctx.root, base: snap.head, workingTree: true });
       const hits = scan.hits.filter((item) => shouldFlagRisk(item.file));
@@ -716,9 +620,7 @@ export function assessStop({ cwd, sessionId }) {
         riskFindings = { hits, testMutations, caveatRemovals };
         riskBlock = true;
       }
-    } catch {
-      // Fail-open on synthetic or shallow repos
-    }
+    } catch {}
   }
 
   const block = fileLimitBlock || scopeBlock || largeFileBlock || testBlastBlock || churnBlock || riskBlock;
@@ -730,81 +632,44 @@ export function assessStop({ cwd, sessionId }) {
   ])];
   const nextTestFiles = [...new Set([...seg.testFiles, ...(testBlastBlock ? unapprovedNewTests : [])])];
   const newlyReportedRisk = riskBlock
-    ? [
-        ...riskFindings.hits.map((h) => h.file),
-        ...riskFindings.testMutations.map((m) => m.file),
-        ...riskFindings.caveatRemovals.map((c) => c.file),
-      ]
+    ? [...riskFindings.hits.map((h) => h.file), ...riskFindings.testMutations.map((m) => m.file), ...riskFindings.caveatRemovals.map((c) => c.file)]
     : [];
   const nextRiskReportedFiles = [...new Set([...seg.riskReportedFiles, ...newlyReportedRisk])];
 
-  if (round.length > 0 || churnRound.length > 0 || testBlastBlock) {
+  const updateStopFields = round.length > 0 || churnRound.length > 0 || testBlastBlock;
+  if (updateStopFields || fileLimitBlock || scopeBlock || largeFileBlock || riskBlock) {
+    const baseSeg = updateStopFields ? {
+      files: seg.files, stopFiles: combined.filter((rel) => !seg.files.includes(rel)),
+      asked: seg.asked, askedRules: seg.askedRules, approvedRules: seg.approvedRules, testFiles: nextTestFiles,
+    } : seg;
     writeSegment(file, state, ctx.root, {
-      files: seg.files,
-      stopFiles: combined.filter((rel) => !seg.files.includes(rel)),
-      asked: seg.asked,
-      askedSigs: seg.askedSigs,
-      askedRules: seg.askedRules,
-      approved: seg.approved,
-      approvedRules: seg.approvedRules,
-      testFiles: nextTestFiles,
-      at: Date.now(),
-      turns: turnsAfter,
-      reported: nextReported,
-      churnReported: seg.churnReported || churnBlock,
-      riskReported: seg.riskReported || riskBlock,
-      riskReportedFiles: nextRiskReportedFiles,
-    });
-  } else if (fileLimitBlock || scopeBlock || largeFileBlock || riskBlock) {
-    writeSegment(file, state, ctx.root, {
-      ...seg,
-      askedSigs: seg.askedSigs,
-      approved: seg.approved,
-      at: Date.now(),
-      turns: turnsAfter,
-      reported: nextReported,
-      churnReported: seg.churnReported || churnBlock,
-      riskReported: seg.riskReported || riskBlock,
-      riskReportedFiles: nextRiskReportedFiles,
+      ...baseSeg, askedSigs: seg.askedSigs, approved: seg.approved, at: Date.now(), turns: turnsAfter,
+      reported: nextReported, churnReported: seg.churnReported || churnBlock,
+      riskReported: seg.riskReported || riskBlock, riskReportedFiles: nextRiskReportedFiles,
     });
   }
 
   if (!block) return { verdict: 'ok', files: round };
-  const limitReason = [
-    `[tier-gate] 本任务段在主 checkout（main）上已改动 ${combined.length} 个业务文件，超过 Tier 1 上限 ${limit}，且未经确认。`,
+  const stopLimitReason = (headline, note) => [
+    headline,
     `本轮改动：${round.join('、') || '（无新增，是上一轮累计）'}`,
     `累计：${combined.join('、')}`,
     '不要再改文件，也不要回滚。先向用户汇报：这次已越出 Tier 1，是否未先探查定界；然后请用户决定由主会话进 worktree（Tier 2）、委派（/tier2-handoff → /paseo-handoff）、走 Tier 3（/paseo-pipeline）或明确放行。',
-    '（若其中有文件不是你改的，例如用户或其他会话同时在改，说明这一点即可。）',
+    ...(note ? [note] : []),
   ].join('\n');
-  const scopeReason = [
-    `[tier-gate] 本任务段在主 checkout（main）上已跨 ${scopes.length} 个作用域（${scopes.join('、')}），超出 Tier 1 的「单目录小范围」，且未经确认。`,
-    `本轮改动：${round.join('、') || '（无新增，是上一轮累计）'}`,
-    `累计：${combined.join('、')}`,
-    '不要再改文件，也不要回滚。先向用户汇报：这次已越出 Tier 1，是否未先探查定界；然后请用户决定由主会话进 worktree（Tier 2）、委派（/tier2-handoff → /paseo-handoff）、走 Tier 3（/paseo-pipeline）或明确放行。',
-  ].join('\n');
-  const stopLargeReason = largeFileBlock
-    ? `[tier-gate] 本轮通过 Bash 改动了大文件：\n${stopLargeHits.map((item) => largeFileReason(item.rel, item.lines, largeFileLines)).join('\n')}`
-    : '';
-  const stopTestBlastReason = testBlastBlock
-    ? `[tier-gate] 本轮通过 Bash 新增/改动测试使本任务段测试文件达到 ${allTestFiles.length} 个：\n${testBlastReason(unapprovedNewTests[0], testLimit, allTestFiles)}`
-    : '';
   const reason = [
-    fileLimitBlock ? limitReason : '',
-    scopeBlock ? scopeReason : '',
-    stopLargeReason,
-    stopTestBlastReason,
+    fileLimitBlock ? stopLimitReason(`[tier-gate] 本任务段在主 checkout（main）上已改动 ${combined.length} 个业务文件，超过 Tier 1 上限 ${limit}，且未经确认。`, '（若其中有文件不是你改的，例如用户或其他会话同时在改，说明这一点即可。）') : '',
+    scopeBlock ? stopLimitReason(`[tier-gate] 本任务段在主 checkout（main）上已跨 ${scopes.length} 个作用域（${scopes.join('、')}），超出 Tier 1 的「单目录小范围」，且未经确认。`) : '',
+    largeFileBlock ? `[tier-gate] 本轮通过 Bash 改动了大文件：\n${stopLargeHits.map((item) => largeFileReason(item.rel, item.lines, largeFileLines)).join('\n')}` : '',
+    testBlastBlock ? `[tier-gate] 本轮通过 Bash 新增/改动测试使本任务段测试文件达到 ${allTestFiles.length} 个：\n${testBlastReason(unapprovedNewTests[0], testLimit, allTestFiles)}` : '',
     churnBlock ? churnReason(turnsAfter, ctx.isPrimary) : '',
     riskBlock ? riskStopReason(riskFindings, snap.head, head, dirtyTree) : '',
-  ]
-    .filter(Boolean).join('\n\n');
-  const reportedFiles = (fileLimitBlock || scopeBlock || churnBlock) ? combined : [...changed].sort();
-  const reasonCode = fileLimitBlock
-    ? 'file_limit'
-    : (scopeBlock ? 'scope_cross'
-      : (largeFileBlock ? 'large_file'
-        : (testBlastBlock ? 'test_blast'
-          : (churnBlock ? 'churn' : 'risk_sentinel'))));
+  ].filter(Boolean).join('\n\n');
+  const reportedFiles = (fileLimitBlock || scopeBlock || churnBlock) ? combined : [...ownChanged].sort();
+  const reasonCode = [
+    fileLimitBlock && 'file_limit', scopeBlock && 'scope_cross', largeFileBlock && 'large_file',
+    testBlastBlock && 'test_blast', churnBlock && 'churn', riskBlock && 'risk_sentinel',
+  ].find(Boolean);
   recordEvent('tier_stop', { verdict: 'block', reasonCode, tier: ctx.isPrimary ? '1' : '2', count: reportedFiles.length }, { cwd: ctx.root });
   return { verdict: 'block', reasonCode, files: reportedFiles, reason };
 }

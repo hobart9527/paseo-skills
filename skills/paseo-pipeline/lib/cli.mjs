@@ -13,7 +13,10 @@ export function positionalArgs(args, valueFlags = []) {
   const skip = new Set(valueFlags.map((name) => (name.startsWith('--') ? name : `--${name}`)));
   const positional = [];
   for (let index = 0; index < args.length; index += 1) {
-    if (skip.has(args[index])) { index += 1; continue; }
+    if (skip.has(args[index])) {
+      index += 1;
+      continue;
+    }
     if (!args[index].startsWith('--')) positional.push(args[index]);
   }
   return positional;
@@ -25,7 +28,10 @@ export function parseOptions(args, schema) {
   const options = {};
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (!arg.startsWith('-')) { positional.push(arg); continue; }
+    if (!arg.startsWith('-')) {
+      positional.push(arg);
+      continue;
+    }
     const match = arg.match(/^--([^=]+)(?:=(.*))?$/);
     const name = match?.[1];
     const type = Object.hasOwn(schema, name) ? schema[name] : undefined;

@@ -24,25 +24,15 @@ export function auditTestInfra(changedFiles) {
 }
 
 
-export function isTaskId(value) {
-  return typeof value === 'string' && TASK_ID.test(value);
-}
-
-export function isReviewTag(value) {
-  return typeof value === 'string' && REVIEW_TAG.test(value);
-}
-
+export const isTaskId = (value) => typeof value === 'string' && TASK_ID.test(value);
+export const isReviewTag = (value) => typeof value === 'string' && REVIEW_TAG.test(value);
 export function parseReviewTag(value) {
   const match = String(value || '').match(REVIEW_TAG);
-  if (!match) return null;
-  return { reviewer: match[1], tip: match[2], base: match[3] };
+  return match ? { reviewer: match[1], tip: match[2], base: match[3] } : null;
 }
-
 export function normalizeScope(value) {
-  // `./src/a` and `src/a` name the same repo-relative path; leave the spelling to neither side.
   const raw = String(value || '').trim().replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '');
-  if (!raw || raw.startsWith('/') || raw.includes('..')) return null;
-  return raw.split('/').filter(Boolean).join('/');
+  return (!raw || raw.startsWith('/') || raw.includes('..')) ? null : raw.split('/').filter(Boolean).join('/');
 }
 
 function splitList(value) {
@@ -69,11 +59,16 @@ export function parseTaskLine(line) {
 }
 
 export function parseTasks(markdown) {
-  const errors = [];
-  const tasks = [];
-  const byId = new Map();
+  const [errors, tasks, byId] = [[], [], new Map()];
   let current = null;
-
+  const addErr = (code, message, extra = {}) => errors.push({ code, ...(current ? { task: current.id } : {}), message, ...extra });
+  const addMapped = (value, code, label, mapFn, out) => {
+    for (const item of splitList(value)) {
+      const mapped = mapFn(item);
+      if (!mapped) addErr(code, `bad ${label}: ${item}`);
+      else out.push(mapped);
+    }
+  };
   const lines = String(markdown || '').split(/\r?\n/);
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
@@ -87,34 +82,17 @@ export function parseTasks(markdown) {
       }
       if (byId.has(id)) errors.push({ code: 'DUPLICATE_ID', task: id, message: `duplicate task ${id}` });
       current = {
-        id,
-        title: title.trim(),
-        checked: checked.toLowerCase() === 'x',
-        depends: [],
-        uses: [],
-        scope: [],
-        reads: [],
-        est: 'M',
-        kind: null,
-        interface: [],
-        implements: [],
-        riskSurface: [],
-        verify: '',
-        entry: '',
-        entryByScen: {},
-        required: 'yes',
-        requiredExplicit: false,
-        scenarios: [],
-        review: 'standard',
-        done: null,
-        line: index + 1,
+        id, title: title.trim(), checked: checked.toLowerCase() === 'x',
+        depends: [], uses: [], scope: [], reads: [], est: 'M', kind: null,
+        interface: [], implements: [], riskSurface: [], verify: '', entry: '', entryByScen: {},
+        required: 'yes', requiredExplicit: false, scenarios: [], review: 'standard', done: null, line: index + 1,
       };
       tasks.push(current);
       byId.set(id, current);
       continue;
     }
 
-    if (!taskMatch && CHECKBOX_LINE.test(line)) {
+    if (CHECKBOX_LINE.test(line)) {
       errors.push({ code: 'MALFORMED_LINE', message: 'checkbox task line lacks a valid <letters>-<digits> ID', line: index + 1 });
       current = null;
       continue;
@@ -125,75 +103,61 @@ export function parseTasks(markdown) {
       if (current && /^\s*[^#\s]/.test(line)) current = null;
       continue;
     }
-    const [, keyRaw, value] = field;
-    const key = keyRaw.trim().toLowerCase();
+    const key = field[1].trim().toLowerCase();
+    const value = field[2];
     if (!current) continue;
     if (key === 'depends on') current.depends.push(...splitList(value));
     else if (key === 'uses') current.uses.push(...splitList(value));
     else if (key === 'write scope') current.scope.push(...splitList(value).map(normalizeScope).filter(Boolean));
-    else if (key === 'reads') {
-      for (const item of splitList(value)) {
-        const normalized = normalizeScope(item);
-        if (!normalized) errors.push({ code: 'BAD_READS', task: current.id, message: `bad Reads path: ${item}` });
-        else current.reads.push(normalized);
-      }
-    } else if (key === 'est') {
+    else if (key === 'reads') addMapped(value, 'BAD_READS', 'Reads path', normalizeScope, current.reads);
+    else if (key === 'est') {
       const est = value.trim().toUpperCase();
-      if (est && !['S', 'M', 'L'].includes(est)) errors.push({ code: 'BAD_EST', task: current.id, message: `Est must be S, M or L: ${value}` });
+      if (est && !['S', 'M', 'L'].includes(est)) addErr('BAD_EST', `Est must be S, M or L: ${value}`);
       else if (est) current.est = est;
     } else if (key === 'kind') {
       const kind = value.trim().toLowerCase();
-      if (kind && kind !== 'none' && kind !== 'skeleton') errors.push({ code: 'BAD_KIND', task: current.id, message: `Kind must be skeleton or none: ${value}` });
+      if (kind && kind !== 'none' && kind !== 'skeleton') addErr('BAD_KIND', `Kind must be skeleton or none: ${value}`);
       else if (kind === 'skeleton') current.kind = 'skeleton';
     } else if (key === 'interface') {
-      for (const entry of splitList(value)) {
+      addMapped(value, 'BAD_INTERFACE', 'Interface entry', (entry) => {
         const parts = entry.split('#');
         const normalized = normalizeScope(parts[0]);
         const symbol = parts[1] ?? '';
-        if (!normalized || parts.length > 2 || (parts.length === 2 && !INTERFACE_SYMBOL.test(symbol))) {
-          errors.push({ code: 'BAD_INTERFACE', task: current.id, message: `bad Interface entry: ${entry}` });
-        } else current.interface.push(symbol ? `${normalized}#${symbol}` : normalized);
-      }
+        return (!normalized || parts.length > 2 || (parts.length === 2 && !INTERFACE_SYMBOL.test(symbol)))
+          ? null : (symbol ? `${normalized}#${symbol}` : normalized);
+      }, current.interface);
     } else if (key === 'implements') {
-      for (const entry of splitList(value)) {
-        if (!DECISION_ID.test(entry)) errors.push({ code: 'BAD_IMPLEMENTS', task: current.id, message: `bad Implements entry: ${entry}` });
-        else current.implements.push(entry);
-      }
+      addMapped(value, 'BAD_IMPLEMENTS', 'Implements entry', (entry) => (DECISION_ID.test(entry) ? entry : null), current.implements);
     } else if (key === 'risk-surface' || key === 'risk surface') {
       current.riskSurface.push(...splitList(value.replace(/[\[\]]/g, '')).map((item) => item.toLowerCase()));
-    } else if (key === 'verify with') current.verify = (current.verify ? `${current.verify} ${normalizeCommand(value)}` : normalizeCommand(value)).trim();
+    } else if (key === 'verify with') current.verify = `${current.verify} ${normalizeCommand(value)}`.trim();
     else if (key === 'entry') {
-      const rawEntry = value.trim();
-      current.entry = rawEntry;
-      for (const part of rawEntry.split(';').map((s) => s.trim()).filter(Boolean)) {
+      current.entry = value.trim();
+      for (const part of current.entry.split(';').map((s) => s.trim()).filter(Boolean)) {
         const mapped = part.match(/^(SCEN-[A-Za-z0-9-]+)\s*=\s*(.+)$/i);
         if (mapped) current.entryByScen[mapped[1].toUpperCase()] = mapped[2].trim();
       }
     } else if (key === 'required') {
       const req = value.trim().replace(/^`+|`+$/g, '').toLowerCase();
-      if (req && req !== 'yes' && req !== 'no') {
-        errors.push({ code: 'BAD_REQUIRED', task: current.id, message: `Required must be yes or no: ${value}` });
-      } else if (req) {
+      if (req && req !== 'yes' && req !== 'no') addErr('BAD_REQUIRED', `Required must be yes or no: ${value}`);
+      else if (req) {
         current.required = req;
         current.requiredExplicit = true;
       }
-    }
-    else if (key === 'scen' || key === 'scenarios') current.scenarios.push(...splitList(value));
+    } else if (key === 'scen' || key === 'scenarios') current.scenarios.push(...splitList(value));
     else if (key === 'review') current.review = value.trim().toLowerCase() || 'standard';
     else if (key === 'done') {
       const done = value.trim().match(DONE_LINE);
-      if (!done) errors.push({ code: 'BAD_DONE_LINE', task: current.id, message: `bad Done line: ${value}` });
+      if (!done) addErr('BAD_DONE_LINE', `bad Done line: ${value}`);
       else current.done = { source: done[1], review: done[2] };
     }
   }
 
   const ids = new Set(tasks.map((task) => task.id));
   for (const task of tasks) {
-    if (task.scope.length === 0) errors.push({ code: 'MISSING_SCOPE', task: task.id, message: `${task.id} has no Write scope` });
+    if (!task.scope.length) errors.push({ code: 'MISSING_SCOPE', task: task.id, message: `${task.id} has no Write scope` });
     if (!task.verify) errors.push({ code: 'MISSING_VERIFY', task: task.id, message: `${task.id} has no Verify with` });
-    if (!REVIEW_MODES.includes(task.review)) {
-      errors.push({ code: 'UNKNOWN_REVIEW', task: task.id, message: `${task.id} has unknown Review: ${task.review}` });
-    }
+    if (!REVIEW_MODES.includes(task.review)) errors.push({ code: 'UNKNOWN_REVIEW', task: task.id, message: `${task.id} has unknown Review: ${task.review}` });
     for (const dep of task.depends) {
       if (!ids.has(dep)) errors.push({ code: 'UNKNOWN_DEP', task: task.id, message: `${task.id} depends on unknown ${dep}` });
       if (dep === task.id) errors.push({ code: 'SELF_DEP', task: task.id, message: `${task.id} depends on itself` });
@@ -210,8 +174,7 @@ export function parseTasks(markdown) {
   const visit = (id, trail = []) => {
     if (state.get(id) === 2) return;
     if (state.get(id) === 1) {
-      const cycle = [...trail.slice(trail.indexOf(id)), id].join(' -> ');
-      errors.push({ code: 'CYCLE', task: id, message: `dependency cycle: ${cycle}` });
+      errors.push({ code: 'CYCLE', task: id, message: `dependency cycle: ${[...trail.slice(trail.indexOf(id)), id].join(' -> ')}` });
       return;
     }
     state.set(id, 1);
@@ -219,7 +182,6 @@ export function parseTasks(markdown) {
     state.set(id, 2);
   };
   for (const id of ids) visit(id);
-
   return { tasks, errors };
 }
 
@@ -240,12 +202,6 @@ export function isFileWithinScopes(filePath, scopes) {
   return scopes.some((scope) => normalized === scope || normalized.startsWith(`${scope}/`));
 }
 
-// ---- Verify parsing (single owner for freeze-check and merge-task) ----
-//
-// A leg is "broad" when it can run the whole suite: a known test runner with no
-// path named. Paths win over runner names, so `npm test -- src/a.test.ts`,
-// `pnpm test src/b/b.test.ts` and `go test ./pkg/a` are scoped runs. `go test
-// ./...`, bare `pytest` and bare `npm test` are broad.
 export const FULL_SUITE_LEG = /(?:^|[\s;&|])(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|(?:^|[\s;&|])(?:node\s+--test|pytest|py\.test|vitest|jest|mocha|ava|phpunit|tox|nox|cargo\s+test|go\s+test|make\s+(?:test|check)|dotnet\s+test)(?=\s|$)/i;
 
 export function commandParts(value) {
@@ -258,18 +214,11 @@ export function legPaths(part) {
     .map((token) => token.replace(/^['"]|['"]$/g, ''))
     .filter((token) => token && !token.startsWith('-') && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(token))
     .map((token) => token.replace(/^\.\//, '').replace(/(?:\/\.\.\.|\/)$/, ''))
-    // A bare runner subcommand (`npm test`, `pnpm run test`) is not a path: require
-    // either a path separator or a file extension so `test`/`spec` words are skipped.
     .filter((token) => token && token !== '.' && token !== '...' && (token.includes('/') || /\.[A-Za-z0-9]+$/.test(token)));
 }
 
-// A working-directory option (`npm --prefix packages/server test`, `pnpm -C dir test`,
-// `yarn --cwd dir test`) moves the runner into a package; its value names where the suite
-// runs, not a test path. Resolve the leg's own paths against it so a scoped run stays narrow
-// and a bare runner becomes broad. Bounded to these options; no general shell parsing.
 const CWD_OPTION = /^(?:--prefix|-C|--dir|--cwd)(?:=(\S+))?$/;
 
-/** Segment-wise `./`, `dir/` and `a/../b` normalization; null when absolute or escapes the root. */
 function normalizeRelativeDir(value) {
   const raw = String(value || '').replace(/^['"]|['"]$/g, '');
   if (raw.startsWith('/')) return null;
@@ -286,20 +235,10 @@ function normalizeRelativeDir(value) {
   return segments.join('/');
 }
 
-/** Resolve a leg path against its working directory; an escaping or absolute path stays as written. */
-function resolveLegPath(cwd, path) {
-  if (path.startsWith('/')) return path;
-  // `cwd` is `null` without the option and `''` for `--prefix .`; both mean the repo root,
-  // which still normalizes `a/../b`. Only a non-empty working directory is prefixed.
-  return normalizeRelativeDir(cwd ? `${cwd}/${path}` : path) ?? path;
-}
+const resolveLegPath = (cwd, p) => (p.startsWith('/') ? p : (normalizeRelativeDir(cwd ? `${cwd}/${p}` : p) ?? p));
 
 function legWorkingDirectory(part) {
   const tokens = String(part || '').split(/\s+/).map((token) => token.replace(/^['"]|['"]$/g, ''));
-  // Every occurrence is a working directory, never a target: npm honours the LAST `--prefix`
-  // (`npm --prefix a --prefix b test` runs b's suite), so reading only the first left the
-  // second package path in the token list and a whole suite looked narrow. pnpm rejects a
-  // repeated `-C`, which cannot run a narrow test either; treating it the same is conservative.
   let cwd = null;
   const strip = [];
   for (let i = 0; i < tokens.length; i += 1) {
@@ -307,8 +246,6 @@ function legWorkingDirectory(part) {
     if (!match) continue;
     const value = match[1] ?? tokens[i + 1];
     const resolved = value && !value.startsWith('-') ? normalizeRelativeDir(value) : null;
-    // Strip the option's value token only when it resolves; otherwise leave the leg as it was.
-    // `cwd === ''` is the repo root and still strips the option.
     if (resolved === null) continue;
     cwd = resolved;
     strip.push(i);
@@ -317,18 +254,11 @@ function legWorkingDirectory(part) {
   return { cwd, strip };
 }
 
-/**
- * Parse `Verify with` into legs. `broad` marks a leg that may run the whole suite;
- * `paths` are the scoped anchors it names (repo-relative).
- */
 export function verifyLegs(value) {
   return commandParts(value).map((command) => {
     const { cwd, strip } = legWorkingDirectory(command);
-    // Drop the working-directory option and its value before reading paths, so the package
-    // directory is not mistaken for the target of the run.
-    const tokens = command.split(/\s+/);
-    const scoped = strip.length ? tokens.filter((_, i) => !strip.includes(i)).join(' ') : command;
-    const paths = [...new Set(legPaths(scoped).map((path) => resolveLegPath(cwd, path)))];
+    const scoped = strip.length ? command.split(/\s+/).filter((_, i) => !strip.includes(i)).join(' ') : command;
+    const paths = [...new Set(legPaths(scoped).map((p) => resolveLegPath(cwd, p)))];
     return { command, paths, broad: paths.length === 0 && FULL_SUITE_LEG.test(scoped) };
   });
 }
@@ -337,13 +267,10 @@ export function entryForScenario(task, scenId) {
   const key = String(scenId || '').toUpperCase();
   if (task?.entryByScen && Object.hasOwn(task.entryByScen, key)) return task.entryByScen[key];
   const raw = String(task?.entry || '').trim();
-  if (!raw || /(?:^|;)\s*SCEN-[A-Za-z0-9-]+\s*=/i.test(raw)) return '';
-  return raw;
+  return !raw || /(?:^|;)\s*SCEN-[A-Za-z0-9-]+\s*=/i.test(raw) ? '' : raw;
 }
 
-export function requiredForScenario(task) {
-  return task?.requiredExplicit ? task.required : null;
-}
+export const requiredForScenario = (task) => (task?.requiredExplicit ? task.required : null);
 
 export function computeWaves(tasks) {
   const byId = new Map(tasks.map((task) => [task.id, task]));
@@ -352,9 +279,7 @@ export function computeWaves(tasks) {
     if (cache.has(task.id)) return cache.get(task.id);
     cache.set(task.id, 0);
     const deps = dispatchDeps(task, tasks).filter((id) => byId.has(id));
-    const wave = deps.length === 0
-      ? 1
-      : 1 + Math.max(...deps.map((id) => visit(byId.get(id))));
+    const wave = deps.length ? 1 + Math.max(...deps.map((id) => visit(byId.get(id)))) : 1;
     cache.set(task.id, wave);
     return wave;
   };
