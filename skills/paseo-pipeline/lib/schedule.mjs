@@ -12,7 +12,7 @@ export const DEFAULT_MODEL = {
 export const MIN_WIDE_SPEEDUP = 1.6;
 export const CONCURRENCY_POLICY = {
   light: { minTasks: 2, minWidth: 2, minSerialMin: 30, minNetSpeedup: 1.35, overheadBaseMin: 5, perTaskOverheadMin: 1.5 },
-  full: { minTasks: 4, minWidth: 2, minSerialMin: 60, minNetSpeedup: 1.45, overheadBaseMin: 35, perTaskOverheadMin: 2 },
+  full: { minTasks: 4, minWidth: 2, minSerialMin: 60, minNetSpeedup: 1.25, overheadBaseMin: 25, perTaskOverheadMin: 2 },
   contextHygiene: { minNetSpeedup: 1.2, minDiffLines: 400, minTotalWeight: 7.5 },
 };
 export const LIVE_MODEL = {

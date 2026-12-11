@@ -712,14 +712,19 @@ for (const task of tasks) {
 }
 const openHardDecisionBlock = blocking.some((item) => item.startsWith('UNDECIDED_HARD_DECISION '));
 const lightParallelMet = graphValid && !openHardDecisionBlock && substantiveIds.size >= 2 && substantiveMaxWidth >= 2 && concurrency?.recommend === 'parallel';
+const netNegativeFull = Boolean(concurrency && concurrency.netSpeedup < 1.0);
 const roiMet = substantiveIds.size >= 4
+  && !netNegativeFull
   && ((substantiveMaxWidth >= 3 && (weighted ?? 0) >= MIN_WIDE_SPEEDUP)
     || (substantiveMaxWidth >= 2 && (weighted ?? 0) >= policy.minSpeedup));
 if (!light && graphValid && !openHardDecisionBlock && substantiveIds.size >= 4
-  && ((substantiveMaxWidth === 2 && (weighted ?? 0) < policy.minSpeedup)
+  && (netNegativeFull
+    || (substantiveMaxWidth === 2 && (weighted ?? 0) < policy.minSpeedup)
     || (substantiveMaxWidth >= 3 && (weighted ?? 0) < MIN_WIDE_SPEEDUP))) {
   const reqSpeedup = substantiveMaxWidth >= 3 ? MIN_WIDE_SPEEDUP : policy.minSpeedup;
-  advisories.push(`ADVISORY_LOW_ROI_HANDOFF: substantiveMaxWidth=${substantiveMaxWidth} with weightedSpeedup=${weighted} (< ${reqSpeedup}); routing to Tier 2 handoff (use Tier 2 slices (serial, or <=2 disjoint vertical slices with frozen/no shared interfaces) or widen parallelism to >=${reqSpeedup}x)`);
+  advisories.push(netNegativeFull
+    ? `ADVISORY_LOW_ROI_HANDOFF: netSpeedup=${concurrency.netSpeedup} (< 1.0 after ${concurrency.overheadMin}m Tier 3 overhead); routing to Tier 2 handoff (or use \`pipeline-run.mjs fanout\`)`
+    : `ADVISORY_LOW_ROI_HANDOFF: substantiveMaxWidth=${substantiveMaxWidth} with weightedSpeedup=${weighted} (< ${reqSpeedup}); routing to Tier 2 handoff (use Tier 2 slices (serial, or <=2 disjoint vertical slices with frozen/no shared interfaces) or widen parallelism to >=${reqSpeedup}x)`);
 }
 if (!light && graphValid && concurrency && concurrency.recommend === 'serial' && roiMet) {
   advisories.push(`ADVISORY_NET_SPEEDUP_LOW: netSpeedup=${concurrency.netSpeedup} (after ${concurrency.overheadMin}m fixed overhead; reason=${concurrency.reason}) — consider Tier 2 or \`pipeline-run.mjs fanout\` instead of heavy Tier 3`);

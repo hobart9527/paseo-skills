@@ -145,22 +145,27 @@ export async function runRedProof({ cwd = process.cwd(), base, head = 'HEAD', ve
     for (const cmd of selectedCmds) {
       const res = await runVerifyCommand(cmd, { cwd: shadowDir, timeout, streamToStdout: false, checkDirty: false });
       const combined = `${res.stderr || ''}\n${res.stdout || ''}`;
-      const isLoadError = !res.ok && /(?:ERR_MODULE_NOT_FOUND|Cannot find module|does not provide an export named|SyntaxError:)/i.test(combined) && !/(?:AssertionError|✖|not ok\b|FAIL\b)/i.test(combined);
+      const hasLoadError = /(?:ERR_MODULE_NOT_FOUND|Cannot find module|does not provide an export named|SyntaxError:)/i.test(combined);
+      const hasBehavioralFailure = /(?:AssertionError|ERR_ASSERTION|\bexpected\b[\s\S]{0,60}\bactual\b|expect\s*\(|assert\.)/i.test(combined);
+      const isLoadError = !res.ok && hasLoadError && !hasBehavioralFailure;
       (res.ok ? passedCommands : failedCommands).push(res.ok
         ? { command: cmd, durationMs: res.durationMs }
         : { command: cmd, status: res.status, durationMs: res.durationMs, failureKind: isLoadError ? 'module_load_error' : 'behavioral_assertion' });
     }
     const tautological = passedCommands.length > 0 && failedCommands.length === 0;
     const failureKinds = [...new Set(failedCommands.map((f) => f.failureKind).filter(Boolean))];
+    const behavioralRedProven = failedCommands.some((f) => f.failureKind === 'behavioral_assertion');
+    const loadErrorOnly = !tautological && failedCommands.length > 0 && !behavioralRedProven;
+    const verdict = tautological ? 'TAUTOLOGICAL_ORACLE' : (loadErrorOnly ? 'LOAD_ERROR_RED' : 'RED_PROVEN');
     const repoOrigin = primaryWorktree(cwd) || cwd;
     recordEvent('oracle_check', {
-      verdict: tautological ? 'tautological' : 'red_proven',
-      reasonCode: tautological ? 'tautological_oracle' : 'red_proven',
+      verdict: tautological ? 'tautological' : (loadErrorOnly ? 'load_error_red' : 'red_proven'),
+      reasonCode: tautological ? 'tautological_oracle' : (loadErrorOnly ? 'load_error_red' : 'red_proven'),
       count: changedTests.length, repo: repoOrigin,
     }, { cwd: repoOrigin });
     return {
-      ok: !tautological, skipped: false, tautological,
-      verdict: tautological ? 'TAUTOLOGICAL_ORACLE' : 'RED_PROVEN',
+      ok: !tautological, skipped: false, tautological, behavioralRedProven, loadErrorOnly,
+      verdict,
       testedFiles: changedTests, executedCommands: selectedCmds, failureKinds, passedCommands, failedCommands,
     };
   });

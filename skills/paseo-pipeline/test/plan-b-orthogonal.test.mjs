@@ -1,6 +1,7 @@
 // Plan B / ADR-0012 Orthogonal Delivery Rigor, Diff-Radius Calibration & Lightweight Concurrency Tests.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,7 @@ import { parseFanoutManifest, evaluateFanout, runFanout } from '../lib/fanout.mj
 import { detectWorktreeOverlaps } from '../lib/git.mjs';
 import { scanChanges } from '../lib/risk-scan.mjs';
 import { assessTierGate, assessStop, takeSnapshot } from '../lib/tier-gate.mjs';
+import { runRedProof } from '../lib/oracle-check.mjs';
 import { SAFETY_INVARIANT_RULES, PRUNABLE_HEURISTIC_RULES, recordEvent, summarizeTelemetry } from '../lib/telemetry.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -282,7 +284,52 @@ test('ADR-0012: unlabeled anchasi 1+1 budget blocks 3rd dispatch within 2h, excl
   assert.equal(callUnrel('Tier2 review 2').permissionDecision, 'allow');
   assert.equal(callUnrel('Tier2 review 3').permissionDecision, 'deny');
 
-  // Correlated rapid reviewer crashes (<90s) stay exempt from 1+1 budget and emit failover hint
+  // Correlated rapid reviewer crashes (explicit error/crash) stay exempt from 1+1 budget and emit failover hint;
+  // genuine fast successful reviews (<90s, closed cleanly without error) MUST NOT be exempted!
+  const wtFastOk = path.join(baseTmp, 'wt-fast-ok');
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/fast-ok', wtFastOk, 'main');
+  const wtFastOkReal = fs.realpathSync(wtFastOk);
+  const encodedFastOk = wtFastOkReal.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
+  const fastOkDir = path.join(pHome, 'agents', encodedFastOk);
+  fs.mkdirSync(fastOkDir, { recursive: true });
+  const callFastOk = (title) => invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtFastOkReal,
+    tool_input: { provider: 'anchasi', title, initialPrompt: 'Review diff' },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(callFastOk('Tier2 fast ok 1').permissionDecision, 'allow');
+  const tf1 = Date.now();
+  fs.writeFileSync(path.join(fastOkDir, 'ok-1.json'), JSON.stringify({
+    id: 'ok-1', provider: 'codex', model: 'gpt', title: 'Tier2 fast ok 1',
+    labels: { 'pipeline.role': 'anchasi' }, lastStatus: 'closed',
+    createdAt: new Date(tf1 + 200).toISOString(), lastActivityAt: new Date(tf1 + 35_000).toISOString(),
+  }));
+  assert.equal(callFastOk('Tier2 fast ok 2').permissionDecision, 'allow');
+  const tf2 = Date.now();
+  fs.writeFileSync(path.join(fastOkDir, 'ok-2.json'), JSON.stringify({
+    id: 'ok-2', provider: 'codex', model: 'gpt', title: 'Tier2 fast ok 2',
+    labels: { 'pipeline.role': 'anchasi' }, lastStatus: 'closed',
+    createdAt: new Date(tf2 + 200).toISOString(), lastActivityAt: new Date(tf2 + 35_000).toISOString(),
+  }));
+  // 3rd dispatch MUST be denied because earlier 35s clean reviews are not crashes!
+  assert.equal(callFastOk('Tier2 fast ok 3').permissionDecision, 'deny');
+
+  // Lock acquisition failure (occupied non-stale lock) MUST fail-closed without mutating budget
+  const wtLocked = path.join(baseTmp, 'wt-locked');
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/locked', wtLocked, 'main');
+  const wtLockedReal = fs.realpathSync(wtLocked);
+  const lockHash = crypto.createHash('sha1').update(`${wtLockedReal}\0feat/locked\0tier2`).digest('hex').slice(0, 12);
+  const lockDir = path.join(stateDir, `tg-rev-${lockHash}.lock`);
+  fs.mkdirSync(lockDir, { recursive: true });
+  const lockedCall = invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtLockedReal,
+    tool_input: { provider: 'anchasi', title: 'Tier2 locked test', initialPrompt: 'Review diff' },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  fs.rmSync(lockDir, { recursive: true, force: true });
+  assert.equal(lockedCall.permissionDecision, 'deny');
+  assert.match(lockedCall.permissionDecisionReason, /Could not acquire review-budget lock/);
+
   const wtFail = path.join(baseTmp, 'wt-failover');
   sh(repo, 'worktree', 'add', '-q', '-b', 'feat/failover', wtFail, 'main');
   const wtFailReal = fs.realpathSync(wtFail);
@@ -298,14 +345,14 @@ test('ADR-0012: unlabeled anchasi 1+1 budget blocks 3rd dispatch within 2h, excl
   const t1 = Date.now();
   fs.writeFileSync(path.join(agentsDir, 'crash-1.json'), JSON.stringify({
     id: 'crash-1', provider: 'codex', model: 'gpt', title: 'Tier2 review crash 1',
-    labels: { 'pipeline.role': 'anchasi' }, lastStatus: 'closed',
+    labels: { 'pipeline.role': 'anchasi' }, lastStatus: 'closed', exitCode: 1, attentionReason: 'error',
     createdAt: new Date(t1 + 500).toISOString(), lastActivityAt: new Date(t1 + 5_000).toISOString(),
   }));
   assert.equal(callFail('Tier2 review crash 2').permissionDecision, 'allow');
   const t2 = Date.now();
   fs.writeFileSync(path.join(agentsDir, 'crash-2.json'), JSON.stringify({
     id: 'crash-2', provider: 'codex', model: 'gpt', title: 'Tier2 review crash 2',
-    labels: { 'pipeline.role': 'anchasi' }, lastStatus: 'closed',
+    labels: { 'pipeline.role': 'anchasi' }, lastStatus: 'error', error: 'HTTP 503',
     createdAt: new Date(t2 + 500).toISOString(), lastActivityAt: new Date(t2 + 5_000).toISOString(),
   }));
   const failoverCall = callFail('Tier2 review retry 3');
@@ -469,15 +516,68 @@ test('ADR-0012: large_file cumulative budget persists across Stop rounds and mix
   assert.equal(stop2.verdict, 'block');
   assert.equal(stop2.reasonCode, 'large_file');
 
-  // 2) Mixed Edit + Stop preserves surgicalEdits accumulator
+  // 2) Mixed Edit + Stop preserves surgicalEdits accumulator without double-counting across commit boundary
   sh(repo, 'checkout', '--', 'src/big.mjs');
   takeSnapshot({ cwd: repo, sessionId: 's-mixed' });
   assert.equal(assessTierGate({ target: big, sessionId: 's-mixed', editLines: 40, isFullWrite: false }).verdict, 'allow');
   fs.appendFileSync(big, `${Array.from({ length: 40 }, (_, i) => `export const m1_${i} = ${i};`).join('\n')}\n`);
+  sh(repo, 'add', 'src/big.mjs');
+  sh(repo, 'commit', '-qm', 'commit first 40 lines');
+  // Stop after committing 40 lines must NOT double-count (40 committed + 0 working = 40 <= 80 -> ok)
   assert.equal(assessStop({ cwd: repo, sessionId: 's-mixed' }).verdict, 'ok');
-  // Next Edit of 35 lines (40+35=75 <=80) allows; following 15 lines (75+15=90 >80) asks large_file!
+  // Next Edit of 35 lines (40 committed + 35 working = 75 <= 80) allows; following 15 lines (90 > 80) asks large_file!
   assert.equal(assessTierGate({ target: big, sessionId: 's-mixed', editLines: 35, isFullWrite: false }).verdict, 'allow');
   const overflow = assessTierGate({ target: big, sessionId: 's-mixed', editLines: 15, isFullWrite: false });
   assert.equal(overflow.verdict, 'ask');
   assert.equal(overflow.reasonCode, 'large_file');
+
+  // 3) Committed Bash round (50 lines) + subsequent uncommitted Bash round (50 lines) = 100 > 80 -> blocks (no undercounting!)
+  const { repo: repoC } = initRepo(t, {
+    'src/bigc.mjs': `${Array.from({ length: 850 }, (_, i) => `export const c${i} = ${i};`).join('\n')}\n`,
+  });
+  const bigC = path.join(repoC, 'src/bigc.mjs');
+  takeSnapshot({ cwd: repoC, sessionId: 's-commit-bash' });
+  fs.appendFileSync(bigC, `${Array.from({ length: 50 }, (_, i) => `export const cb1_${i} = ${i};`).join('\n')}\n`);
+  sh(repoC, 'add', 'src/bigc.mjs');
+  sh(repoC, 'commit', '-qm', 'bash commit 50');
+  assert.equal(assessStop({ cwd: repoC, sessionId: 's-commit-bash' }).verdict, 'ok');
+  takeSnapshot({ cwd: repoC, sessionId: 's-commit-bash' });
+  fs.appendFileSync(bigC, `${Array.from({ length: 50 }, (_, i) => `export const cb2_${i} = ${i};`).join('\n')}\n`);
+  const stopAfterCommit = assessStop({ cwd: repoC, sessionId: 's-commit-bash' });
+  assert.equal(stopAfterCommit.verdict, 'block');
+  assert.equal(stopAfterCommit.reasonCode, 'large_file');
+});
+
+test('ADR-0012: oracle-check distinguishes module_load_error (LOAD_ERROR_RED) from behavioral_assertion (RED_PROVEN)', async (t) => {
+  const { repo } = initRepo(t, {
+    'src/math.mjs': 'export const add = (a, b) => a + b;\n',
+    'test/math.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; import { add } from "../src/math.mjs"; test("add", () => assert.equal(add(1, 2), 3));\n',
+  });
+  const baseSha = sh(repo, 'rev-parse', 'HEAD');
+  const prevTel = process.env.PIPELINE_TELEMETRY;
+  process.env.PIPELINE_TELEMETRY = 'off';
+  t.after(() => { if (prevTel === undefined) delete process.env.PIPELINE_TELEMETRY; else process.env.PIPELINE_TELEMETRY = prevTel; });
+
+  // Case 1: New test importing a brand-new module absent from base -> LOAD_ERROR_RED (not overclaimed as behavioral RED_PROVEN)
+  fs.writeFileSync(path.join(repo, 'src/newmod.mjs'), 'export const hi = () => "hi";\n');
+  fs.writeFileSync(path.join(repo, 'test/newmod.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { hi } from "../src/newmod.mjs"; test("hi", () => assert.equal(hi(), "hi"));\n');
+  sh(repo, 'add', '.');
+  sh(repo, 'commit', '-qm', 'add newmod');
+  const loadRes = await runRedProof({ cwd: repo, base: baseSha, head: 'HEAD', verifyCommands: ['node --test test/newmod.test.mjs'] });
+  assert.equal(loadRes.verdict, 'LOAD_ERROR_RED');
+  assert.equal(loadRes.loadErrorOnly, true);
+  assert.equal(loadRes.behavioralRedProven, false);
+  assert.deepEqual(loadRes.failureKinds, ['module_load_error']);
+
+  // Case 2: Behavioral change on existing module -> RED_PROVEN with behavioral_assertion
+  const base2 = sh(repo, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'src/math.mjs'), 'export const add = (a, b) => a + b + 1;\n');
+  fs.writeFileSync(path.join(repo, 'test/math.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { add } from "../src/math.mjs"; test("add+1", () => assert.equal(add(1, 2), 4));\n');
+  sh(repo, 'add', '.');
+  sh(repo, 'commit', '-qm', 'change add behavior');
+  const behRes = await runRedProof({ cwd: repo, base: base2, head: 'HEAD', verifyCommands: ['node --test test/math.test.mjs'] });
+  assert.equal(behRes.verdict, 'RED_PROVEN');
+  assert.equal(behRes.behavioralRedProven, true);
+  assert.equal(behRes.loadErrorOnly, false);
+  assert.deepEqual(behRes.failureKinds, ['behavioral_assertion']);
 });

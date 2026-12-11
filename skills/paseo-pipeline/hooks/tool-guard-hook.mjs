@@ -702,19 +702,29 @@ function withBudgetLock(lockDir, fn) {
       } catch {}
     }
   }
+  if (!acquired) {
+    return {
+      denied: '[tool-guard] Could not acquire review-budget lock (concurrent reviewer dispatch in flight). Retry after the active dispatch completes.',
+      failoverHint: null,
+      lockFailed: true,
+    };
+  }
   try {
     return fn();
   } finally {
-    if (acquired) {
-      try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
-    }
+    try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
   }
 }
+
+const RAPID_CRASH_REASON_RE = /(?:error|fail|failed|crash|timeout|timed_out|aborted|killed|rate_limit|429|50[0234]|disconnected|exited)/i;
+const DOA_CRASH_MS = 5_000;
 
 function isCorrelatedRapidReviewerFailure(meta, entry) {
   const pm = `${meta?.provider || ''}/${meta?.model || meta?.config?.model || meta?.config?.modelId || ''}`.toLowerCase();
   if (!pm || pm !== String(entry.provider || '').toLowerCase()) return false;
-  if (meta?.lastStatus !== 'closed') return false;
+  const status = String(meta?.lastStatus || '').toLowerCase();
+  const isErrorStatus = status === 'error' || status === 'failed';
+  if (!isErrorStatus && status !== 'closed') return false;
   const created = Date.parse(meta?.createdAt || 0);
   const lastAct = Date.parse(meta?.lastActivityAt || 0);
   if (!created || lastAct < created || (lastAct - created) > RAPID_FAIL_MS) return false;
@@ -724,6 +734,15 @@ function isCorrelatedRapidReviewerFailure(meta, entry) {
     || /(?:review|audit|tier2|r0|final|审查|评审|复审|复核|签注|按察)/i.test(metaTitle);
   if (!isReviewerRecord) return false;
   if (entry.phase && reviewPhaseOf({ title: metaTitle }) !== entry.phase) return false;
+  // Require explicit failure/error evidence (or <=5s dead-on-arrival crash without completion marker)
+  // so genuine fast successful reviews never receive a crash exemption.
+  const hasExplicitFailure = isErrorStatus
+    || Boolean(meta?.error || meta?.lastError || (typeof meta?.exitCode === 'number' && meta.exitCode !== 0))
+    || RAPID_CRASH_REASON_RE.test(String(meta?.attentionReason || ''));
+  const isDeadOnArrival = (lastAct - created) <= DOA_CRASH_MS
+    && String(meta?.attentionReason || '').toLowerCase() !== 'completed'
+    && !meta?.lastResult && !meta?.summary;
+  if (!hasExplicitFailure && !isDeadOnArrival) return false;
   // Match either exact recorded title or creation timestamp right after the recorded hook dispatch.
   const withinDispatchWindow = created >= (entry.ts - 5_000) && created <= (entry.ts + 30_000);
   const sameTitle = Boolean(entry.title && metaTitle && metaTitle === entry.title);

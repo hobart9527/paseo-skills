@@ -243,7 +243,8 @@ function segment(entry, now = Date.now()) {
     files: fresh ? [] : strings(legacy ? entry : entry?.files),
     asked: list(entry?.asked), askedSigs: strMap(entry?.askedSigs), askedRules: strMap(entry?.askedRules),
     approved: list(entry?.approved), approvedRules: list(entry?.approvedRules),
-    surgicalEdits: fresh || legacy ? {} : typedMap(entry?.surgicalEdits, (v) => typeof v === 'number' && Number.isFinite(v) && v > 0),
+    surgicalEdits: fresh || legacy ? {} : typedMap(entry?.surgicalEdits, (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0),
+    committedLargeEdits: fresh || legacy ? {} : typedMap(entry?.committedLargeEdits, (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0),
     stopFiles: list(entry?.stopFiles), reported: list(entry?.reported), testFiles: list(entry?.testFiles),
     turns: fresh ? 0 : (!legacy && Number.isInteger(entry?.turns) ? entry.turns : 0),
     churnReported: fresh ? false : (!legacy && entry?.churnReported === true),
@@ -347,10 +348,11 @@ export function assessTierGate({ target, sessionId, editLines, isFullWrite = fal
   }
 
   let surgicalEdits = { ...seg.surgicalEdits };
+  const committedLargeEdits = { ...seg.committedLargeEdits };
   const keep = {
     turns: seg.turns, reported: seg.reported, churnReported: seg.churnReported,
     riskReported: seg.riskReported, riskReportedFiles: seg.riskReportedFiles,
-    stopFiles: seg.stopFiles, testFiles, askedSigs, askedRules, approved, approvedRules, surgicalEdits,
+    stopFiles: seg.stopFiles, testFiles, askedSigs, askedRules, approved, approvedRules, surgicalEdits, committedLargeEdits,
   };
   const saveSeg = (extra = {}) => writeSegment(file, state, ctx.root, { ...keep, files: counted, at: now, asked, ...extra });
   const askFor = (rule, reason) => {
@@ -376,10 +378,11 @@ export function assessTierGate({ target, sessionId, editLines, isFullWrite = fal
   const checkLargeFile = (filesToWrite) => {
     const lineCount = existingFileLineCount(target);
     if (lineCount < largeFileLines || approvedRules.includes('large_file')) return null;
-    const prevUsed = surgicalEdits[rel] || 0;
+    const prevCommitted = committedLargeEdits[rel] || 0;
+    const prevWorking = surgicalEdits[rel] || 0;
     if (!isFullWrite && typeof editLines === 'number' && Number.isFinite(editLines) && editLines > 0
-      && editLines <= largeEditLimit && prevUsed + editLines <= largeCumLimit) {
-      keep.surgicalEdits = surgicalEdits = { ...surgicalEdits, [rel]: prevUsed + editLines };
+      && editLines <= largeEditLimit && (prevCommitted + prevWorking + editLines) <= largeCumLimit) {
+      keep.surgicalEdits = surgicalEdits = { ...surgicalEdits, [rel]: prevWorking + editLines };
       saveSeg({ files: filesToWrite });
       return { verdict: 'allow', note: 'surgical_large_file_edit' };
     }
@@ -387,7 +390,7 @@ export function assessTierGate({ target, sessionId, editLines, isFullWrite = fal
   };
 
   if (counted.includes(rel)) {
-    if ((surgicalEdits[rel] || 0) > 0 && !approved.includes(rel)) {
+    if (((surgicalEdits[rel] || 0) > 0 || (committedLargeEdits[rel] || 0) > 0) && !approved.includes(rel)) {
       const hit = checkLargeFile(counted);
       if (hit) return hit;
     }
@@ -567,30 +570,48 @@ export function assessStop({ cwd, sessionId }) {
   const largeFileLines = envInt('PIPELINE_TIER_GATE_LARGE_FILE_LINES', DEFAULT_LARGE_FILE_LINES);
   const largeEditLimit = envInt('PIPELINE_TIER_GATE_LARGE_FILE_EDIT_LIMIT', DEFAULT_LARGE_FILE_EDIT_LIMIT);
   const largeCumLimit = envInt('PIPELINE_TIER_GATE_LARGE_FILE_CUMULATIVE_LIMIT', DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT);
-  const diffChurnForFile = (rel) => {
+  const numstatChurn = (diffArgs, rel) => {
     try {
-      const out = git(ctx.root, ['diff', '--numstat', snap.head, '--', rel]);
+      const out = git(ctx.root, ['diff', '--numstat', ...diffArgs, '--', rel]);
       const line = out.split(/\r?\n/).find(Boolean);
-      if (!line) return null;
+      if (!line) return 0;
       const [a, d] = line.split('\t');
       if (a === '-' || d === '-') return Infinity;
       return (Number.parseInt(a, 10) || 0) + (Number.parseInt(d, 10) || 0);
     } catch { return null; }
   };
   const nextSurgicalEdits = { ...seg.surgicalEdits };
+  const nextCommittedLargeEdits = { ...seg.committedLargeEdits };
   const stopLargeHits = [];
   if (ctx.isPrimary && !seg.approvedRules.includes('large_file')) {
     for (const rel of round) {
       if (approved.has(rel) || reportedBefore.has(rel)) continue;
       const lines = existingFileLineCount(path.join(ctx.root, rel));
       if (lines < largeFileLines) continue;
-      const changedLines = diffChurnForFile(rel);
-      const prevUsed = nextSurgicalEdits[rel] || 0;
-      const effectiveUsed = changedLines === null
-        ? Infinity
-        : (head === snap.head ? Math.max(prevUsed, changedLines) : prevUsed + changedLines);
-      if (Number.isFinite(effectiveUsed) && effectiveUsed > 0) nextSurgicalEdits[rel] = effectiveUsed;
-      if (effectiveUsed > largeCumLimit) stopLargeHits.push({ rel, lines, changed: effectiveUsed });
+      const prevCommitted = nextCommittedLargeEdits[rel] || 0;
+      let nextCommitted = prevCommitted;
+      let nextWorking = nextSurgicalEdits[rel] || 0;
+      if (head !== snap.head) {
+        const committedDelta = numstatChurn([snap.head, head], rel);
+        const workingDelta = numstatChurn([head], rel);
+        if (committedDelta === null || workingDelta === null) {
+          stopLargeHits.push({ rel, lines, changed: Infinity });
+          continue;
+        }
+        nextCommitted = prevCommitted + committedDelta;
+        nextWorking = workingDelta;
+      } else {
+        const workingDelta = numstatChurn([head], rel);
+        if (workingDelta === null) {
+          stopLargeHits.push({ rel, lines, changed: Infinity });
+          continue;
+        }
+        nextWorking = Math.max(nextWorking, workingDelta);
+      }
+      nextCommittedLargeEdits[rel] = nextCommitted;
+      nextSurgicalEdits[rel] = nextWorking;
+      const totalUsed = nextCommitted + nextWorking;
+      if (totalUsed > largeCumLimit) stopLargeHits.push({ rel, lines, changed: totalUsed });
     }
   }
   const largeFileBlock = ctx.isPrimary && !fileLimitBlock && !scopeBlock && stopLargeHits.length > 0;
@@ -648,8 +669,8 @@ export function assessStop({ cwd, sessionId }) {
     const baseSeg = updateStopFields ? {
       files: seg.files, stopFiles: combined.filter((rel) => !seg.files.includes(rel)),
       asked: seg.asked, askedRules: seg.askedRules, approvedRules: seg.approvedRules,
-      testFiles: nextTestFiles, surgicalEdits: nextSurgicalEdits,
-    } : { ...seg, surgicalEdits: nextSurgicalEdits };
+      testFiles: nextTestFiles, surgicalEdits: nextSurgicalEdits, committedLargeEdits: nextCommittedLargeEdits,
+    } : { ...seg, surgicalEdits: nextSurgicalEdits, committedLargeEdits: nextCommittedLargeEdits };
     writeSegment(file, state, ctx.root, {
       ...baseSeg, askedSigs: seg.askedSigs, approved: seg.approved, at: Date.now(), turns: turnsAfter,
       reported: nextReported, churnReported: seg.churnReported || churnBlock,
