@@ -470,7 +470,11 @@ export async function runExecute({
   if (prepInt.status !== 0 || !intWorktreeRaw) return failOut({ error: `prepare-integration failed: ${prepInt.stderr || prepInt.stdout}` });
 
   const intWorktree = fs.realpathSync(intWorktreeRaw);
-  const intChangeDir = path.join(intWorktree, path.relative(originRoot, fs.realpathSync(absChangeDir)));
+  const absReal = fs.realpathSync(absChangeDir);
+  const relChange = absReal.startsWith(`${intWorktree}${path.sep}`)
+    ? path.relative(intWorktree, absReal)
+    : path.relative(originRoot, absReal);
+  const intChangeDir = path.join(intWorktree, relChange);
   const intTasksFile = path.join(intChangeDir, 'tasks.md');
   const worktreeRoot = path.join(originRoot, '.claude', 'worktrees');
   const activeDriver = driver || defaultPaseoDriver();

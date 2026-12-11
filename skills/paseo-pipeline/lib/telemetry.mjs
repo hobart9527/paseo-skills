@@ -9,14 +9,19 @@ const DAY_MS = 86_400_000;
 const STRING_KEYS = ['verdict', 'action', 'reasonCode', 'subCode', 'tier', 'role', 'repo'];
 const NUM_KEYS = ['exit', 'durationMs', 'count', 'unprovableCount', 'scorePct'];
 
-export const MONITORED_RULES = [
-  'sanitize_paseo', 'sanitize_workspace', 'paseo_cli_wait', 'worktree_cd_primary',
-  'repeated_failure', 'bare_provider', 'settings_mismatch', 'missing_pipeline_label',
-  'file_limit', 'scope_cross', 'large_file', 'test_blast', 'churn', 'risk_sentinel',
-  'worktree_compact_heavy', 'worktree_missing_workspace_id', 'builtin_agent_review',
-  'worker_nested_dispatch', 'tier3_per_task_review', 'busy_wait_polling',
-  'cross_worktree_product_edit', 'orchestrator_integration_edit',
+export const SAFETY_INVARIANT_RULES = [
+  'builtin_agent_review', 'worker_nested_dispatch', 'tier3_per_task_review',
+  'cross_worktree_product_edit', 'orchestrator_integration_edit', 'review_budget_exceeded',
 ];
+
+export const PRUNABLE_HEURISTIC_RULES = [
+  'sanitize_paseo', 'paseo_cli_wait', 'worktree_cd_primary',
+  'bare_provider', 'settings_mismatch', 'missing_pipeline_label',
+  'file_limit', 'scope_cross', 'large_file', 'churn', 'risk_sentinel',
+  'worktree_compact_heavy', 'worktree_missing_workspace_id', 'busy_wait_polling',
+];
+
+export const MONITORED_RULES = [...PRUNABLE_HEURISTIC_RULES];
 
 const paseoHome = () => process.env.PASEO_HOME || path.join(os.homedir(), '.paseo');
 
@@ -139,6 +144,8 @@ export function summarizeTelemetry({ days = 7, file = null } = {}) {
     tierWrite: { ask: 0, deny: 0, byReason: {} }, freezeCheck: { total: 0, pipeline: 0, handoff: 0, failed: 0 },
     mergeTask: { total: 0, pass: 0, fail: 0 }, cp2Merge: { total: 0, pass: 0, fail: 0, driftSynced: 0 },
     reviews: { total: 0, pass: 0, blocked: 0, incomplete: 0, humanAccept: 0 },
+    fanout: { evals: 0, parallelRecommended: 0, serialRecommended: 0, runs: 0, passed: 0, failed: 0 },
+    worktreeOverlap: { checks: 0, overlapsDetected: 0 },
     northStar: {
       tier2PassRate: null, workerFirstPassRate: null, mergePassRate: null,
       tier3HandoffRate: null, reviewBlockerRate: null, humanAcceptRate: null,
@@ -203,6 +210,16 @@ export function summarizeTelemetry({ days = 7, file = null } = {}) {
       summary.reviews.total += 1;
       const key = e.verdict === 'human_accept' ? 'humanAccept' : e.verdict;
       if (['pass', 'blocked', 'incomplete', 'humanAccept'].includes(key)) summary.reviews[key] += 1;
+    } else if (ev === 'fanout_eval') {
+      summary.fanout.evals += 1;
+      if (e.verdict === 'parallel') summary.fanout.parallelRecommended += 1;
+      else if (e.verdict === 'serial') summary.fanout.serialRecommended += 1;
+    } else if (ev === 'fanout_run') {
+      summary.fanout.runs += 1;
+      summary.fanout[e.ok === true ? 'passed' : 'failed'] += 1;
+    } else if (ev === 'worktree_overlap') {
+      summary.worktreeOverlap.checks += 1;
+      if ((e.count || 0) > 0) summary.worktreeOverlap.overlapsDetected += 1;
     }
   }
 

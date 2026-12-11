@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseTaskLine, parseTasks, graphErrors, computeWaves, normalizeScope, isFileWithinScopes, isTestPath, isTaskId, verifyLegs } from './lib/tasks.mjs';
-import { dispatchDeps, weightedSpeedup, weightedCriticalPath, verifyScope, readsOnlyEdges, pathWithin, resolveModel, LIVE_MODEL, MIN_WIDE_SPEEDUP } from './lib/schedule.mjs';
+import { dispatchDeps, weightedSpeedup, weightedCriticalPath, assessConcurrency, verifyScope, readsOnlyEdges, pathWithin, resolveModel, LIVE_MODEL, MIN_WIDE_SPEEDUP } from './lib/schedule.mjs';
 import { runGit, primaryWorktree, repoTopLevel, defaultBranchOf, diffNamesZ, resolveCommit } from './lib/git.mjs';
 import { realOrResolved } from './lib/paths.mjs';
 import { loadSpecTree, visibleLines, scanRequirements, analyzeSpecTree } from './lib/spec-scan.mjs';
@@ -47,7 +47,8 @@ function read(file) {
   try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
 }
 const rawMetaForLight = read(path.join(changeDir, '.openspec.yaml')) || '';
-const autoLight = /^schema:\s*paseo-tier2\s*$/m.test(rawMetaForLight)
+const isFanoutChange = /^fanout:\s*true\s*$/m.test(rawMetaForLight);
+const autoLight = (/^schema:\s*paseo-tier2\s*$/m.test(rawMetaForLight) || isFanoutChange)
   && !fs.existsSync(path.join(changeDir, 'proposal.md'))
   && !fs.existsSync(path.join(changeDir, 'acceptance.md'));
 const light = lightFlag || autoLight;
@@ -339,7 +340,7 @@ for (const task of tasks) {
   if (sinkIds.has(task.id) && testOnly) {
     advisories.push(`ADVISORY_SINK_TEST_ONLY ${task.id}: sink Write scope has only test paths; check that an upstream scenario task owns the assembly/wiring entry and that this sink's integration verification is legitimate test-only work`);
   }
-  if (task.review === 'mechanical') continue;
+  if (task.review === 'mechanical' || isFanoutChange) continue;
   if (!task.scenarios.length) blocking.push(`NO_SCEN ${task.id}: non-mechanical task must claim at least one SCEN (or be Review: mechanical)`);
   if (!sinkIds.has(task.id) && testOnly) {
     blocking.push(`FIXTURE_ONLY_TASK ${task.id}: scope has only test paths; fold fixtures into the behavior task that breaks them`);
@@ -642,6 +643,8 @@ if (!structural && !light) {
 if (tasks.length === 0) blocking.push('EMPTY_TASKS: tasks.md parsed to zero tasks');
 const speedup = graphValid ? Number((tasks.length / waveList.length).toFixed(2)) : null;
 const weighted = graphValid ? weightedSpeedup(tasks, LIVE_MODEL) : null;
+const concurrency = graphValid ? assessConcurrency(tasks, { mode: light ? 'light' : 'full', model: LIVE_MODEL }) : null;
+const netSpeedup = concurrency ? concurrency.netSpeedup : null;
 const criticalChain = [];
 if (graphValid) {
   const weightedChain = weightedCriticalPath(tasks, LIVE_MODEL).chain;
@@ -718,6 +721,9 @@ if (!light && graphValid && !openHardDecisionBlock && substantiveIds.size >= 4
   const reqSpeedup = substantiveMaxWidth >= 3 ? MIN_WIDE_SPEEDUP : policy.minSpeedup;
   advisories.push(`ADVISORY_LOW_ROI_HANDOFF: substantiveMaxWidth=${substantiveMaxWidth} with weightedSpeedup=${weighted} (< ${reqSpeedup}); routing to Tier 2 handoff (use Tier 2 slices (serial, or <=2 disjoint vertical slices with frozen/no shared interfaces) or widen parallelism to >=${reqSpeedup}x)`);
 }
+if (!light && graphValid && concurrency && concurrency.recommend === 'serial' && roiMet) {
+  advisories.push(`ADVISORY_NET_SPEEDUP_LOW: netSpeedup=${concurrency.netSpeedup} (after ${concurrency.overheadMin}m fixed overhead; reason=${concurrency.reason}) — consider Tier 2 or \`pipeline-run.mjs fanout\` instead of heavy Tier 3`);
+}
 const route = graphValid
   ? (openHardDecisionBlock ? null : (light ? (lightParallelMet ? 'parallel-tier2' : 'handoff') : (roiMet ? 'pipeline' : 'handoff')))
   : null;
@@ -741,6 +747,7 @@ const summary = {
   criticalChain,
   speedup,
   weightedSpeedup: weighted,
+  ...(light || explain ? { netSpeedup, concurrency } : {}),
   weightedSpeedupMeaning: 'unmeasured worker implementation weights; excludes coordination and FINAL review',
   route,
   blocking: [...new Set(blocking)],
@@ -753,7 +760,7 @@ emitFreezeResult(summary, {
   afterText: (s) => {
     console.log(`[freeze-check] ${s.change}${light ? ' (light)' : ''}`);
     if (graphValid) {
-      console.log(`tasks=${tasks.length} waves=${waveList.length} maxWidth=${maxWidth} criticalPath=${waveList.length}`);
+      console.log(`tasks=${tasks.length} waves=${waveList.length} maxWidth=${maxWidth} criticalPath=${waveList.length}${(light || explain) && netSpeedup !== null ? ` netSpeedup=${netSpeedup}` : ''}`);
       console.log('maxWidth is a wave-width heuristic, not exact maximum concurrency; weighted estimates are unmeasured.');
       console.log(`[ROUTE] ${route}${openHardDecisionBlock ? ': undecided hard decision; resolve OPEN-DECISION' : route === 'pipeline' ? ': wave-width gate met' : route === 'parallel-tier2' ? ': light parallel Tier 2 gate met' : ': wave-width/task-count gate not met; use Tier 2 handoff'}`);
       for (const wave of waveList) console.log(`WAVE ${wave.wave}: ${wave.ids.join(', ')}`);

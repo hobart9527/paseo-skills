@@ -211,7 +211,11 @@ test('tool-guard-hook incremental cache stays exact across appends/rewrites and 
   assert.doesNotMatch(warn.additionalContext, /Use `git -C <abs-path>`/);
   assert.equal(warn.permissionDecision, undefined);
 
-  const gitCWarn = guard({ cwd: wtReal, tool_name: 'Bash', tool_input: { command: `git -C ${JSON.stringify(root)} status --short` } });
+  // Read-only git -C on primary stays silent (ADR-0012); mutating git -C triggers ExitWorktree advisory.
+  const gitCReadOnly = guard({ cwd: wtReal, tool_name: 'Bash', tool_input: { command: `git -C ${JSON.stringify(root)} status --short` } });
+  assert.deepEqual(gitCReadOnly, {});
+
+  const gitCWarn = guard({ cwd: wtReal, tool_name: 'Bash', tool_input: { command: `git -C ${JSON.stringify(root)} commit -m x` } });
   assert.match(gitCWarn.additionalContext, /ExitWorktree/);
   assert.equal(gitCWarn.permissionDecision, undefined);
 

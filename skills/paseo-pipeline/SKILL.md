@@ -48,12 +48,12 @@ All under `$PIPELINE_HOME` (pass `--help` for usage).
 | `brief.mjs <role> --change <name> --repo <path>` | 3-layer cache-first brief (`repo-map`, `baseline-facts.md`, 1-hop sigs). |
 | `freeze-check.mjs <change-dir> [--structural]` | Structural gate + ROI route, or R0 sign-off check. |
 | `pipeline-run.mjs acceptance sync\|run\|check <dir>` | Compile `acceptance.md`; FINAL run (deduped) & audit (`templates/approvals.md`). |
-| `pipeline-run.mjs plan\|status\|execute <dir>` | Frontier/state, or continuous-flow supervisor (`--mode auto\|light\|full --auto-final`; 0-token heal). |
+| `pipeline-run.mjs plan\|status\|execute\|fanout <arg>` | Frontier/state, supervisor (`--mode auto\|light\|full --auto-final`), or Zero-Spec `fanout` (`--eval`). |
 | `pipeline-run.mjs prepare-integration\|prepare-task` | Setup `integration`/task worktree, `install-hook`, guard JSON, `brief.mjs` (`--hydrate`). |
 | `pipeline-run.mjs worker-check <change-dir> <T-id>` | Pre-report: scope, trailers, `ceshi` lock, Verify+Red-Proof/SCEN, `static_check`. |
 | `pipeline-run.mjs merge\|cp2-merge <change-dir>` | Location-independent (`git-common-dir`); `merge`→`integration`, `cp2-merge` syncs+`--ff-only`. |
 | `pipeline-run.mjs tier2-verify\|tier2-merge\|tier2-ship` | Tier 2 gate (Verify/Red-Proof/SCEN/`risk-scan`), `--ff-only` merge, or `tier2-ship`. |
-| `pipeline-run.mjs risk-scan\|cleanup\|hydrate\|record-review\|report` | Diff risk scan, cleanup list, hydration, sign-offs, telemetry. |
+| `pipeline-run.mjs risk-scan\|cleanup\|hydrate\|record-review\|radar\|report` | Diff risk scan, cleanup, hydration, sign-offs, worktree overlap `radar`, telemetry. |
 
 ## Entry and CP-1
 

@@ -652,6 +652,95 @@ function shouldEmitCdPrimaryWarning(sessionId, wtRoot, isMutating) {
   return true;
 }
 
+const REVIEW_BUDGET_WINDOW_MS = 2 * 60 * 60 * 1000;
+const RAPID_FAIL_MS = 90 * 1000;
+const RAPID_FAIL_LOOKBACK_MS = 15 * 60 * 1000;
+
+function isReviewerDispatch(input, rawProvider, pinnedProfile, profiles, deps) {
+  const prof = resolveTargetProfile(input, pinnedProfile, profiles, deps);
+  const rawKey = typeof rawProvider === 'string' ? rawProvider.trim() : '';
+  const title = typeof input?.title === 'string' ? input.title : '';
+  if (prof?.id === 'agent_profile_anchasi' || /^(?:anchasi|agent_profile_anchasi|按察司|审查)$/i.test(rawKey)) return true;
+  const prov = typeof input?.provider === 'string' ? input.provider.trim().toLowerCase() : '';
+  return prov === 'codex/gpt' && /(?:review|audit|tier2|r0|final|审查|评审|复审|复核|签注|按察)/i.test(title);
+}
+
+function reviewPhaseOf(input) {
+  const title = typeof input?.title === 'string' ? input.title : '';
+  if (/\bR0\b/i.test(title)) return 'r0';
+  if (/\bFINAL\b/i.test(title)) return 'final';
+  return 'tier2';
+}
+
+function resolveTargetDirForAgent(input, hookCwd, paseoHomeFn, realOrResolved) {
+  const wsId = typeof input?.workspaceId === 'string' ? input.workspaceId.trim() : '';
+  if (wsId) {
+    try {
+      const list = JSON.parse(fs.readFileSync(path.join(paseoHomeFn(), 'projects', 'workspaces.json'), 'utf8'));
+      const hit = Array.isArray(list) ? list.find((w) => w?.workspaceId === wsId) : null;
+      const dir = hit?.worktreeRoot || hit?.cwd;
+      if (typeof dir === 'string' && dir) return realOrResolved(dir);
+    } catch {}
+  }
+  return typeof hookCwd === 'string' && hookCwd ? realOrResolved(hookCwd) : null;
+}
+
+function countRapidReviewerFailures(targetDir, paseoHomeFn, providerPair, now = Date.now()) {
+  if (!targetDir || !providerPair) return 0;
+  const encoded = targetDir.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
+  const dir = path.join(paseoHomeFn(), 'agents', encoded);
+  let files;
+  try { files = fs.readdirSync(dir); } catch { return 0; }
+  let rapid = 0;
+  for (const name of files) {
+    if (!name.endsWith('.json')) continue;
+    const full = path.join(dir, name);
+    try {
+      const st = fs.statSync(full);
+      if (now - st.mtimeMs > RAPID_FAIL_LOOKBACK_MS) continue;
+      const meta = JSON.parse(fs.readFileSync(full, 'utf8'));
+      const pm = `${meta?.provider || ''}/${meta?.model || meta?.config?.model || meta?.config?.modelId || ''}`.toLowerCase();
+      if (pm !== providerPair.toLowerCase()) continue;
+      const created = Date.parse(meta?.createdAt || 0);
+      const lastAct = Date.parse(meta?.lastActivityAt || 0);
+      if (!created || now - created > RAPID_FAIL_LOOKBACK_MS) continue;
+      if (meta?.lastStatus === 'closed' && lastAct >= created && (lastAct - created) <= RAPID_FAIL_MS) rapid += 1;
+    } catch {}
+  }
+  return rapid;
+}
+
+function checkAndTrackReviewBudget({ targetDir, branch, phase, provider, paseoHomeFn, now = Date.now() }) {
+  if (process.env.PIPELINE_REVIEW_BUDGET_GUARD === 'off' || !targetDir) return { denied: null, failoverHint: null };
+  const rapidFails = countRapidReviewerFailures(targetDir, paseoHomeFn, provider, now);
+  const failoverHint = rapidFails >= 2
+    ? `[tool-guard] Detected ${rapidFails} rapid ${provider} reviewer failures (<90s) in the last 15m on this workspace. Consider heterogeneous fallback (e.g., antigravity/gemini-4-neon-high) instead of retrying the same failing backend.`
+    : null;
+  const scopeKey = `${targetDir}\0${branch || 'detached'}\0${phase}`;
+  const statePath = path.join(cacheDir(), `tg-rev-${crypto.createHash('sha1').update(scopeKey).digest('hex').slice(0, 12)}.json`);
+  let history = [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    if (Array.isArray(parsed?.dispatches)) history = parsed.dispatches.filter((d) => typeof d?.ts === 'number' && now - d.ts <= REVIEW_BUDGET_WINDOW_MS);
+  } catch {}
+  // Do not count rapid provider-outage retries against the 1+1 review budget.
+  const effectiveCount = Math.max(0, history.length - rapidFails);
+  if (effectiveCount >= 2) {
+    return {
+      denied: [
+        `1+1 per-delivery review budget reached (${effectiveCount} ${phase} reviewer dispatches on ${branch || targetDir} within 2h).`,
+        'Reuse an existing reviewer via `send_agent_prompt` for a delta check, or escalate unresolved blockers to the user (Accept / Terminate) instead of spawning a 3rd fresh reviewer.',
+      ].join(' '),
+      failoverHint,
+    };
+  }
+  try {
+    fs.mkdirSync(cacheDir(), { recursive: true });
+    fs.writeFileSync(statePath, JSON.stringify({ targetDir, branch, phase, dispatches: [...history, { ts: now, provider }] }));
+  } catch {}
+  return { denied: null, failoverHint };
+}
+
 function primaryCheckoutWarning(cwd, command, deps) {
   const hasCd = /\bcd\b/.test(command);
   const hasGitC = /\bgit\b[^;&|\n]*\s-C\s/.test(command);
@@ -668,10 +757,10 @@ function primaryCheckoutWarning(cwd, command, deps) {
       text: `You are in a linked worktree (${ctx.root}); avoid \`cd\` into the shared primary checkout (${primaryRoot}). Use absolute paths for reads, or call \`ExitWorktree\` (\`action: "keep"\`) before running git writes in the primary checkout.${suffix}`,
     };
   }
-  if (hasGitC && targetsPrimary(cwd, ctx, primaryRoot, command, /(?:^|[;&|(\s])git\s+(?:[^\n;&|]*?\s)?-C\s+(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;&|()]+))/g, deps)) {
+  if (hasGitC && isMutatingPrimaryGitC(command) && targetsPrimary(cwd, ctx, primaryRoot, command, /(?:^|[;&|(\s])git\s+(?:[^\n;&|]*?\s)?-C\s+(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;&|()]+))/g, deps)) {
     return {
       wtRoot: ctx.root,
-      isMutating: isMutatingPrimaryGitC(command),
+      isMutating: true,
       text: `Avoid \`git -C\` mutating the primary checkout (${primaryRoot}) from a worktree. Call \`ExitWorktree\` (\`action: "keep"\`) first to return to ${primaryRoot} (or if \`ExitWorktree\` is no-op, keep primary access read-only or delegate writes to a Paseo agent rooted there).${suffix}`,
     };
   }
@@ -758,6 +847,8 @@ async function main() {
   let changed = false;
   let roleLateBound = false;
   let sanitizedError = false;
+  let extraContext = null;
+  let pendingReviewCheck = null;
   const sanitizeSubCodes = [];
   const applySanitize = (next, subCode) => {
     if (!next) return;
@@ -807,6 +898,21 @@ async function main() {
       }
       const perTaskReview = tier3PerTaskReviewReason(updated, input?.provider, pinnedProfile, profiles, profileDeps);
       if (perTaskReview) return deny(perTaskReview, 'tier3_per_task_review', logEvent);
+      if (isReviewerDispatch(updated, input?.provider, pinnedProfile, profiles, profileDeps)) {
+        const revPhase = reviewPhaseOf(updated);
+        const revProvider = updated.provider;
+        pendingReviewCheck = () => {
+          const revTargetDir = resolveTargetDirForAgent(updated, payload?.cwd, paseoHome, realOrResolved);
+          const revCtx = revTargetDir ? repoContext(revTargetDir) : cwdCtx;
+          return checkAndTrackReviewBudget({
+            targetDir: revCtx?.root || revTargetDir,
+            branch: revCtx?.branch || '',
+            phase: revPhase,
+            provider: revProvider,
+            paseoHomeFn: paseoHome,
+          });
+        };
+      }
       const hasWorkspaceId = typeof updated.workspaceId === 'string' && updated.workspaceId.trim().length > 0;
       if (cwdCtx && !cwdCtx.isPrimary && !hasWorkspaceId && !isReadOnlyAgentCall(updated, pinnedProfile, profiles, { ROLES, profileIdOf, ...profileDeps })) {
         const autoWsId = findLocalWorkspaceIdForDir(paseoHome, cwdCtx.root, realOrResolved);
@@ -823,11 +929,21 @@ async function main() {
     }
   }
   if (repeatedFailures(payload.transcript_path, name, input, changed ? updated : null)) return deny(repeatedFailureReason(name), 'repeated_failure', logEvent);
+  if (pendingReviewCheck) {
+    const budget = pendingReviewCheck();
+    if (budget.denied) return deny(budget.denied, 'review_budget_exceeded', logEvent);
+    if (budget.failoverHint) {
+      logEvent('tool_guard', { action: 'advise', reasonCode: 'anchasi_failover' });
+      extraContext = budget.failoverHint;
+    }
+  }
   if (changed) {
     const reasonCode = name === 'mcp__paseo__create_workspace' ? 'sanitize_workspace' : (roleLateBound && !sanitizedError ? 'role_late_bind' : 'sanitize_paseo');
     const subCode = sanitizeSubCodes.length ? [...new Set(sanitizeSubCodes)].slice(0, 2).join('+') : (roleLateBound ? 'role_late_bind' : undefined);
     logEvent('tool_guard', { action: 'rewrite', reasonCode, ...(subCode ? { subCode } : {}) });
-    output({ permissionDecision: 'allow', updatedInput: updated });
+    output({ permissionDecision: 'allow', updatedInput: updated, ...(extraContext ? { additionalContext: extraContext } : {}) });
+  } else if (extraContext) {
+    output({ additionalContext: extraContext });
   }
 }
 

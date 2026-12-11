@@ -40,10 +40,17 @@ const PASSIVE_DOMAIN_PATH = /(?:^|\/)(?:types?|dtos?|interfaces?|constants?|labe
 const UI_PATH_RULE_SKIP = new Set(['money', 'persistence', 'external-write']);
 const COMMENT_ONLY_LINE = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!))/;
 const NON_BEHAVIORAL_LINE = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!)|import\s+(?:type\s+)?[\w*{]|import\s*['"]|export\s+(?:type|interface)\b|type\s+\w+\s*=|interface\s+\w+\s*[{<]|console\.(?:log|debug|info)\s*\(|logger\.(?:debug|info|trace)\s*\(|(?:readonly\s+)?[A-Za-z_]\w*\??\s*:\s*(?:string|number|boolean|unknown|any|void|never|null|undefined|Record<|Array<)[^=;{}]*;|\}$)/;
+const PRESENTATION_ONLY_LINE = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!)|import\s+(?:type\s+)?[\w*{]|import\s*['"]|export\s+(?:type|interface)\b|type\s+\w+\s*=|interface\s+\w+\s*[{<]|console\.(?:log|debug|info|warn)\s*\(|logger\.(?:debug|info|trace|warn)\s*\(|(?:label|title|message|placeholder|description|hint|tooltip|caption|className|aria-[a-z-]+)\s*[:=]\s*['"`][^'"`]*['"`]\s*[,;]?\s*$|\}$)/i;
+const MONOLITH_PATH_DOWNGRADE_CLASSES = new Set(['money', 'persistence']);
 
 function allChangedLinesNonBehavioral(changedLines) {
   const nonEmpty = changedLines.filter((l) => l.trim().length > 0);
   return nonEmpty.length > 0 && nonEmpty.every((l) => NON_BEHAVIORAL_LINE.test(l));
+}
+
+function isSmallPresentationOnlyDiff(changedLines) {
+  const nonEmpty = changedLines.filter((l) => l.trim().length > 0);
+  return nonEmpty.length > 0 && nonEmpty.length <= 20 && nonEmpty.every((l) => PRESENTATION_ONLY_LINE.test(l));
 }
 
 const normalizeAssertionLine = (line) => line.replace(/;+\s*$/, '').replace(/['"`]/g, "'")
@@ -170,10 +177,12 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
     }
 
     const nonBehavioralOnly = entry.status === 'M' && !isUntracked && Boolean(fileHunk) && !hasHunkRuleMatch && allChangedLinesNonBehavioral(changedLines);
+    const presentationOnly = !nonBehavioralOnly && entry.status === 'M' && !isUntracked && Boolean(fileHunk) && !hasHunkRuleMatch && isSmallPresentationOnlyDiff(changedLines);
     const skipDomainPathOnly = UI_ONLY_PATH.test(file) || PASSIVE_DOMAIN_PATH.test(file);
     for (const rule of HARD_PATH_RULES) {
       if ((skipDomainPathOnly && UI_PATH_RULE_SKIP.has(rule.riskClass)) || !rule.pattern.test(file)) continue;
       if (nonBehavioralOnly) recordAdvisory(rule.riskClass, file, `${rule.reason} (non-behavioral diff only)`, isUntracked);
+      else if (presentationOnly && MONOLITH_PATH_DOWNGRADE_CLASSES.has(rule.riskClass)) recordAdvisory(rule.riskClass, file, `${rule.reason} (small presentation/logging-only diff)`, isUntracked);
       else recordHit(rule.riskClass, file, rule.reason, isUntracked);
     }
     if (!skipDomainPathOnly) {

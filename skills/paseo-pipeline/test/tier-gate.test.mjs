@@ -909,14 +909,20 @@ test('P1-1 large_file asks once, promotes via askedSigs after disk change, prese
       }
     }
 
-    // Stop catches Bash edits to large file and >5 test files
+    // Stop catches large Bash edits (>80 lines) to large files while allowing small surgical Bash edits & test files (ADR-0012)
     const bashRoot = makeRepo();
     const bashBig = path.join(bashRoot, 'src', 'huge.js');
+    const bashBig2 = path.join(bashRoot, 'src', 'huge2.js');
     fs.writeFileSync(bashBig, Array.from({ length: 820 }, (_, i) => `export const h${i} = ${i};`).join('\n'));
-    sh(bashRoot, 'add', 'src/huge.js');
-    sh(bashRoot, 'commit', '-qm', 'add huge');
+    fs.writeFileSync(bashBig2, Array.from({ length: 820 }, (_, i) => `export const g${i} = ${i};`).join('\n'));
+    sh(bashRoot, 'add', 'src/huge.js', 'src/huge2.js');
+    sh(bashRoot, 'commit', '-qm', 'add huge files');
+    takeSnapshot({ cwd: bashRoot, sessionId: 'bash-lf-small' });
+    fs.appendFileSync(bashBig, '\n// small bash edit\n');
+    assert.equal(assessStop({ cwd: bashRoot, sessionId: 'bash-lf-small' }).verdict, 'ok');
+
     takeSnapshot({ cwd: bashRoot, sessionId: 'bash-lf' });
-    fs.appendFileSync(bashBig, '\n// bash edit\n');
+    fs.appendFileSync(bashBig2, `\n${Array.from({ length: 90 }, (_, i) => `export const extra${i} = ${i};`).join('\n')}\n`);
     const lfStop = assessStop({ cwd: bashRoot, sessionId: 'bash-lf' });
     assert.equal(lfStop.verdict, 'block');
     assert.equal(lfStop.reasonCode, 'large_file');
@@ -927,8 +933,7 @@ test('P1-1 large_file asks once, promotes via askedSigs after disk change, prese
       fs.writeFileSync(path.join(bashRoot, 'test', `f${i}.test.mjs`), `// test ${i}\n`);
     }
     const tbStop = assessStop({ cwd: bashRoot, sessionId: 'bash-tb' });
-    assert.equal(tbStop.verdict, 'block');
-    assert.equal(tbStop.reasonCode, 'test_blast');
+    assert.equal(tbStop.verdict, 'ok');
 
     // riskStopReason emits snap.head SHA, and recorded tier1 signoff on committed HEAD clears Stop block
     const riskRoot = makeRepo();

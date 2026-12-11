@@ -45,6 +45,7 @@ flowchart TB
 | [ADR-0009](0009-tier3-boundary-hardening-and-roi-fidelity.md) | Tier 3 Boundary Hardening, ROI Fidelity & Acceptance Deduplication | Accepted | Landed (`tool-guard`, `tier-write`, `merge-task`, `freeze-check`, `acceptance-run`, `pipeline-run`) |
 | [ADR-0010](0010-deterministic-supervisor-oracle-fidelity-and-signal-calibration.md) | Deterministic Execution Supervisor, Oracle Fidelity & Signal Calibration | Accepted | Landed (`lib/executor`, `lib/oracle-check`, `lib/code-context`, `freeze-check --light`, calibrated gates) |
 | [ADR-0011](0011-continuous-supervisor-cache-first-briefs-and-pretool-boundaries.md) | Continuous Supervisor, Cache-First Briefs, and PreTool Boundaries | Accepted | Landed (`executor` flow/healer/`--auto-final`, 3-layer brief, `tier2-ship`, `paseo-task-guard`, fast oracle) |
+| [ADR-0012](0012-orthogonal-delivery-and-lightweight-concurrency.md) | Orthogonal Delivery Rigor, Diff-Radius Calibration & Lightweight Concurrency | Accepted | Landed (diff-radius Tier 1, unlabeled `1+1` cap/failover, default Red-Proof, `radar`, Net-ROI `fanout`) |
 
 ## 5-Question Fitness Gate (Before Any New Rule, Hook, or Script)
 

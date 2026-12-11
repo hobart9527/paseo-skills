@@ -12,7 +12,7 @@ openspec/changes/<name>/
   tasks.md
 ```
 
-**Fast Path:** Stay on this doc (skip Tier 3 `SKILL.md` unless scaling); omit `proposal.md`/`acceptance.md`. In linked worktree, run `prepare-author <dir> --schema paseo-tier2 --scaffold --hydrate` (+ optional `repo-map --write`) and batch writes. Parallel slices (`>=2`, `maxWidth>=2`) can run `freeze-check --light` + `execute --mode light`; single-slice relay uses `brief.mjs tier2 --task T-01` + `handoff-progress.md`.
+**Fast Path:** Stay on this doc (skip Tier 3 `SKILL.md` unless scaling); omit `proposal.md`/`acceptance.md`. In linked worktree, run `prepare-author <dir> --schema paseo-tier2 --scaffold --hydrate` and batch writes. Parallel slices (`>=2` disjoint tracks, Net-ROI `>=1.35x` or context-hygiene): use `pipeline-run.mjs fanout <manifest.json> [--eval]` for bounded/repair waves without OpenSpec, or `freeze-check --light` + `execute --mode light` with `specs/`; single-slice relay uses `brief.mjs tier2 --task T-01` + `handoff-progress.md`.
 
 ## spec.md & tasks.md
 - `spec.md`: `## Purpose` (50+ chars, new only) + `## ADDED | MODIFIED | REMOVED Requirements`; `### Requirement:` (SHALL) + `#### Scenario: SCEN-<CAP>-NN <title>` (`WHEN`/`THEN`, `path:line`).
@@ -20,7 +20,7 @@ openspec/changes/<name>/
 
 ## Check, Delivery & Archive
 1. `openspec validate <name> --strict` exits 0 before coding.
-2. Precheck edits with `tier2-verify.mjs <base> --working-tree`; close via location-independent `pipeline-run.mjs tier2-ship <base> [--auto-review]` (Verify + fast Red-Proof + SCEN check + review + `--ff-only` merge) or `tier2-verify.mjs <base> --change-dir openspec/changes/<name> [--strict-oracle]` + `record-review`.
+2. Precheck with `tier2-verify.mjs <base> --working-tree` (+ `pipeline-run.mjs radar`); close via `pipeline-run.mjs tier2-ship <base> [--auto-review]` or `tier2-verify.mjs <base> --change-dir openspec/changes/<name>` (fast Red-Proof on by default; `record-review` 1+1 cap).
 3. After `/ship` merges to `<default>`, run `openspec archive <name> -y` on `<default>` and start a fresh session for the next feature.
 
 Grows into concurrent DAG (`tasks >= 4` and `maxWidth >= 3`, or `maxWidth >= 2`, `weightedSpeedup >= 1.8`): switch `.openspec.yaml` to `schema: paseo-pipeline`, add `Depends on:` + `proposal.md`, run `acceptance sync` + `/paseo-pipeline`.

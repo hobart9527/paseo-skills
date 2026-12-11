@@ -31,19 +31,20 @@ export { DEFAULT_LIMIT, UNCOUNTED, EXEMPT, scopeKey, resolveScopedPath };
 export const DEFAULT_IDLE_MS = 30 * 60 * 1000;
 export const DEFAULT_TURNS = 3;
 export const DEFAULT_LARGE_FILE_LINES = 800;
-export const DEFAULT_TEST_FILE_LIMIT = 5;
+export const DEFAULT_LARGE_FILE_EDIT_LIMIT = 40;
+export const DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT = 80;
 export const DEFAULT_WORKTREE_COMPACT_LIMIT = 2;
 const MAX_LINE_SCAN_BYTES = 2 * 1024 * 1024;
 const PROTECTED_BRANCHES = new Set(['main', 'master']);
 
 // 规则正本是 ~/.claude/CLAUDE.md；这里只放必须看到的精简摘要，阈值与正本一致。
 export const TIER_RULES = [
-  `仅代码改动任务先只读探查定档（问答/排障/诊断直接按目标执行）：Tier 1 ≤${DEFAULT_LIMIT} 个源文件、单一作用域 → 主 checkout 做；Tier 2 >${DEFAULT_LIMIT} 个源文件、跨作用域、${DEFAULT_LARGE_FILE_LINES}+ 行或>${DEFAULT_TEST_FILE_LIMIT} 测试 → 进 linked worktree（收口必跑 tier2-verify）；Tier 3 ≥4 实质任务且 maxWidth≥3 且加速比≥1.6（或 maxWidth≥2 且加速比≥1.8）→ /paseo-pipeline。`,
+  `仅代码改动任务先只读探查定档（问答/排障/诊断直接按目标执行）：Tier 1 ≤${DEFAULT_LIMIT} 个源文件、单一作用域、大文件改 ≤${DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT} 行 → 主 checkout 做；Tier 2 >${DEFAULT_LIMIT} 个源文件、跨作用域或大文件改 >${DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT} 行 → 进 linked worktree（收口必跑 tier2-verify；2–4 路不相交切片可用 \`pipeline-run.mjs fanout\`）；Tier 3 ≥4 实质任务且 maxWidth≥3 且加速比≥1.6（或 maxWidth≥2 且加速比≥1.8）→ /paseo-pipeline。`,
   '边界：仅风险操作（部署、生产写入、迁移、push）要用户原话授权与回滚方案，只读诊断默认放开；风险代码（鉴权、并发幂等、schema、资金、外部写入或改弱既有测试）须过 risk-scan + 1 个独立 reviewer（1+1 上限），不升档、不需授权。其余见 ~/.claude/CLAUDE.md。',
 ].join('\n');
 
-const TIER_2_DEFINITION = `Tier 2：>${DEFAULT_LIMIT} 个源文件、跨作用域、≥${DEFAULT_LARGE_FILE_LINES} 行或>${DEFAULT_TEST_FILE_LIMIT} 测试 → 先隔离到 linked worktree；轻会话可自改，重/已压缩/慢规划会话冻结契约后交 gongbu（brief.mjs tier2 / /tier2-handoff → /paseo-handoff，无未冻结共享接口的 ≤2 路不相交垂直切片可并行再合并），收口必跑 tier2-verify。`;
-const TIER_3_DEFINITION = 'Tier 3：主会话粗画 DAG 有 ≥4 个实质任务且 maxWidth≥3 且加权加速比≥1.6（或 maxWidth≥2 且加权加速比≥1.8）→ /paseo-pipeline。';
+const TIER_2_DEFINITION = `Tier 2：>${DEFAULT_LIMIT} 个源文件、跨作用域或大文件改 >${DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT} 行 → 先隔离到 linked worktree；轻会话可自改，重/已压缩/慢规划会话冻结契约后交 gongbu（brief.mjs tier2 / /tier2-handoff → /paseo-handoff），2–4 路不相交切片可用 \`pipeline-run.mjs fanout\` / \`execute --mode light\` 并行，收口必跑 tier2-verify。`;
+const TIER_3_DEFINITION = 'Tier 3（重契约并发）：高业务不确定性 + 完整 OpenSpec，≥4 实质任务且满足含固定税净加速比与波宽门禁 → /paseo-pipeline；需求已明确的技术波次或审后修复波优先用 `pipeline-run.mjs fanout`。';
 
 export function tierGateStateDir() {
   return process.env.PIPELINE_TIER_GATE_STATE || path.join(os.tmpdir(), 'paseo-tier-gate');
@@ -287,26 +288,17 @@ function churnReason(turns, isPrimary = true) {
   ].join('\n');
 }
 
-function largeFileReason(rel, lineCount, threshold) {
+function largeFileReason(rel, lineCount, threshold, editBudget) {
   return [
-    `目标源文件 ${rel} 已有 ${lineCount} 行（≥${threshold} 行大文件红线），主 checkout 原地改易造成爆炸半径失控与上下文膨胀。`,
-    '先停手，改走 Tier 2 linked worktree（若复杂度高，先跑 Stage 0/1 `prepare-author --schema paseo-tier2` + `chanpin` 生成 `baseline-facts.md`，再按切片接力或交接）：',
+    `目标源文件 ${rel} 已有 ${lineCount} 行（≥${threshold} 行大文件），且本次改动已超出 Tier 1 局部微调预算（单次 ≤${editBudget.single} 行 / 累计 ≤${editBudget.cumulative} 行），主 checkout 原地大改易造成爆炸半径失控与上下文膨胀。`,
+    '先停手，改走 Tier 2 linked worktree（若复杂度高，先跑 Stage 0/1 `prepare-author --schema paseo-tier2` + `chanpin` 生成 `baseline-facts.md`，再按切片接力或 `pipeline-run.mjs fanout` 并行）：',
     TIER_2_DEFINITION,
     '若确实只需微调且经用户放行，请在确认框放行后继续。',
   ].join('\n');
 }
 
-function testBlastReason(rel, limit, testFiles) {
-  return [
-    `本任务段已在主 checkout 修改了 ${testFiles.length} 个测试文件，新增 ${rel} 将超过 ${limit} 个测试文件上限：测试爆炸半径已进入 Tier 2 量级。`,
-    `已改测试：${testFiles.join('、')}`,
-    TIER_2_DEFINITION,
-    '用户若在确认框放行才继续；建议直接进 linked worktree 并走 `paseo-tier2` / 切片接力。',
-  ].join('\n');
-}
-
 /**
- * 判定一次写入。主 checkout 仅允许 Tier 1（≤3 源文件、单一作用域，且避开 ≥800 行大文件与 >5 个测试文件爆炸），超限触发 ask/deny；单文件 ≤25 行、累计 ≤40 行的精细 Edit 可豁免 large_file。
+ * 判定一次写入。主 checkout 仅允许 Tier 1（≤3 源文件、单一作用域，大文件局部微调单次 ≤40 行 / 累计 ≤80 行；测试文件不计数、仅由 risk-scan 哨兵拦截断言削弱），超限触发 ask/deny。
  * @param {{target: string, sessionId?: string, editLines?: number, isFullWrite?: boolean}} input
  */
 export function assessTierGate({ target, sessionId, editLines, isFullWrite = false }) {
@@ -370,8 +362,6 @@ export function assessTierGate({ target, sessionId, editLines, isFullWrite = fal
 
   if (UNCOUNTED(rel)) {
     if (isTestPath(rel) && !testFiles.includes(rel)) {
-      const testLimit = envInt('PIPELINE_TIER_GATE_TEST_FILE_LIMIT', DEFAULT_TEST_FILE_LIMIT);
-      if (testFiles.length >= testLimit) return askFor('test_blast', testBlastReason(rel, testLimit, testFiles));
       testFiles = [...testFiles, rel];
       saveSeg({ testFiles });
     } else if (promotedAny) saveSeg();
@@ -380,19 +370,20 @@ export function assessTierGate({ target, sessionId, editLines, isFullWrite = fal
 
   const limit = envInt('PIPELINE_TIER_GATE_LIMIT', DEFAULT_LIMIT);
   const largeFileLines = envInt('PIPELINE_TIER_GATE_LARGE_FILE_LINES', DEFAULT_LARGE_FILE_LINES);
+  const largeEditLimit = envInt('PIPELINE_TIER_GATE_LARGE_FILE_EDIT_LIMIT', DEFAULT_LARGE_FILE_EDIT_LIMIT);
+  const largeCumLimit = envInt('PIPELINE_TIER_GATE_LARGE_FILE_CUMULATIVE_LIMIT', DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT);
   const known = [...new Set([...counted, ...asked.filter((filePath) => !EXEMPT(filePath))])];
-  const surgicalSingleFile = known.length === 0 || (known.length === 1 && known[0] === rel);
   const checkLargeFile = (filesToWrite) => {
     const lineCount = existingFileLineCount(target);
     if (lineCount < largeFileLines || approvedRules.includes('large_file')) return null;
     const prevUsed = surgicalEdits[rel] || 0;
     if (!isFullWrite && typeof editLines === 'number' && Number.isFinite(editLines) && editLines > 0
-      && editLines <= 25 && surgicalSingleFile && prevUsed + editLines <= 40) {
+      && editLines <= largeEditLimit && prevUsed + editLines <= largeCumLimit) {
       keep.surgicalEdits = surgicalEdits = { ...surgicalEdits, [rel]: prevUsed + editLines };
       saveSeg({ files: filesToWrite });
       return { verdict: 'allow', note: 'surgical_large_file_edit' };
     }
-    return askFor('large_file', largeFileReason(rel, lineCount, largeFileLines));
+    return askFor('large_file', largeFileReason(rel, lineCount, largeFileLines, { single: largeEditLimit, cumulative: largeCumLimit }));
   };
 
   if (counted.includes(rel)) {
@@ -574,22 +565,29 @@ export function assessStop({ cwd, sessionId }) {
   const scopeBlock = ctx.isPrimary && !seg.approvedRules.includes('scope_cross') && !fileLimitBlock && combined.length > 0 && scopes.length >= 2 && unreported.length > 0;
 
   const largeFileLines = envInt('PIPELINE_TIER_GATE_LARGE_FILE_LINES', DEFAULT_LARGE_FILE_LINES);
+  const largeEditLimit = envInt('PIPELINE_TIER_GATE_LARGE_FILE_EDIT_LIMIT', DEFAULT_LARGE_FILE_EDIT_LIMIT);
+  const largeCumLimit = envInt('PIPELINE_TIER_GATE_LARGE_FILE_CUMULATIVE_LIMIT', DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT);
   const knownBefore = new Set([...seg.files, ...seg.stopFiles, ...seg.asked, ...seg.approved, ...seg.reported]);
-  const stopLargeHits = ctx.isPrimary
+  const diffChurnForFile = (rel) => {
+    try {
+      const out = git(ctx.root, ['diff', '--numstat', snap.head, '--', rel]);
+      const line = out.split(/\r?\n/).find(Boolean);
+      if (!line) return null;
+      const [a, d] = line.split('\t');
+      if (a === '-' || d === '-') return Infinity;
+      return (Number.parseInt(a, 10) || 0) + (Number.parseInt(d, 10) || 0);
+    } catch { return null; }
+  };
+  const stopLargeHits = ctx.isPrimary && !seg.approvedRules.includes('large_file')
     ? round
       .filter((rel) => !knownBefore.has(rel))
-      .map((rel) => ({ rel, lines: existingFileLineCount(path.join(ctx.root, rel)) }))
-      .filter((item) => item.lines >= largeFileLines)
+      .map((rel) => ({ rel, lines: existingFileLineCount(path.join(ctx.root, rel)), changed: diffChurnForFile(rel) }))
+      .filter((item) => item.lines >= largeFileLines && (item.changed === null || item.changed > largeCumLimit))
     : [];
   const largeFileBlock = ctx.isPrimary && !fileLimitBlock && !scopeBlock && stopLargeHits.length > 0;
 
-  const testLimit = envInt('PIPELINE_TIER_GATE_TEST_FILE_LIMIT', DEFAULT_TEST_FILE_LIMIT);
-  const changedTestFiles = ctx.isPrimary
-    ? [...ownChanged].filter((rel) => !isControlArtifact(rel) && isTestPath(rel) && !asked.has(rel) && !approved.has(rel)).sort()
-    : [];
-  const unapprovedNewTests = changedTestFiles.filter((rel) => !seg.testFiles.includes(rel) && !reportedBefore.has(rel));
-  const allTestFiles = [...new Set([...seg.testFiles, ...changedTestFiles])].filter((rel) => !asked.has(rel) && !approved.has(rel)).sort();
-  const testBlastBlock = ctx.isPrimary && allTestFiles.length > testLimit && unapprovedNewTests.length > 0;
+  const testBlastBlock = false;
+  const unapprovedNewTests = [];
 
   const turnLimit = envInt('PIPELINE_TIER_GATE_TURNS', DEFAULT_TURNS);
   const churnBusiness = (rel) => !EXEMPT(rel) && !UNCOUNTED(rel);
@@ -660,8 +658,7 @@ export function assessStop({ cwd, sessionId }) {
   const reason = [
     fileLimitBlock ? stopLimitReason(`[tier-gate] 本任务段在主 checkout（main）上已改动 ${combined.length} 个业务文件，超过 Tier 1 上限 ${limit}，且未经确认。`, '（若其中有文件不是你改的，例如用户或其他会话同时在改，说明这一点即可。）') : '',
     scopeBlock ? stopLimitReason(`[tier-gate] 本任务段在主 checkout（main）上已跨 ${scopes.length} 个作用域（${scopes.join('、')}），超出 Tier 1 的「单目录小范围」，且未经确认。`) : '',
-    largeFileBlock ? `[tier-gate] 本轮通过 Bash 改动了大文件：\n${stopLargeHits.map((item) => largeFileReason(item.rel, item.lines, largeFileLines)).join('\n')}` : '',
-    testBlastBlock ? `[tier-gate] 本轮通过 Bash 新增/改动测试使本任务段测试文件达到 ${allTestFiles.length} 个：\n${testBlastReason(unapprovedNewTests[0], testLimit, allTestFiles)}` : '',
+    largeFileBlock ? `[tier-gate] 本轮通过 Bash 改动了大文件：\n${stopLargeHits.map((item) => largeFileReason(item.rel, item.lines, largeFileLines, { single: largeEditLimit, cumulative: largeCumLimit })).join('\n')}` : '',
     churnBlock ? churnReason(turnsAfter, ctx.isPrimary) : '',
     riskBlock ? riskStopReason(riskFindings, snap.head, head, dirtyTree) : '',
   ].filter(Boolean).join('\n\n');

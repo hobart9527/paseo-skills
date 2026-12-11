@@ -1,7 +1,8 @@
 // Shared Git helpers: single invocation wrapper + NUL-delimited worktree/diff/metadata discovery.
+import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { realOrResolved } from './paths.mjs';
+import { realOrResolved, filterDirtyPorcelain, isDocPath } from './paths.mjs';
 
 /**
  * Run git and return the raw result (`status`, `stdout`, `stderr`, `error`).
@@ -122,4 +123,56 @@ export function parseNameStatusZ(raw) {
     }
   }
   return out;
+}
+
+const isOverlapTrackable = (file) => {
+  const norm = String(file || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  return Boolean(norm) && !norm.startsWith('openspec/') && !norm.startsWith('.superpowers/') && !isDocPath(norm);
+};
+
+function dirtyPathsForWorktree(wtPath) {
+  const { realDirtyLines } = filterDirtyPorcelain(porcelainRaw(wtPath));
+  const out = [];
+  for (const line of realDirtyLines) {
+    let raw = line.slice(3).trim();
+    if (raw.includes(' -> ')) raw = raw.split(' -> ').at(-1).trim();
+    if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) raw = raw.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    if (raw) out.push(raw.replace(/\\/g, '/'));
+  }
+  return out;
+}
+
+/**
+ * Cross-worktree active file overlap radar: compares `targetFiles` (or current worktree's diff vs `base`)
+ * against committed + dirty files in all other live worktrees of the same repository.
+ */
+export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targetFiles = null } = {}) {
+  const currentRoot = repoTopLevel(cwd);
+  if (!currentRoot) return { base: base || null, currentWorktree: null, checkedWorktrees: 0, overlaps: [] };
+  const trees = listWorktreesMaybe(currentRoot).filter((wt) => !wt.prunable && wt.path && fs.existsSync(wt.path));
+  const baseRef = base || defaultBranchOf(currentRoot) || 'HEAD';
+  const primaryRoot = trees[0]?.path ? realOrResolved(trees[0].path) : null;
+
+  const mineRaw = Array.isArray(targetFiles)
+    ? targetFiles
+    : [...diffNamesZ(currentRoot, [`${baseRef}...HEAD`]), ...dirtyPathsForWorktree(currentRoot)];
+  const mine = new Set(mineRaw.map((f) => String(f || '').replace(/\\/g, '/').replace(/^\.\//, '')).filter(isOverlapTrackable));
+  if (!mine.size) return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: 0, overlaps: [] };
+
+  let checked = 0;
+  const overlaps = [];
+  for (const wt of trees) {
+    const wtRoot = realOrResolved(wt.path);
+    if (wtRoot === currentRoot) continue;
+    checked += 1;
+    const isPrimary = primaryRoot && wtRoot === primaryRoot;
+    const otherFiles = new Set();
+    if (!isPrimary && wt.branch && wt.branch !== baseRef) {
+      for (const f of diffNamesZ(wtRoot, [`${baseRef}...HEAD`])) otherFiles.add(f.replace(/\\/g, '/'));
+    }
+    for (const f of dirtyPathsForWorktree(wtRoot)) otherFiles.add(f);
+    const shared = [...otherFiles].filter((f) => mine.has(f)).sort();
+    if (shared.length) overlaps.push({ worktree: wtRoot, branch: wt.branch || (isPrimary ? 'primary' : 'detached'), files: shared });
+  }
+  return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: checked, overlaps };
 }

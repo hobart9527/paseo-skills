@@ -8,7 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseOptions } from './lib/cli.mjs';
-import { runGit, primaryWorktree, gitDirOf, resolveCommit, diffNamesZ } from './lib/git.mjs';
+import { runGit, primaryWorktree, gitDirOf, resolveCommit, diffNamesZ, detectWorktreeOverlaps } from './lib/git.mjs';
 import { filterDirtyPorcelain, walkFiles } from './lib/paths.mjs';
 import { repoContext } from './lib/tier-gate.mjs';
 import { loadSpecTree, scanScenVerify, analyzeSpecTree, findStaleChanges } from './lib/spec-scan.mjs';
@@ -19,14 +19,14 @@ import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, recordReview } from './lib/review-record.mjs';
 import { recordEvent } from './lib/telemetry.mjs';
 
-const usage = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--no-red-proof] [--strict-oracle] [--mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
+const usage = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--no-red-proof] [--strict-oracle] [--mutate] [--no-mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 
 let parsed;
 try {
   parsed = parseOptions(process.argv.slice(2), {
     'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'working-tree': 'boolean',
     'strict-scope': 'boolean', 'no-fail-fast': 'boolean', 'red-proof': 'boolean', 'no-red-proof': 'boolean', 'strict-oracle': 'boolean',
-    mutate: 'boolean', 'auto-review': 'boolean', cwd: 'value', timeout: 'value', 'no-cache': 'boolean', json: 'boolean',
+    mutate: 'boolean', 'no-mutate': 'boolean', 'auto-review': 'boolean', cwd: 'value', timeout: 'value', 'no-cache': 'boolean', json: 'boolean',
   });
 } catch (error) {
   console.error(`[tier2-verify] ${error.message}\n${usage}`);
@@ -94,7 +94,7 @@ const buildReport = ({ verdict, baseRef, staleNames = [], signoff = null, riskRe
   uncheckedTasks: empty ? [] : uncheckedTasks, scopeDrift: empty ? [] : scopeDrift, staleChanges: staleNames,
   advisories: empty ? [] : advisories, autoDiscoveredVerify: empty ? [] : autoDiscoveredVerify,
   missingVerify: empty ? [] : missingVerify, unprovableVerify: empty ? [] : unprovableVerify,
-  verifyResults: empty ? [] : verifyResults, ...(extra ? { oracle: extra.oracle, autoReview: extra.autoReview } : {}),
+  verifyResults: empty ? [] : verifyResults, ...(extra ? { oracle: extra.oracle, autoReview: extra.autoReview, worktreeOverlaps: extra.worktreeOverlaps || [] } : {}),
   reviewSignoff: signoff, risk: riskReport, nextActions: actions,
 });
 const pushUnique = (arr, val) => { if (!arr.includes(val)) arr.push(val); };
@@ -170,26 +170,39 @@ if (changeDir) {
     for (const task of parsedTasksData.tasks) for (const s of task.scenarios) if (!specAnalysis.declared.has(s.toUpperCase())) undeclaredClaims.push(`${task.id}: ${s}`);
     for (const [scen, file] of specAnalysis.declared) if (!claimedScens.has(scen)) unclaimedScenarios.push(`${scen} (${file})`);
   }
+  let isFanoutDir = false;
   try {
     const metaPath = path.join(changeDir, '.openspec.yaml');
-    if (fs.existsSync(metaPath) && !fs.existsSync(path.join(changeDir, 'proposal.md')) && /^schema:\s*paseo-pipeline\s*$/m.test(fs.readFileSync(metaPath, 'utf8'))) {
-      advisories.push('ADVISORY_TIER2_SCHEMA: .openspec.yaml uses schema: paseo-pipeline without proposal.md; use schema: paseo-tier2 so openspec status stays clean');
+    if (fs.existsSync(metaPath)) {
+      const metaText = fs.readFileSync(metaPath, 'utf8');
+      isFanoutDir = /^fanout:\s*true\s*$/m.test(metaText);
+      if (!isFanoutDir && !fs.existsSync(path.join(changeDir, 'proposal.md')) && /^schema:\s*paseo-pipeline\s*$/m.test(metaText)) {
+        advisories.push('ADVISORY_TIER2_SCHEMA: .openspec.yaml uses schema: paseo-pipeline without proposal.md; use schema: paseo-tier2 so openspec status stays clean');
+      }
     }
   } catch {}
 
-  for (const { file, text } of specTree.current) {
-    for (const scen of scanScenVerify(text)) {
-      const fromTask = taskVerifyByScen.get(scen.id.toUpperCase()) ?? [];
-      if (fromTask.length > 0) for (const cmd of fromTask) pushUnique(verifyCommands, cmd);
-      else if (scen.verify) pushUnique(verifyCommands, scen.verify.replace(/^`(.+)`$/, '$1').trim());
-      else missingVerify.push(`${scen.id} (${path.relative(changeDir, file)})`);
+  if (isFanoutDir && parsedTasksData?.tasks.length) {
+    for (const task of parsedTasksData.tasks) {
+      const cmd = String(task.verify || '').replace(/^`(.+)`$/, '$1').trim();
+      if (cmd) pushUnique(verifyCommands, cmd);
     }
-  }
-  const osCheck = spawnSync('openspec', ['validate', currentChangeName, '--strict'], { cwd: ctx.root, encoding: 'utf8' });
-  if (osCheck.error) openSpecStrictError = osCheck.error.message;
-  else {
-    openSpecStrictExit = osCheck.status;
-    if (osCheck.status !== 0 && osCheck.stderr) openSpecStrictError = osCheck.stderr.trim();
+    openSpecStrictExit = 0;
+  } else {
+    for (const { file, text } of specTree.current) {
+      for (const scen of scanScenVerify(text)) {
+        const fromTask = taskVerifyByScen.get(scen.id.toUpperCase()) ?? [];
+        if (fromTask.length > 0) for (const cmd of fromTask) pushUnique(verifyCommands, cmd);
+        else if (scen.verify) pushUnique(verifyCommands, scen.verify.replace(/^`(.+)`$/, '$1').trim());
+        else missingVerify.push(`${scen.id} (${path.relative(changeDir, file)})`);
+      }
+    }
+    const osCheck = spawnSync('openspec', ['validate', currentChangeName, '--strict'], { cwd: ctx.root, encoding: 'utf8' });
+    if (osCheck.error) openSpecStrictError = osCheck.error.message;
+    else {
+      openSpecStrictExit = osCheck.status;
+      if (osCheck.status !== 0 && osCheck.stderr) openSpecStrictError = osCheck.stderr.trim();
+    }
   }
 } else if (!verifyCommands.length && parsed.options['auto-verify']) {
   autoDiscoveredVerify = discoverPackageVerifyCommands(ctx.root, base);
@@ -227,6 +240,12 @@ function isBroadLeg(leg) {
 }
 
 const risk = scanRepo({ cwd, base, head: workingTreeMode ? null : tip, workingTree: workingTreeMode });
+const worktreeRadar = detectWorktreeOverlaps({ cwd: ctx.root, base, targetFiles: risk.sourceFiles });
+if (worktreeRadar.overlaps.length > 0) {
+  const details = worktreeRadar.overlaps.map((o) => `${o.branch} (${o.files.slice(0, 4).join(', ')}${o.files.length > 4 ? `, +${o.files.length - 4}` : ''})`).join('; ');
+  advisories.push(`ADVISORY_WORKTREE_OVERLAP: sibling worktree(s) also edit overlapping source files: ${details}`);
+  recordEvent('worktree_overlap', { tier: '2', count: worktreeRadar.overlaps.length, repo: repoOrigin }, { cwd: repoOrigin });
+}
 if (verifyCommands.length > 0 && !verifyCommands.some((c) => verifyLegs(c).some(isBroadLeg)) && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)) {
   const trigger = [...(risk.classes.includes('persistence') ? ['persistence'] : []), ...(risk.sourceFiles.length > 10 ? [`${risk.sourceFiles.length} source files`] : [])].join(' + ');
   for (const cmd of discoverPackageVerifyCommands(ctx.root, base, { files: risk.sourceFiles })) {
@@ -304,10 +323,11 @@ if (prechecksOk) {
 
 const strictOracle = Boolean(parsed.options['strict-oracle']) || process.env.PIPELINE_ORACLE_MODE === 'strict';
 const noRedProof = Boolean(parsed.options['no-red-proof']) || process.env.PIPELINE_RED_PROOF === 'off';
-const redEnvOn = /^(?:1|true|on|always)$/i.test(process.env.PIPELINE_RED_PROOF || '');
-const wantRedProof = !noRedProof && (Boolean(parsed.options['red-proof']) || strictOracle || Boolean(parsed.options['auto-review']) || redEnvOn);
+const noMutate = Boolean(parsed.options['no-mutate']) || process.env.PIPELINE_AUTO_MUTATE === 'off';
+// Default-on fast shadow Red-Proof on committed runs (ADR-0012); skips automatically when no test files changed.
+const wantRedProof = !noRedProof && (!workingTreeMode || Boolean(parsed.options['red-proof']) || strictOracle || Boolean(parsed.options['auto-review']));
 const highRiskSurface = risk.classes.some((c) => ['auth', 'money', 'concurrency', 'persistence'].includes(c)) && risk.sourceFiles.length > 0;
-const wantMutate = !workingTreeMode && !noRedProof && (Boolean(parsed.options.mutate) || (wantRedProof && process.env.PIPELINE_AUTO_MUTATE !== 'off' && highRiskSurface));
+const wantMutate = !workingTreeMode && !noRedProof && !noMutate && (Boolean(parsed.options.mutate) || (wantRedProof && highRiskSurface));
 let redProof = null;
 let mutation = null;
 let oracleOk = true;
@@ -441,7 +461,7 @@ const report = buildReport({
   signoff: reviewSignoff,
   riskReport: risk,
   actions: nextActions,
-  extra: { mode: workingTreeMode ? 'working_tree' : 'committed', oracle: (redProof || mutation || scenTrace.length) ? { redProof, mutation, scenTrace } : null, autoReview },
+  extra: { mode: workingTreeMode ? 'working_tree' : 'committed', oracle: (redProof || mutation || scenTrace.length) ? { redProof, mutation, scenTrace } : null, autoReview, worktreeOverlaps: worktreeRadar.overlaps },
 });
 
 if (parsed.options.json) {

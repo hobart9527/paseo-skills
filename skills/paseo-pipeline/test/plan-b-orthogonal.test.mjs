@@ -1,0 +1,364 @@
+// Plan B / ADR-0012 Orthogonal Delivery Rigor, Diff-Radius Calibration & Lightweight Concurrency Tests.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import { assessConcurrency } from '../lib/schedule.mjs';
+import { parseFanoutManifest, evaluateFanout, runFanout } from '../lib/fanout.mjs';
+import { detectWorktreeOverlaps } from '../lib/git.mjs';
+import { scanChanges } from '../lib/risk-scan.mjs';
+import { SAFETY_INVARIANT_RULES, PRUNABLE_HEURISTIC_RULES, recordEvent, summarizeTelemetry } from '../lib/telemetry.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PIPELINE_DIR = path.resolve(HERE, '..');
+const PIPELINE_RUN = path.join(PIPELINE_DIR, 'pipeline-run.mjs');
+const TIER2_VERIFY = path.join(PIPELINE_DIR, 'tier2-verify.mjs');
+const TOOL_GUARD = path.join(PIPELINE_DIR, 'hooks', 'tool-guard-hook.mjs');
+
+function sh(cwd, ...args) {
+  const res = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_AUTHOR_NAME: 'planb-test',
+      GIT_AUTHOR_EMAIL: 'planb@test.local',
+      GIT_COMMITTER_NAME: 'planb-test',
+      GIT_COMMITTER_EMAIL: 'planb@test.local',
+    },
+  });
+  if (res.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+  return (res.stdout || '').trim();
+}
+
+function initRepo(t, files = {}) {
+  const baseTmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-planb-')));
+  t.after(() => fs.rmSync(baseTmp, { recursive: true, force: true }));
+  const repo = path.join(baseTmp, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  sh(repo, 'init', '-q', '-b', 'main');
+  sh(repo, 'config', 'user.email', 'planb@test.local');
+  sh(repo, 'config', 'user.name', 'planb-test');
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(repo, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content);
+  }
+  if (!files['README.md']) fs.writeFileSync(path.join(repo, 'README.md'), '# test\n');
+  sh(repo, 'add', '-A');
+  sh(repo, 'commit', '-qm', 'seed');
+  const env = { ...process.env, PIPELINE_TELEMETRY: 'off' };
+  return { baseTmp, repo, env };
+}
+
+function invokeHook(hookScript, payload, env = {}) {
+  const res = spawnSync(process.execPath, [hookScript], {
+    input: JSON.stringify(payload),
+    encoding: 'utf8',
+    env: { ...process.env, PIPELINE_TELEMETRY: 'off', ...env },
+  });
+  assert.equal(res.status, 0, res.stderr);
+  return res.stdout.trim() ? JSON.parse(res.stdout).hookSpecificOutput : {};
+}
+
+test('ADR-0012: assessConcurrency models fixed overhead (netSpeedup), 2-track light waves, and context-hygiene override', () => {
+  // 1. 2-track L||L (clawlink Wave 2A||2B / Hardening A1||A2) passes light mode cleanly
+  const twoLarge = assessConcurrency([
+    { id: 'T-01', est: 'L', depends: [], scope: ['src/transport/aead.swift'] },
+    { id: 'T-02', est: 'L', depends: [], scope: ['src/input/tap.swift'] },
+  ], { mode: 'light' });
+  assert.equal(twoLarge.recommend, 'parallel');
+  assert.equal(twoLarge.reason, 'net_speedup_met');
+  assert.ok(twoLarge.netSpeedup >= 1.35, `expected >=1.35, got ${twoLarge.netSpeedup}`);
+
+  // 2. 4 tiny S tasks in 2x2 diamond: rawSpeedup=2.0, but full-mode fixed overhead makes netSpeedup < 1.45 -> serial!
+  const fourTinyFull = assessConcurrency([
+    { id: 'T-01', est: 'S', depends: [], scope: ['src/a.js'] },
+    { id: 'T-02', est: 'S', depends: [], scope: ['src/b.js'] },
+    { id: 'T-03', est: 'S', depends: ['T-01'], scope: ['src/c.js'] },
+    { id: 'T-04', est: 'S', depends: ['T-02'], scope: ['src/d.js'] },
+  ], { mode: 'full' });
+  assert.equal(fourTinyFull.rawSpeedup, 2);
+  assert.equal(fourTinyFull.recommend, 'serial');
+  assert.equal(fourTinyFull.reason, 'below_net_speedup');
+
+  // 3. Asymmetric L||M in light mode: netSpeedup=1.32 (<1.35) but totalWeight=7.5 -> contextHygiene override!
+  const asymHeavy = assessConcurrency([
+    { id: 'T-01', est: 'L', depends: [], scope: ['src/a.js'] },
+    { id: 'T-02', est: 'M', depends: [], scope: ['src/b.js'] },
+  ], { mode: 'light' });
+  assert.equal(asymHeavy.contextHygiene, true);
+  assert.equal(asymHeavy.recommend, 'parallel');
+  assert.equal(asymHeavy.reason, 'context_hygiene_override');
+
+  // 4. Serial chain (maxWidth=1) -> serial
+  const serialChain = assessConcurrency([
+    { id: 'T-01', est: 'L', depends: [], scope: ['src/db.ts'] },
+    { id: 'T-02', est: 'L', depends: ['T-01'], scope: ['src/db.ts'] },
+  ], { mode: 'light' });
+  assert.equal(serialChain.recommend, 'serial');
+  assert.equal(serialChain.reason, 'insufficient_width');
+
+  // 5. Unordered overlapping scope -> scope_conflict
+  const conflict = assessConcurrency([
+    { id: 'T-01', est: 'L', depends: [], scope: ['src/shared.ts'] },
+    { id: 'T-02', est: 'L', depends: [], scope: ['src/shared.ts'] },
+  ], { mode: 'light' });
+  assert.equal(conflict.recommend, 'serial');
+  assert.equal(conflict.reason, 'scope_conflict');
+  assert.deepEqual(conflict.scopeConflicts, ['T-01 <-> T-02']);
+});
+
+test('ADR-0012: Zero-Spec fanout evaluates ROI, runs on isolated integration/<name> without touching main, and closes via tier2-verify', async (t) => {
+  const { baseTmp, repo, env } = initRepo(t, {
+    '.gitignore': '.claude/\n',
+    'src/modA.mjs': 'export const a = () => 1;\n',
+    'src/modB.mjs': 'export const b = () => 2;\n',
+    'test/modA.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; import { a } from "../src/modA.mjs"; test("a", () => assert.equal(a(), 1));\n',
+    'test/modB.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; import { b } from "../src/modB.mjs"; test("b", () => assert.equal(b(), 2));\n',
+  });
+  const mainBefore = sh(repo, 'rev-parse', 'HEAD');
+
+  const manifest = parseFanoutManifest({
+    name: 'wave-ab',
+    base: 'main',
+    slices: [
+      { id: 'T-01', title: 'Upgrade modA', scope: ['src/modA.mjs', 'test/modA.test.mjs'], verify: 'node --test test/modA.test.mjs', est: 'L' },
+      { id: 'T-02', title: 'Upgrade modB', scope: ['src/modB.mjs', 'test/modB.test.mjs'], verify: 'node --test test/modB.test.mjs', est: 'L' },
+    ],
+  });
+
+  // CLI --eval check
+  const mPath = path.join(baseTmp, 'manifest.json');
+  fs.writeFileSync(mPath, JSON.stringify({
+    name: 'wave-ab',
+    base: 'main',
+    slices: [
+      { id: 'T-01', title: 'Upgrade modA', scope: ['src/modA.mjs', 'test/modA.test.mjs'], verify: 'node --test test/modA.test.mjs', est: 'L' },
+      { id: 'T-02', title: 'Upgrade modB', scope: ['src/modB.mjs', 'test/modB.test.mjs'], verify: 'node --test test/modB.test.mjs', est: 'L' },
+    ],
+  }));
+  const evalCli = spawnSync(process.execPath, [PIPELINE_RUN, 'fanout', mPath, '--eval', '--cwd', repo, '--json'], { encoding: 'utf8', env });
+  assert.equal(evalCli.status, 0, evalCli.stderr);
+  const evalOut = JSON.parse(evalCli.stdout);
+  assert.equal(evalOut.recommendation, 'parallel');
+  assert.equal(evalOut.concurrency.netSpeedup >= 1.35, true);
+
+  // End-to-end Zero-Spec fanout via shared executor.mjs
+  const mockDriver = {
+    async runTask({ task, worktree }) {
+      const commit = (msg) => {
+        const res = spawnSync('git', ['commit', '-qm', msg, '-m', 'Pipeline-Role: gongbu'], {
+          cwd: worktree,
+          encoding: 'utf8',
+          env: { ...process.env, PASEO_AGENT_ID: '11111111-1111-4111-8111-111111111111' },
+        });
+        if (res.status !== 0) throw new Error(res.stderr || res.stdout);
+      };
+      if (task.id === 'T-01') {
+        fs.writeFileSync(path.join(worktree, 'src/modA.mjs'), 'export const a = () => 10;\n');
+        fs.writeFileSync(path.join(worktree, 'test/modA.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { a } from "../src/modA.mjs"; test("a", () => assert.equal(a(), 10));\n');
+        sh(worktree, 'add', '.');
+        commit('feat(T-01): modA=10');
+      } else {
+        fs.writeFileSync(path.join(worktree, 'src/modB.mjs'), 'export const b = () => 20;\n');
+        fs.writeFileSync(path.join(worktree, 'test/modB.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { b } from "../src/modB.mjs"; test("b", () => assert.equal(b(), 20));\n');
+        sh(worktree, 'add', '.');
+        commit('feat(T-02): modB=20');
+      }
+      return { ok: true };
+    },
+  };
+
+  const prevTel = process.env.PIPELINE_TELEMETRY;
+  process.env.PIPELINE_TELEMETRY = 'off';
+  let out;
+  try {
+    out = await runFanout({ manifest, cwd: repo, workerCap: 2, base: 'main', driver: mockDriver });
+  } finally {
+    if (prevTel === undefined) delete process.env.PIPELINE_TELEMETRY; else process.env.PIPELINE_TELEMETRY = prevTel;
+  }
+  assert.equal(out.ok, true, JSON.stringify(out, null, 2));
+  assert.equal(out.allDone, true);
+  assert.equal(out.closure?.kind, 'tier2-verify');
+  assert.equal(out.closure?.verdict, 'PASS');
+  // Main branch and primary checkout must remain completely untouched
+  assert.equal(sh(repo, 'rev-parse', 'HEAD'), mainBefore);
+  assert.equal(sh(repo, 'status', '--porcelain=v1'), '');
+});
+
+test('ADR-0012: unlabeled anchasi 1+1 budget blocks 3rd dispatch within 2h, excludes rapid crashes, and emits failover hint', (t) => {
+  const { baseTmp, repo } = initRepo(t, { 'src/app.mjs': 'export const x = 1;\n' });
+  const wt = path.join(baseTmp, 'wt-rev');
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/rev-cap', wt, 'main');
+  const wtReal = fs.realpathSync(wt);
+  const stateDir = path.join(baseTmp, 'state');
+  const pHome = path.join(baseTmp, 'paseo-home');
+  fs.mkdirSync(path.join(pHome, 'projects'), { recursive: true });
+  fs.writeFileSync(path.join(pHome, 'config.json'), JSON.stringify({
+    daemon: {
+      agentProfiles: [
+        { id: 'agent_profile_anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt', modeId: 'full-access', thinkingOptionId: 'high' },
+      ],
+    },
+  }));
+
+  const callRev = (title) => invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtReal,
+    tool_input: { provider: 'anchasi', title, initialPrompt: 'Review diff' },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+
+  const r1 = callRev('Tier2 评审 slice 1');
+  assert.equal(r1.permissionDecision, 'allow');
+  const r2 = callRev('复审 slice 1 @abc1234');
+  assert.equal(r2.permissionDecision, 'allow');
+  const r3 = callRev('第3次新建审查 slice 1');
+  assert.equal(r3.permissionDecision, 'deny');
+  assert.match(r3.permissionDecisionReason, /1\+1 per-delivery review budget reached/);
+
+  // Rapid crash (<90s) backend failures do not consume 1+1 budget and emit failover hint
+  const wtFail = path.join(baseTmp, 'wt-failover');
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/failover', wtFail, 'main');
+  const wtFailReal = fs.realpathSync(wtFail);
+  const encoded = wtFailReal.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
+  const agentsDir = path.join(pHome, 'agents', encoded);
+  fs.mkdirSync(agentsDir, { recursive: true });
+  const now = Date.now();
+  for (let i = 1; i <= 2; i += 1) {
+    fs.writeFileSync(path.join(agentsDir, `crash-${i}.json`), JSON.stringify({
+      provider: 'codex',
+      model: 'gpt',
+      lastStatus: 'closed',
+      createdAt: new Date(now - 60_000).toISOString(),
+      lastActivityAt: new Date(now - 50_000).toISOString(),
+    }));
+  }
+  const failoverCall = invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtFailReal,
+    tool_input: { provider: 'anchasi', title: 'Tier2 review retry', initialPrompt: 'Review diff' },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(failoverCall.permissionDecision, 'allow');
+  assert.match(failoverCall.additionalContext, /rapid codex\/gpt reviewer failures/i);
+  assert.match(failoverCall.additionalContext, /heterogeneous fallback/i);
+});
+
+test('ADR-0012: tier2-verify runs fast Red-Proof by default and surfaces cross-worktree overlap radar', (t) => {
+  const { baseTmp, repo, env } = initRepo(t, {
+    'src/calc.mjs': 'export const double = (n) => n * 2;\n',
+    'test/calc.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; import { double } from "../src/calc.mjs"; test("double", () => assert.equal(double(2), 4));\n',
+  });
+  const wt1 = path.join(baseTmp, 'wt-1');
+  const wt2 = path.join(baseTmp, 'wt-2');
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/wt1', wt1, 'main');
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/wt2', wt2, 'main');
+
+  // Sibling worktree wt2 also modifies src/calc.mjs
+  fs.writeFileSync(path.join(wt2, 'src/calc.mjs'), 'export const double = (n) => n + n;\n');
+  sh(wt2, 'add', '.');
+  sh(wt2, 'commit', '-qm', 'wt2 edit calc');
+
+  // wt1 upgrades double -> triple with real test
+  fs.writeFileSync(path.join(wt1, 'src/calc.mjs'), 'export const double = (n) => n * 3;\n');
+  fs.writeFileSync(path.join(wt1, 'test/calc.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { double } from "../src/calc.mjs"; test("triple", () => assert.equal(double(2), 6));\n');
+  sh(wt1, 'add', '.');
+  sh(wt1, 'commit', '-qm', 'wt1 change calc');
+
+  // Direct radar check & CLI radar
+  const radar = detectWorktreeOverlaps({ cwd: wt1, base: 'main' });
+  assert.equal(radar.overlaps.length, 1);
+  assert.equal(radar.overlaps[0].branch, 'feat/wt2');
+  assert.deepEqual(radar.overlaps[0].files, ['src/calc.mjs']);
+
+  const cliRadar = spawnSync(process.execPath, [PIPELINE_RUN, 'radar', '--base', 'main', '--cwd', wt1, '--json'], { encoding: 'utf8', env });
+  assert.equal(cliRadar.status, 0, cliRadar.stderr);
+  assert.equal(JSON.parse(cliRadar.stdout).overlaps.length, 1);
+
+  // tier2-verify runs fast Red-Proof by default (without --red-proof) and reports overlap advisory
+  const t2 = spawnSync(process.execPath, [
+    TIER2_VERIFY, 'main', '--verify', 'node --test test/calc.test.mjs', '--cwd', wt1, '--json',
+  ], { encoding: 'utf8', env });
+  assert.equal(t2.status, 0, t2.stderr + t2.stdout);
+  const t2Json = JSON.parse(t2.stdout);
+  assert.equal(t2Json.verdict, 'PASS');
+  assert.equal(t2Json.oracle?.redProof?.verdict, 'RED_PROVEN');
+  assert.ok(t2Json.advisories.some((a) => a.startsWith('ADVISORY_WORKTREE_OVERLAP:')));
+  assert.equal(t2Json.worktreeOverlaps.length, 1);
+});
+
+test('ADR-0012: risk-scan downgrades small presentation/logging diffs on money/persistence while keeping behavioral & auth hard', () => {
+  const presMoney = scanChanges({
+    entries: [{ status: 'M', file: 'packages/server/src/services/settlement-service.ts' }],
+    diffText: [
+      'diff --git a/packages/server/src/services/settlement-service.ts b/packages/server/src/services/settlement-service.ts',
+      '--- a/packages/server/src/services/settlement-service.ts',
+      '+++ b/packages/server/src/services/settlement-service.ts',
+      '@@ -10,2 +10,2 @@',
+      "-  label: 'Old summary',",
+      "+  label: 'New summary',",
+      "+  logger.info('rendered');",
+    ].join('\n'),
+  });
+  assert.equal(presMoney.reviewRequired, false);
+  assert.ok(presMoney.advisoryClasses.includes('money'));
+
+  // Behavioral edit on money stays strictly hard REVIEW_REQUIRED
+  const logicMoney = scanChanges({
+    entries: [{ status: 'M', file: 'packages/server/src/services/settlement-service.ts' }],
+    diffText: [
+      'diff --git a/packages/server/src/services/settlement-service.ts b/packages/server/src/services/settlement-service.ts',
+      '--- a/packages/server/src/services/settlement-service.ts',
+      '+++ b/packages/server/src/services/settlement-service.ts',
+      '@@ -10,1 +10,1 @@',
+      '-  if (item.status === "OPEN") return applyRule(item);',
+      '+  if (item.status !== "CLOSED") return applyRule(item);',
+    ].join('\n'),
+  });
+  assert.equal(logicMoney.reviewRequired, true);
+  assert.ok(logicMoney.classes.includes('money'));
+
+  // Auth path even with small label edit stays strictly hard REVIEW_REQUIRED
+  const presAuth = scanChanges({
+    entries: [{ status: 'M', file: 'packages/server/src/auth/guard.ts' }],
+    diffText: [
+      'diff --git a/packages/server/src/auth/guard.ts b/packages/server/src/auth/guard.ts',
+      '--- a/packages/server/src/auth/guard.ts',
+      '+++ b/packages/server/src/auth/guard.ts',
+      '@@ -10,1 +10,1 @@',
+      "-  message: 'Forbidden',",
+      "+  message: 'Access denied',",
+    ].join('\n'),
+  });
+  assert.equal(presAuth.reviewRequired, true);
+  assert.ok(presAuth.classes.includes('auth'));
+});
+
+test('ADR-0012: telemetry separates safety invariants from prunable heuristics and tracks fanout + overlap', (t) => {
+  assert.ok(SAFETY_INVARIANT_RULES.includes('worker_nested_dispatch'));
+  assert.ok(SAFETY_INVARIANT_RULES.includes('review_budget_exceeded'));
+  assert.equal(PRUNABLE_HEURISTIC_RULES.includes('test_blast'), false);
+  assert.equal(PRUNABLE_HEURISTIC_RULES.includes('worker_nested_dispatch'), false);
+
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-tel12-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const mf = path.join(tmp, 'metrics.jsonl');
+  recordEvent('fanout_eval', { verdict: 'parallel', ok: true, count: 2 }, { file: mf });
+  recordEvent('fanout_eval', { verdict: 'serial', ok: true, count: 2 }, { file: mf });
+  recordEvent('fanout_run', { ok: true, count: 2 }, { file: mf });
+  recordEvent('worktree_overlap', { count: 1 }, { file: mf });
+
+  const sum = summarizeTelemetry({ days: 30, file: mf });
+  assert.equal(sum.fanout.evals, 2);
+  assert.equal(sum.fanout.parallelRecommended, 1);
+  assert.equal(sum.fanout.serialRecommended, 1);
+  assert.equal(sum.fanout.passed, 1);
+  assert.equal(sum.worktreeOverlap.overlapsDetected, 1);
+  assert.equal(sum.pruneCandidates.includes('worker_nested_dispatch'), false);
+  assert.equal(sum.pruneCandidates.includes('test_blast'), false);
+});

@@ -669,10 +669,18 @@ test('tool guard checks repeated_failure before rewrite exit and expands ~ in ta
   }, { HOME: fakeHome, PIPELINE_TELEMETRY_FILE: tel, state });
   assert.match(cdOut.additionalContext, /avoid `cd` into the shared primary checkout/);
 
-  const gitCOut = guard({
+  // Read-only git -C to primary stays silent (ADR-0012); mutating git -C warns
+  const gitCReadOnly = guard({
     tool_name: 'Bash',
     cwd: wt,
     tool_input: { command: 'git -C ~/Codex/demo-repo status' },
+  }, { HOME: fakeHome, PIPELINE_TELEMETRY_FILE: tel, state });
+  assert.deepEqual(gitCReadOnly, {});
+
+  const gitCOut = guard({
+    tool_name: 'Bash',
+    cwd: wt,
+    tool_input: { command: 'git -C ~/Codex/demo-repo commit -m x' },
   }, { HOME: fakeHome, PIPELINE_TELEMETRY_FILE: tel, state });
   assert.match(gitCOut.additionalContext, /Avoid `git -C` mutating the primary checkout/);
 

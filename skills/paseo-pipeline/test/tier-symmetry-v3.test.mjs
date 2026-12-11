@@ -344,14 +344,11 @@ test('P1 tier-gate blocks giant >=800-line files and >5 test blast files', (t) =
   assert.equal(vGiant.reasonCode, 'large_file');
   assert.match(vGiant.reason, /≥800 行/);
 
-  // Test blast: 5 test files allowed, 6th triggers ask (test_blast)
-  for (let i = 1; i <= 5; i += 1) {
+  // Tests remain uncounted even beyond 5 files (test_blast retired in ADR-0012; assertion weakening stays guarded by risk-scan)
+  for (let i = 1; i <= 6; i += 1) {
     const vTest = assessTierGate({ target: path.join(root, 'test', `f${i}.test.mjs`), sessionId: 's-tests' });
     assert.equal(vTest.verdict, 'allow', `test ${i} should allow`);
   }
-  const vBlast = assessTierGate({ target: path.join(root, 'test', 'f6.test.mjs'), sessionId: 's-tests' });
-  assert.equal(vBlast.verdict, 'ask');
-  assert.equal(vBlast.reasonCode, 'test_blast');
 });
 
 test('P0 telemetry prevents default-file writes in test runner context and report summarizes cross-tier north-star metrics', (t) => {
@@ -605,8 +602,8 @@ test('tier2-verify reuses SHA-bound verify receipt across record-review, invalid
   git(wt, 'add', '.');
   git(wt, 'commit', '-qm', 'auth change + test');
 
-  // 1) First run: executes verify command once -> REVIEW_REQUIRED, writes receipt
-  const first = runNode(TIER2_VERIFY, wt, ['main', '--change-dir', chg, '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
+  // 1) First run: executes verify command once -> REVIEW_REQUIRED, writes receipt (--no-red-proof isolates verify-cache counter)
+  const first = runNode(TIER2_VERIFY, wt, ['main', '--change-dir', chg, '--no-red-proof', '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
   assert.equal(first.status, 0, first.stderr + first.stdout);
   const firstJson = JSON.parse(first.stdout);
   assert.equal(firstJson.verdict, 'REVIEW_REQUIRED');
@@ -617,7 +614,7 @@ test('tier2-verify reuses SHA-bound verify receipt across record-review, invalid
   const rec = runNode(PIPELINE_RUN, wt, ['record-review', '--mode', 'tier2', '--verdict', 'PASS', '--reviewer', 'anchasi-cache', '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
   assert.equal(rec.status, 0, rec.stderr);
 
-  const second = runNode(TIER2_VERIFY, wt, ['main', '--change-dir', chg, '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
+  const second = runNode(TIER2_VERIFY, wt, ['main', '--change-dir', chg, '--no-red-proof', '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
   assert.equal(second.status, 0, second.stderr + second.stdout);
   const secondJson = JSON.parse(second.stdout);
   assert.equal(secondJson.verdict, 'PASS');
@@ -626,7 +623,7 @@ test('tier2-verify reuses SHA-bound verify receipt across record-review, invalid
   assert.equal(fs.readFileSync(countFile, 'utf8'), '1');
 
   // 2) --no-cache forces re-execution
-  const forced = runNode(TIER2_VERIFY, wt, ['main', '--change-dir', chg, '--no-cache', '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
+  const forced = runNode(TIER2_VERIFY, wt, ['main', '--change-dir', chg, '--no-cache', '--no-red-proof', '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
   assert.equal(forced.status, 0, forced.stderr + forced.stdout);
   assert.equal(JSON.parse(forced.stdout).verifyCached, false);
   assert.equal(fs.readFileSync(countFile, 'utf8'), '2');
@@ -635,7 +632,7 @@ test('tier2-verify reuses SHA-bound verify receipt across record-review, invalid
   fs.appendFileSync(path.join(wt, 'src/auth/gate.mjs'), 'export const extra = 1;\n');
   git(wt, 'add', 'src/auth/gate.mjs');
   git(wt, 'commit', '-qm', 'new tip');
-  const afterCommit = runNode(TIER2_VERIFY, wt, ['main', '--change-dir', chg, '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
+  const afterCommit = runNode(TIER2_VERIFY, wt, ['main', '--change-dir', chg, '--no-red-proof', '--json'], { PIPELINE_TELEMETRY_FILE: telFile });
   assert.equal(afterCommit.status, 0, afterCommit.stderr + afterCommit.stdout);
   assert.equal(JSON.parse(afterCommit.stdout).verifyCached, false);
   assert.equal(fs.readFileSync(countFile, 'utf8'), '3');

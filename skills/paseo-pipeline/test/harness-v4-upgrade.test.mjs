@@ -167,7 +167,7 @@ test('Phase 1: risk-scan calibrates non-behavioral hunks, 1-for-1 assertion upda
   assert.equal(proseRewrite.reviewRequired, false);
 });
 
-test('Phase 1: surgical large_file tolerance allows single-file <=25/<=40 Edit while preserving asks', (t) => {
+test('Phase 1: surgical large_file tolerance allows <=40/<=80 Edit (incl. multi-file Tier 1) while preserving asks', (t) => {
   const { baseTmp, repo, env } = initGitRepo(t, {
     'src/big.js': `${Array.from({ length: 850 }, (_, i) => `export const v${i} = ${i};`).join('\n')}\n`,
     'src/small.js': 'export const ok = 1;\n',
@@ -181,15 +181,15 @@ test('Phase 1: surgical large_file tolerance allows single-file <=25/<=40 Edit w
   });
 
   const big = path.join(repo, 'src/big.js');
-  const v1 = assessTierGate({ target: big, sessionId: 's-surg', editLines: 12, isFullWrite: false });
+  const v1 = assessTierGate({ target: big, sessionId: 's-surg', editLines: 30, isFullWrite: false });
   assert.equal(v1.verdict, 'allow');
   assert.equal(v1.note, 'surgical_large_file_edit');
 
-  const v2 = assessTierGate({ target: big, sessionId: 's-surg', editLines: 20, isFullWrite: false });
+  const v2 = assessTierGate({ target: big, sessionId: 's-surg', editLines: 35, isFullWrite: false });
   assert.equal(v2.verdict, 'allow');
 
-  // Cumulative 12 + 20 + 15 = 47 > 40 -> asks large_file
-  const v3 = assessTierGate({ target: big, sessionId: 's-surg', editLines: 15, isFullWrite: false });
+  // Cumulative 30 + 35 + 20 = 85 > 80 -> asks large_file
+  const v3 = assessTierGate({ target: big, sessionId: 's-surg', editLines: 20, isFullWrite: false });
   assert.equal(v3.verdict, 'ask');
   assert.equal(v3.reasonCode, 'large_file');
 
@@ -206,11 +206,13 @@ test('Phase 1: surgical large_file tolerance allows single-file <=25/<=40 Edit w
   });
   assert.equal(JSON.parse(hookWrite.stdout).hookSpecificOutput.permissionDecision, 'ask');
 
-  // Multi-file session forbids surgical exemption on big.js
+  // Multi-file Tier 1 session allows small surgical edit on monolith within <=40/<=80 budget, asks if >40
   assessTierGate({ target: path.join(repo, 'src/small.js'), sessionId: 's-multi', editLines: 1, isFullWrite: false });
-  const vMulti = assessTierGate({ target: big, sessionId: 's-multi', editLines: 5, isFullWrite: false });
-  assert.equal(vMulti.verdict, 'ask');
-  assert.equal(vMulti.reasonCode, 'large_file');
+  const vMultiSmall = assessTierGate({ target: big, sessionId: 's-multi', editLines: 10, isFullWrite: false });
+  assert.equal(vMultiSmall.verdict, 'allow');
+  const vMultiHuge = assessTierGate({ target: big, sessionId: 's-multi', editLines: 45, isFullWrite: false });
+  assert.equal(vMultiHuge.verdict, 'ask');
+  assert.equal(vMultiHuge.reasonCode, 'large_file');
 });
 
 test('Phase 1+3: tier2-verify supports scratch tolerance, --working-tree, fast-first fail-fast, and --auto-review', (t) => {

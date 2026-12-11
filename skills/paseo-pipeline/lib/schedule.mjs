@@ -10,6 +10,11 @@ export const DEFAULT_MODEL = {
 };
 
 export const MIN_WIDE_SPEEDUP = 1.6;
+export const CONCURRENCY_POLICY = {
+  light: { minTasks: 2, minWidth: 2, minSerialMin: 30, minNetSpeedup: 1.35, overheadBaseMin: 5, perTaskOverheadMin: 1.5 },
+  full: { minTasks: 4, minWidth: 2, minSerialMin: 60, minNetSpeedup: 1.45, overheadBaseMin: 35, perTaskOverheadMin: 2 },
+  contextHygiene: { minNetSpeedup: 1.2, minDiffLines: 400, minTotalWeight: 7.5 },
+};
 export const LIVE_MODEL = {
   redMin: 0,
   reviewMin: { strict: 0, standard: 0, deferred: 0, mechanical: 0 },
@@ -113,6 +118,114 @@ export function weightedSpeedup(tasks, model) {
   const serial = tasks.reduce((sum, task) => sum + nodeCost(task, resolved), 0);
   const path = weightedCriticalPath(tasks, resolved).minutes;
   return path > 0 ? Number((serial / path).toFixed(2)) : 0;
+}
+
+function dispatchWaveMaxWidth(tasks) {
+  const known = byId(tasks);
+  const memo = new Map();
+  const visiting = new Set();
+  const depthOf = (task) => {
+    if (memo.has(task.id)) return memo.get(task.id);
+    if (visiting.has(task.id)) return 1;
+    visiting.add(task.id);
+    let maxParent = 0;
+    for (const depId of dispatchDeps(task, tasks)) {
+      const parent = known.get(depId);
+      if (parent && parent.id !== task.id) maxParent = Math.max(maxParent, depthOf(parent));
+    }
+    visiting.delete(task.id);
+    const d = maxParent + 1;
+    memo.set(task.id, d);
+    return d;
+  };
+  const counts = new Map();
+  for (const task of tasks) {
+    const w = depthOf(task);
+    counts.set(w, (counts.get(w) || 0) + 1);
+  }
+  return counts.size ? Math.max(...counts.values()) : 0;
+}
+
+/**
+ * Orthogonal concurrency ROI evaluator (ADR-0012):
+ * Accounts for fixed + per-task orchestration overhead (`netSpeedup`) and context-hygiene splitting
+ * (preventing single-session compaction on heavy multi-slice changes), independent of OpenSpec ceremony.
+ */
+export function assessConcurrency(tasks, { mode = 'light', model = LIVE_MODEL, estimatedDiffLines = null } = {}) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const pol = CONCURRENCY_POLICY[mode === 'full' ? 'full' : 'light'];
+  const ch = CONCURRENCY_POLICY.contextHygiene;
+  const resolved = resolveModel(model);
+  const serialMin = Number(list.reduce((sum, task) => sum + nodeCost(task, resolved), 0).toFixed(2));
+  const criticalMin = Number(weightedCriticalPath(list, resolved).minutes.toFixed(2));
+  const rawSpeedup = criticalMin > 0 ? Number((serialMin / criticalMin).toFixed(2)) : 0;
+  const maxWidth = dispatchWaveMaxWidth(list);
+  const overheadMin = list.length ? Number((pol.overheadBaseMin + list.length * pol.perTaskOverheadMin).toFixed(2)) : 0;
+  const netSpeedup = (criticalMin + overheadMin) > 0 ? Number((serialMin / (criticalMin + overheadMin)).toFixed(2)) : 0;
+  const totalWeight = Number(list.reduce((sum, task) => sum + taskWeight(task), 0).toFixed(2));
+
+  // Detect unordered scope overlaps that would serialize parallel workers.
+  const known = byId(list);
+  const reaches = (fromId, targetId) => {
+    const stack = [...(known.get(fromId)?.depends || []), ...(known.get(fromId)?.uses || [])];
+    const seen = new Set();
+    while (stack.length) {
+      const id = stack.pop();
+      if (id === targetId) return true;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const node = known.get(id);
+      if (node) stack.push(...(node.depends || []), ...(node.uses || []));
+    }
+    return false;
+  };
+  const scopeConflicts = [];
+  for (let i = 0; i < list.length; i += 1) {
+    for (let j = i + 1; j < list.length; j += 1) {
+      const [a, b] = [list[i], list[j]];
+      if (reaches(a.id, b.id) || reaches(b.id, a.id)) continue;
+      const overlap = (a.scope || []).some((sa) => (b.scope || []).some((sb) => pathWithin(sa, sb)));
+      if (overlap) scopeConflicts.push(`${a.id} <-> ${b.id}`);
+    }
+  }
+
+  const contextHygiene = list.length >= pol.minTasks
+    && maxWidth >= pol.minWidth
+    && scopeConflicts.length === 0
+    && netSpeedup >= ch.minNetSpeedup
+    && ((typeof estimatedDiffLines === 'number' && Number.isFinite(estimatedDiffLines) && estimatedDiffLines >= ch.minDiffLines)
+      || totalWeight >= ch.minTotalWeight);
+
+  let recommend = 'serial';
+  let reason = 'below_net_speedup';
+  if (list.length < pol.minTasks) reason = 'insufficient_tasks';
+  else if (maxWidth < pol.minWidth) reason = 'insufficient_width';
+  else if (scopeConflicts.length > 0) reason = 'scope_conflict';
+  else if (serialMin < pol.minSerialMin) reason = 'below_min_serial';
+  else if (netSpeedup >= pol.minNetSpeedup) {
+    recommend = 'parallel';
+    reason = 'net_speedup_met';
+  } else if (contextHygiene) {
+    recommend = 'parallel';
+    reason = 'context_hygiene_override';
+  }
+
+  return {
+    mode: mode === 'full' ? 'full' : 'light',
+    recommend,
+    reason,
+    tasks: list.length,
+    maxWidth,
+    serialMin,
+    criticalMin,
+    overheadMin,
+    rawSpeedup,
+    netSpeedup,
+    totalWeight,
+    contextHygiene,
+    scopeConflicts,
+    thresholds: { ...pol },
+  };
 }
 
 // Longest path starting at each task over a dependency function, used to order the ready frontier

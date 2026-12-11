@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { parseOptions, planOptions } from './lib/cli.mjs';
 import {
   runGit, gitMaybe, listWorktreesMaybe, worktreeForBranch, primaryWorktree,
-  gitDirOf, commonGitDir, repoTopLevel, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw, commitFilesZ,
+  gitDirOf, commonGitDir, repoTopLevel, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw, commitFilesZ, detectWorktreeOverlaps,
 } from './lib/git.mjs';
 import { realOrResolved, existingAncestor, walkFiles } from './lib/paths.mjs';
 
@@ -18,6 +18,8 @@ const [command, ...rest] = process.argv.slice(2);
 const USAGE_HELP = {
   plan: 'plan <change-dir> [--json] [--worker-cap N] [--idle-minutes N]',
   execute: 'execute <change-dir> [--mode auto|light|full] [--worker-cap N] [--max-steers N] [--strict-oracle] [--auto-final] [--dry-run] [--once] [--base main] [--json]',
+  fanout: 'fanout <manifest.json> [--eval] [--dry-run] [--force] [--worker-cap N] [--max-steers N] [--strict-oracle] [--base main] [--cwd <dir>] [--json]',
+  radar: 'radar [--base main] [--cwd <dir>] [--json]',
   merge: 'merge <change-dir> <task-id> [--timeout=ms] [--allow-attempt-over] [--allow-test-infra] [--strict-oracle]',
   status: 'status <change-dir> [--json]',
   cleanup: 'cleanup <change-dir> [--json] [--change <name>]',
@@ -550,6 +552,8 @@ if (command === 'acceptance') {
     if (s.mergeTask.total) lines.push(`- merge_task: total=${s.mergeTask.total} pass=${s.mergeTask.pass} fail=${s.mergeTask.fail}`);
     if (s.cp2Merge.total) lines.push(`- cp2_merge: total=${s.cp2Merge.total} pass=${s.cp2Merge.pass} fail=${s.cp2Merge.fail} drift_synced=${s.cp2Merge.driftSynced}`);
     if (s.reviews.total) lines.push(`- reviews: total=${s.reviews.total} pass=${s.reviews.pass} blocked=${s.reviews.blocked} incomplete=${s.reviews.incomplete} human_accept=${s.reviews.humanAccept}`);
+    if (s.fanout?.evals || s.fanout?.runs) lines.push(`- fanout: evals=${s.fanout.evals} (parallel=${s.fanout.parallelRecommended}, serial=${s.fanout.serialRecommended}) runs=${s.fanout.runs} (pass=${s.fanout.passed}, fail=${s.fanout.failed})`);
+    if (s.worktreeOverlap?.overlapsDetected) lines.push(`- worktree_overlap: detected=${s.worktreeOverlap.overlapsDetected}`);
     const ns = s.northStar || {};
     const nsItems = [['tier2_pass', ns.tier2PassRate], ['worker_pass', ns.workerFirstPassRate], ['merge_pass', ns.mergePassRate], ['tier3_handoff', ns.tier3HandoffRate]].filter(([, v]) => v !== null).map(([k, v]) => `${k}=${v}%`);
     if (nsItems.length) lines.push(`- north_star: ${nsItems.join(', ')}`);
@@ -1223,6 +1227,47 @@ if (command === 'acceptance') {
   emitOut(parsed.options.json, { ok: true, outPath, ...generated }, () => {
     console.log(outPath ? `[repo-map] wrote ${outPath} (${generated.markdown.length}B)` : generated.markdown);
   });
+} else if (command === 'fanout') {
+  const parsed = parseOrDie({ eval: 'boolean', 'dry-run': 'boolean', force: 'boolean', 'worker-cap': 'value', 'max-steers': 'value', 'strict-oracle': 'boolean', base: 'value', cwd: 'value', 'poll-timeout': 'value', timeout: 'value', json: 'boolean' });
+  const manifestPath = parsed.positional[0];
+  if (!manifestPath || parsed.positional.length > 1) die(`Usage: pipeline-run.mjs ${USAGE_HELP.fanout}`);
+  if (!fs.existsSync(manifestPath)) die(`missing fanout manifest: ${manifestPath}`, 3);
+  const { parseFanoutManifest, evaluateFanout, runFanout } = await import('./lib/fanout.mjs');
+  let manifest;
+  try { manifest = parseFanoutManifest(fs.readFileSync(manifestPath, 'utf8')); }
+  catch (err) { die(`invalid fanout manifest: ${err.message}`, 2); }
+  const targetCwd = path.resolve(parsed.options.cwd || process.cwd());
+  if (parsed.options.eval) {
+    const ev = evaluateFanout(manifest, { cwd: targetCwd });
+    emitOut(parsed.options.json, ev, () => {
+      console.log(`[fanout eval] ${ev.name}: recommendation=${ev.recommendation} reason=${ev.concurrency.reason} netSpeedup=${ev.concurrency.netSpeedup}x (raw=${ev.concurrency.rawSpeedup}x, overhead=${ev.concurrency.overheadMin}m, contextHygiene=${ev.concurrency.contextHygiene})`);
+      for (const e of ev.errors) console.error(`ERROR ${e}`);
+      for (const o of ev.worktreeOverlaps) console.log(`ADVISE worktree overlap with ${o.branch}: ${o.files.join(', ')}`);
+      console.log(`NEXT: ${ev.nextAction}`);
+    });
+    process.exit(ev.ok ? 0 : 1);
+  }
+  const numOpt = (k, def) => (parsed.options[k] !== undefined ? Number(parsed.options[k]) : def);
+  const out = await runFanout({
+    manifest, cwd: targetCwd, dryRun: Boolean(parsed.options['dry-run']), force: Boolean(parsed.options.force),
+    workerCap: numOpt('worker-cap', 3), maxSteers: numOpt('max-steers', 1), strictOracle: Boolean(parsed.options['strict-oracle']),
+    base: parsed.options.base || null, pollTimeoutSec: numOpt('poll-timeout', 600), timeoutMs: numOpt('timeout', 1_800_000),
+  });
+  emitOut(parsed.options.json, out, () => {
+    console.log(`[fanout] ${manifest.name}: ok=${out.ok}${out.dryRun ? ' (dry-run)' : ''}${out.stage ? ` stage=${out.stage}` : ''}`);
+    if (out.error) console.error(out.error);
+    if (out.wouldDispatch) console.log(`wouldDispatch=[${out.wouldDispatch.join(', ')}]`);
+  });
+  process.exit(out.ok ? 0 : 1);
+} else if (command === 'radar') {
+  const parsed = parseOrDie({ base: 'value', cwd: 'value', json: 'boolean' });
+  if (parsed.positional.length > 0) die(`Usage: pipeline-run.mjs ${USAGE_HELP.radar}`);
+  const targetCwd = path.resolve(parsed.options.cwd || process.cwd());
+  const out = detectWorktreeOverlaps({ cwd: targetCwd, base: parsed.options.base || null });
+  emitOut(parsed.options.json, out, () => {
+    console.log(`[radar] worktree=${out.currentWorktree || 'none'} base=${out.base || 'none'} checked=${out.checkedWorktrees} overlaps=${out.overlaps.length}`);
+    for (const o of out.overlaps) console.log(`OVERLAP ${o.branch} (${o.worktree}): ${o.files.join(', ')}`);
+  });
 } else {
-  die('usage: pipeline-run.mjs plan|execute|prepare-author|prepare-integration|prepare-task|hydrate|record-review|merge|cp2-merge|tier2-merge|tier2-ship|status|cleanup|inspect|freeze|profiles|preflight|scenarios|acceptance|worker-check|tier2-verify|oracle-check|repo-map|escalate-tier2|brief|risk-scan|install-hook|role-spec|report ...', 2);
+  die('usage: pipeline-run.mjs plan|execute|fanout|radar|prepare-author|prepare-integration|prepare-task|hydrate|record-review|merge|cp2-merge|tier2-merge|tier2-ship|status|cleanup|inspect|freeze|profiles|preflight|scenarios|acceptance|worker-check|tier2-verify|oracle-check|repo-map|escalate-tier2|brief|risk-scan|install-hook|role-spec|report ...', 2);
 }
