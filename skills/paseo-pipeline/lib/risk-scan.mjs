@@ -40,7 +40,10 @@ const PASSIVE_DOMAIN_PATH = /(?:^|\/)(?:types?|dtos?|interfaces?|constants?|labe
 const UI_PATH_RULE_SKIP = new Set(['money', 'persistence', 'external-write']);
 const COMMENT_ONLY_LINE = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!))/;
 const NON_BEHAVIORAL_LINE = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!)|import\s+(?:type\s+)?[\w*{]|import\s*['"]|export\s+(?:type|interface)\b|type\s+\w+\s*=|interface\s+\w+\s*[{<]|console\.(?:log|debug|info)\s*\(|logger\.(?:debug|info|trace)\s*\(|(?:readonly\s+)?[A-Za-z_]\w*\??\s*:\s*(?:string|number|boolean|unknown|any|void|never|null|undefined|Record<|Array<)[^=;{}]*;|\}$)/;
-const PRESENTATION_ONLY_LINE = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!)|import\s+(?:type\s+)?[\w*{]|import\s*['"]|export\s+(?:type|interface)\b|type\s+\w+\s*=|interface\s+\w+\s*[{<]|console\.(?:log|debug|info|warn)\s*\(|logger\.(?:debug|info|trace|warn)\s*\(|(?:label|title|message|placeholder|description|hint|tooltip|caption|className|aria-[a-z-]+)\s*[:=]\s*['"`][^'"`]*['"`]\s*[,;]?\s*$|\}$)/i;
+const SIMPLE_LOG_ARG = `(?:(?:'[^'\\\\;()]*'|"[^"\\\\;()]*"|\`[^\`\\\\;()$]*\`|[A-Za-z_][A-Za-z0-9_.]*|\\d+(?:\\.\\d+)?|true|false|null|undefined))`;
+const SIMPLE_LOG_CALL = new RegExp(`^\\s*(?:console\\.(?:log|debug|info|warn)|logger\\.(?:debug|info|trace|warn))\\s*\\(\\s*(?:${SIMPLE_LOG_ARG}(?:\\s*,\\s*${SIMPLE_LOG_ARG})*)?\\s*\\)\\s*;?\\s*$`);
+const PRESENTATION_PROP_LINE = /^\s*(?:label|title|message|placeholder|description|hint|tooltip|caption|className|aria-[a-z-]+)\s*[:=]\s*(?:'[^'\\;]*'|"[^"\\;]*"|`[^`\\;$]*`)\s*[,;]?\s*$/i;
+const STRICT_NON_BEHAVIORAL_WHOLE_LINE = /^\s*(?:\/\/.*|\/\*.*\*\/|\*(?:\/|\s.*)?|#(?!!).*|import\s+(?:type\s+)?[\w*{},\s]+\s+from\s+['"][^'"]+['"]\s*;?|import\s+['"][^'"]+['"]\s*;?|export\s+(?:type|interface)\s+[A-Za-z_]\w*[^;]*;?|(?:readonly\s+)?[A-Za-z_]\w*\??\s*:\s*(?:string|number|boolean|unknown|any|void|never|null|undefined|Record<[^=;{}]*>|Array<[^=;{}]*>)\s*;|\}\s*;?)\s*$/;
 const MONOLITH_PATH_DOWNGRADE_CLASSES = new Set(['money', 'persistence']);
 
 function allChangedLinesNonBehavioral(changedLines) {
@@ -50,7 +53,8 @@ function allChangedLinesNonBehavioral(changedLines) {
 
 function isSmallPresentationOnlyDiff(changedLines) {
   const nonEmpty = changedLines.filter((l) => l.trim().length > 0);
-  return nonEmpty.length > 0 && nonEmpty.length <= 20 && nonEmpty.every((l) => PRESENTATION_ONLY_LINE.test(l));
+  return nonEmpty.length > 0 && nonEmpty.length <= 20
+    && nonEmpty.every((l) => STRICT_NON_BEHAVIORAL_WHOLE_LINE.test(l) || SIMPLE_LOG_CALL.test(l) || PRESENTATION_PROP_LINE.test(l));
 }
 
 const normalizeAssertionLine = (line) => line.replace(/;+\s*$/, '').replace(/['"`]/g, "'")

@@ -11,6 +11,7 @@ import { assessConcurrency } from '../lib/schedule.mjs';
 import { parseFanoutManifest, evaluateFanout, runFanout } from '../lib/fanout.mjs';
 import { detectWorktreeOverlaps } from '../lib/git.mjs';
 import { scanChanges } from '../lib/risk-scan.mjs';
+import { assessTierGate, assessStop, takeSnapshot } from '../lib/tier-gate.mjs';
 import { SAFETY_INVARIANT_RULES, PRUNABLE_HEURISTIC_RULES, recordEvent, summarizeTelemetry } from '../lib/telemetry.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -104,7 +105,7 @@ test('ADR-0012: assessConcurrency models fixed overhead (netSpeedup), 2-track li
   assert.equal(serialChain.recommend, 'serial');
   assert.equal(serialChain.reason, 'insufficient_width');
 
-  // 5. Unordered overlapping scope -> scope_conflict
+  // 5. Unordered overlapping scope (including Uses-only pair on same write scope) -> scope_conflict
   const conflict = assessConcurrency([
     { id: 'T-01', est: 'L', depends: [], scope: ['src/shared.ts'] },
     { id: 'T-02', est: 'L', depends: [], scope: ['src/shared.ts'] },
@@ -112,6 +113,14 @@ test('ADR-0012: assessConcurrency models fixed overhead (netSpeedup), 2-track li
   assert.equal(conflict.recommend, 'serial');
   assert.equal(conflict.reason, 'scope_conflict');
   assert.deepEqual(conflict.scopeConflicts, ['T-01 <-> T-02']);
+
+  const usesConflict = assessConcurrency([
+    { id: 'T-01', est: 'L', depends: [], scope: ['src/shared.ts'] },
+    { id: 'T-02', est: 'L', depends: [], uses: ['T-01'], scope: ['src/shared.ts'] },
+  ], { mode: 'light' });
+  assert.equal(usesConflict.recommend, 'serial');
+  assert.equal(usesConflict.reason, 'scope_conflict');
+  assert.deepEqual(usesConflict.scopeConflicts, ['T-01 <-> T-02']);
 });
 
 test('ADR-0012: Zero-Spec fanout evaluates ROI, runs on isolated integration/<name> without touching main, and closes via tier2-verify', async (t) => {
@@ -190,6 +199,29 @@ test('ADR-0012: Zero-Spec fanout evaluates ROI, runs on isolated integration/<na
   // Main branch and primary checkout must remain completely untouched
   assert.equal(sh(repo, 'rev-parse', 'HEAD'), mainBefore);
   assert.equal(sh(repo, 'status', '--porcelain=v1'), '');
+
+  // Re-running fanout against completed integration/<name> must refuse overwrite (existing_fanout_state)
+  const rerunBlocked = await runFanout({ manifest, cwd: repo, workerCap: 2, base: 'main', driver: mockDriver });
+  assert.equal(rerunBlocked.ok, false);
+  assert.equal(rerunBlocked.stage, 'existing_fanout_state');
+
+  // Dirty existing integration/<name> worktree must refuse before touching files
+  const dirtyManifest = parseFanoutManifest({
+    name: 'wave-dirty',
+    base: 'main',
+    slices: [
+      { id: 'T-01', title: 'A', scope: ['src/modA.mjs'], verify: 'node --test test/modA.test.mjs', est: 'L' },
+      { id: 'T-02', title: 'B', scope: ['src/modB.mjs'], verify: 'node --test test/modB.test.mjs', est: 'L' },
+    ],
+  });
+  const dirtyWt = path.join(repo, '.claude', 'worktrees', 'integration-wave-dirty');
+  fs.mkdirSync(path.dirname(dirtyWt), { recursive: true });
+  sh(repo, 'worktree', 'add', '-q', '-b', 'integration/wave-dirty', dirtyWt, 'main');
+  fs.writeFileSync(path.join(dirtyWt, 'unrelated.txt'), 'staged unrelated\n');
+  sh(dirtyWt, 'add', 'unrelated.txt');
+  const dirtyBlocked = await runFanout({ manifest: dirtyManifest, cwd: repo, workerCap: 2, base: 'main', driver: mockDriver });
+  assert.equal(dirtyBlocked.ok, false);
+  assert.equal(dirtyBlocked.stage, 'dirty_integration');
 });
 
 test('ADR-0012: unlabeled anchasi 1+1 budget blocks 3rd dispatch within 2h, excludes rapid crashes, and emits failover hint', (t) => {
@@ -222,28 +254,61 @@ test('ADR-0012: unlabeled anchasi 1+1 budget blocks 3rd dispatch within 2h, excl
   assert.equal(r3.permissionDecision, 'deny');
   assert.match(r3.permissionDecisionReason, /1\+1 per-delivery review budget reached/);
 
-  // Rapid crash (<90s) backend failures do not consume 1+1 budget and emit failover hint
+  // Unrelated short-lived closed agents with same provider MUST NOT grant extra review slots
+  const wtUnrel = path.join(baseTmp, 'wt-unrel');
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/unrel', wtUnrel, 'main');
+  const wtUnrelReal = fs.realpathSync(wtUnrel);
+  const encodedUnrel = wtUnrelReal.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
+  const unrelAgentsDir = path.join(pHome, 'agents', encodedUnrel);
+  fs.mkdirSync(unrelAgentsDir, { recursive: true });
+  const nowUnrel = Date.now();
+  for (let i = 1; i <= 2; i += 1) {
+    fs.writeFileSync(path.join(unrelAgentsDir, `unrel-${i}.json`), JSON.stringify({
+      id: `unrel-${i}`,
+      provider: 'codex',
+      model: 'gpt',
+      title: `Quick Q&A ${i}`,
+      lastStatus: 'closed',
+      createdAt: new Date(nowUnrel - 20_000).toISOString(),
+      lastActivityAt: new Date(nowUnrel - 15_000).toISOString(),
+    }));
+  }
+  const callUnrel = (title) => invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtUnrelReal,
+    tool_input: { provider: 'anchasi', title, initialPrompt: 'Review diff' },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(callUnrel('Tier2 review 1').permissionDecision, 'allow');
+  assert.equal(callUnrel('Tier2 review 2').permissionDecision, 'allow');
+  assert.equal(callUnrel('Tier2 review 3').permissionDecision, 'deny');
+
+  // Correlated rapid reviewer crashes (<90s) stay exempt from 1+1 budget and emit failover hint
   const wtFail = path.join(baseTmp, 'wt-failover');
   sh(repo, 'worktree', 'add', '-q', '-b', 'feat/failover', wtFail, 'main');
   const wtFailReal = fs.realpathSync(wtFail);
   const encoded = wtFailReal.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
   const agentsDir = path.join(pHome, 'agents', encoded);
   fs.mkdirSync(agentsDir, { recursive: true });
-  const now = Date.now();
-  for (let i = 1; i <= 2; i += 1) {
-    fs.writeFileSync(path.join(agentsDir, `crash-${i}.json`), JSON.stringify({
-      provider: 'codex',
-      model: 'gpt',
-      lastStatus: 'closed',
-      createdAt: new Date(now - 60_000).toISOString(),
-      lastActivityAt: new Date(now - 50_000).toISOString(),
-    }));
-  }
-  const failoverCall = invokeHook(TOOL_GUARD, {
+  const callFail = (title) => invokeHook(TOOL_GUARD, {
     tool_name: 'mcp__paseo__create_agent',
     cwd: wtFailReal,
-    tool_input: { provider: 'anchasi', title: 'Tier2 review retry', initialPrompt: 'Review diff' },
+    tool_input: { provider: 'anchasi', title, initialPrompt: 'Review diff' },
   }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(callFail('Tier2 review crash 1').permissionDecision, 'allow');
+  const t1 = Date.now();
+  fs.writeFileSync(path.join(agentsDir, 'crash-1.json'), JSON.stringify({
+    id: 'crash-1', provider: 'codex', model: 'gpt', title: 'Tier2 review crash 1',
+    labels: { 'pipeline.role': 'anchasi' }, lastStatus: 'closed',
+    createdAt: new Date(t1 + 500).toISOString(), lastActivityAt: new Date(t1 + 5_000).toISOString(),
+  }));
+  assert.equal(callFail('Tier2 review crash 2').permissionDecision, 'allow');
+  const t2 = Date.now();
+  fs.writeFileSync(path.join(agentsDir, 'crash-2.json'), JSON.stringify({
+    id: 'crash-2', provider: 'codex', model: 'gpt', title: 'Tier2 review crash 2',
+    labels: { 'pipeline.role': 'anchasi' }, lastStatus: 'closed',
+    createdAt: new Date(t2 + 500).toISOString(), lastActivityAt: new Date(t2 + 5_000).toISOString(),
+  }));
+  const failoverCall = callFail('Tier2 review retry 3');
   assert.equal(failoverCall.permissionDecision, 'allow');
   assert.match(failoverCall.additionalContext, /rapid codex\/gpt reviewer failures/i);
   assert.match(failoverCall.additionalContext, /heterogeneous fallback/i);
@@ -323,6 +388,21 @@ test('ADR-0012: risk-scan downgrades small presentation/logging diffs on money/p
   assert.equal(logicMoney.reviewRequired, true);
   assert.ok(logicMoney.classes.includes('money'));
 
+  // Behavioral code trailing a logger.warn() call MUST remain hard REVIEW_REQUIRED!
+  const sneakyLogThrow = scanChanges({
+    entries: [{ status: 'M', file: 'packages/server/src/services/settlement-service.ts' }],
+    diffText: [
+      'diff --git a/packages/server/src/services/settlement-service.ts b/packages/server/src/services/settlement-service.ts',
+      '--- a/packages/server/src/services/settlement-service.ts',
+      '+++ b/packages/server/src/services/settlement-service.ts',
+      '@@ -10,1 +10,1 @@',
+      "-  logger.warn('old');",
+      "+  logger.warn('new'); throw new Error('stop processing');",
+    ].join('\n'),
+  });
+  assert.equal(sneakyLogThrow.reviewRequired, true);
+  assert.ok(sneakyLogThrow.classes.includes('money'));
+
   // Auth path even with small label edit stays strictly hard REVIEW_REQUIRED
   const presAuth = scanChanges({
     entries: [{ status: 'M', file: 'packages/server/src/auth/guard.ts' }],
@@ -361,4 +441,43 @@ test('ADR-0012: telemetry separates safety invariants from prunable heuristics a
   assert.equal(sum.worktreeOverlap.overlapsDetected, 1);
   assert.equal(sum.pruneCandidates.includes('worker_nested_dispatch'), false);
   assert.equal(sum.pruneCandidates.includes('test_blast'), false);
+});
+
+test('ADR-0012: large_file cumulative budget persists across Stop rounds and mixed Edit+Bash turns', (t) => {
+  const { baseTmp, repo } = initRepo(t, {
+    'src/big.mjs': `${Array.from({ length: 850 }, (_, i) => `export const v${i} = ${i};`).join('\n')}\n`,
+  });
+  const stateDir = path.join(baseTmp, 'tg-state');
+  const prevState = process.env.PIPELINE_TIER_GATE_STATE;
+  const prevTel = process.env.PIPELINE_TELEMETRY;
+  process.env.PIPELINE_TIER_GATE_STATE = stateDir;
+  process.env.PIPELINE_TELEMETRY = 'off';
+  t.after(() => {
+    if (prevState === undefined) delete process.env.PIPELINE_TIER_GATE_STATE; else process.env.PIPELINE_TIER_GATE_STATE = prevState;
+    if (prevTel === undefined) delete process.env.PIPELINE_TELEMETRY; else process.env.PIPELINE_TELEMETRY = prevTel;
+  });
+
+  const big = path.join(repo, 'src/big.mjs');
+  // 1) Multi-round Bash edits: 50 lines then +50 lines = 100 > 80 -> 2nd Stop blocks large_file
+  takeSnapshot({ cwd: repo, sessionId: 's-bash-cum' });
+  fs.appendFileSync(big, `${Array.from({ length: 50 }, (_, i) => `export const b1_${i} = ${i};`).join('\n')}\n`);
+  assert.equal(assessStop({ cwd: repo, sessionId: 's-bash-cum' }).verdict, 'ok');
+
+  takeSnapshot({ cwd: repo, sessionId: 's-bash-cum' });
+  fs.appendFileSync(big, `${Array.from({ length: 50 }, (_, i) => `export const b2_${i} = ${i};`).join('\n')}\n`);
+  const stop2 = assessStop({ cwd: repo, sessionId: 's-bash-cum' });
+  assert.equal(stop2.verdict, 'block');
+  assert.equal(stop2.reasonCode, 'large_file');
+
+  // 2) Mixed Edit + Stop preserves surgicalEdits accumulator
+  sh(repo, 'checkout', '--', 'src/big.mjs');
+  takeSnapshot({ cwd: repo, sessionId: 's-mixed' });
+  assert.equal(assessTierGate({ target: big, sessionId: 's-mixed', editLines: 40, isFullWrite: false }).verdict, 'allow');
+  fs.appendFileSync(big, `${Array.from({ length: 40 }, (_, i) => `export const m1_${i} = ${i};`).join('\n')}\n`);
+  assert.equal(assessStop({ cwd: repo, sessionId: 's-mixed' }).verdict, 'ok');
+  // Next Edit of 35 lines (40+35=75 <=80) allows; following 15 lines (75+15=90 >80) asks large_file!
+  assert.equal(assessTierGate({ target: big, sessionId: 's-mixed', editLines: 35, isFullWrite: false }).verdict, 'allow');
+  const overflow = assessTierGate({ target: big, sessionId: 's-mixed', editLines: 15, isFullWrite: false });
+  assert.equal(overflow.verdict, 'ask');
+  assert.equal(overflow.reasonCode, 'large_file');
 });

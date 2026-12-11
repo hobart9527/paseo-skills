@@ -165,9 +165,12 @@ export function assessConcurrency(tasks, { mode = 'light', model = LIVE_MODEL, e
   const totalWeight = Number(list.reduce((sum, task) => sum + taskWeight(task), 0).toFixed(2));
 
   // Detect unordered scope overlaps that would serialize parallel workers.
+  // Match `dispatchDeps` semantics: `Uses` waits only on skeleton ancestors, NOT non-skeleton producers,
+  // so two non-skeleton tasks sharing a write scope connected only by `Uses` will clash at dispatch.
   const known = byId(list);
-  const reaches = (fromId, targetId) => {
-    const stack = [...(known.get(fromId)?.depends || []), ...(known.get(fromId)?.uses || [])];
+  const dispatchReaches = (fromId, targetId) => {
+    const start = known.get(fromId);
+    const stack = start ? [...dispatchDeps(start, list)] : [];
     const seen = new Set();
     while (stack.length) {
       const id = stack.pop();
@@ -175,7 +178,7 @@ export function assessConcurrency(tasks, { mode = 'light', model = LIVE_MODEL, e
       if (seen.has(id)) continue;
       seen.add(id);
       const node = known.get(id);
-      if (node) stack.push(...(node.depends || []), ...(node.uses || []));
+      if (node) stack.push(...dispatchDeps(node, list));
     }
     return false;
   };
@@ -183,7 +186,7 @@ export function assessConcurrency(tasks, { mode = 'light', model = LIVE_MODEL, e
   for (let i = 0; i < list.length; i += 1) {
     for (let j = i + 1; j < list.length; j += 1) {
       const [a, b] = [list[i], list[j]];
-      if (reaches(a.id, b.id) || reaches(b.id, a.id)) continue;
+      if (dispatchReaches(a.id, b.id) || dispatchReaches(b.id, a.id)) continue;
       const overlap = (a.scope || []).some((sa) => (b.scope || []).some((sb) => pathWithin(sa, sb)));
       if (overlap) scopeConflicts.push(`${a.id} <-> ${b.id}`);
     }

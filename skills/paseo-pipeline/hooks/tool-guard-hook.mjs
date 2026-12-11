@@ -685,60 +685,118 @@ function resolveTargetDirForAgent(input, hookCwd, paseoHomeFn, realOrResolved) {
   return typeof hookCwd === 'string' && hookCwd ? realOrResolved(hookCwd) : null;
 }
 
-function countRapidReviewerFailures(targetDir, paseoHomeFn, providerPair, now = Date.now()) {
-  if (!targetDir || !providerPair) return 0;
+function withBudgetLock(lockDir, fn) {
+  fs.mkdirSync(path.dirname(lockDir), { recursive: true });
+  const deadline = Date.now() + 2500;
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      fs.mkdirSync(lockDir);
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') break;
+      try {
+        const st = fs.statSync(lockDir);
+        if (Date.now() - st.mtimeMs > 10_000) fs.rmSync(lockDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+}
+
+function isCorrelatedRapidReviewerFailure(meta, entry) {
+  const pm = `${meta?.provider || ''}/${meta?.model || meta?.config?.model || meta?.config?.modelId || ''}`.toLowerCase();
+  if (!pm || pm !== String(entry.provider || '').toLowerCase()) return false;
+  if (meta?.lastStatus !== 'closed') return false;
+  const created = Date.parse(meta?.createdAt || 0);
+  const lastAct = Date.parse(meta?.lastActivityAt || 0);
+  if (!created || lastAct < created || (lastAct - created) > RAPID_FAIL_MS) return false;
+  const roleLabel = String(meta?.labels?.['pipeline.role'] || '').trim().toLowerCase();
+  const metaTitle = String(meta?.title || '').trim();
+  const isReviewerRecord = roleLabel === 'anchasi'
+    || /(?:review|audit|tier2|r0|final|审查|评审|复审|复核|签注|按察)/i.test(metaTitle);
+  if (!isReviewerRecord) return false;
+  if (entry.phase && reviewPhaseOf({ title: metaTitle }) !== entry.phase) return false;
+  // Match either exact recorded title or creation timestamp right after the recorded hook dispatch.
+  const withinDispatchWindow = created >= (entry.ts - 5_000) && created <= (entry.ts + 30_000);
+  const sameTitle = Boolean(entry.title && metaTitle && metaTitle === entry.title);
+  return withinDispatchWindow || (sameTitle && Math.abs(created - entry.ts) <= REVIEW_BUDGET_WINDOW_MS);
+}
+
+function reconcileRapidReviewerFailures(history, targetDir, paseoHomeFn) {
+  if (!targetDir || !history.length) return history;
   const encoded = targetDir.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
   const dir = path.join(paseoHomeFn(), 'agents', encoded);
   let files;
-  try { files = fs.readdirSync(dir); } catch { return 0; }
-  let rapid = 0;
+  try { files = fs.readdirSync(dir); } catch { return history; }
+  const metas = [];
   for (const name of files) {
     if (!name.endsWith('.json')) continue;
-    const full = path.join(dir, name);
     try {
-      const st = fs.statSync(full);
-      if (now - st.mtimeMs > RAPID_FAIL_LOOKBACK_MS) continue;
-      const meta = JSON.parse(fs.readFileSync(full, 'utf8'));
-      const pm = `${meta?.provider || ''}/${meta?.model || meta?.config?.model || meta?.config?.modelId || ''}`.toLowerCase();
-      if (pm !== providerPair.toLowerCase()) continue;
-      const created = Date.parse(meta?.createdAt || 0);
-      const lastAct = Date.parse(meta?.lastActivityAt || 0);
-      if (!created || now - created > RAPID_FAIL_LOOKBACK_MS) continue;
-      if (meta?.lastStatus === 'closed' && lastAct >= created && (lastAct - created) <= RAPID_FAIL_MS) rapid += 1;
+      const meta = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      if (meta && typeof meta === 'object') metas.push({ id: meta.id || name, meta });
     } catch {}
   }
-  return rapid;
+  const claimedIds = new Set(history.map((e) => e.failedAgentId).filter(Boolean));
+  return history.map((entry) => {
+    if (entry.outcome === 'failed_rapid') return entry;
+    const hit = metas.find(({ id, meta }) => !claimedIds.has(id) && isCorrelatedRapidReviewerFailure(meta, entry));
+    if (!hit) return entry;
+    claimedIds.add(hit.id);
+    return { ...entry, outcome: 'failed_rapid', failedAgentId: hit.id };
+  });
 }
 
-function checkAndTrackReviewBudget({ targetDir, branch, phase, provider, paseoHomeFn, now = Date.now() }) {
+function checkAndTrackReviewBudget({ targetDir, branch, phase, provider, title = '', paseoHomeFn, now = Date.now() }) {
   if (process.env.PIPELINE_REVIEW_BUDGET_GUARD === 'off' || !targetDir) return { denied: null, failoverHint: null };
-  const rapidFails = countRapidReviewerFailures(targetDir, paseoHomeFn, provider, now);
-  const failoverHint = rapidFails >= 2
-    ? `[tool-guard] Detected ${rapidFails} rapid ${provider} reviewer failures (<90s) in the last 15m on this workspace. Consider heterogeneous fallback (e.g., antigravity/gemini-4-neon-high) instead of retrying the same failing backend.`
-    : null;
   const scopeKey = `${targetDir}\0${branch || 'detached'}\0${phase}`;
-  const statePath = path.join(cacheDir(), `tg-rev-${crypto.createHash('sha1').update(scopeKey).digest('hex').slice(0, 12)}.json`);
-  let history = [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    if (Array.isArray(parsed?.dispatches)) history = parsed.dispatches.filter((d) => typeof d?.ts === 'number' && now - d.ts <= REVIEW_BUDGET_WINDOW_MS);
-  } catch {}
-  // Do not count rapid provider-outage retries against the 1+1 review budget.
-  const effectiveCount = Math.max(0, history.length - rapidFails);
-  if (effectiveCount >= 2) {
-    return {
-      denied: [
-        `1+1 per-delivery review budget reached (${effectiveCount} ${phase} reviewer dispatches on ${branch || targetDir} within 2h).`,
-        'Reuse an existing reviewer via `send_agent_prompt` for a delta check, or escalate unresolved blockers to the user (Accept / Terminate) instead of spawning a 3rd fresh reviewer.',
-      ].join(' '),
-      failoverHint,
-    };
-  }
-  try {
-    fs.mkdirSync(cacheDir(), { recursive: true });
-    fs.writeFileSync(statePath, JSON.stringify({ targetDir, branch, phase, dispatches: [...history, { ts: now, provider }] }));
-  } catch {}
-  return { denied: null, failoverHint };
+  const hash = crypto.createHash('sha1').update(scopeKey).digest('hex').slice(0, 12);
+  const statePath = path.join(cacheDir(), `tg-rev-${hash}.json`);
+  const lockDir = path.join(cacheDir(), `tg-rev-${hash}.lock`);
+  return withBudgetLock(lockDir, () => {
+    let history = [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (Array.isArray(parsed?.dispatches)) {
+        history = parsed.dispatches.filter((d) => typeof d?.ts === 'number' && now - d.ts <= REVIEW_BUDGET_WINDOW_MS);
+      }
+    } catch {}
+    history = reconcileRapidReviewerFailures(history, targetDir, paseoHomeFn);
+    const rapidRecent = history.filter((d) => d.outcome === 'failed_rapid'
+      && String(d.provider || '').toLowerCase() === String(provider || '').toLowerCase()
+      && (now - d.ts) <= RAPID_FAIL_LOOKBACK_MS).length;
+    const failoverHint = rapidRecent >= 2
+      ? `[tool-guard] Detected ${rapidRecent} rapid ${provider} reviewer failures (<90s) in the last 15m on this workspace. Consider heterogeneous fallback (e.g., antigravity/gemini-4-neon-high) instead of retrying the same failing backend.`
+      : null;
+    // Persisted `failed_rapid` outcomes remain exempt for the full 2-hour budget window.
+    const chargeable = history.filter((d) => d.outcome !== 'failed_rapid');
+    if (chargeable.length >= 2) {
+      try {
+        fs.writeFileSync(statePath, JSON.stringify({ targetDir, branch, phase, dispatches: history }));
+      } catch {}
+      return {
+        denied: [
+          `1+1 per-delivery review budget reached (${chargeable.length} ${phase} reviewer dispatches on ${branch || targetDir} within 2h).`,
+          'Reuse an existing reviewer via `send_agent_prompt` for a delta check, or escalate unresolved blockers to the user (Accept / Terminate) instead of spawning a 3rd fresh reviewer.',
+        ].join(' '),
+        failoverHint,
+      };
+    }
+    const nextHistory = [...history, { ts: now, provider, phase, title: String(title || '').slice(0, 60), outcome: 'pending' }];
+    try {
+      const tmpFile = `${statePath}.${process.pid}.${now}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify({ targetDir, branch, phase, dispatches: nextHistory }));
+      fs.renameSync(tmpFile, statePath);
+    } catch {}
+    return { denied: null, failoverHint };
+  });
 }
 
 function primaryCheckoutWarning(cwd, command, deps) {
@@ -901,6 +959,7 @@ async function main() {
       if (isReviewerDispatch(updated, input?.provider, pinnedProfile, profiles, profileDeps)) {
         const revPhase = reviewPhaseOf(updated);
         const revProvider = updated.provider;
+        const revTitle = typeof updated.title === 'string' ? updated.title : '';
         pendingReviewCheck = () => {
           const revTargetDir = resolveTargetDirForAgent(updated, payload?.cwd, paseoHome, realOrResolved);
           const revCtx = revTargetDir ? repoContext(revTargetDir) : cwdCtx;
@@ -909,6 +968,7 @@ async function main() {
             branch: revCtx?.branch || '',
             phase: revPhase,
             provider: revProvider,
+            title: revTitle,
             paseoHomeFn: paseoHome,
           });
         };

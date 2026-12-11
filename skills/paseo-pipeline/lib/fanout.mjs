@@ -175,6 +175,7 @@ export async function runFanout({
   // worktree branched from `baseRef` so the primary checkout / default branch is never mutated.
   const intBranch = `integration/${parsed.name}`;
   let intWorktree = worktreeForBranch(originRoot, intBranch);
+  const existingWorktree = Boolean(intWorktree);
   if (!intWorktree) {
     const wtRoot = path.join(originRoot, '.claude', 'worktrees');
     fs.mkdirSync(wtRoot, { recursive: true });
@@ -189,13 +190,41 @@ export async function runFanout({
     }
   }
   const intReal = fs.realpathSync(intWorktree);
+  // Guard against overwriting uncommitted edits, unrelated staged files, or prior fanout/OpenSpec progress.
+  const intPorcelain = runGit(intReal, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim();
+  if (intPorcelain) {
+    return { ok: false, stage: 'dirty_integration', evaluation, error: `existing ${intBranch} worktree has uncommitted/staged changes; clean or commit before running fanout` };
+  }
+  const targetChangeDir = path.join(intReal, 'openspec', 'changes', parsed.name);
+  const existingMetaPath = path.join(targetChangeDir, '.openspec.yaml');
+  const existingTasksPath = path.join(targetChangeDir, 'tasks.md');
+  const renderedTasks = renderFanoutTasksMarkdown(parsed);
+  if (fs.existsSync(targetChangeDir)) {
+    const existingMeta = fs.existsSync(existingMetaPath) ? fs.readFileSync(existingMetaPath, 'utf8') : '';
+    if (!/^fanout:\s*true\s*$/m.test(existingMeta)) {
+      return { ok: false, stage: 'incompatible_reuse', evaluation, error: `${intBranch} already contains a non-fanout change at openspec/changes/${parsed.name}; choose a distinct manifest name` };
+    }
+    if (fs.existsSync(existingTasksPath)) {
+      const existingTasks = fs.readFileSync(existingTasksPath, 'utf8');
+      if (/^\s*-\s*\[x\]/im.test(existingTasks) || existingTasks !== renderedTasks) {
+        return {
+          ok: false,
+          stage: 'existing_fanout_state',
+          evaluation,
+          error: `${intBranch} already has an existing fanout manifest or completed task state${existingWorktree ? ' (reused worktree)' : ''}; resume via \`pipeline-run.mjs execute ${targetChangeDir} --mode light\` or use a fresh name`,
+        };
+      }
+    }
+  }
+
   const changeDir = materializeFanoutChange(parsed, intReal);
   const relChange = path.relative(intReal, changeDir).split(path.sep).join('/');
-  const statusCheck = runGit(intReal, ['status', '--porcelain=v1', '--', relChange]);
+  const manifestFiles = [`${relChange}/.openspec.yaml`, `${relChange}/tasks.md`];
+  const statusCheck = runGit(intReal, ['status', '--porcelain=v1', '--', ...manifestFiles]);
   if (statusCheck.status === 0 && statusCheck.stdout.trim()) {
-    const addM = runGit(intReal, ['add', relChange]);
+    const addM = runGit(intReal, ['add', '--', ...manifestFiles]);
     const comM = addM.status === 0
-      ? runGit(intReal, ['commit', '-qm', `chore(fanout): freeze ${parsed.name} slice manifest`])
+      ? runGit(intReal, ['commit', '-qm', `chore(fanout): freeze ${parsed.name} slice manifest`, '--', ...manifestFiles])
       : addM;
     if (comM.status !== 0) {
       return { ok: false, stage: 'freeze_manifest', evaluation, error: `failed to commit fanout manifest on ${intBranch}: ${(comM.stderr || comM.stdout || '').trim()}` };

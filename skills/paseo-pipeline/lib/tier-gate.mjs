@@ -567,7 +567,6 @@ export function assessStop({ cwd, sessionId }) {
   const largeFileLines = envInt('PIPELINE_TIER_GATE_LARGE_FILE_LINES', DEFAULT_LARGE_FILE_LINES);
   const largeEditLimit = envInt('PIPELINE_TIER_GATE_LARGE_FILE_EDIT_LIMIT', DEFAULT_LARGE_FILE_EDIT_LIMIT);
   const largeCumLimit = envInt('PIPELINE_TIER_GATE_LARGE_FILE_CUMULATIVE_LIMIT', DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT);
-  const knownBefore = new Set([...seg.files, ...seg.stopFiles, ...seg.asked, ...seg.approved, ...seg.reported]);
   const diffChurnForFile = (rel) => {
     try {
       const out = git(ctx.root, ['diff', '--numstat', snap.head, '--', rel]);
@@ -578,12 +577,22 @@ export function assessStop({ cwd, sessionId }) {
       return (Number.parseInt(a, 10) || 0) + (Number.parseInt(d, 10) || 0);
     } catch { return null; }
   };
-  const stopLargeHits = ctx.isPrimary && !seg.approvedRules.includes('large_file')
-    ? round
-      .filter((rel) => !knownBefore.has(rel))
-      .map((rel) => ({ rel, lines: existingFileLineCount(path.join(ctx.root, rel)), changed: diffChurnForFile(rel) }))
-      .filter((item) => item.lines >= largeFileLines && (item.changed === null || item.changed > largeCumLimit))
-    : [];
+  const nextSurgicalEdits = { ...seg.surgicalEdits };
+  const stopLargeHits = [];
+  if (ctx.isPrimary && !seg.approvedRules.includes('large_file')) {
+    for (const rel of round) {
+      if (approved.has(rel) || reportedBefore.has(rel)) continue;
+      const lines = existingFileLineCount(path.join(ctx.root, rel));
+      if (lines < largeFileLines) continue;
+      const changedLines = diffChurnForFile(rel);
+      const prevUsed = nextSurgicalEdits[rel] || 0;
+      const effectiveUsed = changedLines === null
+        ? Infinity
+        : (head === snap.head ? Math.max(prevUsed, changedLines) : prevUsed + changedLines);
+      if (Number.isFinite(effectiveUsed) && effectiveUsed > 0) nextSurgicalEdits[rel] = effectiveUsed;
+      if (effectiveUsed > largeCumLimit) stopLargeHits.push({ rel, lines, changed: effectiveUsed });
+    }
+  }
   const largeFileBlock = ctx.isPrimary && !fileLimitBlock && !scopeBlock && stopLargeHits.length > 0;
 
   const testBlastBlock = false;
@@ -638,8 +647,9 @@ export function assessStop({ cwd, sessionId }) {
   if (updateStopFields || fileLimitBlock || scopeBlock || largeFileBlock || riskBlock) {
     const baseSeg = updateStopFields ? {
       files: seg.files, stopFiles: combined.filter((rel) => !seg.files.includes(rel)),
-      asked: seg.asked, askedRules: seg.askedRules, approvedRules: seg.approvedRules, testFiles: nextTestFiles,
-    } : seg;
+      asked: seg.asked, askedRules: seg.askedRules, approvedRules: seg.approvedRules,
+      testFiles: nextTestFiles, surgicalEdits: nextSurgicalEdits,
+    } : { ...seg, surgicalEdits: nextSurgicalEdits };
     writeSegment(file, state, ctx.root, {
       ...baseSeg, askedSigs: seg.askedSigs, approved: seg.approved, at: Date.now(), turns: turnsAfter,
       reported: nextReported, churnReported: seg.churnReported || churnBlock,

@@ -711,7 +711,7 @@ for (const task of tasks) {
   }
 }
 const openHardDecisionBlock = blocking.some((item) => item.startsWith('UNDECIDED_HARD_DECISION '));
-const lightParallelMet = graphValid && !openHardDecisionBlock && substantiveIds.size >= 2 && substantiveMaxWidth >= 2;
+const lightParallelMet = graphValid && !openHardDecisionBlock && substantiveIds.size >= 2 && substantiveMaxWidth >= 2 && concurrency?.recommend === 'parallel';
 const roiMet = substantiveIds.size >= 4
   && ((substantiveMaxWidth >= 3 && (weighted ?? 0) >= MIN_WIDE_SPEEDUP)
     || (substantiveMaxWidth >= 2 && (weighted ?? 0) >= policy.minSpeedup));

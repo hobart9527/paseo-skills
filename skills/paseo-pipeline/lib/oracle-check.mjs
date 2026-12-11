@@ -144,16 +144,25 @@ export async function runRedProof({ cwd = process.cwd(), base, head = 'HEAD', ve
     const [passedCommands, failedCommands] = [[], []];
     for (const cmd of selectedCmds) {
       const res = await runVerifyCommand(cmd, { cwd: shadowDir, timeout, streamToStdout: false, checkDirty: false });
-      (res.ok ? passedCommands : failedCommands).push(res.ok ? { command: cmd, durationMs: res.durationMs } : { command: cmd, status: res.status, durationMs: res.durationMs });
+      const combined = `${res.stderr || ''}\n${res.stdout || ''}`;
+      const isLoadError = !res.ok && /(?:ERR_MODULE_NOT_FOUND|Cannot find module|does not provide an export named|SyntaxError:)/i.test(combined) && !/(?:AssertionError|✖|not ok\b|FAIL\b)/i.test(combined);
+      (res.ok ? passedCommands : failedCommands).push(res.ok
+        ? { command: cmd, durationMs: res.durationMs }
+        : { command: cmd, status: res.status, durationMs: res.durationMs, failureKind: isLoadError ? 'module_load_error' : 'behavioral_assertion' });
     }
     const tautological = passedCommands.length > 0 && failedCommands.length === 0;
+    const failureKinds = [...new Set(failedCommands.map((f) => f.failureKind).filter(Boolean))];
     const repoOrigin = primaryWorktree(cwd) || cwd;
     recordEvent('oracle_check', {
       verdict: tautological ? 'tautological' : 'red_proven',
       reasonCode: tautological ? 'tautological_oracle' : 'red_proven',
       count: changedTests.length, repo: repoOrigin,
     }, { cwd: repoOrigin });
-    return { ok: !tautological, skipped: false, tautological, verdict: tautological ? 'TAUTOLOGICAL_ORACLE' : 'RED_PROVEN', testedFiles: changedTests, passedCommands, failedCommands };
+    return {
+      ok: !tautological, skipped: false, tautological,
+      verdict: tautological ? 'TAUTOLOGICAL_ORACLE' : 'RED_PROVEN',
+      testedFiles: changedTests, executedCommands: selectedCmds, failureKinds, passedCommands, failedCommands,
+    };
   });
 }
 
