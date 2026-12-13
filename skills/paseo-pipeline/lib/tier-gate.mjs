@@ -616,9 +616,6 @@ export function assessStop({ cwd, sessionId }) {
   }
   const largeFileBlock = ctx.isPrimary && !fileLimitBlock && !scopeBlock && stopLargeHits.length > 0;
 
-  const testBlastBlock = false;
-  const unapprovedNewTests = [];
-
   const turnLimit = envInt('PIPELINE_TIER_GATE_TURNS', DEFAULT_TURNS);
   const churnBusiness = (rel) => !EXEMPT(rel) && !UNCOUNTED(rel);
   const churnRound = [...ownChanged].filter((rel) => churnBusiness(rel) && churnTouched.has(rel) && !CHURN_EXEMPT(rel));
@@ -638,7 +635,7 @@ export function assessStop({ cwd, sessionId }) {
   const tier1Satisfied = ['PASS', 'HUMAN_ACCEPT'].includes(tier1Signoff?.verdict);
   const reportedRiskFiles = new Set(seg.riskReportedFiles);
   const shouldFlagRisk = (filePath) => ownChanged.has(filePath) && !(reportedRiskFiles.has(filePath) && !churnTouched.has(filePath));
-  if (ctx.isPrimary && !fileLimitBlock && !scopeBlock && !largeFileBlock && !testBlastBlock && !churnBlock && !seg.riskReported && ownChanged.size > 0 && !tier1Satisfied) {
+  if (ctx.isPrimary && !fileLimitBlock && !scopeBlock && !largeFileBlock && !churnBlock && !seg.riskReported && ownChanged.size > 0 && !tier1Satisfied) {
     try {
       const scan = scanRepo({ cwd: ctx.root, base: snap.head, workingTree: true });
       const hits = scan.hits.filter((item) => shouldFlagRisk(item.file));
@@ -651,20 +648,19 @@ export function assessStop({ cwd, sessionId }) {
     } catch {}
   }
 
-  const block = fileLimitBlock || scopeBlock || largeFileBlock || testBlastBlock || churnBlock || riskBlock;
+  const block = fileLimitBlock || scopeBlock || largeFileBlock || churnBlock || riskBlock;
   const nextReported = [...new Set([
     ...seg.reported,
     ...(fileLimitBlock || scopeBlock ? combined : []),
     ...(largeFileBlock ? stopLargeHits.map((item) => item.rel) : []),
-    ...(testBlastBlock ? unapprovedNewTests : []),
   ])];
-  const nextTestFiles = [...new Set([...seg.testFiles, ...(testBlastBlock ? unapprovedNewTests : [])])];
+  const nextTestFiles = [...seg.testFiles];
   const newlyReportedRisk = riskBlock
     ? [...riskFindings.hits.map((h) => h.file), ...riskFindings.testMutations.map((m) => m.file), ...riskFindings.caveatRemovals.map((c) => c.file)]
     : [];
   const nextRiskReportedFiles = [...new Set([...seg.riskReportedFiles, ...newlyReportedRisk])];
 
-  const updateStopFields = round.length > 0 || churnRound.length > 0 || testBlastBlock;
+  const updateStopFields = round.length > 0 || churnRound.length > 0;
   if (updateStopFields || fileLimitBlock || scopeBlock || largeFileBlock || riskBlock) {
     const baseSeg = updateStopFields ? {
       files: seg.files, stopFiles: combined.filter((rel) => !seg.files.includes(rel)),
@@ -696,7 +692,7 @@ export function assessStop({ cwd, sessionId }) {
   const reportedFiles = (fileLimitBlock || scopeBlock || churnBlock) ? combined : [...ownChanged].sort();
   const reasonCode = [
     fileLimitBlock && 'file_limit', scopeBlock && 'scope_cross', largeFileBlock && 'large_file',
-    testBlastBlock && 'test_blast', churnBlock && 'churn', riskBlock && 'risk_sentinel',
+    churnBlock && 'churn', riskBlock && 'risk_sentinel',
   ].find(Boolean);
   recordEvent('tier_stop', { verdict: 'block', reasonCode, tier: ctx.isPrimary ? '1' : '2', count: reportedFiles.length }, { cwd: ctx.root });
   return { verdict: 'block', reasonCode, files: reportedFiles, reason };

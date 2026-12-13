@@ -8,10 +8,10 @@ drift, so recording a ruling never voids the sign-off.
 Format:
 
 ```
-## <short title>
-- Decided: <the rule the pipeline will follow>
-- Why: <evidence or constraint that forced it>
-- Scope: <which tasks / files it covers>
+- R0-1-1: <short title>
+  - Decided: <the rule the pipeline will follow>
+  - Why: <evidence or constraint that forced it>
+  - Scope: <which tasks / files it covers>
 ```
 
 <!-- Add rulings below. Delete this comment once the first ruling is recorded. -->

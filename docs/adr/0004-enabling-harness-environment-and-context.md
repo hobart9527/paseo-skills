@@ -1,6 +1,6 @@
 # ADR-0004: Enabling Harness — Warm Worktrees, JIT Context & Self-Healing ACI
 
-- **Status:** Accepted (core landed in `feat/enabling-harness`: `--workspace-dir`/`--hydrate`, JIT `brief.mjs`, O(1) `tool-guard`, worktree churn Stop)
+- **Status:** Accepted (core landed in `feat/enabling-harness`: `--workspace-dir`/`--hydrate`, JIT `brief.mjs`, O(1) `tool-guard`, worktree churn Stop; unified CLI error envelope remains partial / per-gate JSON)
 - **Date:** 2026-11-21
 - **Scope:** `skills/paseo-pipeline/pipeline-run.mjs`, `brief.mjs`, `preflight.mjs`, `hooks/tool-guard-hook.mjs`, `lib/tier-gate.mjs`
 

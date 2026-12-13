@@ -1,7 +1,7 @@
 // Shared structured review verdict recorder & reader for Tier 1, Tier 2, R0, and FINAL gates (ADR-0004).
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGit, gitDirOf, resolveCommit, diffNamesZ, repoTopLevel } from './git.mjs';
+import { runGit, gitDirOf, commonGitDir, resolveCommit, diffNamesZ, repoTopLevel } from './git.mjs';
 import { recordEvent } from './telemetry.mjs';
 
 export const REVIEW_MODES = ['r0', 'final', 'tier2', 'tier1'];
@@ -13,6 +13,43 @@ function appendUniqueLine(filePath, line) {
   try { existing = fs.readFileSync(filePath, 'utf8'); } catch {}
   const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
   fs.writeFileSync(filePath, `${existing}${prefix}${line}\n`, 'utf8');
+}
+
+function readLedgerEntries(root) {
+  const files = [...new Set([commonGitDir(root), gitDirOf(root)].filter(Boolean).map((d) => path.join(d, 'paseo-reviews.jsonl')))];
+  const entries = [];
+  const seen = new Set();
+  for (const file of files) {
+    let raw;
+    try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const e = JSON.parse(line);
+        if (!e || typeof e !== 'object') continue;
+        const key = `${e.ts ?? ''}\0${e.mode ?? ''}\0${e.verdict ?? ''}\0${e.sha ?? ''}\0${e.reviewer ?? ''}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        entries.push(e);
+      } catch {}
+    }
+  }
+  entries.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+  return entries;
+}
+
+function countActiveBlockedInLedger(entries, mode, branch) {
+  const targetBranch = branch || 'detached';
+  let blocked = 0;
+  for (const e of entries) {
+    if (e.mode !== mode) continue;
+    const entryBranch = e.branch || 'detached';
+    if (entryBranch !== targetBranch) continue;
+    const v = String(e.verdict || '').toUpperCase();
+    if (v === 'PASS' || v === 'HUMAN_ACCEPT') blocked = 0;
+    else if (v === 'BLOCKED') blocked += 1;
+  }
+  return blocked;
 }
 
 function formatSignoffLine(mode, verdict, reviewer, fullSha, reason) {
@@ -68,9 +105,15 @@ export function recordReview({
   }
 
   if (rawMode === 'tier2' || rawMode === 'tier1') {
-    const gitDir = gitDirOf(root);
-    if (!gitDir) throw new Error(`not a git repository: ${root}`);
-    const ledger = path.join(gitDir, 'paseo-reviews.jsonl');
+    const ledgerDir = commonGitDir(root) || gitDirOf(root);
+    if (!ledgerDir) throw new Error(`not a git repository: ${root}`);
+    const ledgerEntries = readLedgerEntries(root);
+    existingBlocked = countActiveBlockedInLedger(ledgerEntries, rawMode, branch);
+    if (existingBlocked >= 2 && normalizedVerdict !== 'HUMAN_ACCEPT') {
+      const upper = rawMode.toUpperCase();
+      throw new Error(`${upper} review 1+1 budget (max 2 rounds) is exhausted (${existingBlocked} prior BLOCKED rounds in paseo-reviews.jsonl on ${branch || 'detached'}). Escalate unresolved items verbatim to the human for --verdict HUMAN_ACCEPT or fix/abort.`);
+    }
+    const ledger = path.join(ledgerDir, 'paseo-reviews.jsonl');
     appendUniqueLine(ledger, JSON.stringify({
       ts: Date.now(), mode: rawMode, verdict: normalizedVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
       ...(branch ? { branch } : {}), ...(reason && String(reason).trim() ? { reason: String(reason).trim().slice(0, 240) } : {}),
@@ -84,10 +127,10 @@ export function recordReview({
     role: rawMode,
   }, { cwd: root });
 
-  const blockedRounds = isBoundedMode ? existingBlocked + (normalizedVerdict === 'BLOCKED' ? 1 : 0) : 0;
+  const blockedRounds = existingBlocked + (normalizedVerdict === 'BLOCKED' ? 1 : 0);
   return {
     ok: true, mode: rawMode, verdict: normalizedVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
-    ...(branch ? { branch } : {}), line, targets, ...(isBoundedMode ? { blockedRounds, budgetExhausted: blockedRounds >= 2 } : {}),
+    ...(branch ? { branch } : {}), line, targets, blockedRounds, budgetExhausted: blockedRounds >= 2,
   };
 }
 
@@ -129,21 +172,8 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
     else if (ancestor) ancestorMatches.push(record);
   };
 
-  const gitDir = gitDirOf(root);
-  if (gitDir) {
-    try {
-      for (const line of fs.readFileSync(path.join(gitDir, 'paseo-reviews.jsonl'), 'utf8').split('\n')) {
-        if (!line.trim()) continue;
-        try {
-          const e = JSON.parse(line);
-          if (!e || e.mode !== targetMode) continue;
-          pushRecord({ source: 'git-ledger', mode: e.mode, verdict: e.verdict, reviewer: e.reviewer, sha: e.sha, ts: e.ts ?? null, reason: e.reason ?? null },
-            e.sha, resolveCommit(root, e.sha) || e.sha);
-        } catch {}
-      }
-    } catch {}
-  }
-
+  // Read untimestamped review.md first, then timestamp-ordered git-ledger entries so a newer
+  // paseo-reviews.jsonl signoff (e.g. PASS/HUMAN_ACCEPT) is never shadowed by an older review.md BLOCKED line.
   if (changeDir) {
     const reviewFile = path.join(path.resolve(root, changeDir), 'review.md');
     const readAtRef = (gitRef) => {
@@ -169,6 +199,12 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
         }, rawRef, resolvedEntrySha);
       }
     }
+  }
+
+  for (const e of readLedgerEntries(root)) {
+    if (e.mode !== targetMode) continue;
+    pushRecord({ source: 'git-ledger', mode: e.mode, verdict: e.verdict, reviewer: e.reviewer, sha: e.sha, ts: e.ts ?? null, reason: e.reason ?? null },
+      e.sha, resolveCommit(root, e.sha) || e.sha);
   }
   return exactMatches.at(-1) ?? ancestorMatches.at(-1) ?? null;
 }

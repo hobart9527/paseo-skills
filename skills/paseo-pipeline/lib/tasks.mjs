@@ -2,6 +2,7 @@
 // State lives in git; this module only validates the frozen contract.
 import { dispatchDeps, mergeDeps } from './schedule.mjs';
 import { isTestPath } from './paths.mjs';
+import { isPathWithinScopes } from './hook-core.mjs';
 
 export { isTestPath };
 
@@ -199,7 +200,7 @@ export function taskErrorsFor(errors, taskId) {
 export function isFileWithinScopes(filePath, scopes) {
   const normalized = normalizeScope(filePath);
   if (!normalized) return false;
-  return scopes.some((scope) => normalized === scope || normalized.startsWith(`${scope}/`));
+  return isPathWithinScopes(normalized, scopes);
 }
 
 export const FULL_SUITE_LEG = /(?:^|[\s;&|])(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|(?:^|[\s;&|])(?:node\s+--test|pytest|py\.test|vitest|jest|mocha|ava|phpunit|tox|nox|cargo\s+test|go\s+test|make\s+(?:test|check)|dotnet\s+test)(?=\s|$)/i;

@@ -211,7 +211,8 @@ test('ship triggers tier2-verify generically, no active prompt teaches git -C ac
   assert.doesNotMatch(ship, /Source tree has `docs\/tier2-contract\.md`/);
   assert.match(ship, /openspec\/changes\/|exceeds Tier 1/);
   assert.match(ship, /800-line/);
-  assert.match(ship, />5`? test files/);
+  assert.match(ship, />80`?-line/);
+  assert.doesNotMatch(ship, />5`? test files/);
   assert.match(ship, /tier2-verify/);
 
   for (const rel of ['SKILL.md', 'templates/worker.md', '../../docs/tier2-handoff-brief.md', '../../docs/tier2-reviewer-brief.md']) {

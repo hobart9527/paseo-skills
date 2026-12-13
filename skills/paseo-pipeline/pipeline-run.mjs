@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Unified CLI facade and deterministic driver for the SDD pipeline (ADR-0001..0010).
+// Unified CLI facade and deterministic driver for the SDD pipeline (ADR-0001..0012).
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -9,7 +9,7 @@ import {
   runGit, gitMaybe, listWorktreesMaybe, worktreeForBranch, primaryWorktree,
   gitDirOf, commonGitDir, repoTopLevel, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw, commitFilesZ, detectWorktreeOverlaps,
 } from './lib/git.mjs';
-import { realOrResolved, existingAncestor, walkFiles } from './lib/paths.mjs';
+import { realOrResolved, existingAncestor, walkFiles, filterDirtyPorcelain } from './lib/paths.mjs';
 
 const HOME = path.dirname(fileURLToPath(import.meta.url));
 const HOOKS_DIR = path.join(HOME, 'hooks', 'git');
@@ -36,10 +36,10 @@ const USAGE_HELP = {
   'record-review': 'record-review --mode r0|final|tier2|tier1 --verdict PASS|BLOCKED|INCOMPLETE|HUMAN_ACCEPT --reviewer <id> [--sha <ref>] [--change-dir <dir>] [--write-review-md] [--reason <text>] [--cwd <dir>] [--json]',
   'cp2-merge': 'cp2-merge <change-dir> [--base main] [--verify <cmd>]... [--timeout ms] [--skip-drift-verify] [--json]',
   'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
-  'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--strict-scope] [--strict-oracle] [--mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
+  'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--strict-scope] [--no-red-proof] [--strict-oracle] [--mutate] [--no-mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
   brief: 'brief <recon|author|revise|r0|final|tester|worker|reviewer|tier2|tier2-review> --change <name> --repo <path> [--task <id>] [--base <sha>] [--goal <text>] [--json]',
   'worker-check': 'worker-check <change-dir> <task-id> [--timeout ms] [--allow-test-infra] [--static-check <cmd>]',
-  'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--strict-oracle] [--mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
+  'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--no-red-proof] [--strict-oracle] [--mutate] [--no-mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
   'oracle-check': 'oracle-check <base> [--head HEAD] [--verify <cmd>]... [--mutate] [--max-mutants N] [--strict] [--cwd <dir>] [--json]',
   'repo-map': 'repo-map [--cwd <dir>] [--write] [--json]',
   'escalate-tier2': 'escalate-tier2 [<slug>] [--into <worktree>] [--branch <name>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]',
@@ -319,7 +319,7 @@ function resolveTargetBaseWt({ root, baseBranch, commandName }) {
   const raw = baseWtRaw || (curBranch === baseBranch ? root : null);
   const target = raw ? realOrResolved(raw) : null;
   if (!target) die(`checkout ${baseBranch} in a clean worktree before ${commandName}`, 3);
-  if (porcelainRaw(target).trim()) die(`${baseBranch} worktree ${target} has uncommitted changes; aborting merge`, 3);
+  if (filterDirtyPorcelain(porcelainRaw(target)).realDirtyLines.length > 0) die(`${baseBranch} worktree ${target} has uncommitted changes; aborting merge`, 3);
   return target;
 }
 
@@ -351,7 +351,7 @@ async function runVerifiedFastForwardMerge({
   const driftVerifyResults = [];
   if (drifted) {
     if (!branchWt) die(`${baseBranch} advanced past ${branch} base and ${branch} has no checked-out worktree to sync`, 3);
-    if (porcelainRaw(branchWt).trim()) die(`branch worktree ${branchWt} is dirty`, 3);
+    if (filterDirtyPorcelain(porcelainRaw(branchWt)).realDirtyLines.length > 0) die(`branch worktree ${branchWt} is dirty`, 3);
     if (runGit(branchWt, ['merge', '--no-ff', '--no-edit', baseBranch]).status !== 0) {
       runGit(branchWt, ['merge', '--abort']);
       failMerge('conflict', 'merge_conflict', `${baseBranch} drifted and conflicts with ${branch}; ${conflictHint}`, 10);
@@ -364,7 +364,7 @@ async function runVerifiedFastForwardMerge({
       if (pendingDriftMarker && fs.existsSync(pendingDriftMarker)) fs.unlinkSync(pendingDriftMarker);
     } else {
       if (!branchWt) failMerge('missing_wt', 'missing_wt', missingWtMessage);
-      if (porcelainRaw(branchWt).trim()) failMerge('dirty_wt', 'dirty_wt', dirtyWtMessage);
+      if (filterDirtyPorcelain(porcelainRaw(branchWt)).realDirtyLines.length > 0) failMerge('dirty_wt', 'dirty_wt', dirtyWtMessage);
       const [{ proveVerifyCommand }, { runVerifyCommand }] = await Promise.all([import('./lib/verify-policy.mjs'), import('./lib/verify-runner.mjs')]);
       const cmds = resolveVerifyCommands();
       const unprovable = cmds.map((c) => ({ c, ...proveVerifyCommand(c) })).filter((r) => !r.ok);
@@ -656,6 +656,17 @@ if (command === 'acceptance') {
   };
   const hydration = parsed.options.hydrate ? hydrateWorktree(root) : null;
   warnHydration(hydration);
+  let repoMapPath = null;
+  try {
+    const { generateRepoMap } = await import('./lib/code-context.mjs');
+    const rm = generateRepoMap(root);
+    if (rm?.markdown) {
+      const targetMap = path.join(root, 'openspec', 'repo-map.md');
+      fs.mkdirSync(path.dirname(targetMap), { recursive: true });
+      fs.writeFileSync(targetMap, rm.markdown, 'utf8');
+      repoMapPath = targetMap;
+    }
+  } catch {}
   const [preflightRes, namespaceRes] = [runJsonSub('preflight.mjs', [root, '--json'], root), runJsonSub('namespace.mjs', [dir, '--json'], root)];
   const proposalText = fs.existsSync(path.join(dir, 'proposal.md')) ? fs.readFileSync(path.join(dir, 'proposal.md'), 'utf8') : '';
   const sectionCount = (h, pat) => (proposalText.split(h)[1]?.split(/^##\s+/m)[0]?.match(pat) || []).length;
@@ -744,6 +755,7 @@ if (command === 'acceptance') {
     preflight: { exit: preflightRes.status, ...(preflightRes.data ? { findings: preflightRes.data.findings?.length ?? 0 } : {}) },
     namespace: { exit: namespaceRes.status, prefixes: namespaceRes.data?.scenarios?.length ?? 0 },
     baselineFactsPath: factsPath,
+    ...(repoMapPath ? { repoMapPath } : {}),
     ...(scaffolded.length ? { scaffolded } : {}), ...(suggestedScenarios.length ? { suggestedScenarios } : {}),
     ...(nextCommands.length ? { nextCommands } : {}),
     splitRecommended, splitReasons, staleChanges: stale.names, ...(stale.advisory ? { staleAdvisory: stale.advisory } : {}),
@@ -807,7 +819,7 @@ if (command === 'acceptance') {
     worktreePath = fs.realpathSync(worktreePath);
     const cur = headBranchOf(worktreePath);
     if (cur !== branch) {
-      if (porcelainRaw(worktreePath).trim()) die(`workspace ${worktreePath} has uncommitted changes on ${cur || 'HEAD'}`, 3);
+      if (filterDirtyPorcelain(porcelainRaw(worktreePath)).realDirtyLines.length > 0) die(`workspace ${worktreePath} has uncommitted changes on ${cur || 'HEAD'}`, 3);
       const sw = runGit(worktreePath, ['checkout', branch]);
       if (sw.status !== 0) die(`cannot attach ${worktreePath} to ${branch}: ${sw.stderr.trim()}`, 1);
     }
@@ -868,9 +880,9 @@ if (command === 'acceptance') {
   if (!resolveCommit(root, `refs/heads/${integrationBranch}`)) die(`missing branch ${integrationBranch}`, 3);
   const intWorktree = worktreeForBranch(root, integrationBranch);
   const targetBaseWt = resolveTargetBaseWt({ root: primaryRoot, baseBranch, commandName: 'cp2-merge' });
-  if (intWorktree && porcelainRaw(intWorktree).trim()) {
-    const entries = porcelainRaw(intWorktree).trim().split('\n').length;
-    die(`working tree is not clean (${entries} entries); commit/stash integration work first`, 3);
+  const intDirty = intWorktree ? filterDirtyPorcelain(porcelainRaw(intWorktree)).realDirtyLines : [];
+  if (intDirty.length > 0) {
+    die(`working tree is not clean (${intDirty.length} entries); commit/stash integration work first`, 3);
   }
   const baseShaBefore = shaOf(targetBaseWt, baseBranch);
   const integrationTip = shaOf(targetBaseWt, integrationBranch);
@@ -973,7 +985,7 @@ if (command === 'acceptance') {
     const wtCtx = repoContext(wtCandidate);
     if (!wtCtx) die(`not a git repository: ${wtCandidate}`);
     if (wtCtx.isPrimary) die(`--into target must be a linked worktree, got primary checkout (${wtCtx.root})`);
-    if (porcelainRaw(wtCtx.root).trim()) die(`target linked worktree ${wtCtx.root} must be clean before pulling primary changes`, 3);
+    if (filterDirtyPorcelain(porcelainRaw(wtCtx.root)).realDirtyLines.length > 0) die(`target linked worktree ${wtCtx.root} must be clean before pulling primary changes`, 3);
     const rawPrimary = primaryWorktree(wtCtx.root);
     if (!rawPrimary) die(`cannot locate primary checkout for ${wtCtx.root}`);
     [primaryRoot, wtPath, slug, branch] = [fs.realpathSync(rawPrimary), wtCtx.root, parsed.positional[0] || wtCtx.branch || path.basename(wtCtx.root), wtCtx.branch || null];
@@ -1024,7 +1036,7 @@ if (command === 'acceptance') {
   if (!resolveCommit(root, `refs/heads/${branch}`)) die(`missing branch ${branch}`, 3);
   const branchWtRaw = worktreeForBranch(root, branch);
   const branchWt = branchWtRaw ? fs.realpathSync(branchWtRaw) : null;
-  if (branchWt && porcelainRaw(branchWt).trim()) die(`branch worktree ${branchWt} has uncommitted changes; commit/clean and re-run tier2-verify`, 3);
+  if (branchWt && filterDirtyPorcelain(porcelainRaw(branchWt)).realDirtyLines.length > 0) die(`branch worktree ${branchWt} has uncommitted changes; commit/clean and re-run tier2-verify`, 3);
   const targetBaseWt = resolveTargetBaseWt({ root, baseBranch, commandName: 'tier2-merge' });
   const branchTip = shaOf(root, branch);
   const baseShaBefore = shaOf(targetBaseWt, baseBranch);
@@ -1089,7 +1101,7 @@ if (command === 'acceptance') {
   const parsed = parseOrDie({
     base: 'value', branch: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean',
     'strict-scope': 'boolean', 'no-fail-fast': 'boolean', 'red-proof': 'boolean', 'no-red-proof': 'boolean',
-    'strict-oracle': 'boolean', mutate: 'boolean', 'auto-review': 'boolean', cwd: 'value', timeout: 'value',
+    'strict-oracle': 'boolean', mutate: 'boolean', 'no-mutate': 'boolean', 'auto-review': 'boolean', cwd: 'value', timeout: 'value',
     'skip-drift-verify': 'boolean', 'no-cache': 'boolean', json: 'boolean',
   });
   if (parsed.positional.length > 1) die(`Usage: pipeline-run.mjs ${USAGE_HELP['tier2-ship']}`);
@@ -1117,6 +1129,7 @@ if (command === 'acceptance') {
     ...(parsed.options['no-red-proof'] ? ['--no-red-proof'] : []),
     ...(parsed.options['strict-oracle'] ? ['--strict-oracle'] : []),
     ...(parsed.options.mutate ? ['--mutate'] : []),
+    ...(parsed.options['no-mutate'] ? ['--no-mutate'] : []),
     ...(parsed.options['auto-review'] ? ['--auto-review'] : []),
     ...(parsed.options['no-cache'] ? ['--no-cache'] : []),
     '--cwd', wtCwd, '--json',

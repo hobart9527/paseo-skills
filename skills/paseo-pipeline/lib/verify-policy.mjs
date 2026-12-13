@@ -93,7 +93,6 @@ const RUNS_TESTS = {
   vitest: /^(?:(?:-\S+)\s+)*(?:run)?(?:\s|$)/,
   playwright: BARE_TEST,
   cypress: /^(?:(?:-\S+)\s+)*run(?:\s|$)/,
-  ruby: /^(?:-\S+\s+)*-e(?:\s|$)/,
   npx: NPX_LIKE, bunx: NPX_LIKE,
 };
 

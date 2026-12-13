@@ -19,10 +19,12 @@ const WRITE_OR_ACTION_RE = /(?:修改|改动|改写|改一下|改掉|重构|实�
 const BARE_MUTATION_RE = /(?:提交|推送|部署|合并|\b(?:commit|push|deploy|merge)\b)/i;
 const QUESTION_OR_DIAG_RE = /(?:为什么|为何|怎么回事|什么原因|是不是|怎么看|你觉得|调研|分析|评估|诊断|排查|核对|检查一下|看看|解释|总结|对比|梳理|\b(?:why|how\s+(?:does|do|is|are|did|to)|what\s+(?:is|are|caused)|explain|analy[sz]e|research|investigate|diagnose|compare|summari[sz]e|inspect|audit)\b)/i;
 
-// Paseo 把子 agent 的通知当作 user 角色消息投递（<paseo-system ...> / <task-notification ...>），
+// Paseo 把子 agent 的通知当作 user 角色消息投递（<paseo-system ...> / <task-notification ...> / <paseo-message .../>），
 // UserPromptSubmit 会为每一条触发。它们不是用户的话：不提醒、不记入用户轮次。
 export function isSystemNotification(prompt) {
-  return typeof prompt === 'string' && /^\s*<(?:paseo-system|task-notification)\b/i.test(prompt);
+  if (typeof prompt !== 'string') return false;
+  return /^\s*<(?:paseo-system|task-notification|paseo-message)\b/i.test(prompt)
+    || /<paseo-message\b[^>]*\bkind=["']agent-notification["']/i.test(prompt);
 }
 
 export function isReadOnlyPrompt(prompt) {

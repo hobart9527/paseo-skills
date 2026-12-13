@@ -298,12 +298,27 @@ function resolveBaselineFactsPath() {
 
 function readHandoffProgress(repoDir) {
   const gitDir = isGit ? gitDirOf(repoDir) : null;
-  const progressPath = gitDir ? path.join(gitDir, 'handoff-progress.md') : null;
-  if (!progressPath || !fs.existsSync(progressPath)) return null;
-  try {
-    const text = fs.readFileSync(progressPath, 'utf8').trim();
-    return !text ? null : Buffer.byteLength(text, 'utf8') > 4096 ? `${text.slice(0, 3800).trimEnd()}\n... [truncated at 4KB]` : text;
-  } catch { return null; }
+  const candidates = [
+    path.join(repoDir, 'handoff-progress.md'),
+    gitDir ? path.join(gitDir, 'handoff-progress.md') : null,
+  ].filter(Boolean);
+  const existing = [];
+  for (const p of candidates) {
+    try {
+      const st = fs.statSync(p);
+      if (st.isFile() && st.size > 0) existing.push({ path: p, mtimeMs: st.mtimeMs });
+    } catch {}
+  }
+  if (!existing.length) return null;
+  existing.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const item of existing) {
+    try {
+      const text = fs.readFileSync(item.path, 'utf8').trim();
+      if (!text) continue;
+      return Buffer.byteLength(text, 'utf8') > 4096 ? `${text.slice(0, 3800).trimEnd()}\n... [truncated at 4KB]` : text;
+    } catch {}
+  }
+  return null;
 }
 
 if (['author', 'revise', 'tier2'].includes(role)) {
@@ -526,10 +541,9 @@ const dispatchIdx = ['worker', 'tester'].includes(role) ? prompt.indexOf('## Tas
 const cachePrefixBytes = dispatchIdx !== -1 ? Buffer.byteLength(prompt.slice(0, dispatchIdx), 'utf8') : undefined;
 const result = { prompt, missing, ...(cachePrefixBytes !== undefined ? { cachePrefixBytes } : {}) };
 if (json) console.log(JSON.stringify(result, null, 2));
-else {
-  process.stdout.write(prompt.endsWith('\n') ? prompt : `${prompt}\n`);
-  if (missing.length) console.error(`[brief] unresolved placeholders: ${missing.join(', ')}`);
-}
+else process.stdout.write(prompt.endsWith('\n') ? prompt : `${prompt}\n`);
 
-if (missing.length) console.error(`[brief] unresolved placeholders: ${missing.join(', ')}`);
-if (missing.length) process.exit(1);
+if (missing.length) {
+  console.error(`[brief] unresolved placeholders: ${missing.join(', ')}`);
+  process.exit(1);
+}

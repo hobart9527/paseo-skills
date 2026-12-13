@@ -15,7 +15,8 @@ import {
 import { writeMergeState, clearMergeState } from './lib/merge-state.mjs';
 import { patchIdOf as patchIdFor, samePatchCommits as samePatchCommitsFor, scanWriterCommits } from './lib/provenance.mjs';
 import { missingDependency, dependencyMessage } from './lib/toolchain.mjs';
-import { runShell } from './lib/verify-runner.mjs';
+import { filterDirtyPorcelain } from './lib/paths.mjs';
+import { runShell, parseTestOutput } from './lib/verify-runner.mjs';
 import { resolveTaskStaticCheck } from './lib/verify-policy.mjs';
 import { verifyInterfaceExports, readOracleProof, runRedProof } from './lib/oracle-check.mjs';
 import { recordEvent } from './lib/telemetry.mjs';
@@ -92,7 +93,7 @@ const preMergeHead = git(['rev-parse', 'HEAD']);
 const tip = git(['rev-parse', '--verify', `${branch}^{commit}`]);
 if (mergeHead()) fail('MERGE_HEAD is not owned by this merge; stop and reconcile integration state', 3);
 const doneFile = path.join('openspec', 'changes', change, 'tasks.md');
-if (git(['status', '--porcelain']) === '' && fs.existsSync(doneFile)) {
+if (filterDirtyPorcelain(git(['status', '--porcelain=v1', '--untracked-files=all'])).dirtyText === '' && fs.existsSync(doneFile)) {
   const prior = parseTasks(fs.readFileSync(doneFile, 'utf8'));
   if (!graphErrors(prior.errors).length) {
     const completed = prior.tasks.find((item) => item.id === taskId)?.done;
@@ -103,7 +104,7 @@ try {
   writeMergeState(undefined, change, taskId, { tip, status: 'pending' });
   mergeState = { change, task: taskId, tip };
 } catch (error) { fail(`cannot record merge state: ${error.message}`, 3); }
-if (git(['status', '--porcelain']) !== '') fail('integration worktree must be clean');
+if (filterDirtyPorcelain(git(['status', '--porcelain=v1', '--untracked-files=all'])).dirtyText !== '') fail('integration worktree must be clean');
 
 const tasksFile = path.join('openspec', 'changes', change, 'tasks.md');
 const runLog = path.join('openspec', 'changes', change, 'run-log.md');
@@ -205,6 +206,20 @@ async function runGateCheck(cmd, timingKey, label, reasonOverride) {
       abortOwnedMerge();
       fail(`${label}: ${dependencyMessage(missing)}`, 36);
     }
+  }
+  if (!dirtyChanged && res.status !== 0) {
+    const missing = missingDependency(res.output);
+    if (missing) {
+      abortOwnedMerge();
+      fail(`${label}: ${dependencyMessage(missing)}`, 36);
+    }
+  }
+  const testSummary = !dirtyChanged && !res.error && !res.signal && !res.timedOut && !res.overflow
+    ? parseTestOutput(res.output)
+    : null;
+  if (testSummary?.empty) {
+    abortOwnedMerge();
+    fail(`${label} EMPTY_TEST_RUN: test runner executed 0 tests for ${cmd}`, 20, 'verify_empty_tests');
   }
   if (res.error || res.status !== 0 || res.signal || res.timedOut || res.overflow || dirtyChanged) {
     abortOwnedMerge();

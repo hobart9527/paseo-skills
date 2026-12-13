@@ -47,6 +47,7 @@ function read(file) {
   try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
 }
 const rawMetaForLight = read(path.join(changeDir, '.openspec.yaml')) || '';
+const skipSpecs = /^skip_specs:\s*true\s*$/m.test(rawMetaForLight);
 const isFanoutChange = /^fanout:\s*true\s*$/m.test(rawMetaForLight);
 const autoLight = (/^schema:\s*paseo-tier2\s*$/m.test(rawMetaForLight) || isFanoutChange)
   && !fs.existsSync(path.join(changeDir, 'proposal.md'))
@@ -72,7 +73,7 @@ const RULE_FIXES = {
   BAD_ACCEPTANCE_HEADER: 'use the seven columns Scenario, Entry, Tasks, Verify, Required, Result, Evidence in that order',
   BAD_ACCEPTANCE_REQUIRED: 'set Required to yes or no (case-insensitive)',
   MALFORMED_ACCEPTANCE_ROW: 'escape a literal pipe inside a cell as `\\|`, or keep one cell free of `|`; the row must have the header column count',
-  VERIFY_JUNK_LEG: 'put shell setup inside the leg it belongs to: `bash -c \'set -e; <command>\'`, or use `&&` between real commands',
+  VERIFY_JUNK_LEG: 'combine real commands with `&&`, or put shell setup in a `test*.sh` / test script and run that',
   BAD_EST: 'use Est: S, M or L',
   BAD_REQUIRED: 'set Required to yes or no (case-insensitive)',
   BAD_INTERFACE: 'use Interface: <repo-path>[#<symbol>]',
@@ -98,7 +99,6 @@ const RULE_FIXES = {
   FROZEN_BEHIND_MAIN: 'rebase the contract onto the default branch (or re-verify it at its tip) and re-run R0',
   R0_HUMAN_ACCEPT_UNRECORDED: 'record the human approval verbatim in run-log.md for the exact reviewed SHA, or get an anchasi pass',
   UNDECIDED_HARD_DECISION: 'get the user decision, record it with `Decided:` in proposal.md, and re-run freeze-check',
-  MISSING_SCEN_VERIFY: 'add one `- **Verify:** <command>` line under the scenario, before the next heading',
   CONTRACT: 'fix the field named in the message; see openspec-schema/templates/tasks.md for the exact shape',
   SCOPE_CONFLICT: 'add a Depends on edge between the pair, or give each task its own files',
   INTERFACE_NOT_READY: 'connect the actual skeleton owner to dispatch readiness, or use Depends on when implementation is required',
@@ -188,9 +188,10 @@ if (stage === 'specs') {
   });
   specBlocking.push(...stageDecision.blocking);
   for (const message of stageDecision.advisories) advisories.push(message);
-  if (declared.size === 0) specBlocking.push('NO_SPEC_SCEN: specs/ declares no SCEN scenario; every capability delta needs at least one');
+  if (declared.size === 0 && !skipSpecs) specBlocking.push('NO_SPEC_SCEN: specs/ declares no SCEN scenario; every capability delta needs at least one');
+  else if (declared.size === 0 && skipSpecs) advisories.push('ADVISORY_SKIP_SPECS: .openspec.yaml sets skip_specs: true; skipping SCEN requirement checks');
   const stageAdvisories = [
-    ...advisories.filter((message) => /^(?:ADVISORY_SHARED_SCEN|ADVISORY_OPEN_DECISION)\b/.test(message)),
+    ...advisories.filter((message) => /^(?:ADVISORY_SHARED_SCEN|ADVISORY_OPEN_DECISION|ADVISORY_SKIP_SPECS)\b/.test(message)),
     ...reqOverlapAdvisories,
   ];
   const summary = { change: path.resolve(changeDir), stage: 'specs', blocking: [...new Set(specBlocking)], advisories: [...new Set(stageAdvisories)] };
@@ -327,7 +328,7 @@ for (const task of tasks) {
   } else {
     const junk = legs.filter((leg) => CONTROL_LEG.test(leg.command));
     if (junk.length) blocking.push(`VERIFY_JUNK_LEG ${task.id}: ${junk.map((leg) => `"${leg.command}"`).join(', ')} is shell setup, not a verify leg`);
-    if (/\|\|/.test(task.verify)) blocking.push(`VERIFY_JUNK_LEG ${task.id}: \`||\` is split into two mandatory legs; use \`&&\` or \`bash -c '...'\``);
+    if (/\|\|/.test(task.verify)) blocking.push(`VERIFY_JUNK_LEG ${task.id}: \`||\` is split into two mandatory legs; use \`&&\` or put the check in a \`test*.sh\` script`);
   }
   if (broadLegs && !sinkIds.has(task.id)) blocking.push(`VERIFY_FULL_SUITE_NON_SINK ${task.id}: full-suite command is reserved for the sole sink`);
   const mustBeNarrow = !sinkIds.has(task.id) || (broadLegs === 0 && task.review !== 'mechanical');
@@ -444,7 +445,7 @@ if (!acceptanceMarkdown) {
     }
     for (const id of claims ?? []) if (!union.has(id)) blocking.push(`UNACCEPTED_TASK_SCEN ${id}: ${scen} is claimed but no acceptance row lists ${id}`);
   }
-  if (!requiredRows.length) blocking.push('MISSING_REQUIRED_ACCEPTANCE: acceptance.md has no Required=yes row');
+  if (!requiredRows.length && !(skipSpecs && declared.size === 0)) blocking.push('MISSING_REQUIRED_ACCEPTANCE: acceptance.md has no Required=yes row');
   for (const row of requiredRows) {
     if (row.result !== 'PENDING') blocking.push(`ACCEPTANCE_NOT_FROZEN ${row.scen}: Result must start PENDING`);
     if (/^`?\s*(?:!|manual|手工|自然语言)/i.test(row.verify)) blocking.push(`BAD_ACCEPTANCE_VERIFY ${row.scen}: Required=yes needs one executable command`);

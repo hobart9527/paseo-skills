@@ -15,7 +15,7 @@ flowchart TB
   end
 
   subgraph L2["Layer 2: Shared Execution Core"]
-    CORE["lib/paths | lib/git | lib/paseo | lib/contract | lib/verify-policy | lib/verify-runner | lib/risk-scan"]
+    CORE["lib/paths | lib/git | lib/paseo | lib/tasks | lib/spec-scan | lib/acceptance | lib/hook-core | lib/verify-policy | lib/verify-runner | lib/risk-scan"]
   end
 
   subgraph L3["Layer 3: Unified Facade & Enabling Hooks"]

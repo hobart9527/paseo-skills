@@ -5,6 +5,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  realOr as realOrResolved,
+  isInside as inside,
+  isPathWithinScopes as isPathWithinScopesInline,
+  readJsonObject,
+  inspectWorktreeAt,
+  readWorktreeBranch,
+  primaryRootFromGitDir,
+  findPaseoAgentMeta as findAgentMeta,
+  detectPipelineAgentRole,
+} from '../lib/hook-core.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const PIPELINE_HOME = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -32,33 +43,8 @@ function fileSig(target) {
 }
 
 function fastLinkedWorktreeTarget(target) {
-  let current = path.resolve(target);
-  const tail = [];
-  for (;;) {
-    try { if (fs.statSync(current).isDirectory()) break; } catch {}
-    const parent = path.dirname(current);
-    if (parent === current) return null;
-    tail.unshift(path.basename(current));
-    current = parent;
-  }
-  const resolvedReal = path.join(realOrResolved(current), ...tail);
-  for (;;) {
-    const dotGit = path.join(current, '.git');
-    try {
-      const st = fs.lstatSync(dotGit);
-      if (st.isDirectory()) return null;
-      if (st.isFile()) {
-        const line = fs.readFileSync(dotGit, 'utf8').trim();
-        const gitDirRaw = line.slice(7).trim();
-        if (!line.startsWith('gitdir:') || !/(?:^|[\\/])worktrees[\\/]/.test(gitDirRaw)) return null;
-        const wtRoot = realOrResolved(current);
-        return { wtRoot, rel: path.relative(wtRoot, resolvedReal).split(path.sep).join('/'), resolved: resolvedReal, gitDir: path.resolve(current, gitDirRaw) };
-      }
-    } catch {}
-    const parent = path.dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
+  const info = inspectWorktreeAt(target);
+  return info?.isLinked ? info : null;
 }
 
 function hasHandoffProgress(wtInfo, compactAt = 0) {
@@ -82,83 +68,6 @@ function isHeavyWorktreeExempt(rel) {
   if (rel === 'openspec' || rel.startsWith('openspec/')) return true;
   if (rel === '.superpowers' || rel.startsWith('.superpowers/')) return true;
   return rel.toLowerCase().endsWith('.md');
-}
-
-function realOrResolved(target) {
-  try { return fs.realpathSync(target); } catch { return path.resolve(target); }
-}
-
-function inside(parent, child) {
-  const rel = path.relative(parent, child);
-  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
-}
-
-function readWorktreeBranch(gitDir) {
-  if (!gitDir) return null;
-  try {
-    const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
-    return head.startsWith('ref: refs/heads/') ? head.slice('ref: refs/heads/'.length).trim() : null;
-  } catch {
-    return null;
-  }
-}
-
-function primaryRootFromGitDir(gitDir) {
-  if (!gitDir) return null;
-  try {
-    const commondirPath = path.join(gitDir, 'commondir');
-    if (fs.existsSync(commondirPath)) {
-      const rel = fs.readFileSync(commondirPath, 'utf8').trim();
-      const common = fs.realpathSync(path.resolve(gitDir, rel));
-      if (path.basename(common) === '.git') return path.dirname(common);
-    }
-  } catch {}
-  const parent = path.dirname(path.dirname(gitDir));
-  return path.basename(parent) === '.git' ? path.dirname(parent) : null;
-}
-
-const readJsonObject = (filePath) => {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-  } catch { return null; }
-};
-
-function isPathWithinScopesInline(relPath, scopes) {
-  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '');
-  if (!norm || norm.startsWith('..') || path.isAbsolute(norm)) return false;
-  return (scopes || []).some((raw) => {
-    const s = String(raw || '').trim().replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '');
-    if (!s) return false;
-    if (s.includes('*')) {
-      const esc = s.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*');
-      return new RegExp(`^${esc}(?:/.*)?$`).test(norm);
-    }
-    return norm === s || norm.startsWith(`${s}/`);
-  });
-}
-
-function findAgentMeta(roots) {
-  const agentId = String(process.env.PASEO_AGENT_ID || '').trim();
-  if (!agentId) return null;
-  const pHome = process.env.PASEO_HOME || path.join(os.homedir(), '.paseo');
-  for (const dir of [...new Set((roots || []).filter(Boolean).flatMap((d) => [d, realOrResolved(d)]))]) {
-    const encoded = dir.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
-    const meta = readJsonObject(path.join(pHome, 'agents', encoded, `${agentId}.json`));
-    if (meta) return meta;
-  }
-  return null;
-}
-
-function detectPipelineAgentRole(roots) {
-  const meta = findAgentMeta(roots);
-  if (!meta) return null;
-  const labels = meta.labels && typeof meta.labels === 'object' ? meta.labels : {};
-  const labelRole = String(labels['pipeline.role'] || '').trim().toLowerCase();
-  if (['chanpin', 'anchasi', 'hanlin'].includes(labelRole)) return labelRole;
-  const title = `${meta.title || ''} ${meta.name || ''}`;
-  const m = title.match(/^\[Pipeline\]\s+(chanpin|anchasi|hanlin)\b/i) || title.match(/\b(chanpin|anchasi|hanlin)\b/i);
-  return m ? m[1].toLowerCase() : null;
 }
 
 function repoRelativeForPrimary(target, roots) {

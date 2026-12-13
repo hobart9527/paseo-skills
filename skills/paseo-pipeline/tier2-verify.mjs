@@ -125,7 +125,7 @@ function computeContractDigest(dir) {
   const files = ['.openspec.yaml', 'tasks.md'].map((n) => [n, path.join(dir, n)]).filter(([, full]) => fs.existsSync(full));
   const specsDir = path.join(dir, 'specs');
   if (fs.existsSync(specsDir)) {
-    for (const rel of walkFiles(specsDir, { match: (_r, ent) => ent.name === 'spec.md', sort: false })) files.push([`specs/${rel}`, path.join(specsDir, rel)]);
+    for (const rel of walkFiles(specsDir, { match: (name) => name === 'spec.md', sort: false })) files.push([`specs/${rel}`, path.join(specsDir, rel)]);
   }
   files.sort((a, b) => a[0].localeCompare(b[0]));
   const hash = crypto.createHash('sha256');

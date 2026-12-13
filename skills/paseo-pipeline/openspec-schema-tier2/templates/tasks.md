@@ -2,7 +2,7 @@
 
 <!--
   格式由 lib/tasks.mjs 定义：每项必须含 ID（如 T-01）、Write scope、Entry、Verify with 与 Scenarios。
-  按真实依赖填写 Depends on（不要人为串联无关任务）；默认串行，出现 2 条 Write scope 无重叠且接口已冻结的独立垂直轨道时可用 Tier 2 双 worktree 并发；若达到 >=3 条独立轨道（或 >=2 路且加速比 >=1.8），补充 proposal.md 并升级 /paseo-pipeline。
+  按真实依赖填写 Depends on（不要人为串联无关任务）；默认串行，出现 2–4 条 Write scope 无重叠且接口已冻结的独立垂直轨道时可用 fanout 或 Tier 2 并发；若达到 >=3 条独立轨道且 weightedSpeedup >=1.6（或 >=2 路且加速比 >=1.8），补充 proposal.md 并升级 /paseo-pipeline。
 -->
 
 ## 1. <任务组名>

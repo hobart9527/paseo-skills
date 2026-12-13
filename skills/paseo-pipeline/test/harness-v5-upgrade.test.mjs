@@ -397,6 +397,9 @@ test('Wave 2 Opt 1 + Opt 3: Continuous-flow DAG, Uses speculative parallelism, 0
   sh(repo, 'add', '.');
   sh(repo, 'commit', '-qm', 'flow contract');
 
+  let releaseT2 = () => {};
+  const t2Gate = new Promise((resolve) => { releaseT2 = resolve; });
+
   const flowDriver = {
     defaultAgentId: WORKER_ID,
     async runTask({ task, worktree }) {
@@ -414,11 +417,12 @@ test('Wave 2 Opt 1 + Opt 3: Continuous-flow DAG, Uses speculative parallelism, 0
         // Deliberately omit header AND leave dirty uncommitted to exercise chained 0-token healing!
         fs.writeFileSync(path.join(worktree, 'src/t1.mjs'), 'export const t1 = 1;\n');
       } else if (task.id === 'T-02') {
-        await new Promise((r) => setTimeout(r, 2600));
+        await Promise.race([t2Gate, new Promise((r) => setTimeout(r, 5000))]);
         fs.writeFileSync(path.join(worktree, 'src/t2.mjs'), '// hdr\nexport const t2 = 2;\n');
         sh(worktree, 'add', 'src/t2.mjs');
         commitRole('feat(T-02): slow');
       } else if (task.id === 'T-03') {
+        setTimeout(releaseT2, 25);
         fs.writeFileSync(path.join(worktree, 'src/t3.mjs'), '// hdr\nexport const t3 = 3;\n');
         sh(worktree, 'add', 'src/t3.mjs');
         commitRole('feat(T-03): down');

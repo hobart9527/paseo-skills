@@ -3,20 +3,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-
-function isPathWithinScopesInline(relPath, scopes) {
-  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '');
-  if (!norm || norm.startsWith('..') || path.isAbsolute(norm)) return false;
-  return (scopes || []).some((raw) => {
-    const s = String(raw || '').trim().replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '');
-    if (!s) return false;
-    if (s.includes('*')) {
-      const esc = s.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*');
-      return new RegExp(`^${esc}(?:/.*)?$`).test(norm);
-    }
-    return norm === s || norm.startsWith(`${s}/`);
-  });
-}
+import {
+  realOr,
+  isPathWithinScopes as isPathWithinScopesInline,
+  inspectWorktreeAt,
+  readJsonObject,
+  findPaseoAgentMeta,
+  detectPipelineAgentRole,
+  sleepMsSync,
+} from '../lib/hook-core.mjs';
 
 function stripQuotedArgs(cmd) {
   let out = '';
@@ -38,75 +33,15 @@ function stripQuotedArgs(cmd) {
   return out;
 }
 
-function realOr(p) {
-  const abs = path.resolve(p);
-  try {
-    return fs.realpathSync(abs);
-  } catch {}
-  const tail = [];
-  let cur = abs;
-  for (;;) {
-    const parent = path.dirname(cur);
-    if (parent === cur) return abs;
-    tail.unshift(path.basename(cur));
-    cur = parent;
-    try {
-      return path.join(fs.realpathSync(cur), ...tail);
-    } catch {}
-  }
-}
-
 function findBashGuardState(hookCwd) {
-  let gitInfo = null;
-  if (hookCwd) {
-    let cur = path.resolve(hookCwd);
-    for (;;) {
-      const dotGit = path.join(cur, '.git');
-      try {
-        const st = fs.lstatSync(dotGit);
-        if (st.isFile()) {
-          const raw = fs.readFileSync(dotGit, 'utf8').trim();
-          const gDir = raw.startsWith('gitdir:') ? path.resolve(cur, raw.slice(7).trim()) : null;
-          let guard = null;
-          if (gDir) {
-            try { guard = JSON.parse(fs.readFileSync(path.join(gDir, 'paseo-task-guard.json'), 'utf8')); } catch {}
-          }
-          gitInfo = { wtRoot: realOr(cur), gitDir: gDir, guard };
-          break;
-        }
-        if (st.isDirectory()) {
-          gitInfo = { wtRoot: realOr(cur), gitDir: dotGit, guard: null };
-          break;
-        }
-      } catch {}
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-  }
-  let roRole = null;
-  const agentId = String(process.env.PASEO_AGENT_ID || '').trim();
-  if (agentId) {
-    const pHome = process.env.PASEO_HOME || path.join(os.homedir(), '.paseo');
-    const dirs = [hookCwd, gitInfo?.wtRoot].filter(Boolean).flatMap((d) => [d, realOr(d)]);
-    for (const d of [...new Set(dirs)]) {
-      const encoded = d.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
-      try {
-        const meta = JSON.parse(fs.readFileSync(path.join(pHome, 'agents', encoded, `${agentId}.json`), 'utf8'));
-        const roleLabel = String(meta?.labels?.['pipeline.role'] || '').trim().toLowerCase();
-        if (roleLabel === 'anchasi' || roleLabel === 'chanpin') {
-          roRole = roleLabel;
-          break;
-        }
-        const m = `${meta?.title || ''} ${meta?.name || ''}`.match(/\b(anchasi|chanpin)\b/i);
-        if (m) {
-          roRole = m[1].toLowerCase();
-          break;
-        }
-      } catch {}
-    }
-  }
-  return { gitInfo, guard: gitInfo?.guard || null, roRole, realOr };
+  const info = hookCwd ? inspectWorktreeAt(hookCwd) : null;
+  const guard = info?.isLinked && info.gitDir
+    ? readJsonObject(path.join(info.gitDir, 'paseo-task-guard.json'))
+    : null;
+  const gitInfo = info ? { wtRoot: info.wtRoot, gitDir: info.gitDir, guard } : null;
+  const agentRole = detectPipelineAgentRole([hookCwd, gitInfo?.wtRoot]);
+  const roRole = agentRole === 'anchasi' || agentRole === 'chanpin' ? agentRole : null;
+  return { gitInfo, guard, roRole, agentRole };
 }
 
 function assessBashWriteEscape(command, hookCwd) {
@@ -115,8 +50,8 @@ function assessBashWriteEscape(command, hookCwd) {
   const mutCmdRe = /(?:^|[;&|(\s])(?:sed\s+-[^\s]*i\b|perl\s+-[^\s]*i\b|tee\b|rm\b|mv\b|cp\b|truncate\b|patch\b|git\s+(?:push\b|reset\s+--hard\b|clean\s+-[a-z]*f\b|commit\b|add\b|apply\b|checkout\s+--))/;
   if (!hasRedir && !mutCmdRe.test(unquoted)) return null;
 
-  const { gitInfo, guard, roRole, realOr } = findBashGuardState(hookCwd);
-  if (!roRole && !guard) return null;
+  const { gitInfo, guard, roRole, agentRole } = findBashGuardState(hookCwd);
+  if (!roRole && agentRole !== 'hanlin' && !guard) return null;
 
   const wtRoot = gitInfo?.wtRoot;
   const tmpBases = new Set([realOr(os.tmpdir()), '/tmp', '/private/tmp']);
@@ -140,7 +75,14 @@ function assessBashWriteEscape(command, hookCwd) {
     return null;
   }
 
-  if (/\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+-[a-z]*f\b)/.test(unquoted)) {
+  if (agentRole === 'hanlin' && (/\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+-[a-z]*f\b|apply\b|checkout\s+--)/.test(unquoted)
+    || /(?:^|[;&|(\s])(?:perl\s+-[^\s]*i\b|truncate\b|patch\b)/.test(unquoted))) {
+    return {
+      reasonCode: 'hanlin_outside_openspec',
+      reason: '[tool-guard] Author role (hanlin) may only modify files under openspec/; mutating command blocked.',
+    };
+  }
+  if (guard && /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+-[a-z]*f\b)/.test(unquoted)) {
     return {
       reasonCode: 'task_destructive_git',
       reason: `[tool-guard] Guarded task worker (${guard.taskId || 'task'}) cannot run destructive git push/reset/clean.`,
@@ -154,12 +96,36 @@ function assessBashWriteEscape(command, hookCwd) {
       if (val && !val.startsWith('-')) writeTargets.push(val);
     }
   };
+  const tokenizePathArgs = (argText) => {
+    const tokens = [];
+    let afterDoubleDash = false;
+    for (const m of String(argText || '').matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) {
+      const tok = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+      if (!tok) continue;
+      if (!afterDoubleDash && tok === '--') { afterDoubleDash = true; continue; }
+      if (!afterDoubleDash && tok.startsWith('-')) continue;
+      tokens.push(tok);
+    }
+    return tokens;
+  };
   collect(/(?:^|[^0-9&])>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|()]+))/g);
   collect(/(?:^|[;&|(\s])tee\s+(?:-[a-zA-Z]+\s+)*(?:"([^"]+)"|'([^']+)'|([^\s;&|()]+))/g);
   collect(/(?:^|[;&|(\s])rm\s+(?:-[a-zA-Z]+\s+)*(?:"([^"]+)"|'([^']+)'|([^\s;&|()]+))/g);
   for (const seg of command.split(/[;&|\n]/)) {
     const sedM = seg.match(/\bsed\s+-[^\s]*i\b.*?\s+(?:"([^"]+)"|'([^']+)'|([^\s-][^\s]*))\s*$/);
     if (sedM) writeTargets.push((sedM[1] ?? sedM[2] ?? sedM[3] ?? '').trim());
+    const mvM = seg.match(/(?:^|\s)mv\s+(.+?)\s*$/);
+    if (mvM) {
+      for (const arg of tokenizePathArgs(mvM[1])) writeTargets.push(arg);
+    }
+    const cpM = seg.match(/(?:^|\s)cp\s+(.+?)\s*$/);
+    if (cpM) {
+      const cpArgs = tokenizePathArgs(cpM[1]);
+      if (cpArgs.length) {
+        const hasT = /(?:^|\s)-[a-zA-Z]*t\b/.test(cpM[1]);
+        writeTargets.push(hasT ? cpArgs[0] : cpArgs[cpArgs.length - 1]);
+      }
+    }
   }
 
   if (!wtRoot) return null;
@@ -168,6 +134,13 @@ function assessBashWriteEscape(command, hookCwd) {
     const abs = path.isAbsolute(raw) ? realOr(raw) : realOr(path.resolve(hookCwd || wtRoot, raw));
     const rel = path.relative(wtRoot, abs).split(path.sep).join('/');
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    if (agentRole === 'hanlin' && rel !== 'openspec' && !rel.startsWith('openspec/')) {
+      return {
+        reasonCode: 'hanlin_outside_openspec',
+        reason: `[tool-guard] Author role (hanlin) may only modify files under openspec/; shell write blocked: ${rel}`,
+      };
+    }
+    if (!guard) continue;
     if (Array.isArray(guard.immutablePaths) && guard.immutablePaths.includes(rel)) {
       return { reasonCode: 'ceshi_red_immutable', reason: `[tool-guard] Shell write blocked on immutable ceshi Red test path: ${rel}` };
     }
@@ -472,7 +445,7 @@ function pipelineLabelReason(input) {
 const STRICT_READ_ONLY_MODES = new Set(['plan', 'read-only']);
 const WRITE_MODES = new Set(['auto', 'accept-edits', 'acceptedits', 'bypasspermissions', 'full-access']);
 const READ_ONLY_TITLE_RE = /(?:^|\b)(?:review|tier2-review|r0|final|recon|audit)(?:\b|$)|审查|按察司|中书/i;
-const WRITE_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch)(?:\b|$)|工部|刑部|兵部/i;
+const WRITE_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch)(?:\b|$)|工部|高工|将作|翰林/i;
 /** True when create_agent dispatches a read-only observer rather than a workspace writer; ROLES overrides provider-specific modeId names. */
 function resolveTargetProfile(input, pinnedProfile, profiles, { profilePair, profileMatchTokens }) {
   if (pinnedProfile) return pinnedProfile;
@@ -496,19 +469,14 @@ function isReadOnlyAgentCall(input, pinnedProfile, profiles, { ROLES, profileIdO
   const title = typeof input?.title === 'string' ? input.title : '';
   return READ_ONLY_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title);
 }
-function isSpawnedPipelineWorker(cwd, paseoHome, realOrResolved) {
-  const agentId = String(process.env.PASEO_AGENT_ID || '').trim();
-  if (!agentId || typeof cwd !== 'string' || !cwd.trim()) return false;
-  for (const dir of [...new Set([realOrResolved(cwd), path.resolve(cwd)])]) {
-    const encoded = dir.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
-    let meta;
-    try { meta = JSON.parse(fs.readFileSync(path.join(paseoHome(), 'agents', encoded, `${agentId}.json`), 'utf8')); } catch { continue; }
-    const labels = meta?.labels && typeof meta.labels === 'object' ? meta.labels : {};
-    const title = typeof meta?.title === 'string' ? meta.title : '';
-    const isPipelineChild = Boolean(labels['paseo.parent-agent-id']) && (Boolean(labels['pipeline.change']) || /^\[Pipeline\]/i.test(title));
-    if (isPipelineChild && !/\bshangshu\b|尚书/i.test(title)) return true;
-  }
-  return false;
+function isSpawnedPipelineWorker(cwd, paseoHome) {
+  if (typeof cwd !== 'string' || !cwd.trim()) return false;
+  const meta = findPaseoAgentMeta([cwd], { paseoHome: paseoHome() });
+  if (!meta) return false;
+  const labels = meta.labels && typeof meta.labels === 'object' ? meta.labels : {};
+  const title = typeof meta.title === 'string' ? meta.title : '';
+  const isPipelineChild = Boolean(labels['paseo.parent-agent-id']) && (Boolean(labels['pipeline.change']) || /^\[Pipeline\]/i.test(title));
+  return isPipelineChild && !/\bshangshu\b|尚书/i.test(title);
 }
 function tier3PerTaskReviewReason(input, rawProvider, pinnedProfile, profiles, deps) {
   if (!isPlainObject(input)) return null;
@@ -700,6 +668,7 @@ function withBudgetLock(lockDir, fn) {
         const st = fs.statSync(lockDir);
         if (Date.now() - st.mtimeMs > 10_000) fs.rmSync(lockDir, { recursive: true, force: true });
       } catch {}
+      sleepMsSync(25);
     }
   }
   if (!acquired) {
@@ -860,6 +829,14 @@ function builtinAgentReviewReason(input) {
   ].join(' ');
 }
 
+function isShortLocalReadinessLoop(command) {
+  if (/\bpaseo\b|\bagent\b/i.test(command)) return false;
+  if (!/\b(?:curl|wget|nc|lsof|pg_isready|redis-cli)\b|localhost|127\.0\.0\.1|::1/i.test(command)) return false;
+  const sleeps = [...command.matchAll(/\bsleep\s+([^\s;&|)]+)/gi)];
+  if (!sleeps.length) return false;
+  return sleeps.every((m) => /^\d+(?:\.\d+)?$/.test(m[1]) && Number(m[1]) < 10);
+}
+
 async function main() {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
@@ -879,7 +856,8 @@ async function main() {
   if (name === 'Bash' && typeof input?.command === 'string') {
     const command = input.command;
     const standaloneSleep = command.trim().match(/^sleep\s+(\d+(?:\.\d+)?)(?:\s*&&\s*(?:echo|true|date)\b[^\n]*)?$/i);
-    if (/\b(?:pgrep|ps)\b[^\n]*\bsleep\b/i.test(command) || (standaloneSleep && Number(standaloneSleep[1]) >= 15) || /\b(?:while|until)\b[^\n]*\bsleep\b/i.test(command)) {
+    const hasPollLoop = /\b(?:while|until)\b[^\n]*\bsleep\b/i.test(command) && !isShortLocalReadinessLoop(command);
+    if (/\b(?:pgrep|ps)\b[^\n]*\bsleep\b/i.test(command) || (standaloneSleep && Number(standaloneSleep[1]) >= 15) || hasPollLoop) {
       const { recordEvent } = await import('../lib/telemetry.mjs');
       return deny(
         'Do not busy-wait with shell sleep/pgrep loops: Paseo delivers child completion callbacks automatically when you end your turn. Ensure at most one */15 create_heartbeat backstop is active, then end your turn.',
@@ -993,11 +971,11 @@ async function main() {
         };
       }
       const hasWorkspaceId = typeof updated.workspaceId === 'string' && updated.workspaceId.trim().length > 0;
-      if (cwdCtx && !cwdCtx.isPrimary && !hasWorkspaceId && !isReadOnlyAgentCall(updated, pinnedProfile, profiles, { ROLES, profileIdOf, ...profileDeps })) {
+      if (cwdCtx && !cwdCtx.isPrimary && !hasWorkspaceId) {
         const autoWsId = findLocalWorkspaceIdForDir(paseoHome, cwdCtx.root, realOrResolved);
         if (autoWsId) {
           applySanitize({ ...updated, workspaceId: autoWsId }, 'workspace_id_injected');
-        } else {
+        } else if (!isReadOnlyAgentCall(updated, pinnedProfile, profiles, { ROLES, profileIdOf, ...profileDeps })) {
           return deny([
             `You are running inside linked worktree (${cwdCtx.root}), but create_agent omitted a valid workspaceId.`,
             'Without workspaceId, Paseo spawns the child agent in the caller primary checkout instead of this worktree.',

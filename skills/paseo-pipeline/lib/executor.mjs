@@ -213,6 +213,7 @@ async function dispatchPaseoRole({ driver, roleName, task, change, taskWorktree,
 
 async function runSingleTask({
   task, change, intChangeDir, taskWorktree, taskBranch, baseSha, repoRoot, originRoot,
+  briefRepoRoot = null, initialPrompt = null,
   strictOracle, maxSteers, timeoutMs, pollTimeoutSec, driver, resolvedMode, worktreeRoot, initialRole, initialBriefKind,
 }) {
   const customMode = typeof driver.runTask === 'function';
@@ -248,9 +249,21 @@ async function runSingleTask({
     activeRole = driver.selectRole ? driver.selectRole(task) : recommendedWorkerRole(task);
   }
 
+  const briefRoot = briefRepoRoot || repoRoot;
+  let cachedInitialPrompt = typeof initialPrompt === 'string' && initialPrompt.trim() ? initialPrompt : null;
   const renderWorkerBrief = () => {
-    const res = runNodeSync(script('brief.mjs'), ['worker', '--change', change, '--repo', repoRoot, '--task', task.id, '--base', baseSha || 'HEAD', '--json'], { cwd: repoRoot });
-    return res.json?.prompt || `Implement ${task.id}: ${task.title}\nScope: ${task.scope.join(', ')}\nVerify: ${task.verify}`;
+    if (cachedInitialPrompt) {
+      const p = cachedInitialPrompt;
+      cachedInitialPrompt = null;
+      return p;
+    }
+    const res = runNodeSync(script('brief.mjs'), ['worker', '--change', change, '--repo', briefRoot, '--task', task.id, '--base', baseSha || 'HEAD', '--json'], { cwd: briefRoot });
+    if (res.json?.prompt) return res.json.prompt;
+    if (briefRoot !== repoRoot) {
+      const fallback = runNodeSync(script('brief.mjs'), ['worker', '--change', change, '--repo', repoRoot, '--task', task.id, '--base', baseSha || 'HEAD', '--json'], { cwd: repoRoot });
+      if (fallback.json?.prompt) return fallback.json.prompt;
+    }
+    return `Implement ${task.id}: ${task.title}\nScope: ${task.scope.join(', ')}\nVerify: ${task.verify}`;
   };
 
   if (!dispatchErr) {
@@ -404,13 +417,42 @@ async function runFullAutoFinalClosure({
     } else if (typeof driver.dispatchAgent === 'function') {
       const ws = await driver.ensureWorkspace(intWorktree, { title: `[${change}] FINAL-repair` });
       if (!ws?.ok) break;
-      const disp = await driver.dispatchAgent({
-        role: 'gaogong', ...profileLaunchArgs('gaogong'), title: `[Pipeline] gaogong FINAL ${change}`.slice(0, 60),
-        prompt: `Fix all FINAL blockers on ${intWorktree} (${change}) and commit with Pipeline-Role: gaogong:\n${finalReason}`,
-        workspaceId: ws.workspaceId, cwd: intWorktree, labels: { 'pipeline.change': change, 'pipeline.role': 'gaogong' },
-      });
-      if (!disp?.ok || !disp.agentId) break;
-      await driver.waitAgent(disp.agentId, { timeoutSeconds: pollTimeoutSec });
+      const intGitDir = gitDirOf(intWorktree);
+      const guardPath = intGitDir ? path.join(intGitDir, 'paseo-task-guard.json') : null;
+      let prevGuard = null;
+      if (guardPath) {
+        try { prevGuard = fs.readFileSync(guardPath, 'utf8'); } catch {}
+        let repairScopes = [];
+        try {
+          const tPath = path.join(intChangeDir, 'tasks.md');
+          if (fs.existsSync(tPath)) {
+            repairScopes = [...new Set(parseTasks(fs.readFileSync(tPath, 'utf8')).tasks.flatMap((t) => t.scope || []))];
+          }
+        } catch {}
+        fs.writeFileSync(guardPath, `${JSON.stringify({
+          taskId: 'FINAL-repair',
+          role: 'gaogong',
+          change,
+          scopes: repairScopes,
+          immutablePaths: [],
+        })}\n`);
+      }
+      try {
+        const disp = await driver.dispatchAgent({
+          role: 'gaogong', ...profileLaunchArgs('gaogong'), title: `[Pipeline] gaogong FINAL ${change}`.slice(0, 60),
+          prompt: `Fix all FINAL blockers on ${intWorktree} (${change}) and commit with Pipeline-Role: gaogong:\n${finalReason}`,
+          workspaceId: ws.workspaceId, cwd: intWorktree, labels: { 'pipeline.change': change, 'pipeline.role': 'gaogong' },
+        });
+        if (!disp?.ok || !disp.agentId) break;
+        await driver.waitAgent(disp.agentId, { timeoutSeconds: pollTimeoutSec });
+      } finally {
+        if (guardPath) {
+          try {
+            if (prevGuard !== null) fs.writeFileSync(guardPath, prevGuard);
+            else fs.rmSync(guardPath, { force: true });
+          } catch {}
+        }
+      }
     } else break;
 
     const acc = runAcceptanceFn();
@@ -572,7 +614,8 @@ export async function runExecute({
 
         const job = runSingleTask({
           task, change, intChangeDir, taskWorktree, taskBranch: prepTask.json.branch, baseSha,
-          repoRoot: originRoot, originRoot, strictOracle, maxSteers: steerLimit, timeoutMs, pollTimeoutSec,
+          repoRoot: originRoot, originRoot, briefRepoRoot: intWorktree, initialPrompt: prepTask.json.prompt || null,
+          strictOracle, maxSteers: steerLimit, timeoutMs, pollTimeoutSec,
           driver: activeDriver, resolvedMode, worktreeRoot,
           initialRole: prepTask.json.role, initialBriefKind: prepTask.json.briefKind,
         }).then((outcome) => {

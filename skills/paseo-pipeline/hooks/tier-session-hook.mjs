@@ -12,7 +12,7 @@ export const SESSION_CONTEXT = [
   TIER_RULES,
 ].join('\n');
 
-export const WORKTREE_COMPACT_REDLINE = `[worktree-compact] 压缩恢复红线：以 git status/log 与 handoff-progress.md 为准；隔离 worktree 内禁 cd/git -C 到主 checkout（用 ExitWorktree）；写文件用 Write/Edit、提交用 git commit -m/-F（禁 heredoc <<EOF）；满 2 次压缩优先落盘 handoff-progress.md 切干净切片；收口跑 tier2-verify；已获授权不重复问，未获授权不 push/deploy；脚本目录 PIPELINE_HOME=${PIPELINE_HOME}。`;
+export const WORKTREE_COMPACT_REDLINE = `[worktree-compact] 压缩恢复红线：以 git status/log 与 handoff-progress.md 为准；隔离 worktree 内禁 cd 或写操作 git -C 主 checkout（只读 git -C 允许，切回用 ExitWorktree）；写文件用 Write/Edit、提交用 git commit -m/-F（禁 heredoc <<EOF）；满 2 次压缩优先落盘 handoff-progress.md 切干净切片；收口跑 tier2-verify；已获授权不重复问，未获授权不 push/deploy；脚本目录 PIPELINE_HOME=${PIPELINE_HOME}。`;
 
 function compactHeavyNotice(compactCount, limit, cwd, isPrimary) {
   if (!limit || compactCount < limit) {

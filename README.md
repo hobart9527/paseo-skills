@@ -13,6 +13,7 @@ Production-grade agent skills for autonomous engineering delivery, multi-agent p
 | **Paseo Pipeline** | [`skills/paseo-pipeline`](skills/paseo-pipeline) | Industrial multi-agent engineering delivery pipeline. Integrates OpenSpec lifecycle, declarative contract gates, and automated merge verification. | `/paseo-pipeline`, 流水线交付 |
 | **Paseo UI (2.0)** | [`skills/paseo-ui`](skills/paseo-ui) | AI-Native frontend and UI/UX industrial delivery pipeline. Features dual-mode execution (7 Lite fast-paths + 6-stage Full pipeline), upstream vendor isolation, and strict baseline craft arbitration. | `/paseo-ui`, UI设计, 界面优化 |
 | **Ship** | [`skills/ship`](skills/ship) | One-command merge & push delivery skill: preflight, tiered verify, local/PR merge + rollback, and post-merge cleanup. | `/ship`, 合并到 main 并 push, merge and push |
+| **Tier 2 Handoff** | [`skills/tier2-handoff`](skills/tier2-handoff) | Delegation wrapper that fills the Tier 2 handoff brief, enforces the pre-dispatch check, and dispatches through `/paseo-handoff`. | `/tier2-handoff` |
 
 ---
 
@@ -63,7 +64,7 @@ npm install -g @accesslint/cli @accesslint/chrome playwright @playwright/cli
 - **Continuous-Flow Supervisor (`pipeline-run.mjs execute`)**: Runs `auto | light | full` execution without wave barriers, performs 0-token pre-steer self-healing (dirty worktree auto-commit, dep hydration, `main` drift sync, `auto_fix_cmd`), and automates retry escalation & `--auto-final` verification.
 - **PreToolUse Sandbox & Location-Independent CLI**: Enforces per-task `Write scope`, immutable `ceshi` Red paths, read-only role locks (`chanpin`/`anchasi`), and Bash write-escape blocking via `paseo-task-guard.json`, while resolving repo state from any worktree via `git-common-dir` (plus local `workspaceId` auto-injection).
 - **Deterministic Gates (`merge-task`, `worker-check`, `tier2-ship`)**: Verifies provenance trailers, declared `Interface:` exports, fast Red-Proof (optional `--strict-oracle`), zero-test (`EMPTY_TEST_RUN`) & `SCEN-*` traceability, regression replay, and atomic Tier 2 `--ff-only` closure.
-- **Architecture Decisions**: See [`docs/adr/README.md`](docs/adr/README.md) (through ADR-0011) for the Enabling Harness architecture principles, decision history, and 5-question fitness gate.
+- **Architecture Decisions**: See [`docs/adr/README.md`](docs/adr/README.md) (through ADR-0012) for the Enabling Harness architecture principles, decision history, and 5-question fitness gate.
 
 ### 2. `paseo-ui` (Paseo UI 2.0)
 - **Dual-Mode Execution**:

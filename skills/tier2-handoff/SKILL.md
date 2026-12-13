@@ -8,9 +8,9 @@ user-invocable: true
 
 `/paseo-handoff` is bundled with Paseo and synced by the app, so it is not edited. Fill and check the brief, then invoke `/paseo-handoff`.
 
-1. Heavy/serial work (post-`/brainstorming`, compacted, `>=800`-line or `>=5` test files): run Stage 0/1 `pipeline-run.mjs prepare-author openspec/changes/<name> --schema paseo-tier2 --hydrate` + read-only `chanpin` (`brief.mjs recon`) → `baseline-facts.md` (≤15KB) first.
+1. Heavy/serial work (post-`/brainstorming`, compacted, or `>80`-line edit on a `>=800`-line file): run Stage 0/1 `pipeline-run.mjs prepare-author openspec/changes/<name> --schema paseo-tier2 --hydrate` + read-only `chanpin` (`brief.mjs recon`) → `baseline-facts.md` (≤15KB) first.
 2. Read `docs/tier2-handoff-brief.md` from the skills checkout. It is the only template; do not restate it.
-3. Fill every Assignment field. `Slices` is serial by default, one line per slice, no DAG (≤2 disjoint vertical slices with frozen/no shared interfaces may run in parallel worktrees; never split by layer). A `handoff` route from `freeze-check` keeps its tasks as `Slices` unchanged.
+3. Fill every Assignment field. `Slices` is serial by default, one line per slice, no DAG (2–4 disjoint vertical slices with frozen/no shared interfaces and Net-ROI `>=1.35x` or context-hygiene split may run in parallel worktrees via `pipeline-run.mjs fanout` or `--mode light`; never split by layer). A `handoff` route from `freeze-check` keeps its tasks as `Slices` unchanged.
 4. Run `Pre-dispatch check`; do not dispatch while any item fails:
    - Missing `Delegate:`, `Testing:`, `Authorization:`, `Pending decisions`, `Slices`, `Risk:`, or `Contract:` (`none — <reason>` counts), or named contract fails `openspec validate <name> --strict`.
    - Requested independent Red lacks test paths, real interface, Verify, or `templates/tester.md`. Default owner testing adds no dispatch; verify Red evidence before handing the same branch to Delegate (never pick models by display name).

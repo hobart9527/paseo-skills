@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assessConcurrency, LIVE_MODEL } from './schedule.mjs';
 import { proveVerifyCommand } from './verify-policy.mjs';
+import { filterDirtyPorcelain } from './paths.mjs';
 import { detectWorktreeOverlaps, runGit, repoTopLevel, primaryWorktree, defaultBranchOf, worktreeForBranch } from './git.mjs';
 import { runExecute } from './executor.mjs';
 import { recordEvent } from './telemetry.mjs';
@@ -191,7 +192,7 @@ export async function runFanout({
   }
   const intReal = fs.realpathSync(intWorktree);
   // Guard against overwriting uncommitted edits, unrelated staged files, or prior fanout/OpenSpec progress.
-  const intPorcelain = runGit(intReal, ['status', '--porcelain=v1', '--untracked-files=all']).stdout.trim();
+  const intPorcelain = filterDirtyPorcelain(runGit(intReal, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText;
   if (intPorcelain) {
     return { ok: false, stage: 'dirty_integration', evaluation, error: `existing ${intBranch} worktree has uncommitted/staged changes; clean or commit before running fanout` };
   }

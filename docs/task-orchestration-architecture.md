@@ -37,7 +37,7 @@ flowchart TB
   end
 
   subgraph L2["Layer 2: Enabling Harness 赋能层"]
-    CORE["共享内核 (paths / git / state / contract / verify-policy / risk-scan / tier-gate)"]
+    CORE["共享内核 (paths / git / tasks / hook-core / verify-policy / risk-scan / tier-gate)"]
     ACI["统一 CLI 门面 (预热环境 + JIT 上下文编译) + O(1) 自愈 Hooks + 本地遥测剪枝"]
   end
 
@@ -62,17 +62,17 @@ flowchart TB
 
 | 核心维度 | Tier 0（问答 / 探查 / 诊断） | Tier 1（单域微改） | Tier 2（隔离中型交付） | Tier 3（并发流水线交付） |
 | :--- | :--- | :--- | :--- | :--- |
-| **准入边界** | 纯只读源码分析、技术提问、线上排障、产品调研 | `≤ 3` 个业务源文件、单一作用域（包/目录）、无 `≥ 800` 行大文件、无 `> 5` 测试文件 | `> 3` 个业务源文件、跨作用域（`≥ 2`）、`≥ 800` 行源码或 `> 5` 测试文件；或 Tier 3 降级路由（`handoff`） | 实质代码/测试任务 `≥ 4`，且满足高并发 ROI：`maxWidth ≥ 3`（或 `maxWidth ≥ 2 && weightedSpeedup ≥ 1.8`） |
+| **准入边界** | 纯只读源码分析、技术提问、线上排障、产品调研 | `≤ 3` 个业务源文件、单一作用域（包/目录）、`≥ 800` 行大文件单次 `≤ 40` 行且累计 `≤ 80` 行（测试与文档不计入） | `> 3` 个业务源文件、跨作用域（`≥ 2`），或对 `≥ 800` 行大文件累计改动 `> 80` 行；支持 2–4 路 `fanout` 或 Tier 3 降级 `handoff` | 实质代码/测试任务 `≥ 4`，且满足高并发 Net-ROI：`maxWidth ≥ 3 && weightedSpeedup ≥ 1.6`（或 `maxWidth ≥ 2 && weightedSpeedup ≥ 1.8`） |
 | **工作区隔离** | 主目录只读，零工作区隔离 | 直接在主 checkout 编辑与验证 | **必须提前隔离到独立 linked worktree**（冷库需预热依赖） | 独立 `integration/<name>` 集成 worktree + 每任务独立 `task/<name>/<T-id>` worktree |
 | **契约要求** | 无 | 无（测试文件与文档修改不计入 3 文件上限） | **Tier 2-Light**：`Contract: none — <reason>`<br>**Tier 2-Heavy**：轻量 OpenSpec（`specs/` + 串行 `tasks.md`） | 完整 OpenSpec（`proposal.md` + `specs/` + `tasks.md` + `acceptance.md`）+ 三段隔离编排 |
-| **执行与委派** | 单会话或多路只读 **调研分析员** 并行扇出 | 主会话直接编辑并验证 | Light：主会话直接做<br>Heavy：冻结契约后按切片交 **切片开发工程师**（或 `≤ 2` 路不相交垂直切片并行） | Frontier 前沿并发调度，单切片开发工程师自测自验提交，`merge-task` 串行原子合流 |
+| **执行与委派** | 单会话或多路只读 **调研分析员（`chanpin`）** 并行扇出 | 主会话直接编辑并验证 | Light：主会话直接做（2–4 无重叠切片可用 `fanout`）<br>Heavy：冻结契约后按切片交 **切片开发工程师（`gongbu`）** | Frontier 前沿并发调度，单切片开发工程师自测自验提交，`merge-task` 串行原子合流 |
 | **质量门禁** | 无 | `Stop` 钩子自动跑 `risk-scan`（风险哨兵）+ 原地打转检测（`churn`） | 收口必跑 `tier2-verify`（Verify + 漂移 + `risk-scan`）；命中风险则走 `1+1` **独立审查员** | R0 契约审查 → 机械中段门禁（`worker-check`/`merge-task`）→ **独立审查员** FINAL 裁决 |
 | **核心理念** | **零认知税**：不发分级提醒、不干扰思考 | **低摩擦闭环**：放行 80% 日常修复，防逃逸靠 Hook 兜底 | **双速分流**：轻会话不强迫写 Spec；重/压缩会话强制先冻结契约再切片移交 | **只为真实并发付调度税**：无足够加速比自动退回 Tier 2，绝不硬拆凑数 |
 
 ### 1.2 分级机制的四大关键设计特点
 
 1. **Tier 0 零摩擦隔离（ADR-0008）**：[`tier-reminder-hook.mjs`](file:///Users/hobart/Codex/paseo-skills/skills/paseo-pipeline/hooks/tier-reminder-hook.mjs) 自动识别提问、调研、排障语境以及后台系统通知，做到**零规则注入**；面对跨模块排查时，主会话直接并行扇出多个只读 **调研分析员** 子代理收集信息，避免主窗口被海量文件读取塞满。
-2. **Tier 1 精确豁免 + 越界刹车**：测试文件与文档对 Tier 1 的 `3 文件` 上限豁免（`UNCOUNTED`），鼓励顺手补单测；一旦修改触及第 4 个业务源文件、第 2 个作用域、`800+` 行大文件或 `> 5` 个测试文件，[`tier-write-hook.mjs`](file:///Users/hobart/Codex/paseo-skills/skills/paseo-pipeline/hooks/tier-write-hook.mjs) 在工具写入前立即拦截；若模型绕过编辑工具改用 `Bash`（`sed -i`/重定向/heredoc），[`tier-stop-hook.mjs`](file:///Users/hobart/Codex/paseo-skills/skills/paseo-pipeline/hooks/tier-stop-hook.mjs) 在回合结束时通过快照比对与 3 轮原地打转检测（`churn`）兜底拦住。
+2. **Tier 1 精确豁免 + Diff-Radius 越界刹车（ADR-0012）**：测试文件与文档对 Tier 1 的 `3 文件` 上限豁免（`UNCOUNTED`），鼓励顺手补单测；对 `≥ 800` 行大文件按 Diff 半径控制（单次 `≤ 40` 行、累计 `≤ 80` 行）而非一刀切拦截；一旦修改触及第 4 个业务源文件、第 2 个作用域或超出大文件半径上限，[`tier-write-hook.mjs`](file:///Users/hobart/Codex/paseo-skills/skills/paseo-pipeline/hooks/tier-write-hook.mjs) 在工具写入前立即拦截；若模型绕过编辑工具改用 `Bash`（`sed -i`/重定向/heredoc），[`tier-stop-hook.mjs`](file:///Users/hobart/Codex/paseo-skills/skills/paseo-pipeline/hooks/tier-stop-hook.mjs) 在回合结束时通过快照比对与 3 轮原地打转检测（`churn`）兜底拦住。
 3. **Tier 2-Light vs. Tier 2-Heavy 与重会话刹车**：在 Worktree 内若会话累计压缩 `>= 2` 次，`tier-write-hook` 触发 `worktree_compact_heavy` 阻断无契约扩写源码，强制要求把进展写入 `handoff-progress.md` → 冻结轻量 OpenSpec 契约 → 通过 `brief.mjs tier2` 移交干净上下文的 **切片开发工程师** 逐片接力。
 4. **风险正交原则（Risk as a Checkpoint, Never a Tier）**：改动涉及 `auth`（鉴权安全）、`concurrency`（并发幂等）、`persistence`（持久化/Schema）、`money`（资金账务）、`external-write`（外部写入）或削弱既有测试断言时，**在当前 Tier 对称触发 `risk-scan` + `1+1` 独立异构审查**。改 1 个文件的鉴权 Bug 依然留在 Tier 1 做，不必为了“显得慎重”而强行拉进重型多 Agent 流水线。
 
@@ -145,20 +145,24 @@ flowchart LR
 
 ## 4. 支柱四：赋能型 Harness（Enabling Harness）与 ADR 演进理念
 
-早期的 Harness 曾有 **85% 的逻辑都在做“事后抓错与拦截”**——拦截报错后 Agent 缺依赖、缺上下文、看不懂错误码，只能消耗更多 Token 盲目重试。**ADR-0001 至 ADR-0008** 完成了一次彻底的范式升级：**从 Defensive Policing（防御警察式）转向 Enabling Harness（赋能自愈式）**。
+早期的 Harness 曾有 **85% 的逻辑都在做“事后抓错与拦截”**——拦截报错后 Agent 缺依赖、缺上下文、看不懂错误码，只能消耗更多 Token 盲目重试。**ADR-0001 至 ADR-0012** 完成了一次持续演进的范式升级：**从 Defensive Policing（防御警察式）转向 Enabling Harness（赋能自愈与正交门禁式）**。
 
-### 4.1 八份 ADR 的核心理念演进
+### 4.1 十二份 ADR 的核心理念演进
 
 | ADR | 核心议题 | 关键设计理念跃迁 |
 | :--- | :--- | :--- |
-| **[ADR-0001](file:///Users/hobart/Codex/paseo-skills/docs/adr/0001-single-source-and-shared-core.md)** | 单一真源与统一 CLI 门面 | 消灭 15 个脚本、多套路径匹配器与 Worktree 解析器的漂移；收口为单一入口 `pipeline-run.mjs <subcommand>`，大幅减少 Agent 工具检索回合。 |
+| **[ADR-0001](file:///Users/hobart/Codex/paseo-skills/docs/adr/0001-single-source-and-shared-core.md)** | 单一真源与统一 CLI 门面 | 消灭多份脚本、路径匹配器与 Worktree 解析器的漂移；收口为单一入口 `pipeline-run.mjs <subcommand>`，大幅减少 Agent 工具检索回合。 |
 | **[ADR-0002](file:///Users/hobart/Codex/paseo-skills/docs/adr/0002-progressive-contract-and-recon-routing.md)** | 先探查定档与渐进统一契约 | 退役脆弱的对话文本正则解析（`TIER-PLAN`），改用真实文件系统观测；剔除纯文档任务计算实质并发度，防止小修混入 Tier 3。 |
 | **[ADR-0003](file:///Users/hobart/Codex/paseo-skills/docs/adr/0003-bounded-sdd-review-and-oracle-fidelity.md)** | 有界 SDD 审查与预言保真 | 机器扫描兜底主观 `Risk: none`；把无限发散评审收敛为有 `1+1` 上限的符合性裁决。 |
-| **[ADR-0004](file:///Users/hobart/Codex/paseo-skills/docs/adr/0004-enabling-harness-environment-and-context.md)** | **赋能型 Harness 三板斧** | ① **Warm Worktree**（`--hydrate` 提前装好依赖并验健康再唤醒工程师）；<br>② **JIT Context Compiler**（`brief.mjs` 直接内联精确 `SCEN` 与上游接口 diff，消灭 5–15 轮“上下文考古”）；<br>③ **Actionable & Self-Healing ACI**（失败统一返回 `{ ok, code, summary, evidence, nextCommand }` 直接给恢复命令，Hook 改用 `<2KB` O(1) 状态文件并自动补全缺省参数）。 |
+| **[ADR-0004](file:///Users/hobart/Codex/paseo-skills/docs/adr/0004-enabling-harness-environment-and-context.md)** | **赋能型 Harness 三板斧** | ① **Warm Worktree**（`--hydrate` 提前装好依赖并验健康再唤醒工程师）；<br>② **JIT Context Compiler**（`brief.mjs` 直接内联精确 `SCEN` 与上游接口 diff，消灭 5–15 轮“上下文考古”）；<br>③ **Actionable & Self-Healing ACI**（各门禁逐步结构化输出恢复提示，Hook 改用 `<2KB` O(1) 状态文件并自动补全缺省参数）。 |
 | **[ADR-0005](file:///Users/hobart/Codex/paseo-skills/docs/adr/0005-harness-telemetry-and-self-pruning.md)** | 本地遥测与 30 天自剪枝 | 写入 `<200B` 脱敏结构化事件到 `~/.paseo/harness-metrics.jsonl`，`pipeline-run.mjs report` 观测一次通过率与摩擦指数；**30 活跃天零命中或误报/覆盖率 > 20% 的规则强制进入剪枝清理**。 |
 | **[ADR-0006](file:///Users/hobart/Codex/paseo-skills/docs/adr/0006-contract-authoring-isolation-and-single-source.md)** | 契约三段隔离与单源验证 | 用物理上下文隔离替代在同一窗口硬塞考古+测试+建模；`tasks.md` 独占验证命令并编译 `acceptance.md`。 |
-| **[ADR-0007](file:///Users/hobart/Codex/paseo-skills/docs/adr/0007-change-entropy-tier3-roi-and-anti-thrashing.md)** | 变更熵预算与 Tier 3 ROI 路由 | 超 `>2` 能力 / `>10` 规则 / `>12` 文件 / `>8` 任务触发拆分确认；`weightedSpeedup < 1.8` 自动降级走 Tier 2，不做负 ROI 并发。 |
-| **[ADR-0008](file:///Users/hobart/Codex/paseo-skills/docs/adr/0008-tier0-cache-hygiene-and-role-late-binding.md)** | **Tier 0 隔离、缓存卫生与减法** | ① 取消 Tier 0 分级提示税；<br>② **彻底移除回合内击穿 Prompt Cache 的动态注入**；<br>③ 参数不对齐改为 Hook 静默自动对齐（Auto-Align Over Deny）并把调度工具加入白名单；<br>④ 角色名晚绑定 + 取消对作者思考深度的硬限与僵化模板。 |
+| **[ADR-0007](file:///Users/hobart/Codex/paseo-skills/docs/adr/0007-change-entropy-tier3-roi-and-anti-thrashing.md)** | 变更熵预算与 Tier 3 ROI 路由 | 超 `>2` 能力 / `>10` 规则 / `>12` 文件 / `>8` 任务触发拆分确认；低 ROI 并发自动降级走 Tier 2（阈值演进见 ADR-0012）。 |
+| **[ADR-0008](file:///Users/hobart/Codex/paseo-skills/docs/adr/0008-tier0-cache-hygiene-and-role-late-binding.md)** | **Tier 0 隔离、缓存卫生与减法** | ① 取消 Tier 0 分级提示税；<br>② **移除回合内击穿 Prompt Cache 的动态注入**；<br>③ 参数不对齐改为 Hook 静默自动对齐（Auto-Align Over Deny）并把调度工具加入白名单；<br>④ 角色名晚绑定 + 取消对作者思考深度的硬限与僵化模板。 |
+| **[ADR-0009](file:///Users/hobart/Codex/paseo-skills/docs/adr/0009-tier3-boundary-hardening-and-roi-fidelity.md)** | Tier 3 边界加固与验收去重 | 收口只读与工作流边界、`freeze-check` ROI 保真度与 `acceptance-run` 相同命令去重。 |
+| **[ADR-0010](file:///Users/hobart/Codex/paseo-skills/docs/adr/0010-deterministic-supervisor-oracle-fidelity-and-signal-calibration.md)** | 确定性调度监督与预言信号校准 | 落地事件驱动 [`executor.mjs`](file:///Users/hobart/Codex/paseo-skills/skills/paseo-pipeline/lib/executor.mjs)、[`oracle-check.mjs`](file:///Users/hobart/Codex/paseo-skills/skills/paseo-pipeline/lib/oracle-check.mjs) 预言检查与 `--light` 门禁校准。 |
+| **[ADR-0011](file:///Users/hobart/Codex/paseo-skills/docs/adr/0011-continuous-supervisor-cache-first-briefs-and-pretool-boundaries.md)** | 连续监督、缓存优先 Brief 与 PreTool 隔离 | 消灭 Wave 屏障、新增 0-Token 自愈（自动提交/水合/漂移同步）、三层缓存优先 Brief 与 `paseo-task-guard.json` PreToolUse 作用域硬锁。 |
+| **[ADR-0012](file:///Users/hobart/Codex/paseo-skills/docs/adr/0012-orthogonal-delivery-and-lightweight-concurrency.md)** | 正交严谨性、Diff 半径校准与轻量并发 | 确立大文件 Diff 半径（`≤40/80`）、默认开启快速 Red-Proof、`1+1` 台账锁、多 Worktree `radar` 碰撞检测与 Net-ROI `fanout`。 |
 
 ### 4.2 新规则/新工具合入前的“五问准入门禁”（5-Question Fitness Gate）
 
@@ -184,7 +188,7 @@ flowchart LR
 | 领域 | 实证富有成效的举措 ✅（强烈推荐团队借鉴） | 无效或过度设计的举措 ❌（已删减/重构，切勿照搬） |
 | :--- | :--- | :--- |
 | **提示词与决策** | **三元对齐（现象/根因/目标）+ 三方案附最强反对意见 + Tight Red Loop 排障**；常驻 `CLAUDE.md` 保持 23 行极简。 | 把所有流程、案例、角色细节全部堆进全局 `CLAUDE.md`（每天固定白烧几千前缀 Token，且稀释核心指令注意力）。 |
-| **分级与路由** | **Recon-First + Tier 0–3 渐进分档 + `handoff` 无痛降级**；用真实文件/作用域/ROI（`weightedSpeedup ≥ 1.8`）路由。 | **对话文本 `TIER-PLAN` 声明解析**（受 JSONL 刷盘竞态和代码块误匹配频频误杀，ADR-0002 已废弃）& **凑文档任务进 Tier 3**（曾导致 16 行改动跑 90 分钟）。 |
+| **分级与路由** | **Recon-First + Tier 0–3 渐进分档 + `handoff`/`fanout`**；用真实文件/作用域/Net-ROI（`maxWidth ≥ 3 && weightedSpeedup ≥ 1.6` 或 `maxWidth ≥ 2 && weightedSpeedup ≥ 1.8`）路由。 | **对话文本 `TIER-PLAN` 声明解析**（受 JSONL 刷盘竞态和代码块误匹配频频误杀，ADR-0002 已废弃）& **凑文档任务进 Tier 3**（曾导致 16 行改动跑 90 分钟）。 |
 | **多 Agent 编排** | **异构认知分工**（Gemini 调研/文档 → Claude 契约 → Flash 切片施工 → Codex+GPT 独立审查）；**Frontier 无屏障并发 + 单切片闭环 + 串行 `merge-task`**。 | **独立状态机账本 `run-state.json` + 租约锁 + 逐任务前测/后审/Wave 屏障**（69 行实现耗 14 个 Agent；账本极易与 Git 分裂，已全部删除回归 Git 真源）& **Merge Train 批量合流**（实测单写者串行合流边际成本仅 10.6%–18.7%，不值得维护二分回滚）。 |
 | **SDD 契约** | **Stage 0/1/2 作者上下文物理隔离** + **`tasks.md` 独占 `Verify` 并编译 `acceptance.md`** + **Wave 0 `Kind: skeleton` 代码契约**。 | **在 Markdown 里手抄全量 TS 接口** + **在写行为 Spec 阶段强逼先编造测试命令** + **靠人工回填 `acceptance.md` 表格**。 |
 | **门禁与审查** | **按“保护的对象”分级**（Git 历史/作用域/依赖/血统硬阻断；语义问题仅提示）；**`1+1` 有界符合性裁决** + **`risk-scan` 扫断言削弱与免责词删除**。 | **用静态正则提取错误文本去卡死合流（`contract-check.mjs`）**（误报 11/11 逼迫模型造假 Spec，已下架）& **无轮次上限的“找全缺陷”自由评审**（曾引发 12 轮 18 小时死循环）。 |

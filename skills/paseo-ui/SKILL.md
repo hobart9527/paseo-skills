@@ -175,10 +175,10 @@ node ~/.claude/skills/paseo-ui/capture.mjs <url> --out ./captures/<phase> \
 | 分级 | 判据 | 执行者 | 隔离环境 | 评审验收 |
 | :--- | :--- | :--- | :--- | :--- |
 | **L-0** | 改动 ≤2 个文件，不触共享原语与全局 token，且**主 checkout 累计写入文件数（含补丁与提案）≤3** | 主会话直接改 | 原地 | 自动门禁（package.json 脚本 + capture.mjs） |
-| **L-1** | 多文件，或主 checkout 写入将超 3 个，但不触共享原语与全局 token | 设计营造师 Designer（`list_profiles` UI 角色） | worktree | 自动门禁（探针与 package.json 门禁兜底） |
-| **L-2** | 触及共享原语（`components/ui/`）或全局 token（影响跨页面） | 设计营造师 Designer | worktree | 自动门禁 + 独立 Auditor 截图对比抽检一次（通道 B 全文内联） |
+| **L-1** | 多文件，或主 checkout 写入将超 3 个，但不触共享原语与全局 token | 前端界面工程师 `jiangzuo`（`list_profiles` UI 角色） | worktree | 自动门禁（探针与 package.json 门禁兜底） |
+| **L-2** | 触及共享原语（`components/ui/`）或全局 token（影响跨页面） | 前端界面工程师 `jiangzuo` | worktree | 自动门禁 + 独立审查员 `anchasi` 截图对比抽检一次（通道 B 全文内联） |
 
-**审查独立性**：L-2 抽检必须由独立只读角色（`list_profiles` 异族审查角色）执行，严禁同一 profile 或同一实例自我审查。
+**审查独立性**：L-2 抽检必须由独立只读角色 `anchasi`（`list_profiles` 异族审查角色）执行，严禁同一 profile 或同一实例自我审查。
 
 **Lite 6 步执行流**：
 1. **基线确认**：目标文件有未提交改动时，原地执行先将改动存为 `./captures/baseline.patch`；若写入文件数预计超 3 个，必须建 worktree（L-1）。
@@ -198,7 +198,7 @@ node ~/.claude/skills/paseo-ui/capture.mjs <url> --out ./captures/<phase> \
 
 - **触发场景**：全新功能页面（0→1）、大面积业务流程重构（≥3 个交互界面）、公共组件库改造。
 - **与 paseo-pipeline 边界**：若同时含后端/接口改动，或拆出 ≥3 个有依赖的非 UI 任务，整体走 `paseo-pipeline`（OpenSpec change），本流水线作为其内部 UI 环节；纯前端 UI 需求独立运行本档。
-- **编排纪律**：Stage 1 由主会话直接编排（方向确认需人类拍板）；Stage 2–5 由总控 Lead 或主会话无人值守调度。写入角色用 `bypassPermissions` 派发；只读评审角色保持 `auto-review`。
+- **编排纪律**：Stage 1 由主会话直接编排（方向确认需人类拍板）；Stage 2–5 由总控 `shangshu` 或主会话无人值守调度。写入角色（`jiangzuo`）用 `bypassPermissions` 派发；只读评审角色保持 `list_profiles` 默认只读档。
 
 ```text
 [Stage 1: 意图与宪法] ──> ★确认点 1（方向 + 宪法冻结）
@@ -253,12 +253,12 @@ node ~/.claude/skills/paseo-ui/capture.mjs <url> --out ./captures/<phase> \
   - 编排者在路 A brief 第一行注入视觉问答金丝雀（例如要求回报 1280 视口指定主操作 CTA 的可见文字与底色特征）。
   - 编排者直接核对；若回答含糊或不可读图，该路报告作废，**直接由主会话亲自读图完成视觉走查**，并在交接报告中记录替换事实。路 A 审查者只分发截图与规范说明，隔离源码访问以防作弊。
 - **路 A（视觉多模态走查 - 看图）**：
-  - 角色：设计营造师 Designer（`list_profiles` UI 角色）。
+  - 角色：前端界面工程师 `jiangzuo`（`list_profiles` UI 角色）。
   - 注入：**通道 B 全文内联** `impeccable/reference/audit.md` 与 `critique.md` 要点。
   - 输入：`./captures/before` 与 `./captures/after` 截图、`capture-manifest.json`、`./captures/impeccable-detect.json`、`DESIGN.md`。
   - 职责：对照设计宪法提取客观缺陷，执行 UX 启发式走查（主操作可达性、信息负荷、空态引导），严禁主观打分。
 - **路 B（工程/无障碍/动效代码审计 - 读码）**：
-  - 角色：审计员 Auditor（`list_profiles` 异族只读审查角色）。
+  - 角色：独立审查员 `anchasi`（`list_profiles` 异族只读审查角色）。
   - 注入：**通道 B 全文内联** `accessibility-scan/SKILL.md` + `react-best-practices/SKILL.md` + `review-animations/SKILL.md`（合计 ≤26KB 预算）。
   - 输入：`./captures/a11y.json`、`./captures/impeccable-detect.json`、`./captures/diff.patch`（由编排者预先生成，免自跑 git）。
   - 职责：检查 Focus-Trap、ARIA 属性、React 性能与 CSS 动效规范（合成器属性、减弱动效降级）。

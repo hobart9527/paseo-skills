@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runGit, listWorktrees, commonGitDir, repoTopLevel } from './lib/git.mjs';
-import { realOrResolved, isInsideDir } from './lib/paths.mjs';
+import { realOrResolved, isInsideDir, filterDirtyPorcelain } from './lib/paths.mjs';
 import { parseOptions } from './lib/cli.mjs';
 import { parseAcceptanceTable } from './lib/acceptance.mjs';
 import { runShell, parseTestOutput } from './lib/verify-runner.mjs';
@@ -14,7 +14,7 @@ const git = (cwd, args) => {
   if (res.status !== 0) fail(`git ${args[0]} failed: ${(res.stderr || '').trim()}`);
   return res.stdout.trim();
 };
-const cleanStatus = (root) => git(root, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']);
+const cleanStatus = (root) => filterDirtyPorcelain(git(root, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'])).dirtyText;
 function snapshot(root, sha, branch) {
   if (git(root, ['rev-parse', 'HEAD']) !== sha) fail('HEAD changed');
   if (git(root, ['symbolic-ref', '--short', 'HEAD']) !== branch) fail('integration branch changed');
@@ -135,8 +135,9 @@ async function main() {
       }
       const res = await runShell(row.command, { cwd: root, timeout, capture: true });
       const testSummary = parseTestOutput(res.output);
-      const rowRes = testSummary ? { ...res, testSummary } : res;
-      const pass = res.status === 0 && !res.signal && !res.timedOut && !res.overflow && !res.error;
+      const emptyTestRun = Boolean(testSummary?.empty);
+      const rowRes = testSummary ? { ...res, testSummary, ...(emptyTestRun ? { emptyTestRun: true } : {}) } : res;
+      const pass = res.status === 0 && !res.signal && !res.timedOut && !res.overflow && !res.error && !emptyTestRun;
       record.rows.push({ ...row, ...rowRes, result: pass ? 'PASS' : 'FAIL' });
       try {
         snapshot(root, sha, branch);
