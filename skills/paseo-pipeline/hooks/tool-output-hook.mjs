@@ -86,9 +86,14 @@ function joinLinesBounded(lines, budgetBytes, fromEnd = false) {
 
 function compactBashText(raw, maxBytes, rawBytes, spillPath) {
   const lines = raw.split('\n');
-  const headLines = lines.slice(0, 20);
   const tailStart = Math.max(20, lines.length - 30);
-  const tailLines = lines.slice(tailStart);
+  let strippedPassCount = 0;
+  for (const l of lines) {
+    if (PASSING_NOISE_RE.test(l)) strippedPassCount += 1;
+  }
+  const nonPass = (arr) => arr.filter((l) => !PASSING_NOISE_RE.test(l));
+  const headLines = nonPass(lines.slice(0, 20));
+  let tailLines = nonPass(lines.slice(tailStart));
 
   const midLines = [];
   const seenIdx = new Set();
@@ -104,6 +109,11 @@ function compactBashText(raw, maxBytes, rawBytes, spillPath) {
     }
   }
 
+  if (!headLines.length && !midLines.length && !tailLines.length && lines.length > 0) {
+    // 100% passing noise with no summary/diagnostic lines anywhere: keep brief tail sample.
+    tailLines = lines.slice(-2);
+  }
+
   const makeFooter = (outBytes) => `\n[paseo-tool-out: compacted ${rawBytes}B -> ${outBytes}B; full output: ${spillPath}]`;
   const footerReserve = Buffer.byteLength(makeFooter(maxBytes), 'utf8') + 64;
   const bodyBudget = Math.max(512, maxBytes - footerReserve);
@@ -116,8 +126,8 @@ function compactBashText(raw, maxBytes, rawBytes, spillPath) {
 
   const parts = [];
   if (headPart) parts.push(headPart);
-  if (midPart) parts.push(`... [diagnostics extracted; passing lines omitted] ...\n${midPart}`);
-  else if (tailStart > 20) parts.push(`... [${tailStart - 20} lines omitted] ...`);
+  if (midPart) parts.push(`... [${strippedPassCount} passing lines stripped; diagnostics extracted] ...\n${midPart}`);
+  else if (strippedPassCount > 0 || tailStart > 20) parts.push(`... [${strippedPassCount} passing lines stripped; ${Math.max(0, tailStart - 20)} middle lines omitted] ...`);
   if (tailPart) parts.push(tailPart);
 
   let body = parts.join('\n');
@@ -162,7 +172,7 @@ function compactHeadTailText(raw, maxBytes, rawBytes, spillPath) {
   return out;
 }
 
-export function compactText(raw, { maxBytes = DEFAULT_MAX_BYTES, toolName = 'Bash', spillDir = defaultSpillDir() } = {}) {
+export function compactText(raw, { maxBytes = undefined, toolName = 'Bash', spillDir = defaultSpillDir() } = {}) {
   if (typeof raw !== 'string') return null;
   const limit = resolveMaxBytes(maxBytes);
   const rawBytes = Buffer.byteLength(raw, 'utf8');

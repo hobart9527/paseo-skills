@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { runGit } from './git.mjs';
-import { realOrResolved, isTestPath, FIXTURE_DIR, isEphemeralScratch } from './paths.mjs';
+import { realOrResolved, isTestPath, FIXTURE_DIR, isEphemeralScratch, EXEMPT } from './paths.mjs';
 import { missingDependency, dependencyMessage } from './toolchain.mjs';
 
 export function worktreeFingerprint(cwd) {
@@ -141,6 +141,15 @@ export function parseTestOutput(output) {
 
 const FAILURE_DIGEST_RE = /(?:✖|✗|\bFAIL(?:ED)?\b|AssertionError|TypeError|ReferenceError|SyntaxError|\bError:|error TS\d+|---\s*FAIL:|Traceback|panic:)/i;
 
+function truncateUtf8Line(line, budgetBytes) {
+  if (budgetBytes <= 0) return '';
+  const buf = Buffer.from(line, 'utf8');
+  if (buf.length <= budgetBytes) return line;
+  const suffix = budgetBytes > 12 ? '...' : '';
+  const cut = Math.max(1, budgetBytes - Buffer.byteLength(suffix, 'utf8'));
+  return `${buf.subarray(0, cut).toString('utf8').replace(/\uFFFD+$/, '')}${suffix}`;
+}
+
 export function extractFailureDigest(output, { maxLines = 15, maxBytes = 2048 } = {}) {
   const raw = String(output || '');
   if (!raw.trim()) return '';
@@ -153,8 +162,21 @@ export function extractFailureDigest(output, { maxLines = 15, maxBytes = 2048 } 
     const cleaned = line.trimEnd();
     if (!cleaned.trim()) return false;
     if (seen.has(cleaned)) return true;
-    const cost = Buffer.byteLength(cleaned, 'utf8') + (kept.length ? 1 : 0);
-    if (kept.length >= maxLines || usedBytes + cost > maxBytes) return false;
+    const sepBytes = kept.length ? 1 : 0;
+    const cost = Buffer.byteLength(cleaned, 'utf8') + sepBytes;
+    if (kept.length >= maxLines) return false;
+    if (usedBytes + cost > maxBytes) {
+      const rem = maxBytes - usedBytes - sepBytes;
+      if (rem > 0 && (kept.length === 0 || rem >= 64)) {
+        const clipped = truncateUtf8Line(cleaned, rem);
+        if (clipped && !seen.has(clipped)) {
+          seen.add(clipped);
+          kept.push(clipped);
+          usedBytes += Buffer.byteLength(clipped, 'utf8') + sepBytes;
+        }
+      }
+      return false;
+    }
     seen.add(cleaned);
     kept.push(cleaned);
     usedBytes += cost;
@@ -264,6 +286,7 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
   const goPkgs = new Set();
   const tsTypecheckPkgs = new Set();
   const matchedSet = new Set();
+  const unmappedSources = [];
 
   const addJsMatch = (pkgDir, relTest) => {
     matchedSet.add(relTest);
@@ -298,9 +321,9 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
     const baseName = path.posix.basename(rel);
     const ext = path.posix.extname(baseName);
     const stem = baseName.slice(0, baseName.length - ext.length);
-    if (!stem) continue;
+    let mappedForFile = 0;
 
-    if (ext === '.py') {
+    if (stem && ext === '.py') {
       const cands = [`${dirPrefix}test_${stem}.py`, `${dirPrefix}${stem}_test.py`];
       walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (anc) => {
         const ancRel = path.relative(realRoot, anc).split(path.sep).join('/');
@@ -309,18 +332,19 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
         return false;
       });
       for (const c of cands) {
-        if (existsRel(c)) { matchedSet.add(c); pyTests.add(c); }
+        if (existsRel(c)) { matchedSet.add(c); pyTests.add(c); mappedForFile += 1; }
       }
-    } else if (ext === '.go') {
+    } else if (stem && ext === '.go') {
       const absDir = path.dirname(path.resolve(realRoot, rel));
       try {
         if (fs.readdirSync(absDir).some((n) => n.endsWith('_test.go'))) {
           const pkgSpec = dirRel === '.' ? '.' : `./${dirRel}`;
           matchedSet.add(pkgSpec);
           goPkgs.add(pkgSpec);
+          mappedForFile += 1;
         }
       } catch {}
-    } else if (/^\.[cm]?[jt]sx?$/.test(ext)) {
+    } else if (stem && /^\.[cm]?[jt]sx?$/.test(ext)) {
       const testExts = [...new Set([ext, '.mjs', '.js', '.ts', '.tsx', '.jsx'])];
       const candidates = [];
       for (const te of testExts) {
@@ -342,25 +366,33 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
         return false;
       });
       for (const c of new Set(candidates)) {
-        if (existsRel(c)) addJsMatch(pkgDir, c);
+        if (existsRel(c)) { addJsMatch(pkgDir, c); mappedForFile += 1; }
       }
+    }
+
+    if (mappedForFile === 0 && !EXEMPT(rel)) {
+      unmappedSources.push(rel);
     }
   }
 
+  const typecheckCommands = [];
+  for (const pkgDir of [...tsTypecheckPkgs].sort()) {
+    const relPkg = path.relative(realRoot, pkgDir).split(path.sep).join('/') || '.';
+    typecheckCommands.push(relPkg === '.' ? 'npm run typecheck' : `npm --prefix ${JSON.stringify(relPkg)} run typecheck`);
+  }
+
   const matchedTests = [...matchedSet].sort();
-  if (!matchedTests.length) {
+  if (!matchedTests.length || unmappedSources.length > 0) {
+    const fullCmds = discoverPackageVerifyCommands(realRoot, baseRef, { files: changed });
     return {
-      commands: discoverPackageVerifyCommands(realRoot, baseRef, { files: changed }),
-      matchedTests: [],
+      commands: [...new Set([...typecheckCommands, ...fullCmds])],
+      matchedTests,
+      unmappedSources,
       fallbackToFull: true,
     };
   }
 
-  const commands = [];
-  for (const pkgDir of [...tsTypecheckPkgs].sort()) {
-    const relPkg = path.relative(realRoot, pkgDir).split(path.sep).join('/') || '.';
-    commands.push(relPkg === '.' ? 'npm run typecheck' : `npm --prefix ${JSON.stringify(relPkg)} run typecheck`);
-  }
+  const commands = [...typecheckCommands];
   for (const pkgDir of [...jsByPkg.keys()].sort()) {
     const pkg = getPkg(pkgDir);
     const runner = detectJsRunner(pkg);
@@ -379,7 +411,7 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
   if (pyTests.size) commands.push(`pytest -q ${[...pyTests].sort().map(shellArg).join(' ')}`);
   if (goPkgs.size) commands.push(`go test ${[...goPkgs].sort().map(shellArg).join(' ')}`);
 
-  return { commands, matchedTests, fallbackToFull: false };
+  return { commands, matchedTests, unmappedSources: [], fallbackToFull: false };
 }
 
 export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null } = {}) {

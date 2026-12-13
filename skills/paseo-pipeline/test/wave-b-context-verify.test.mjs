@@ -101,6 +101,20 @@ test('1. B1 tool-output-hook: pass-through <=8KB, opt-out, malformed JSON fail-o
   assert.ok(compacted && Buffer.byteLength(compacted, 'utf8') <= 8192);
   assert.equal(fs.existsSync(stalePath), false, 'stale .log older than 24h must be pruned');
   assert.equal(fs.readdirSync(spillDir).length, 1);
+
+  // PIPELINE_TOOL_OUT_MAX_BYTES override is respected in both directions (2048 compacts 4KB; 65536 passes 20KB)
+  const fourKb = Array.from({ length: 80 }, (_, i) => `err line ${i} detail text 1234567890`).join('\n');
+  assert.ok(Buffer.byteLength(fourKb, 'utf8') > 2048 && Buffer.byteLength(fourKb, 'utf8') < 4500);
+  const lowOut = invokeOutputHook({ tool_name: 'Bash', tool_response: { stdout: fourKb, stderr: '' } }, {
+    PIPELINE_TOOL_OUT_DIR: spillDir, PIPELINE_TOOL_OUT_MAX_BYTES: '2048',
+  });
+  assert.ok(lowOut?.hookSpecificOutput?.updatedToolOutput?.stdout, '2048 threshold must compact 4KB output');
+  assert.ok(Buffer.byteLength(lowOut.hookSpecificOutput.updatedToolOutput.stdout, 'utf8') <= 2048);
+
+  const highPass = invokeOutputHook({ tool_name: 'Bash', tool_response: 'z'.repeat(20_000) }, {
+    PIPELINE_TOOL_OUT_DIR: spillDir, PIPELINE_TOOL_OUT_MAX_BYTES: '65536',
+  });
+  assert.equal(highPass, null, '65536 threshold must pass through 20KB output unchanged');
 });
 
 test('2. B1 tool-output-hook: Bash object compaction keeps failure diagnostics, strips passing noise, and spills 0o600 log', (t) => {
@@ -127,7 +141,7 @@ test('2. B1 tool-output-hook: Bash object compaction keeps failure diagnostics, 
   assert.match(updated.stdout, /✖ FAIL critical widget invariant/);
   assert.match(updated.stdout, /AssertionError: expected 42 to equal 7/);
   assert.match(updated.stdout, /ℹ fail 1/);
-  assert.doesNotMatch(updated.stdout, /passing test case #105/);
+  assert.doesNotMatch(updated.stdout, /passing test case/);
 
   const match = updated.stdout.match(/full output: ([^\]]+)/);
   assert.ok(match, 'compacted output must reference spill file path');
@@ -169,6 +183,11 @@ test('4. B2 verify-runner: extractFailureDigest and discoverIncrementalVerifyCom
   assert.match(digest, /AssertionError/);
   assert.doesNotMatch(digest, /test 1 ok/);
 
+  const hugeErrDigest = extractFailureDigest(`Error: ${'x'.repeat(3000)}`);
+  assert.ok(hugeErrDigest.startsWith('Error: '), 'oversized single error line must truncate, not drop');
+  assert.ok(Buffer.byteLength(hugeErrDigest, 'utf8') <= 2048);
+  assert.ok(hugeErrDigest.endsWith('...'));
+
   // Maps source file -> narrow test + typecheck (vitest TS repo), ignores scratch, falls back when unmapped
   const { repo } = initRepo(t, {
     'package.json': JSON.stringify({
@@ -203,7 +222,19 @@ test('4. B2 verify-runner: extractFailureDigest and discoverIncrementalVerifyCom
   // Unmapped source file -> falls back to full suite discovery
   const fullFallback = discoverIncrementalVerifyCommands(repo, 'main', { files: ['src/unmapped.mjs'] });
   assert.equal(fullFallback.fallbackToFull, true);
+  assert.deepEqual(fullFallback.unmappedSources, ['src/unmapped.mjs']);
   assert.deepEqual(fullFallback.commands, ['npm test']);
+
+  // Mixed change (mapped test + unmapped prod source) must also fall back to full suite
+  const mixedFallback = discoverIncrementalVerifyCommands(repo, 'main', { files: ['test/direct.test.ts', 'src/unmapped.mjs'] });
+  assert.equal(mixedFallback.fallbackToFull, true);
+  assert.deepEqual(mixedFallback.unmappedSources, ['src/unmapped.mjs']);
+  assert.ok(mixedFallback.commands.includes('npm test'));
+
+  // Mapped source + exempt doc stays narrow
+  const docAndMapped = discoverIncrementalVerifyCommands(repo, 'main', { files: ['src/widget.ts', 'README.md'] });
+  assert.equal(docAndMapped.fallbackToFull, false);
+  assert.deepEqual(docAndMapped.unmappedSources, []);
 });
 
 test('5. B2 tier2-verify: incremental working-tree & --fast skip receipt and narrow tests, while full closing writes receipt + failureSummary', (t) => {
@@ -247,19 +278,21 @@ test('5. B2 tier2-verify: incremental working-tree & --fast skip receipt and nar
   assert.deepEqual(fullJson.verifyResults.map((r) => r.command), ['npm test']);
   assert.equal(fs.existsSync(absReceipt), true);
 
-  // Failing verify populates failureSummary
-  fs.writeFileSync(path.join(wt, 'src/foo.mjs'), 'export const foo = () => 999;\n');
+  // Failing verify populates failureSummary even when error line exceeds 2048B digest budget
+  fs.writeFileSync(path.join(wt, 'src/foo.mjs'), 'export const foo = () => { throw new Error("OVERSIZED_" + "x".repeat(3000)); };\n');
   sh(wt, 'add', 'src/foo.mjs');
-  sh(wt, 'commit', '-qm', 'break foo');
+  sh(wt, 'commit', '-qm', 'break foo oversized');
   const failRes = runNode(TIER2_VERIFY, ['main', '--auto-verify', '--no-mutate', '--json'], wt, env);
   assert.equal(failRes.status, 1);
   const failJson = JSON.parse(failRes.stdout);
-  assert.match(failJson.verifyResults[0]?.failureSummary || '', /foo|AssertionError/i);
+  const failSum = failJson.verifyResults[0]?.failureSummary || '';
+  assert.ok(failSum.length > 0 && Buffer.byteLength(failSum, 'utf8') <= 2048);
+  assert.match(failSum, /OVERSIZED_|Error:/);
 });
 
 test('6. B2 merge-task & acceptance-run: runVerifyCommand unification preserves exit 36/20 & populates failureSummary', (t) => {
   const { baseTmp, repo, env } = initRepo(t, {
-    'src/ok.mjs': 'export const ok = () => 1;\n',
+    'src/ok.mjs': 'export const ok = () => { throw new Error("ACC_HUGE_" + "y".repeat(3000)); };\n',
     'test/ok.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; import { ok } from "../src/ok.mjs"; test("SCEN-B2-01 ok", () => assert.equal(ok(), 2));\n',
     'test/missing.test.mjs': 'import "nonexistent-dep-xyz-waveb";\nimport test from "node:test"; test("m", () => {});\n',
     'test/dirty.test.mjs': 'import fs from "node:fs"; import test from "node:test"; test("d", () => fs.writeFileSync("side-effect.txt", "dirty"));\n',
@@ -289,7 +322,9 @@ test('6. B2 merge-task & acceptance-run: runVerifyCommand unification preserves 
   assert.notEqual(accRes.status, 0);
   const accJson = JSON.parse(fs.readFileSync(accOut, 'utf8'));
   assert.equal(accJson.rows[0].result, 'FAIL');
-  assert.match(accJson.rows[0].failureSummary || '', /SCEN-B2-01|AssertionError/i);
+  const accSummary = accJson.rows[0].failureSummary || '';
+  assert.ok(accSummary.length > 0 && Buffer.byteLength(accSummary, 'utf8') <= 2048);
+  assert.match(accSummary, /ACC_HUGE_|Error:/i);
 
   // merge-task T-01 missing package -> exit 36
   const wt1 = path.join(baseTmp, 'wt-t01');
