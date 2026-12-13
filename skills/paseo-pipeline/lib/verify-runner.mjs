@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { runGit } from './git.mjs';
-import { realOrResolved } from './paths.mjs';
+import { realOrResolved, isTestPath, FIXTURE_DIR, isEphemeralScratch } from './paths.mjs';
 import { missingDependency, dependencyMessage } from './toolchain.mjs';
 
 export function worktreeFingerprint(cwd) {
@@ -139,6 +139,45 @@ export function parseTestOutput(output) {
   return { framework, total, passed, failed, skipped, todo, empty: total === 0, scenHits };
 }
 
+const FAILURE_DIGEST_RE = /(?:✖|✗|\bFAIL(?:ED)?\b|AssertionError|TypeError|ReferenceError|SyntaxError|\bError:|error TS\d+|---\s*FAIL:|Traceback|panic:)/i;
+
+export function extractFailureDigest(output, { maxLines = 15, maxBytes = 2048 } = {}) {
+  const raw = String(output || '');
+  if (!raw.trim()) return '';
+  const lines = raw.split(/\r?\n/);
+  const kept = [];
+  const seen = new Set();
+  let usedBytes = 0;
+
+  const tryPush = (line) => {
+    const cleaned = line.trimEnd();
+    if (!cleaned.trim()) return false;
+    if (seen.has(cleaned)) return true;
+    const cost = Buffer.byteLength(cleaned, 'utf8') + (kept.length ? 1 : 0);
+    if (kept.length >= maxLines || usedBytes + cost > maxBytes) return false;
+    seen.add(cleaned);
+    kept.push(cleaned);
+    usedBytes += cost;
+    return true;
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!FAILURE_DIGEST_RE.test(lines[i])) continue;
+    if (!tryPush(lines[i])) break;
+    const next = lines[i + 1];
+    if (typeof next === 'string' && next.trim() && !/^\s*(?:✔|✓|PASS\b|---\s*PASS:)/.test(next) && !FAILURE_DIGEST_RE.test(next)) {
+      if (!tryPush(next)) break;
+    }
+  }
+
+  if (!kept.length) {
+    for (const tailLine of lines.filter((l) => l.trim()).slice(-5)) {
+      if (!tryPush(tailLine)) break;
+    }
+  }
+  return kept.join('\n');
+}
+
 export async function runVerifyCommand(command, { cwd = process.cwd(), timeout = 120_000, streamToStdout = false, checkDirty = true } = {}) {
   const before = checkDirty ? worktreeFingerprint(cwd) : null;
   const startedAt = Date.now();
@@ -166,6 +205,181 @@ function walkAncestors(startDir, rootDir, visit) {
     dir = parent;
   }
   return null;
+}
+
+function shellArg(p) {
+  return /^[A-Za-z0-9._/-]+$/.test(p) ? p : JSON.stringify(p);
+}
+
+function readPkgJson(pkgDir) {
+  try { return JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8')); } catch { return null; }
+}
+
+function detectJsRunner(pkg) {
+  const script = String(pkg?.scripts?.test || '');
+  const deps = { ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}) };
+  if ('vitest' in deps || /\bvitest\b/i.test(script)) return 'vitest';
+  if ('jest' in deps || /\bjest\b/i.test(script)) return 'jest';
+  return 'node';
+}
+
+const RUNNABLE_TEST_FILE_RE = /\.(?:test|spec|e2e)\.(?:[cm]?[jt]sx?)$|(?:^|\/)test_[^/]*\.py$|(?:^|\/)[^/]+_test\.py$|(?:^|\/)[^/]+_test\.go$/i;
+
+export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = null, workingTree = false } = {}) {
+  const realRoot = realOrResolved(rootDir);
+  const changedSet = new Set();
+  const addLines = (stdout) => {
+    for (const line of String(stdout || '').split(/\r?\n/)) {
+      const clean = line.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+      if (clean && !isEphemeralScratch(clean)) changedSet.add(clean);
+    }
+  };
+  if (Array.isArray(files) && files.length > 0) {
+    for (const f of files) {
+      const clean = String(f || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+      if (clean && !isEphemeralScratch(clean)) changedSet.add(clean);
+    }
+  } else {
+    const baseDiff = runGit(realRoot, ['diff', '--name-only', `${baseRef}...HEAD`]);
+    if (baseDiff.status === 0) addLines(baseDiff.stdout);
+    if (workingTree) {
+      for (const gitArgs of [['diff', '--name-only'], ['diff', '--cached', '--name-only'], ['ls-files', '--others', '--exclude-standard']]) {
+        const res = runGit(realRoot, gitArgs);
+        if (res.status === 0) addLines(res.stdout);
+      }
+    }
+  }
+  const changed = [...changedSet];
+  if (!changed.length) return { commands: [], matchedTests: [], fallbackToFull: false };
+
+  const pkgCache = new Map();
+  const getPkg = (dir) => {
+    if (!pkgCache.has(dir)) pkgCache.set(dir, readPkgJson(dir));
+    return pkgCache.get(dir);
+  };
+  const nearestPkgDirFor = (rel) => walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (dir) => fs.existsSync(path.join(dir, 'package.json'))) || realRoot;
+
+  const jsByPkg = new Map();
+  const pyTests = new Set();
+  const goPkgs = new Set();
+  const tsTypecheckPkgs = new Set();
+  const matchedSet = new Set();
+
+  const addJsMatch = (pkgDir, relTest) => {
+    matchedSet.add(relTest);
+    if (!jsByPkg.has(pkgDir)) jsByPkg.set(pkgDir, new Set());
+    jsByPkg.get(pkgDir).add(relTest);
+  };
+  const existsRel = (relPath) => {
+    const norm = relPath.replace(/^\/+/, '');
+    return norm && fs.existsSync(path.resolve(realRoot, norm));
+  };
+
+  for (const rel of changed) {
+    const pkgDir = nearestPkgDirFor(rel);
+    if (/\.[cm]?tsx?$/.test(rel)) {
+      const pkg = getPkg(pkgDir);
+      if (typeof pkg?.scripts?.typecheck === 'string' && pkg.scripts.typecheck.trim()) tsTypecheckPkgs.add(pkgDir);
+    }
+    if (isTestPath(rel) && !FIXTURE_DIR.test(rel) && RUNNABLE_TEST_FILE_RE.test(rel) && existsRel(rel)) {
+      matchedSet.add(rel);
+      if (rel.endsWith('.py')) pyTests.add(rel);
+      else if (rel.endsWith('_test.go')) {
+        const d = path.posix.dirname(rel);
+        goPkgs.add(d === '.' ? '.' : `./${d}`);
+      } else {
+        addJsMatch(pkgDir, rel);
+      }
+      continue;
+    }
+
+    const dirRel = path.posix.dirname(rel);
+    const dirPrefix = dirRel === '.' ? '' : `${dirRel}/`;
+    const baseName = path.posix.basename(rel);
+    const ext = path.posix.extname(baseName);
+    const stem = baseName.slice(0, baseName.length - ext.length);
+    if (!stem) continue;
+
+    if (ext === '.py') {
+      const cands = [`${dirPrefix}test_${stem}.py`, `${dirPrefix}${stem}_test.py`];
+      walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (anc) => {
+        const ancRel = path.relative(realRoot, anc).split(path.sep).join('/');
+        const pfx = ancRel ? `${ancRel}/` : '';
+        cands.push(`${pfx}tests/test_${stem}.py`, `${pfx}test/test_${stem}.py`);
+        return false;
+      });
+      for (const c of cands) {
+        if (existsRel(c)) { matchedSet.add(c); pyTests.add(c); }
+      }
+    } else if (ext === '.go') {
+      const absDir = path.dirname(path.resolve(realRoot, rel));
+      try {
+        if (fs.readdirSync(absDir).some((n) => n.endsWith('_test.go'))) {
+          const pkgSpec = dirRel === '.' ? '.' : `./${dirRel}`;
+          matchedSet.add(pkgSpec);
+          goPkgs.add(pkgSpec);
+        }
+      } catch {}
+    } else if (/^\.[cm]?[jt]sx?$/.test(ext)) {
+      const testExts = [...new Set([ext, '.mjs', '.js', '.ts', '.tsx', '.jsx'])];
+      const candidates = [];
+      for (const te of testExts) {
+        candidates.push(`${dirPrefix}${stem}.test${te}`, `${dirPrefix}${stem}.spec${te}`);
+        candidates.push(`${dirPrefix}__tests__/${stem}.test${te}`, `${dirPrefix}__tests__/${stem}.spec${te}`);
+      }
+      walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (anc) => {
+        const ancRel = path.relative(realRoot, anc).split(path.sep).join('/');
+        const pfx = ancRel ? `${ancRel}/` : '';
+        const relInAnc = ancRel ? (rel.startsWith(`${ancRel}/`) ? rel.slice(ancRel.length + 1) : '') : rel;
+        const stripped = relInAnc.replace(/^(?:src|lib|hooks|app)\//, '').replace(/\.[^.]+$/, '');
+        for (const te of testExts) {
+          candidates.push(`${pfx}test/${stem}.test${te}`, `${pfx}tests/${stem}.test${te}`);
+          candidates.push(`${pfx}test/${stem}.spec${te}`, `${pfx}tests/${stem}.spec${te}`);
+          if (stripped && stripped !== stem) {
+            candidates.push(`${pfx}test/${stripped}.test${te}`, `${pfx}tests/${stripped}.test${te}`);
+          }
+        }
+        return false;
+      });
+      for (const c of new Set(candidates)) {
+        if (existsRel(c)) addJsMatch(pkgDir, c);
+      }
+    }
+  }
+
+  const matchedTests = [...matchedSet].sort();
+  if (!matchedTests.length) {
+    return {
+      commands: discoverPackageVerifyCommands(realRoot, baseRef, { files: changed }),
+      matchedTests: [],
+      fallbackToFull: true,
+    };
+  }
+
+  const commands = [];
+  for (const pkgDir of [...tsTypecheckPkgs].sort()) {
+    const relPkg = path.relative(realRoot, pkgDir).split(path.sep).join('/') || '.';
+    commands.push(relPkg === '.' ? 'npm run typecheck' : `npm --prefix ${JSON.stringify(relPkg)} run typecheck`);
+  }
+  for (const pkgDir of [...jsByPkg.keys()].sort()) {
+    const pkg = getPkg(pkgDir);
+    const runner = detectJsRunner(pkg);
+    const relPkg = path.relative(realRoot, pkgDir).split(path.sep).join('/') || '.';
+    const filesForPkg = [...jsByPkg.get(pkgDir)].sort();
+    const relFiles = filesForPkg.map((f) => (relPkg === '.' ? f : path.posix.relative(relPkg, f)));
+    const fileArgs = relFiles.map(shellArg).join(' ');
+    if (runner === 'vitest') {
+      commands.push(relPkg === '.' ? `npx vitest run ${fileArgs}` : `npx --prefix ${JSON.stringify(relPkg)} vitest run ${fileArgs}`);
+    } else if (runner === 'jest') {
+      commands.push(relPkg === '.' ? `npx jest ${fileArgs}` : `npx --prefix ${JSON.stringify(relPkg)} jest ${fileArgs}`);
+    } else {
+      commands.push(`node --test ${filesForPkg.map(shellArg).join(' ')}`);
+    }
+  }
+  if (pyTests.size) commands.push(`pytest -q ${[...pyTests].sort().map(shellArg).join(' ')}`);
+  if (goPkgs.size) commands.push(`go test ${[...goPkgs].sort().map(shellArg).join(' ')}`);
+
+  return { commands, matchedTests, fallbackToFull: false };
 }
 
 export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null } = {}) {

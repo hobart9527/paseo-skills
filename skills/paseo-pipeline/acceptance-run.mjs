@@ -6,7 +6,7 @@ import { runGit, listWorktrees, commonGitDir, repoTopLevel } from './lib/git.mjs
 import { realOrResolved, isInsideDir, filterDirtyPorcelain } from './lib/paths.mjs';
 import { parseOptions } from './lib/cli.mjs';
 import { parseAcceptanceTable } from './lib/acceptance.mjs';
-import { runShell, parseTestOutput } from './lib/verify-runner.mjs';
+import { runShell, parseTestOutput, extractFailureDigest } from './lib/verify-runner.mjs';
 
 const fail = (message) => { throw new Error(message); };
 const git = (cwd, args) => {
@@ -136,8 +136,11 @@ async function main() {
       const res = await runShell(row.command, { cwd: root, timeout, capture: true });
       const testSummary = parseTestOutput(res.output);
       const emptyTestRun = Boolean(testSummary?.empty);
-      const rowRes = testSummary ? { ...res, testSummary, ...(emptyTestRun ? { emptyTestRun: true } : {}) } : res;
       const pass = res.status === 0 && !res.signal && !res.timedOut && !res.overflow && !res.error && !emptyTestRun;
+      const failureSummary = (!pass && !emptyTestRun) ? extractFailureDigest(res.output) : '';
+      const rowRes = testSummary || failureSummary
+        ? { ...res, ...(testSummary ? { testSummary } : {}), ...(emptyTestRun ? { emptyTestRun: true } : {}), ...(failureSummary ? { failureSummary } : {}) }
+        : res;
       record.rows.push({ ...row, ...rowRes, result: pass ? 'PASS' : 'FAIL' });
       try {
         snapshot(root, sha, branch);

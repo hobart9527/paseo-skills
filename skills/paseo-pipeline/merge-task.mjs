@@ -14,9 +14,8 @@ import {
 } from './lib/git.mjs';
 import { writeMergeState, clearMergeState } from './lib/merge-state.mjs';
 import { patchIdOf as patchIdFor, samePatchCommits as samePatchCommitsFor, scanWriterCommits } from './lib/provenance.mjs';
-import { missingDependency, dependencyMessage } from './lib/toolchain.mjs';
 import { filterDirtyPorcelain } from './lib/paths.mjs';
-import { runShell, parseTestOutput } from './lib/verify-runner.mjs';
+import { runVerifyCommand, runShell } from './lib/verify-runner.mjs';
 import { resolveTaskStaticCheck } from './lib/verify-policy.mjs';
 import { verifyInterfaceExports, readOracleProof, runRedProof } from './lib/oracle-check.mjs';
 import { recordEvent } from './lib/telemetry.mjs';
@@ -196,32 +195,17 @@ const porcelain = () => git(['status', '--porcelain=v1', '--untracked-files=all'
 const before = porcelain();
 
 async function runGateCheck(cmd, timingKey, label, reasonOverride) {
-  const t0 = Date.now();
-  const res = await runShell(cmd, { timeout, capture: true, streamToStdout: true });
-  timing[timingKey] = Date.now() - t0;
-  const dirtyChanged = porcelain() !== before;
-  if (!dirtyChanged && res.status !== 0) {
-    const missing = missingDependency(res.output);
-    if (missing) {
-      abortOwnedMerge();
-      fail(`${label}: ${dependencyMessage(missing)}`, 36);
-    }
+  const res = await runVerifyCommand(cmd, { timeout, streamToStdout: true, checkDirty: true });
+  timing[timingKey] = res.durationMs;
+  if (!res.dirtyChanged && res.status !== 0 && res.missingMessage) {
+    abortOwnedMerge();
+    fail(`${label}: ${res.missingMessage}`, 36);
   }
-  if (!dirtyChanged && res.status !== 0) {
-    const missing = missingDependency(res.output);
-    if (missing) {
-      abortOwnedMerge();
-      fail(`${label}: ${dependencyMessage(missing)}`, 36);
-    }
-  }
-  const testSummary = !dirtyChanged && !res.error && !res.signal && !res.timedOut && !res.overflow
-    ? parseTestOutput(res.output)
-    : null;
-  if (testSummary?.empty) {
+  if (!res.dirtyChanged && !res.error && !res.signal && !res.timedOut && !res.overflow && res.testSummary?.empty) {
     abortOwnedMerge();
     fail(`${label} EMPTY_TEST_RUN: test runner executed 0 tests for ${cmd}`, 20, 'verify_empty_tests');
   }
-  if (res.error || res.status !== 0 || res.signal || res.timedOut || res.overflow || dirtyChanged) {
+  if (!res.ok) {
     abortOwnedMerge();
     fail(`${label} failed or changed worktree: ${cmd}`, 20, reasonOverride);
   }

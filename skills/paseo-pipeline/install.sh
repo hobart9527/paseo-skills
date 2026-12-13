@@ -52,7 +52,23 @@ selftest() {
   rm -rf "$guard_state"
   printf '%s' "$out" | grep -q '"permissionDecision":"deny"' || return 1
   write_gate_probe || return 1
-  task_guard_probe
+  task_guard_probe || return 1
+  tool_output_probe
+}
+# Probe PostToolUse O(1) output compaction (>8KB spills full raw output and keeps failure lines).
+tool_output_probe() {
+  local spill_dir out rc=0
+  spill_dir="$(mktemp -d)"
+  out="$(SPILL="$spill_dir" node -e '
+    const lines = Array.from({ length: 240 }, (_, i) => "✔ passing check #" + i + " ok ok ok ok ok ok ok");
+    lines.splice(120, 0, "✖ FAIL expected true got false");
+    process.stdout.write(JSON.stringify({ tool_name: "Bash", tool_response: { stdout: lines.join("\n"), stderr: "" } }));
+  ' | PIPELINE_TOOL_OUT_DIR="$spill_dir" node "$PIPELINE_HOME/hooks/tool-output-hook.mjs" 2>/dev/null)" || rc=1
+  printf '%s' "$out" | grep -q '"updatedToolOutput"' || rc=1
+  printf '%s' "$out" | grep -q 'FAIL expected true got false' || rc=1
+  printf '%s' "$out" | grep -Fq "$spill_dir" || rc=1
+  rm -rf "$spill_dir"
+  return "$rc"
 }
 # Probe PreToolUse task-guard enforcement on linked worktrees (Edit/Write scope & Bash write escape).
 task_guard_probe() {
@@ -126,6 +142,8 @@ printf '%s\n' "node $PIPELINE_HOME/hooks/tier-write-hook.mjs"
 echo "Structured writes in primary checkouts enforce Tier 1 file/scope limits; Bash writes are checked at Stop. Hook failures and unsupported inputs fail open."
 echo "Tool guard hook command (PreToolUse, matcher Bash|Agent|mcp__.*):"
 printf '%s\n' "node $PIPELINE_HOME/hooks/tool-guard-hook.mjs"
+echo "Tool output hook command (PostToolUse, matcher Bash|Read):"
+printf '%s\n' "node $PIPELINE_HOME/hooks/tool-output-hook.mjs"
 echo "Tier session hook command (SessionStart, matcher startup|resume|compact|clear):"
 printf '%s\n' "node $PIPELINE_HOME/hooks/tier-session-hook.mjs"
 echo "Tier stop hook command (Stop):"

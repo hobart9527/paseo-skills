@@ -13,18 +13,18 @@ import { filterDirtyPorcelain, walkFiles } from './lib/paths.mjs';
 import { repoContext } from './lib/tier-gate.mjs';
 import { loadSpecTree, scanScenVerify, analyzeSpecTree, findStaleChanges } from './lib/spec-scan.mjs';
 import { parseTasks, isFileWithinScopes, verifyLegs } from './lib/tasks.mjs';
-import { runVerifyCommand, discoverPackageVerifyCommands } from './lib/verify-runner.mjs';
+import { runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest } from './lib/verify-runner.mjs';
 import { proveVerifyCommand } from './lib/verify-policy.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, recordReview } from './lib/review-record.mjs';
 import { recordEvent } from './lib/telemetry.mjs';
 
-const usage = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--no-red-proof] [--strict-oracle] [--mutate] [--no-mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
+const usage = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--no-red-proof] [--strict-oracle] [--mutate] [--no-mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 
 let parsed;
 try {
   parsed = parseOptions(process.argv.slice(2), {
-    'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'working-tree': 'boolean',
+    'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', fast: 'boolean', incremental: 'boolean', 'working-tree': 'boolean',
     'strict-scope': 'boolean', 'no-fail-fast': 'boolean', 'red-proof': 'boolean', 'no-red-proof': 'boolean', 'strict-oracle': 'boolean',
     mutate: 'boolean', 'no-mutate': 'boolean', 'auto-review': 'boolean', cwd: 'value', timeout: 'value', 'no-cache': 'boolean', json: 'boolean',
   });
@@ -53,6 +53,8 @@ if (!tip) {
   process.exit(2);
 }
 const workingTreeMode = Boolean(parsed.options['working-tree']);
+const incrementalMode = Boolean(parsed.options.fast || parsed.options.incremental || (workingTreeMode && parsed.options['auto-verify'] && !(parsed.options.verify ?? []).length));
+let verifyLayer = (parsed.options.fast || parsed.options.incremental) ? 'incremental' : 'full';
 const rawPorcelain = runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout;
 const dirtyState = filterDirtyPorcelain(rawPorcelain);
 const dirty = dirtyState.dirtyText;
@@ -85,7 +87,7 @@ const startedAt = Date.now();
 const repoOrigin = primaryWorktree(ctx.root) || ctx.root;
 const isolatedWorktree = !ctx.isPrimary;
 const buildReport = ({ verdict, baseRef, staleNames = [], signoff = null, riskReport = null, actions = [], extra = null, empty = false }) => ({
-  verdict, ...(extra ? { mode: extra.mode } : {}), repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base: baseRef, tip,
+  verdict, verifyLayer, ...(extra ? { mode: extra.mode } : {}), repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base: baseRef, tip,
   contractChecked: empty ? false : contractChecked, verifyCached: empty ? false : verifyCached,
   openSpecStrictExit: empty ? null : openSpecStrictExit, openSpecStrictError: empty ? null : openSpecStrictError,
   specProblems: empty ? [] : specProblems, duplicateScenarios: empty ? [] : duplicateScenarios,
@@ -205,7 +207,15 @@ if (changeDir) {
     }
   }
 } else if (!verifyCommands.length && parsed.options['auto-verify']) {
-  autoDiscoveredVerify = discoverPackageVerifyCommands(ctx.root, base);
+  if (incrementalMode) {
+    const inc = discoverIncrementalVerifyCommands(ctx.root, base, { workingTree: workingTreeMode });
+    autoDiscoveredVerify = inc.commands;
+    verifyLayer = inc.fallbackToFull ? 'full' : 'incremental';
+    if (inc.matchedTests.length) advisories.push(`INCREMENTAL_VERIFY: matched ${inc.matchedTests.length} narrow test file(s): ${inc.matchedTests.slice(0, 6).join(', ')}`);
+  } else {
+    autoDiscoveredVerify = discoverPackageVerifyCommands(ctx.root, base);
+    verifyLayer = 'full';
+  }
   verifyCommands.push(...autoDiscoveredVerify);
 }
 
@@ -246,7 +256,7 @@ if (worktreeRadar.overlaps.length > 0) {
   advisories.push(`ADVISORY_WORKTREE_OVERLAP: sibling worktree(s) also edit overlapping source files: ${details}`);
   recordEvent('worktree_overlap', { tier: '2', count: worktreeRadar.overlaps.length, repo: repoOrigin }, { cwd: repoOrigin });
 }
-if (verifyCommands.length > 0 && !verifyCommands.some((c) => verifyLegs(c).some(isBroadLeg)) && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)) {
+if (verifyLayer !== 'incremental' && verifyCommands.length > 0 && !verifyCommands.some((c) => verifyLegs(c).some(isBroadLeg)) && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)) {
   const trigger = [...(risk.classes.includes('persistence') ? ['persistence'] : []), ...(risk.sourceFiles.length > 10 ? [`${risk.sourceFiles.length} source files`] : [])].join(' + ');
   for (const cmd of discoverPackageVerifyCommands(ctx.root, base, { files: risk.sourceFiles })) {
     if (!verifyCommands.includes(cmd)) {
@@ -278,7 +288,7 @@ let emptyTestRun = false;
 let skippedTestCount = 0;
 const scenTrace = [];
 const contractDigest = computeContractDigest(changeDir);
-const rFile = workingTreeMode ? null : receiptFile(cwd);
+const rFile = (workingTreeMode || verifyLayer === 'incremental') ? null : receiptFile(cwd);
 if (prechecksOk) {
   let cachedHit = null;
   if (!workingTreeMode && !parsed.options['no-cache'] && rFile && fs.existsSync(rFile)) {
@@ -305,9 +315,11 @@ if (prechecksOk) {
       if ((ts?.skipped || 0) > 0) skippedTestCount += ts.skipped;
       for (const hit of ts?.scenHits || []) if (!scenTrace.some((x) => x.scen === hit.scen && x.testName === hit.testName)) scenTrace.push(hit);
       const effectiveOk = res.ok && !ts?.empty;
+      const failureSummary = !effectiveOk ? extractFailureDigest(res.output) : '';
       verifyResults.push({
         command: cmd, ok: effectiveOk, status: res.status, dirtyChanged: res.dirtyChanged,
         durationMs: res.durationMs, missingDependency: res.missingDependency, cached: false,
+        ...(failureSummary ? { failureSummary } : {}),
         ...(ts ? { testSummary: ts } : {}),
       });
       if (!effectiveOk) {
@@ -468,7 +480,7 @@ if (parsed.options.json) {
   console.log(JSON.stringify(report, null, 2));
 } else {
   console.log(`[tier2-verify] ${ctx.branch || 'detached'} @ ${tip.slice(0, 7)} (base ${risk.base.slice(0, 7)})`);
-  console.log(`isolatedWorktree=${isolatedWorktree} clean=${!dirty} verifies=${verifyResults.length} riskReviewRequired=${risk.reviewRequired}`);
+  console.log(`isolatedWorktree=${isolatedWorktree} clean=${!dirty} verifies=${verifyResults.length} layer=${verifyLayer} riskReviewRequired=${risk.reviewRequired}`);
   const failChecks = [
     [!isolatedWorktree, 'Tier 2 delivery is on primary checkout instead of a linked worktree'],
     [contractChecked && (openSpecStrictError || openSpecStrictExit !== 0), `openspec validate --strict failed (exit=${openSpecStrictExit ?? 'unavailable'}${openSpecStrictError ? `: ${openSpecStrictError}` : ''})`],
@@ -483,7 +495,10 @@ if (parsed.options.json) {
   for (const [cond, msg] of failChecks) if (cond) console.error(`FAIL: ${msg}`);
   for (const adv of advisories) console.log(`ADVISE: ${adv}`);
   if (uncheckedTasks.length) console.log(`WARN: unchecked tasks in tasks.md: ${uncheckedTasks.join(', ')} (all ${verifyResults.length} extracted Verify command(s) still executed)`);
-  for (const r of verifyResults) console.log(`${r.ok ? 'PASS' : 'FAIL'} verify (${r.durationMs}ms${r.cached ? `, cached @ ${tip.slice(0, 7)}` : ''}): ${r.command}`);
+  for (const r of verifyResults) {
+    console.log(`${r.ok ? 'PASS' : 'FAIL'} verify (${r.durationMs}ms${r.cached ? `, cached @ ${tip.slice(0, 7)}` : ''}): ${r.command}`);
+    if (!r.ok && r.failureSummary) console.log(`  digest:\n${r.failureSummary.split('\n').map((l) => `    ${l}`).join('\n')}`);
+  }
   if (redProof && !redProof.skipped) console.log(`ORACLE red-proof: ${redProof.verdict} (tests=${(redProof.testedFiles || []).join(', ')})`);
   if (mutation && !mutation.skipped) console.log(`ORACLE micro-mutation: killed=${mutation.killed}/${mutation.total} (${mutation.scorePct}%)`);
   if (!oracleOk) console.error('FAIL: TAUTOLOGICAL_ORACLE (--strict-oracle blocked tests that already pass on base without prod changes)');
