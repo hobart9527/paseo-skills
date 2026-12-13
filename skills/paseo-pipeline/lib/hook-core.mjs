@@ -162,3 +162,30 @@ export function sleepMsSync(ms) {
   const end = Date.now() + wait;
   while (Date.now() < end) {}
 }
+
+export function withDirLock(lockDir, fn, { timeoutMs = 2500, staleMs = 10_000, pollMs = 25 } = {}) {
+  fs.mkdirSync(path.dirname(lockDir), { recursive: true });
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let acquired = false;
+  for (;;) {
+    try {
+      fs.mkdirSync(lockDir);
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') break;
+      try {
+        const st = fs.statSync(lockDir);
+        if (Date.now() - st.mtimeMs > staleMs) fs.rmSync(lockDir, { recursive: true, force: true });
+      } catch {}
+      if (Date.now() >= deadline) break;
+      sleepMsSync(pollMs);
+    }
+  }
+  if (!acquired) return { acquired: false, value: undefined };
+  try {
+    return { acquired: true, value: fn() };
+  } finally {
+    try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+  }
+}

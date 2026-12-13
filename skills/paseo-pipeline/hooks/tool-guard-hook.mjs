@@ -10,7 +10,7 @@ import {
   readJsonObject,
   findPaseoAgentMeta,
   detectPipelineAgentRole,
-  sleepMsSync,
+  withDirLock,
 } from '../lib/hook-core.mjs';
 
 function stripQuotedArgs(cmd) {
@@ -44,10 +44,13 @@ function findBashGuardState(hookCwd) {
   return { gitInfo, guard, roRole, agentRole };
 }
 
+const DESTRUCTIVE_GIT_RE = /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|apply\b|checkout\s+--|restore\b)/;
+const WORKER_DESTRUCTIVE_GIT_RE = /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b)))/;
+
 function assessBashWriteEscape(command, hookCwd) {
   const unquoted = stripQuotedArgs(command);
   const hasRedir = /(?:^|[^0-9&])>{1,2}\s*(?!\/dev\/null\b|&\d)/.test(unquoted);
-  const mutCmdRe = /(?:^|[;&|(\s])(?:sed\s+-[^\s]*i\b|perl\s+-[^\s]*i\b|tee\b|rm\b|mv\b|cp\b|truncate\b|patch\b|git\s+(?:push\b|reset\s+--hard\b|clean\s+-[a-z]*f\b|commit\b|add\b|apply\b|checkout\s+--))/;
+  const mutCmdRe = /(?:^|[;&|(\s])(?:sed\s+-[^\s]*i\b|perl\s+-[^\s]*i\b|tee\b|rm\b|mv\b|cp\b|truncate\b|patch\b|git\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|commit\b|add\b|apply\b|checkout\s+--|restore\b))/;
   if (!hasRedir && !mutCmdRe.test(unquoted)) return null;
 
   const { gitInfo, guard, roRole, agentRole } = findBashGuardState(hookCwd);
@@ -57,7 +60,8 @@ function assessBashWriteEscape(command, hookCwd) {
   const tmpBases = new Set([realOr(os.tmpdir()), '/tmp', '/private/tmp']);
   const isEphemeralTarget = (p) => {
     if (!p || p.startsWith('$') || p.startsWith('&') || p === '/dev/null') return true;
-    const abs = path.isAbsolute(p) ? realOr(p) : realOr(path.resolve(hookCwd || process.cwd(), p));
+    if (!path.isAbsolute(p)) return false;
+    const abs = realOr(p);
     if (wtRoot && (abs === wtRoot || abs.startsWith(`${wtRoot}${path.sep}`))) return false;
     return [...tmpBases].some((b) => abs === b || abs.startsWith(`${b}${path.sep}`));
   };
@@ -75,14 +79,14 @@ function assessBashWriteEscape(command, hookCwd) {
     return null;
   }
 
-  if (agentRole === 'hanlin' && (/\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+-[a-z]*f\b|apply\b|checkout\s+--)/.test(unquoted)
+  if (agentRole === 'hanlin' && (DESTRUCTIVE_GIT_RE.test(unquoted)
     || /(?:^|[;&|(\s])(?:perl\s+-[^\s]*i\b|truncate\b|patch\b)/.test(unquoted))) {
     return {
       reasonCode: 'hanlin_outside_openspec',
       reason: '[tool-guard] Author role (hanlin) may only modify files under openspec/; mutating command blocked.',
     };
   }
-  if (guard && /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+-[a-z]*f\b)/.test(unquoted)) {
+  if (guard && WORKER_DESTRUCTIVE_GIT_RE.test(unquoted)) {
     return {
       reasonCode: 'task_destructive_git',
       reason: `[tool-guard] Guarded task worker (${guard.taskId || 'task'}) cannot run destructive git push/reset/clean.`,
@@ -108,12 +112,40 @@ function assessBashWriteEscape(command, hookCwd) {
     }
     return tokens;
   };
+  const collectSedTargets = (argText) => {
+    const positionals = [];
+    let hasScriptFlag = false;
+    let expectFlagVal = false;
+    let afterDoubleDash = false;
+    for (const m of String(argText || '').matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) {
+      const rawTok = m[1] ?? m[2] ?? m[3] ?? '';
+      const tok = rawTok.trim();
+      if (expectFlagVal) { expectFlagVal = false; continue; }
+      if (!afterDoubleDash && tok === '--') { afterDoubleDash = true; continue; }
+      if (!afterDoubleDash && tok.startsWith('-')) {
+        if (tok === '-e' || tok === '-f') { expectFlagVal = true; hasScriptFlag = true; }
+        else if (/^-[^-]*[ef].+/.test(tok)) { hasScriptFlag = true; }
+        continue;
+      }
+      if (!tok) continue;
+      positionals.push(tok);
+    }
+    return hasScriptFlag ? positionals : positionals.slice(1);
+  };
   collect(/(?:^|[^0-9&])>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|()]+))/g);
-  collect(/(?:^|[;&|(\s])tee\s+(?:-[a-zA-Z]+\s+)*(?:"([^"]+)"|'([^']+)'|([^\s;&|()]+))/g);
-  collect(/(?:^|[;&|(\s])rm\s+(?:-[a-zA-Z]+\s+)*(?:"([^"]+)"|'([^']+)'|([^\s;&|()]+))/g);
   for (const seg of command.split(/[;&|\n]/)) {
-    const sedM = seg.match(/\bsed\s+-[^\s]*i\b.*?\s+(?:"([^"]+)"|'([^']+)'|([^\s-][^\s]*))\s*$/);
-    if (sedM) writeTargets.push((sedM[1] ?? sedM[2] ?? sedM[3] ?? '').trim());
+    const sedM = seg.match(/(?:^|\s)sed\s+(.+?)\s*$/);
+    if (sedM && /\bsed\s+-[^\s]*i\b/.test(seg)) {
+      for (const arg of collectSedTargets(sedM[1])) writeTargets.push(arg);
+    }
+    const rmM = seg.match(/(?:^|\s)rm\s+(.+?)\s*$/);
+    if (rmM) {
+      for (const arg of tokenizePathArgs(rmM[1])) writeTargets.push(arg);
+    }
+    const teeM = seg.match(/(?:^|\s)tee\s+(.+?)\s*$/);
+    if (teeM) {
+      for (const arg of tokenizePathArgs(teeM[1])) writeTargets.push(arg);
+    }
     const mvM = seg.match(/(?:^|\s)mv\s+(.+?)\s*$/);
     if (mvM) {
       for (const arg of tokenizePathArgs(mvM[1])) writeTargets.push(arg);
@@ -133,7 +165,21 @@ function assessBashWriteEscape(command, hookCwd) {
     if (isEphemeralTarget(raw)) continue;
     const abs = path.isAbsolute(raw) ? realOr(raw) : realOr(path.resolve(hookCwd || wtRoot, raw));
     const rel = path.relative(wtRoot, abs).split(path.sep).join('/');
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      if (agentRole === 'hanlin') {
+        return {
+          reasonCode: 'hanlin_outside_openspec',
+          reason: `[tool-guard] Author role (hanlin) may only modify files under openspec/; shell write outside worktree blocked: ${raw}`,
+        };
+      }
+      if (guard && Array.isArray(guard.scopes) && guard.scopes.length > 0) {
+        return {
+          reasonCode: 'task_bash_scope_escape',
+          reason: `[tool-guard] Shell write to ${raw} escapes ${guard.taskId || 'task'} worktree/Write scope`,
+        };
+      }
+      continue;
+    }
     if (agentRole === 'hanlin' && rel !== 'openspec' && !rel.startsWith('openspec/')) {
       return {
         reasonCode: 'hanlin_outside_openspec',
@@ -654,35 +700,15 @@ function resolveTargetDirForAgent(input, hookCwd, paseoHomeFn, realOrResolved) {
 }
 
 function withBudgetLock(lockDir, fn) {
-  fs.mkdirSync(path.dirname(lockDir), { recursive: true });
-  const deadline = Date.now() + 2500;
-  let acquired = false;
-  while (Date.now() < deadline) {
-    try {
-      fs.mkdirSync(lockDir);
-      acquired = true;
-      break;
-    } catch (err) {
-      if (err?.code !== 'EEXIST') break;
-      try {
-        const st = fs.statSync(lockDir);
-        if (Date.now() - st.mtimeMs > 10_000) fs.rmSync(lockDir, { recursive: true, force: true });
-      } catch {}
-      sleepMsSync(25);
-    }
-  }
-  if (!acquired) {
+  const res = withDirLock(lockDir, fn);
+  if (!res.acquired) {
     return {
       denied: '[tool-guard] Could not acquire review-budget lock (concurrent reviewer dispatch in flight). Retry after the active dispatch completes.',
       failoverHint: null,
       lockFailed: true,
     };
   }
-  try {
-    return fn();
-  } finally {
-    try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
-  }
+  return res.value;
 }
 
 const RAPID_CRASH_REASON_RE = /(?:error|fail|failed|crash|timeout|timed_out|aborted|killed|rate_limit|429|50[0234]|disconnected|exited)/i;

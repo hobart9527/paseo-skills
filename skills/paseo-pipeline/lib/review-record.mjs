@@ -1,7 +1,10 @@
 // Shared structured review verdict recorder & reader for Tier 1, Tier 2, R0, and FINAL gates (ADR-0004).
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { runGit, gitDirOf, commonGitDir, resolveCommit, diffNamesZ, repoTopLevel } from './git.mjs';
+import { withDirLock } from './hook-core.mjs';
 import { recordEvent } from './telemetry.mjs';
 
 export const REVIEW_MODES = ['r0', 'final', 'tier2', 'tier1'];
@@ -9,10 +12,21 @@ export const REVIEW_VERDICTS = ['PASS', 'BLOCKED', 'INCOMPLETE', 'HUMAN_ACCEPT']
 
 function appendUniqueLine(filePath, line) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  let existing = '';
-  try { existing = fs.readFileSync(filePath, 'utf8'); } catch {}
-  const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
-  fs.writeFileSync(filePath, `${existing}${prefix}${line}\n`, 'utf8');
+  let prefix = '';
+  try {
+    const st = fs.statSync(filePath);
+    if (st.size > 0) {
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const buf = Buffer.alloc(1);
+        fs.readSync(fd, buf, 0, 1, st.size - 1);
+        if (buf[0] !== 0x0a) prefix = '\n';
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch {}
+  fs.appendFileSync(filePath, `${prefix}${line}\n`, 'utf8');
 }
 
 function readLedgerEntries(root) {
@@ -84,9 +98,11 @@ export function recordReview({
   const line = formatSignoffLine(rawMode, normalizedVerdict, cleanReviewer || 'human', fullSha, reason);
   let existingBlocked = 0;
 
-  if (resolvedChangeDir && (isBoundedMode || writeReviewMd)) {
+  if (isBoundedMode) {
     const reviewFile = path.join(resolvedChangeDir, 'review.md');
-    if (isBoundedMode) {
+    const lockBase = commonGitDir(root) || gitDirOf(root) || os.tmpdir();
+    const lockPath = path.join(lockBase, `paseo-review-${crypto.createHash('sha1').update(resolvedChangeDir).digest('hex').slice(0, 12)}.lock`);
+    const lockRes = withDirLock(lockPath, () => {
       let existingText = '';
       try { existingText = fs.readFileSync(reviewFile, 'utf8'); } catch {}
       const upper = rawMode.toUpperCase();
@@ -94,31 +110,39 @@ export function recordReview({
       if (existingBlocked >= 2 && normalizedVerdict !== 'HUMAN_ACCEPT') {
         throw new Error(`${upper} review 1+1 budget (max 2 rounds) is exhausted (${existingBlocked} prior BLOCKED rounds in review.md). Escalate unresolved items verbatim to the human for --verdict HUMAN_ACCEPT or Terminate (see templates/approvals.md).`);
       }
-    }
-    appendUniqueLine(reviewFile, line);
-    targets.push(reviewFile);
-    if (normalizedVerdict === 'HUMAN_ACCEPT' && reason && String(reason).trim() && isBoundedMode) {
-      const runLogFile = path.join(resolvedChangeDir, 'run-log.md');
-      appendUniqueLine(runLogFile, `Approval: ${rawMode.toUpperCase()} residual risk accepted for ${fullSha} — ${String(reason).trim().replace(/\r?\n+/g, ' ')}`);
-      targets.push(runLogFile);
-    }
-  }
-
-  if (rawMode === 'tier2' || rawMode === 'tier1') {
+      appendUniqueLine(reviewFile, line);
+      targets.push(reviewFile);
+      if (normalizedVerdict === 'HUMAN_ACCEPT' && reason && String(reason).trim()) {
+        const runLogFile = path.join(resolvedChangeDir, 'run-log.md');
+        appendUniqueLine(runLogFile, `Approval: ${rawMode.toUpperCase()} residual risk accepted for ${fullSha} — ${String(reason).trim().replace(/\r?\n+/g, ' ')}`);
+        targets.push(runLogFile);
+      }
+    });
+    if (!lockRes.acquired) throw new Error('Could not acquire review lock (concurrent record-review in flight); retry.');
+  } else if (rawMode === 'tier2' || rawMode === 'tier1') {
     const ledgerDir = commonGitDir(root) || gitDirOf(root);
     if (!ledgerDir) throw new Error(`not a git repository: ${root}`);
-    const ledgerEntries = readLedgerEntries(root);
-    existingBlocked = countActiveBlockedInLedger(ledgerEntries, rawMode, branch);
-    if (existingBlocked >= 2 && normalizedVerdict !== 'HUMAN_ACCEPT') {
-      const upper = rawMode.toUpperCase();
-      throw new Error(`${upper} review 1+1 budget (max 2 rounds) is exhausted (${existingBlocked} prior BLOCKED rounds in paseo-reviews.jsonl on ${branch || 'detached'}). Escalate unresolved items verbatim to the human for --verdict HUMAN_ACCEPT or fix/abort.`);
-    }
-    const ledger = path.join(ledgerDir, 'paseo-reviews.jsonl');
-    appendUniqueLine(ledger, JSON.stringify({
-      ts: Date.now(), mode: rawMode, verdict: normalizedVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
-      ...(branch ? { branch } : {}), ...(reason && String(reason).trim() ? { reason: String(reason).trim().slice(0, 240) } : {}),
-    }));
-    targets.push(ledger);
+    const lockPath = path.join(ledgerDir, 'paseo-reviews.lock');
+    const lockRes = withDirLock(lockPath, () => {
+      const ledgerEntries = readLedgerEntries(root);
+      existingBlocked = countActiveBlockedInLedger(ledgerEntries, rawMode, branch);
+      if (existingBlocked >= 2 && normalizedVerdict !== 'HUMAN_ACCEPT') {
+        const upper = rawMode.toUpperCase();
+        throw new Error(`${upper} review 1+1 budget (max 2 rounds) is exhausted (${existingBlocked} prior BLOCKED rounds in paseo-reviews.jsonl on ${branch || 'detached'}). Escalate unresolved items verbatim to the human for --verdict HUMAN_ACCEPT or fix/abort.`);
+      }
+      const ledger = path.join(ledgerDir, 'paseo-reviews.jsonl');
+      appendUniqueLine(ledger, JSON.stringify({
+        ts: Date.now(), mode: rawMode, verdict: normalizedVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
+        ...(branch ? { branch } : {}), ...(reason && String(reason).trim() ? { reason: String(reason).trim().slice(0, 240) } : {}),
+      }));
+      targets.push(ledger);
+      if (resolvedChangeDir && writeReviewMd) {
+        const reviewFile = path.join(resolvedChangeDir, 'review.md');
+        appendUniqueLine(reviewFile, line);
+        targets.push(reviewFile);
+      }
+    });
+    if (!lockRes.acquired) throw new Error('Could not acquire review ledger lock (concurrent record-review in flight); retry.');
   }
 
   recordEvent('review_verdict', {

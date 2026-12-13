@@ -437,21 +437,36 @@ async function runFullAutoFinalClosure({
           immutablePaths: [],
         })}\n`);
       }
+      let repairStopped = false;
+      let repairFailure = null;
       try {
         const disp = await driver.dispatchAgent({
           role: 'gaogong', ...profileLaunchArgs('gaogong'), title: `[Pipeline] gaogong FINAL ${change}`.slice(0, 60),
           prompt: `Fix all FINAL blockers on ${intWorktree} (${change}) and commit with Pipeline-Role: gaogong:\n${finalReason}`,
           workspaceId: ws.workspaceId, cwd: intWorktree, labels: { 'pipeline.change': change, 'pipeline.role': 'gaogong' },
         });
-        if (!disp?.ok || !disp.agentId) break;
-        await driver.waitAgent(disp.agentId, { timeoutSeconds: pollTimeoutSec });
+        if (!disp?.ok || !disp.agentId) {
+          repairStopped = true;
+          repairFailure = `FINAL repair dispatch failed: ${disp?.error || 'no agentId'}`;
+        } else {
+          const waited = await driver.waitAgent(disp.agentId, { timeoutSeconds: pollTimeoutSec });
+          const repairIdle = Boolean(waited?.ok) && (!waited.status || waited.status === 'idle' || waited.status === 'closed');
+          if (!repairIdle) {
+            repairFailure = `FINAL repair agent ${disp.agentId} did not finish cleanly (status=${waited?.status || 'unknown'}: ${waited?.error || waited?.message || 'wait failed'}); paseo-task-guard.json kept active`;
+          } else {
+            repairStopped = true;
+          }
+        }
       } finally {
-        if (guardPath) {
+        if (guardPath && repairStopped) {
           try {
             if (prevGuard !== null) fs.writeFileSync(guardPath, prevGuard);
             else fs.rmSync(guardPath, { force: true });
           } catch {}
         }
+      }
+      if (repairFailure) {
+        return { kind: 'final_reviewed', ok: false, verdict: 'BLOCKED', rounds, reviewer: finalReviewer, reason: repairFailure, evidencePath: curEvidence, cp2Ready: false };
       }
     } else break;
 

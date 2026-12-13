@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -641,4 +641,196 @@ test('10. pipeline-run: prepare-author writes repo-map.md and tier2-ship --no-mu
   const shipJson = JSON.parse(shipRes.stdout);
   assert.equal(shipJson.ok, true);
   assert.equal(shipJson.verify.oracle.mutation, null, '--no-mutate must disable auto micro-mutation');
+});
+
+test('11. B1: recordReview serializes concurrent ledger writes, enforces 1+1 before review.md, and fails closed on held lock', async (t) => {
+  const { repo, env } = initRepo(t, {
+    'openspec/changes/c1/.openspec.yaml': 'schema: paseo-tier2\n',
+    'openspec/changes/c1/review.md': '',
+  });
+  const tip = sh(repo, 'rev-parse', 'HEAD');
+  const ledgerDir = commonGitDir(repo);
+  const lockPath = path.join(ledgerDir, 'paseo-reviews.lock');
+
+  // Held non-stale lock must fail closed without touching paseo-reviews.jsonl or review.md
+  fs.mkdirSync(lockPath, { recursive: true });
+  assert.throws(
+    () => recordReview({ cwd: repo, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'r-lock', sha: tip, changeDir: 'openspec/changes/c1', writeReviewMd: true, reason: 'locked' }),
+    /Could not acquire review ledger lock/,
+  );
+  assert.equal(fs.existsSync(path.join(ledgerDir, 'paseo-reviews.jsonl')), false);
+  assert.equal(fs.readFileSync(path.join(repo, 'openspec/changes/c1/review.md'), 'utf8'), '');
+  fs.rmSync(lockPath, { recursive: true, force: true });
+
+  // Spawn 4 parallel child processes recording BLOCKED: exactly 2 succeed, 2 hit 1+1 budget, 0 lost records
+  const modUrl = new URL('../lib/review-record.mjs', import.meta.url).href;
+  const runChild = (idx) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [
+      '--input-type=module', '-e',
+      `import { recordReview } from ${JSON.stringify(modUrl)};
+       recordReview({ cwd: ${JSON.stringify(repo)}, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'r-' + ${idx}, sha: ${JSON.stringify(tip)}, changeDir: 'openspec/changes/c1', writeReviewMd: true, reason: 'b' + ${idx} });`,
+    ], { env });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('close', (code) => resolve({ code, stderr }));
+  });
+  const outcomes = await Promise.all([1, 2, 3, 4].map(runChild));
+  const okCount = outcomes.filter((o) => o.code === 0).length;
+  const budgetErrCount = outcomes.filter((o) => o.code !== 0 && /1\+1 budget.*exhausted/.test(o.stderr)).length;
+  assert.equal(okCount, 2, `expected exactly 2 succeeded writes, got ${JSON.stringify(outcomes)}`);
+  assert.equal(budgetErrCount, 2, `expected exactly 2 budget rejections, got ${JSON.stringify(outcomes)}`);
+
+  const lines = fs.readFileSync(path.join(ledgerDir, 'paseo-reviews.jsonl'), 'utf8').trim().split('\n').filter(Boolean);
+  assert.equal(lines.length, 2, `expected exactly 2 serialized JSONL lines, got ${lines.length}`);
+  for (const line of lines) assert.equal(JSON.parse(line).verdict, 'BLOCKED');
+
+  const revLines = fs.readFileSync(path.join(repo, 'openspec/changes/c1/review.md'), 'utf8').trim().split('\n').filter(Boolean);
+  assert.equal(revLines.length, 2, 'review.md must not receive a 3rd entry after ledger budget rejection');
+});
+
+test('12. B2: tool-guard-hook blocks multi-operand rm/tee/sed, ../outside escapes, git clean -fd/--force, and git restore for hanlin', (t) => {
+  const { baseTmp, repo } = initRepo(t, {
+    'src/a.js': 'export const a = 1;\n',
+    'openspec/changes/c1/proposal.md': 'x\n',
+  });
+  const wt = path.join(baseTmp, 'wt-hanlin-b2');
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/hanlin-b2', wt, 'HEAD');
+  const paseoHome = makePaseoHome(t);
+  const metaDir = path.join(paseoHome, 'agents', encodePaseoDir(wt));
+  fs.mkdirSync(metaDir, { recursive: true });
+  fs.writeFileSync(path.join(metaDir, `${HANLIN_UUID}.json`), JSON.stringify({
+    agentId: HANLIN_UUID,
+    title: '[Pipeline] hanlin c1',
+    labels: { 'pipeline.role': 'hanlin', 'pipeline.change': 'c1' },
+  }));
+  const hanlinEnv = { PASEO_HOME: paseoHome, PASEO_AGENT_ID: HANLIN_UUID };
+
+  for (const cmd of [
+    'rm openspec/notes.md src/a.js',
+    'tee openspec/notes.md src/a.js',
+    'cp README.md ../outside.js',
+    'echo bad > ../outside.js',
+    'sed -i "s/a/b/" openspec/notes.md src/a.js',
+    'git clean -fd',
+    'git clean --force -d',
+    'git restore src/a.js',
+  ]) {
+    const out = runHook(TOOL_GUARD_HOOK, { tool_name: 'Bash', tool_input: { command: cmd }, cwd: wt }, hanlinEnv);
+    assert.equal(out?.hookSpecificOutput?.permissionDecision, 'deny', `hanlin cmd must be denied: ${cmd}`);
+  }
+
+  for (const okCmd of [
+    'rm openspec/changes/c1/notes.md',
+    'git clean -n',
+    'echo ok > /tmp/wavea-ok.txt',
+  ]) {
+    const out = runHook(TOOL_GUARD_HOOK, { tool_name: 'Bash', tool_input: { command: okCmd }, cwd: wt }, hanlinEnv);
+    assert.equal(out, null, `hanlin cmd must be allowed: ${okCmd}`);
+  }
+});
+
+test('13. B3: FINAL repair leaves paseo-task-guard.json intact and stops closure when waitAgent fails or times out', async (t) => {
+  const { baseTmp: fullTmp, repo: fullRepo, env } = initRepo(t, {
+    'src/ok.mjs': 'export const ok = () => false;\n',
+    'src/a2.mjs': 'export const a2 = () => 2;\n',
+    'src/a3.mjs': 'export const a3 = () => 3;\n',
+    'src/sink.mjs': 'export const sink = () => 4;\n',
+    'test/ok.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; import { ok } from "../src/ok.mjs"; test("SCEN-FIN-02 ok", () => assert.equal(ok(), true));\n',
+    'test/a2.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; import { a2 } from "../src/a2.mjs"; test("a2", () => assert.equal(a2(), 2));\n',
+    'test/a3.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; import { a3 } from "../src/a3.mjs"; test("a3", () => assert.equal(a3(), 3));\n',
+    'test/sink.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; import { sink } from "../src/sink.mjs"; test("sink", () => assert.equal(sink(), 4));\n',
+  });
+  const fakeBin = path.join(fullTmp, 'fake-bin');
+  fs.mkdirSync(fakeBin, { recursive: true });
+  const fakeAgents = JSON.stringify([
+    { id: WORKER_UUID, shortId: WORKER_UUID.slice(0, 7), provider: 'antigravity/gemini-3-flash' },
+    { id: HANLIN_UUID, shortId: HANLIN_UUID.slice(0, 7), name: '[Pipeline] hanlin R0', provider: 'claude/cc' },
+  ]);
+  const fakeExe = path.join(fakeBin, 'paseo');
+  fs.writeFileSync(fakeExe, `#!/bin/sh\nif [ "$1" = inspect ]; then printf '{"Id":"%s","Provider":"claude","Model":"cc"}' "$2"; else printf '%s' '${fakeAgents}'; fi\nprintf '\\n'\n`);
+  fs.chmodSync(fakeExe, 0o755);
+  const origPath = process.env.PATH;
+  process.env.PATH = `${fakeBin}:${origPath}`;
+  t.after(() => { process.env.PATH = origPath; });
+
+  const fChg = path.join(fullRepo, 'openspec', 'changes', 'finb3');
+  fs.mkdirSync(path.join(fChg, 'specs', 'core'), { recursive: true });
+  fs.writeFileSync(path.join(fChg, '.openspec.yaml'), 'schema: paseo-pipeline\n');
+  fs.writeFileSync(path.join(fChg, 'baseline-facts.md'), '## Verified Code Facts\n- src/ok.mjs:1 ok\n');
+  fs.writeFileSync(path.join(fChg, 'proposal.md'), '## Why\nfinb3\n\n## What Changes\n- Update ok, a2, a3, sink.\n\n## Capabilities\n- `core`\n\n## Impact\n- src/\n');
+  fs.writeFileSync(path.join(fChg, 'specs', 'core', 'spec.md'), '## Purpose\nProvides core final guard retention behavior.\n\n## ADDED Requirements\n### Requirement: R\nThe system SHALL run.\n#### Scenario: SCEN-FIN-02\n- WHEN ok runs\n- THEN true\n');
+  fs.writeFileSync(path.join(fChg, 'tasks.md'), [
+    '- [ ] 1.1 T-01 Core ok',
+    '  - Write scope: src/ok.mjs, test/ok.test.mjs',
+    '  - Entry: src/ok.mjs#ok',
+    '  - Review: mechanical',
+    '  - Verify with: `node --test test/ok.test.mjs`',
+    '  - Scenarios: SCEN-FIN-02',
+    '- [ ] 1.2 T-02 Module a2',
+    '  - Write scope: src/a2.mjs, test/a2.test.mjs',
+    '  - Review: mechanical',
+    '  - Verify with: `node --test test/a2.test.mjs`',
+    '- [ ] 1.3 T-03 Module a3',
+    '  - Write scope: src/a3.mjs, test/a3.test.mjs',
+    '  - Review: mechanical',
+    '  - Verify with: `node --test test/a3.test.mjs`',
+    '- [ ] 2.1 T-04 Sink',
+    '  - Depends on: T-01, T-02, T-03',
+    '  - Write scope: src/sink.mjs, test/sink.test.mjs',
+    '  - Review: mechanical',
+    '  - Verify with: `node --test test/sink.test.mjs`',
+  ].join('\n'));
+  fs.writeFileSync(path.join(fChg, 'acceptance.md'), '| Scenario | Entry | Tasks | Verify | Required | Result | Evidence |\n|---|---|---|---|---|---|---|\n| SCEN-FIN-02 | src/ok.mjs#ok | T-01 | node --test test/ok.test.mjs | yes | PENDING | pending |\n');
+  sh(fullRepo, 'add', '.');
+  sh(fullRepo, 'commit', '-qm', 'finb3 contract');
+  const r0Sha = sh(fullRepo, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(fChg, 'review.md'), `R0: pass(${HANLIN_UUID}@${r0Sha})\n`);
+  sh(fullRepo, 'add', 'openspec/changes/finb3/review.md');
+  sh(fullRepo, 'commit', '-qm', 'R0 signoff');
+
+  let reviewRounds = 0;
+  let intWtDir = null;
+  const fullOut = await runExecute({
+    changeDir: fChg,
+    mode: 'full',
+    base: 'main',
+    autoFinal: true,
+    driver: {
+      defaultAgentId: WORKER_UUID,
+      async runTask({ task, worktree }) {
+        const fileMap = { 'T-01': 'src/ok.mjs', 'T-02': 'src/a2.mjs', 'T-03': 'src/a3.mjs', 'T-04': 'src/sink.mjs' };
+        const target = fileMap[task.id];
+        if (task.id === 'T-01') fs.writeFileSync(path.join(worktree, target), 'export const ok = () => true;\n');
+        else fs.appendFileSync(path.join(worktree, target), `\nexport const touched_${task.id.replace('-', '_')} = true;\n`);
+        sh(worktree, 'add', target);
+        spawnSync('git', ['commit', '-qm', `feat(${task.id}): ok\n\nPipeline-Role: gongbu`], {
+          cwd: worktree, encoding: 'utf8', env: { ...env, PASEO_AGENT_ID: WORKER_UUID },
+        });
+        return { ok: true, agentId: WORKER_UUID };
+      },
+      async ensureWorkspace(dir) {
+        intWtDir = dir;
+        return { ok: true, workspaceId: 'ws_finb3' };
+      },
+      async dispatchAgent({ role }) {
+        if (role === 'anchasi') {
+          reviewRounds += 1;
+          return { ok: true, agentId: 'rev-b3' };
+        }
+        return { ok: true, agentId: 'gg-stuck' };
+      },
+      async waitAgent(agentId) {
+        if (agentId === 'gg-stuck') return { ok: false, status: 'running', error: 'wait timed out' };
+        return { ok: true, status: 'idle' };
+      },
+      getAgentLogs() { return { lastText: 'BLOCKED: timeout test' }; },
+    },
+  });
+
+  assert.equal(fullOut.ok, false);
+  assert.equal(fullOut.closure?.verdict, 'BLOCKED');
+  assert.equal(fullOut.closure?.cp2Ready, false);
+  assert.equal(reviewRounds, 1, 'must NOT start round-2 review when FINAL repair worker has not stopped');
+  assert.match(fullOut.closure?.reason || '', /did not finish cleanly/);
+  assert.equal(fs.existsSync(path.join(gitDirOf(intWtDir), 'paseo-task-guard.json')), true, 'paseo-task-guard.json must remain active when FINAL repair worker is still running');
 });
