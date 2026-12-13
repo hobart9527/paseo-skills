@@ -711,6 +711,8 @@ test('12. B2: tool-guard-hook blocks multi-operand rm/tee/sed, ../outside escape
     'cp README.md ../outside.js',
     'echo bad > ../outside.js',
     'sed -i "s/a/b/" openspec/notes.md src/a.js',
+    "sed -i 's/a/b/;s/c/d/' src/a.js",
+    'sed -i "s/a/b/|s/c/d/" src/a.js',
     'git clean -fd',
     'git clean --force -d',
     'git restore src/a.js',
@@ -721,6 +723,7 @@ test('12. B2: tool-guard-hook blocks multi-operand rm/tee/sed, ../outside escape
 
   for (const okCmd of [
     'rm openspec/changes/c1/notes.md',
+    "sed -i 's/a/b/;s/c/d/' openspec/changes/c1/notes.md",
     'git clean -n',
     'echo ok > /tmp/wavea-ok.txt',
   ]) {

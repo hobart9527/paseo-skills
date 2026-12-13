@@ -132,31 +132,100 @@ function assessBashWriteEscape(command, hookCwd) {
     }
     return hasScriptFlag ? positionals : positionals.slice(1);
   };
+  const splitShellSegments = (cmd) => {
+    const segs = [];
+    let cur = '';
+    let q = null;
+    for (let i = 0; i < cmd.length; i += 1) {
+      const ch = cmd[i];
+      if (q) {
+        cur += ch;
+        if (ch === '\\' && q === '"' && i + 1 < cmd.length) {
+          i += 1;
+          cur += cmd[i];
+        } else if (ch === q) {
+          q = null;
+        }
+        continue;
+      }
+      if (ch === '\\' && i + 1 < cmd.length) {
+        cur += ch + cmd[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        q = ch;
+        cur += ch;
+        continue;
+      }
+      if (ch === ';' || ch === '&' || ch === '|' || ch === '\n') {
+        if (cur.trim()) segs.push(cur);
+        cur = '';
+        continue;
+      }
+      cur += ch;
+    }
+    if (cur.trim()) segs.push(cur);
+    return segs;
+  };
+  const failClosedUnparsed = () => {
+    if (agentRole === 'hanlin') {
+      return {
+        reasonCode: 'hanlin_outside_openspec',
+        reason: '[tool-guard] Author role (hanlin) may only modify files under openspec/; unparsed mutating command blocked.',
+      };
+    }
+    if (guard && Array.isArray(guard.scopes) && guard.scopes.length > 0) {
+      return {
+        reasonCode: 'task_bash_scope_escape',
+        reason: `[tool-guard] Unparsed mutating shell command blocked under ${guard.taskId || 'task'} Write scope guard.`,
+      };
+    }
+    return null;
+  };
   collect(/(?:^|[^0-9&])>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|()]+))/g);
-  for (const seg of command.split(/[;&|\n]/)) {
-    const sedM = seg.match(/(?:^|\s)sed\s+(.+?)\s*$/);
-    if (sedM && /\bsed\s+-[^\s]*i\b/.test(seg)) {
-      for (const arg of collectSedTargets(sedM[1])) writeTargets.push(arg);
+  for (const seg of splitShellSegments(command)) {
+    const unqSeg = stripQuotedArgs(seg);
+    let segHasMutOp = false;
+    let segTargetsCount = 0;
+    const addSegTargets = (targets) => {
+      for (const t of targets) {
+        writeTargets.push(t);
+        segTargetsCount += 1;
+      }
+    };
+    const sedM = /\bsed\s+-[^\s]*i\b/.test(unqSeg) ? seg.match(/(?:^|\s)sed\s+(.+?)\s*$/) : null;
+    if (sedM) {
+      segHasMutOp = true;
+      addSegTargets(collectSedTargets(sedM[1]));
     }
-    const rmM = seg.match(/(?:^|\s)rm\s+(.+?)\s*$/);
+    const rmM = /(?:^|\s)rm\b/.test(unqSeg) ? seg.match(/(?:^|\s)rm\s+(.+?)\s*$/) : null;
     if (rmM) {
-      for (const arg of tokenizePathArgs(rmM[1])) writeTargets.push(arg);
+      segHasMutOp = true;
+      addSegTargets(tokenizePathArgs(rmM[1]));
     }
-    const teeM = seg.match(/(?:^|\s)tee\s+(.+?)\s*$/);
+    const teeM = /(?:^|\s)tee\b/.test(unqSeg) ? seg.match(/(?:^|\s)tee\s+(.+?)\s*$/) : null;
     if (teeM) {
-      for (const arg of tokenizePathArgs(teeM[1])) writeTargets.push(arg);
+      segHasMutOp = true;
+      addSegTargets(tokenizePathArgs(teeM[1]));
     }
-    const mvM = seg.match(/(?:^|\s)mv\s+(.+?)\s*$/);
+    const mvM = /(?:^|\s)mv\b/.test(unqSeg) ? seg.match(/(?:^|\s)mv\s+(.+?)\s*$/) : null;
     if (mvM) {
-      for (const arg of tokenizePathArgs(mvM[1])) writeTargets.push(arg);
+      segHasMutOp = true;
+      addSegTargets(tokenizePathArgs(mvM[1]));
     }
-    const cpM = seg.match(/(?:^|\s)cp\s+(.+?)\s*$/);
+    const cpM = /(?:^|\s)cp\b/.test(unqSeg) ? seg.match(/(?:^|\s)cp\s+(.+?)\s*$/) : null;
     if (cpM) {
+      segHasMutOp = true;
       const cpArgs = tokenizePathArgs(cpM[1]);
       if (cpArgs.length) {
         const hasT = /(?:^|\s)-[a-zA-Z]*t\b/.test(cpM[1]);
-        writeTargets.push(hasT ? cpArgs[0] : cpArgs[cpArgs.length - 1]);
+        addSegTargets([hasT ? cpArgs[0] : cpArgs[cpArgs.length - 1]]);
       }
+    }
+    if (segHasMutOp && segTargetsCount === 0) {
+      const blocked = failClosedUnparsed();
+      if (blocked) return blocked;
     }
   }
 
