@@ -13,7 +13,7 @@ Tier 2 delivery gate (applies to both delegated `/tier2-handoff` and main-sessio
 
 ## Review
 Read-only: do not edit files, commit, or change workspace state. Report any write; it never voids verdict.
-**Strict 1+1 budget per delivery:** One reviewer; 1 initial verdict + at most 1 delta recheck (limited strictly to earlier blockers and regressions in the fix diff). Never swap reviewers to reset the budget. Do not redo supplied machine checks or JIT-inlined `Deterministic Oracle Proof` / `Scenario Execution Traceability` evidence without concrete suspicion.
+**Strict 1+1 budget per delivery:** One reviewer; 1 initial verdict + at most 1 delta recheck (limited strictly to earlier blockers and regressions in the fix diff). Never swap reviewers to reset the budget. Do not redo supplied machine checks or JIT-inlined `Deterministic Oracle Proof` / `Scenario Execution Traceability` evidence without concrete suspicion. Paseo `create_agent` runs asynchronously by default — omit `Agent`-tool keys (`run_in_background`, `subagent_type`, `isolation`). After context compaction or when adding post-`PASS` follow-up changes in the same worktree, locate the existing `anchasi` via `list_agents` and reuse it via `send_agent_prompt` (a recorded `PASS` / `HUMAN_ACCEPT` closes the prior delivery in the ledger).
 Run with `cwd` set to the target worktree (never `isolation: worktree`, which sees a different tree; worktree-isolated sessions block `git -C` to another checkout). If the actual patch cannot be read, answer `INCOMPLETE`; that is a followup for the caller, never a blocker.
 
 ## Output

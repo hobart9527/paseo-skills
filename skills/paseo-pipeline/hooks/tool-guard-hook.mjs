@@ -7,6 +7,8 @@ import {
   realOr,
   isPathWithinScopes as isPathWithinScopesInline,
   inspectWorktreeAt,
+  primaryRootFromGitDir,
+  encodePaseoDir,
   readJsonObject,
   findPaseoAgentMeta,
   detectPipelineAgentRole,
@@ -299,6 +301,10 @@ const clip = (text) => Array.from(text).slice(0, TITLE_MAX).join('').slice(0, TI
 function sanitizedCreateAgent(input) {
   const next = { ...input };
   let changed = false;
+  if ('run_in_background' in next && next.run_in_background !== false) {
+    delete next.run_in_background;
+    changed = true;
+  }
   if (typeof next.workspaceId === 'string' && PLACEHOLDER_WORKSPACE_ID.test(next.workspaceId.trim())) {
     delete next.workspaceId;
     changed = true;
@@ -313,6 +319,18 @@ function sanitizedCreateAgent(input) {
     changed = true;
   }
   return changed ? next : null;
+}
+
+function agentOnlyCreateParamReason(input) {
+  if (!isPlainObject(input)) return null;
+  if (input.run_in_background === false) {
+    return 'mcp__paseo__create_agent has no synchronous mode (`run_in_background: false` is an Agent-tool parameter). Omit `run_in_background` — Paseo agents always run asynchronously; end your turn to receive completion callbacks.';
+  }
+  const bad = ['subagent_type', 'isolation'].filter((k) => k in input);
+  if (bad.length) {
+    return `mcp__paseo__create_agent does not accept Agent-tool parameter(s): ${bad.join(', ')}. Use \`provider\` (role name or \`<provider>/<model>\`) and \`workspaceId\` instead.`;
+  }
+  return null;
 }
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -615,6 +633,14 @@ const deny = (reason, reasonCode = 'denied', recordEvent = () => {}) => {
   output({ permissionDecision: 'deny', permissionDecisionReason: reason });
 };
 
+function extractToolResultText(content) {
+  if (typeof content === 'string') return content.slice(0, 1024);
+  if (Array.isArray(content)) {
+    return content.map((p) => (typeof p?.text === 'string' ? p.text : '')).filter(Boolean).join('\n').slice(0, 1024);
+  }
+  return '';
+}
+
 function loadTranscriptCalls(file) {
   if (typeof file !== 'string' || !file) return [];
   let fd;
@@ -636,16 +662,28 @@ function loadTranscriptCalls(file) {
       if (!line.trim()) continue;
       let entry;
       try { entry = JSON.parse(line); } catch { continue; }
+      const entryTs = Date.parse(entry?.timestamp || 0) || null;
       const content = entry?.message?.content;
       if (!Array.isArray(content)) continue;
       for (const item of content) {
         if (item.type === 'tool_use') {
-          const rec = { id: item.id || null, name: item.name, input: canonical(item.input), result: undefined };
+          const rec = {
+            id: item.id || null,
+            name: item.name,
+            input: canonical(item.input),
+            rawTitle: item.name === 'mcp__paseo__create_agent' && typeof item.input?.title === 'string' ? item.input.title.trim() : '',
+            ts: entryTs,
+            result: undefined,
+            resultText: '',
+          };
           calls.push(rec);
           if (rec.id) byId.set(rec.id, rec);
         } else if (item.type === 'tool_result' && item.tool_use_id) {
           const hit = byId.get(item.tool_use_id);
-          if (hit) hit.result = item.is_error === true;
+          if (hit) {
+            hit.result = item.is_error === true;
+            if (hit.name === 'mcp__paseo__create_agent') hit.resultText = extractToolResultText(item.content);
+          }
         }
       }
     }
@@ -655,8 +693,8 @@ function loadTranscriptCalls(file) {
   }
 }
 
-function repeatedFailures(file, name, input, rewritten = null) {
-  const calls = loadTranscriptCalls(file);
+function repeatedFailures(callsOrFile, name, input, rewritten = null) {
+  const calls = Array.isArray(callsOrFile) ? callsOrFile : loadTranscriptCalls(callsOrFile);
   const candidates = new Set([canonical(input)]);
   if (rewritten !== null) candidates.add(canonical(rewritten));
   return calls.length >= 3 && calls.slice(-3).every((call) => call.name === name && candidates.has(call.input) && call.result === true);
@@ -783,20 +821,68 @@ function withBudgetLock(lockDir, fn) {
 const RAPID_CRASH_REASON_RE = /(?:error|fail|failed|crash|timeout|timed_out|aborted|killed|rate_limit|429|50[0234]|disconnected|exited)/i;
 const DOA_CRASH_MS = 5_000;
 
+function parseCreatedAgentInfo(resultText) {
+  if (!resultText) return {};
+  try {
+    const parsed = JSON.parse(resultText);
+    if (parsed && typeof parsed === 'object') {
+      const agentId = typeof parsed.agentId === 'string' ? parsed.agentId : (typeof parsed.id === 'string' ? parsed.id : null);
+      const agentCwd = typeof parsed.cwd === 'string' ? parsed.cwd : null;
+      return { ...(agentId ? { agentId } : {}), ...(agentCwd ? { agentCwd } : {}) };
+    }
+  } catch {}
+  const idMatch = resultText.match(/"agentId"\s*:\s*"([^"]+)"/);
+  const cwdMatch = resultText.match(/"cwd"\s*:\s*"([^"]+)"/);
+  return {
+    ...(idMatch ? { agentId: idMatch[1] } : {}),
+    ...(cwdMatch ? { agentCwd: cwdMatch[1] } : {}),
+  };
+}
+
+/** Reconcile prior pending dispatches against transcript tool_result errors and returned agentIds. */
+function reconcileTranscriptCreateAgent(history, transcriptCalls) {
+  if (!history.length || !Array.isArray(transcriptCalls) || !transcriptCalls.length) return history;
+  const createCalls = transcriptCalls.filter((c) => c.name === 'mcp__paseo__create_agent' && c.result !== undefined);
+  if (!createCalls.length) return history;
+  const claimedIds = new Set(history.map((e) => e.toolUseId).filter(Boolean));
+  return history.map((entry) => {
+    if (entry.outcome === 'failed_dispatch' || entry.outcome === 'failed_rapid') return entry;
+    if (entry.outcome === 'active' && entry.agentId) return entry;
+    let call = entry.toolUseId ? createCalls.find((c) => c.id === entry.toolUseId) : null;
+    if (!call && !entry.toolUseId) {
+      const candidates = createCalls.filter((c) => (!c.id || !claimedIds.has(c.id)) && (!c.ts || Math.abs(c.ts - entry.ts) <= 30_000));
+      call = candidates.find((c) => entry.title && c.rawTitle === entry.title) || candidates[0] || null;
+    }
+    if (!call) return entry;
+    if (call.id) claimedIds.add(call.id);
+    const toolUseId = entry.toolUseId || call.id || undefined;
+    if (call.result === true) {
+      return { ...entry, ...(toolUseId ? { toolUseId } : {}), outcome: 'failed_dispatch' };
+    }
+    const info = parseCreatedAgentInfo(call.resultText);
+    return { ...entry, ...(toolUseId ? { toolUseId } : {}), outcome: 'active', ...info };
+  });
+}
+
+function isReviewerMeta(meta) {
+  const roleLabel = String(meta?.labels?.['pipeline.role'] || '').trim().toLowerCase();
+  const metaTitle = String(meta?.title || '').trim();
+  return roleLabel === 'anchasi'
+    || /(?:review|audit|tier2|r0|final|审查|评审|复审|复核|签注|按察)/i.test(metaTitle);
+}
+
 function isCorrelatedRapidReviewerFailure(meta, entry) {
   const pm = `${meta?.provider || ''}/${meta?.model || meta?.config?.model || meta?.config?.modelId || ''}`.toLowerCase();
   if (!pm || pm !== String(entry.provider || '').toLowerCase()) return false;
+  if (entry.agentId && meta?.id && meta.id !== entry.agentId) return false;
   const status = String(meta?.lastStatus || '').toLowerCase();
   const isErrorStatus = status === 'error' || status === 'failed';
   if (!isErrorStatus && status !== 'closed') return false;
   const created = Date.parse(meta?.createdAt || 0);
   const lastAct = Date.parse(meta?.lastActivityAt || 0);
   if (!created || lastAct < created || (lastAct - created) > RAPID_FAIL_MS) return false;
-  const roleLabel = String(meta?.labels?.['pipeline.role'] || '').trim().toLowerCase();
+  if (!isReviewerMeta(meta)) return false;
   const metaTitle = String(meta?.title || '').trim();
-  const isReviewerRecord = roleLabel === 'anchasi'
-    || /(?:review|audit|tier2|r0|final|审查|评审|复审|复核|签注|按察)/i.test(metaTitle);
-  if (!isReviewerRecord) return false;
   if (entry.phase && reviewPhaseOf({ title: metaTitle }) !== entry.phase) return false;
   // Require explicit failure/error evidence (or <=5s dead-on-arrival crash without completion marker)
   // so genuine fast successful reviews never receive a crash exemption.
@@ -807,72 +893,150 @@ function isCorrelatedRapidReviewerFailure(meta, entry) {
     && String(meta?.attentionReason || '').toLowerCase() !== 'completed'
     && !meta?.lastResult && !meta?.summary;
   if (!hasExplicitFailure && !isDeadOnArrival) return false;
+  if (entry.agentId && meta?.id === entry.agentId) return true;
   // Match either exact recorded title or creation timestamp right after the recorded hook dispatch.
   const withinDispatchWindow = created >= (entry.ts - 5_000) && created <= (entry.ts + 30_000);
   const sameTitle = Boolean(entry.title && metaTitle && metaTitle === entry.title);
   return withinDispatchWindow || (sameTitle && Math.abs(created - entry.ts) <= REVIEW_BUDGET_WINDOW_MS);
 }
 
-function reconcileRapidReviewerFailures(history, targetDir, paseoHomeFn) {
-  if (!targetDir || !history.length) return history;
-  const encoded = targetDir.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
-  const dir = path.join(paseoHomeFn(), 'agents', encoded);
-  let files;
-  try { files = fs.readdirSync(dir); } catch { return history; }
+function loadAgentMetasAcrossDirs(candidateDirs, paseoHomeFn) {
   const metas = [];
-  for (const name of files) {
-    if (!name.endsWith('.json')) continue;
-    try {
-      const meta = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
-      if (meta && typeof meta === 'object') metas.push({ id: meta.id || name, meta });
-    } catch {}
+  const seenIds = new Set();
+  for (const dirPath of candidateDirs) {
+    if (!dirPath) continue;
+    const dir = path.join(paseoHomeFn(), 'agents', encodePaseoDir(dirPath));
+    let files;
+    try { files = fs.readdirSync(dir); } catch { continue; }
+    for (const name of files) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+        if (!meta || typeof meta !== 'object') continue;
+        const id = meta.id || name.replace(/\.json$/, '');
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+        metas.push({ id, meta });
+      } catch {}
+    }
   }
+  return metas;
+}
+
+function reconcileRapidReviewerFailures(history, candidateDirs, paseoHomeFn) {
+  if (!candidateDirs.length || !history.length) return { history, metas: [] };
+  const metas = loadAgentMetasAcrossDirs(candidateDirs, paseoHomeFn);
+  if (!metas.length) return { history, metas };
   const claimedIds = new Set(history.map((e) => e.failedAgentId).filter(Boolean));
-  return history.map((entry) => {
-    if (entry.outcome === 'failed_rapid') return entry;
+  const reconciled = history.map((entry) => {
+    if (entry.outcome === 'failed_rapid' || entry.outcome === 'failed_dispatch') return entry;
     const hit = metas.find(({ id, meta }) => !claimedIds.has(id) && isCorrelatedRapidReviewerFailure(meta, entry));
     if (!hit) return entry;
     claimedIds.add(hit.id);
     return { ...entry, outcome: 'failed_rapid', failedAgentId: hit.id };
   });
+  return { history: reconciled, metas };
 }
 
-function checkAndTrackReviewBudget({ targetDir, branch, phase, provider, title = '', paseoHomeFn, now = Date.now() }) {
+function latestPassedReviewTs(gitDirs, phase, branch) {
+  if (!Array.isArray(gitDirs) || !gitDirs.length) return 0;
+  const targetBranch = branch || 'detached';
+  let latest = 0;
+  for (const dir of gitDirs) {
+    let raw;
+    try { raw = fs.readFileSync(path.join(dir, 'paseo-reviews.jsonl'), 'utf8'); } catch { continue; }
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const e = JSON.parse(line);
+        if (!e || typeof e !== 'object') continue;
+        if (String(e.mode || '').toLowerCase() !== phase) continue;
+        if ((e.branch || 'detached') !== targetBranch) continue;
+        const v = String(e.verdict || '').toUpperCase();
+        if ((v === 'PASS' || v === 'HUMAN_ACCEPT') && typeof e.ts === 'number' && e.ts > latest) {
+          latest = e.ts;
+        }
+      } catch {}
+    }
+  }
+  return latest;
+}
+
+function findReusableReviewerId(chargeable, metas, activeWindowStart, phase) {
+  const fromHistory = [...chargeable].reverse().find((d) => typeof d.agentId === 'string' && d.agentId)?.agentId;
+  if (fromHistory) return fromHistory;
+  const candidates = metas
+    .filter(({ meta }) => {
+      if (!isReviewerMeta(meta)) return false;
+      const metaTitle = String(meta?.title || '').trim();
+      if (phase && reviewPhaseOf({ title: metaTitle }) !== phase) return false;
+      const status = String(meta?.lastStatus || '').toLowerCase();
+      if (status === 'error' || status === 'failed') return false;
+      const created = Date.parse(meta?.createdAt || 0);
+      return created > activeWindowStart;
+    })
+    .sort((a, b) => Date.parse(b.meta?.createdAt || 0) - Date.parse(a.meta?.createdAt || 0));
+  return candidates[0]?.id || null;
+}
+
+function checkAndTrackReviewBudget({
+  targetDir, branch, phase, provider, title = '', toolUseId = null,
+  transcriptCalls = [], gitDirs = [], primaryDir = null, realOrResolved = realOr, paseoHomeFn, now = Date.now(),
+}) {
   if (process.env.PIPELINE_REVIEW_BUDGET_GUARD === 'off' || !targetDir) return { denied: null, failoverHint: null };
   const scopeKey = `${targetDir}\0${branch || 'detached'}\0${phase}`;
   const hash = crypto.createHash('sha1').update(scopeKey).digest('hex').slice(0, 12);
   const statePath = path.join(cacheDir(), `tg-rev-${hash}.json`);
   const lockDir = path.join(cacheDir(), `tg-rev-${hash}.lock`);
   return withBudgetLock(lockDir, () => {
+    const passedTs = latestPassedReviewTs(gitDirs, phase, branch);
+    const activeWindowStart = Math.max(now - REVIEW_BUDGET_WINDOW_MS, passedTs);
     let history = [];
     try {
       const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
       if (Array.isArray(parsed?.dispatches)) {
-        history = parsed.dispatches.filter((d) => typeof d?.ts === 'number' && now - d.ts <= REVIEW_BUDGET_WINDOW_MS);
+        history = parsed.dispatches.filter((d) => typeof d?.ts === 'number' && d.ts > activeWindowStart && now - d.ts <= REVIEW_BUDGET_WINDOW_MS);
       }
     } catch {}
-    history = reconcileRapidReviewerFailures(history, targetDir, paseoHomeFn);
+    history = reconcileTranscriptCreateAgent(history, transcriptCalls);
+    const candidateDirs = [...new Set([targetDir, primaryDir, ...history.map((e) => e.agentCwd)].filter(Boolean).map((d) => realOrResolved(d)))];
+    const { history: rapidReconciled, metas } = reconcileRapidReviewerFailures(history, candidateDirs, paseoHomeFn);
+    history = rapidReconciled;
     const rapidRecent = history.filter((d) => d.outcome === 'failed_rapid'
       && String(d.provider || '').toLowerCase() === String(provider || '').toLowerCase()
       && (now - d.ts) <= RAPID_FAIL_LOOKBACK_MS).length;
     const failoverHint = rapidRecent >= 2
       ? `[tool-guard] Detected ${rapidRecent} rapid ${provider} reviewer failures (<90s) in the last 15m on this workspace. Consider heterogeneous fallback (e.g., antigravity/gemini-4-neon-high) instead of retrying the same failing backend.`
       : null;
-    // Persisted `failed_rapid` outcomes remain exempt for the full 2-hour budget window.
-    const chargeable = history.filter((d) => d.outcome !== 'failed_rapid');
+    // Persisted `failed_rapid` and `failed_dispatch` outcomes remain exempt from the 1+1 budget.
+    const chargeable = history.filter((d) => d.outcome !== 'failed_rapid' && d.outcome !== 'failed_dispatch');
     if (chargeable.length >= 2) {
       try {
         fs.writeFileSync(statePath, JSON.stringify({ targetDir, branch, phase, dispatches: history }));
       } catch {}
+      const reusableId = findReusableReviewerId(chargeable, metas, activeWindowStart, phase);
+      const reuseHint = reusableId
+        ? `Reuse existing reviewer \`${reusableId}\` via \`send_agent_prompt\` for a delta check (or \`list_agents\` to inspect active reviewers), or escalate unresolved blockers to the user (Accept / Terminate) instead of spawning a 3rd fresh reviewer.`
+        : 'Locate and reuse an existing reviewer via `list_agents` + `send_agent_prompt` for a delta check, or escalate unresolved blockers to the user (Accept / Terminate) instead of spawning a 3rd fresh reviewer.';
       return {
         denied: [
           `1+1 per-delivery review budget reached (${chargeable.length} ${phase} reviewer dispatches on ${branch || targetDir} within 2h).`,
-          'Reuse an existing reviewer via `send_agent_prompt` for a delta check, or escalate unresolved blockers to the user (Accept / Terminate) instead of spawning a 3rd fresh reviewer.',
+          reuseHint,
         ].join(' '),
         failoverHint,
       };
     }
-    const nextHistory = [...history, { ts: now, provider, phase, title: String(title || '').slice(0, 60), outcome: 'pending' }];
+    const nextHistory = [
+      ...history,
+      {
+        ts: now,
+        provider,
+        phase,
+        title: String(title || '').slice(0, 60),
+        outcome: 'pending',
+        ...(toolUseId ? { toolUseId } : {}),
+      },
+    ];
     try {
       const tmpFile = `${statePath}.${process.pid}.${now}.tmp`;
       fs.writeFileSync(tmpFile, JSON.stringify({ targetDir, branch, phase, dispatches: nextHistory }));
@@ -999,6 +1163,11 @@ async function main() {
   let sanitizedError = false;
   let extraContext = null;
   let pendingReviewCheck = null;
+  let transcriptCalls = null;
+  const getTranscriptCalls = () => {
+    if (transcriptCalls === null) transcriptCalls = loadTranscriptCalls(payload.transcript_path);
+    return transcriptCalls;
+  };
   const sanitizeSubCodes = [];
   const applySanitize = (next, subCode) => {
     if (!next) return;
@@ -1038,9 +1207,17 @@ async function main() {
       applySanitize(withPipelineLabel(updated, payload?.cwd, repoContext), 'pipeline_label_added');
       const unlabelled = pipelineLabelReason(updated);
       if (unlabelled) return deny(unlabelled, 'missing_pipeline_label', logEvent);
+      const agentOnlyReason = agentOnlyCreateParamReason(updated);
+      if (agentOnlyReason) return deny(agentOnlyReason, 'agent_only_create_param', logEvent);
       const beforeWs = 'workspaceId' in updated;
+      const hadRunInBg = 'run_in_background' in updated;
       const agent = sanitizedCreateAgent(updated);
-      if (agent) applySanitize(agent, beforeWs && !('workspaceId' in agent) ? 'placeholder_workspace_id' : 'agent_title');
+      if (agent) {
+        const sub = beforeWs && !('workspaceId' in agent)
+          ? 'placeholder_workspace_id'
+          : (hadRunInBg && !('run_in_background' in agent) ? 'strip_run_in_background' : 'agent_title');
+        applySanitize(agent, sub);
+      }
       const cwdCtx = typeof payload?.cwd === 'string' && payload.cwd ? repoContext(payload.cwd) : null;
       if ((cwdCtx && !cwdCtx.isPrimary && /^task\/[^/]+\/[A-Za-z][A-Za-z0-9]*-\d+(?:-a\d+)?$/.test(cwdCtx.branch || ''))
         || isSpawnedPipelineWorker(cwdCtx?.root || payload?.cwd, paseoHome, realOrResolved)) {
@@ -1052,15 +1229,27 @@ async function main() {
         const revPhase = reviewPhaseOf(updated);
         const revProvider = updated.provider;
         const revTitle = typeof updated.title === 'string' ? updated.title : '';
+        const revToolUseId = typeof payload?.tool_use_id === 'string' && payload.tool_use_id ? payload.tool_use_id : null;
         pendingReviewCheck = () => {
           const revTargetDir = resolveTargetDirForAgent(updated, payload?.cwd, paseoHome, realOrResolved);
           const revCtx = revTargetDir ? repoContext(revTargetDir) : cwdCtx;
+          const wtDir = revCtx?.root || revTargetDir;
+          const wtInfo = wtDir ? inspectWorktreeAt(wtDir) : null;
+          const primaryDir = wtInfo?.isLinked ? primaryRootFromGitDir(wtInfo.gitDir) : null;
+          const gitDirs = wtInfo
+            ? [...new Set([wtInfo.gitDir, primaryDir ? path.join(primaryDir, '.git') : null].filter(Boolean))]
+            : [];
           return checkAndTrackReviewBudget({
-            targetDir: revCtx?.root || revTargetDir,
+            targetDir: wtDir,
             branch: revCtx?.branch || '',
             phase: revPhase,
             provider: revProvider,
             title: revTitle,
+            toolUseId: revToolUseId,
+            transcriptCalls: getTranscriptCalls(),
+            gitDirs,
+            primaryDir,
+            realOrResolved,
             paseoHomeFn: paseoHome,
           });
         };
@@ -1080,7 +1269,7 @@ async function main() {
       }
     }
   }
-  if (repeatedFailures(payload.transcript_path, name, input, changed ? updated : null)) return deny(repeatedFailureReason(name), 'repeated_failure', logEvent);
+  if (repeatedFailures(getTranscriptCalls(), name, input, changed ? updated : null)) return deny(repeatedFailureReason(name), 'repeated_failure', logEvent);
   if (pendingReviewCheck) {
     const budget = pendingReviewCheck();
     if (budget.denied) return deny(budget.denied, 'review_budget_exceeded', logEvent);

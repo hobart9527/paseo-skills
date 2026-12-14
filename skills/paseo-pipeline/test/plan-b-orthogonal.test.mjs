@@ -361,6 +361,132 @@ test('ADR-0012: unlabeled anchasi 1+1 budget blocks 3rd dispatch within 2h, excl
   assert.match(failoverCall.additionalContext, /heterogeneous fallback/i);
 });
 
+test('review budget: strips run_in_background, refunds MCP error dispatches, checks primary dir crashes, and resets on PASS', (t) => {
+  const { baseTmp, repo } = initRepo(t, { 'src/app.mjs': 'export const x = 1;\n' });
+  const wt = path.join(baseTmp, 'wt-budget');
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/budget-hardening', wt, 'main');
+  const wtReal = fs.realpathSync(wt);
+  const repoReal = fs.realpathSync(repo);
+  const stateDir = path.join(baseTmp, 'state');
+  const pHome = path.join(baseTmp, 'paseo-home');
+  fs.mkdirSync(path.join(pHome, 'projects'), { recursive: true });
+  fs.writeFileSync(path.join(pHome, 'config.json'), JSON.stringify({
+    daemon: {
+      agentProfiles: [
+        { id: 'agent_profile_anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt', modeId: 'full-access', thinkingOptionId: 'high' },
+      ],
+    },
+  }));
+  const transcriptPath = path.join(baseTmp, 'transcript.jsonl');
+  const appendTranscript = (entry) => fs.appendFileSync(transcriptPath, `${JSON.stringify(entry)}\n`);
+
+  // 1. Agent-only keys: run_in_background=true is stripped cleanly; run_in_background=false / subagent_type are denied before consuming budget
+  const badSync = invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtReal,
+    tool_input: { provider: 'anchasi', title: 'Sync invalid', initialPrompt: 'Review', run_in_background: false },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(badSync.permissionDecision, 'deny');
+  assert.match(badSync.permissionDecisionReason, /no synchronous mode/);
+
+  const stripBg = invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtReal,
+    tool_use_id: 'call_bg_ok',
+    transcript_path: transcriptPath,
+    tool_input: { provider: 'anchasi', title: 'Review with bg', initialPrompt: 'Review', run_in_background: true },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(stripBg.permissionDecision, 'allow');
+  assert.equal('run_in_background' in stripBg.updatedInput, false);
+
+  // Simulate MCP rejecting call_bg_ok -> failed_dispatch MUST be refunded on next call
+  appendTranscript({ timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_use', id: 'call_bg_ok', name: 'mcp__paseo__create_agent', input: { title: 'Review with bg' } }] } });
+  appendTranscript({ timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'call_bg_ok', is_error: true, content: 'Unrecognized key' }] } });
+
+  // 2. Two real dispatches (1+1) succeed after refund, and the 3rd surfaces reusable agentId from transcript
+  const d1 = invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtReal,
+    tool_use_id: 'call_real_1',
+    transcript_path: transcriptPath,
+    tool_input: { provider: 'anchasi', title: 'Real review 1', initialPrompt: 'Review' },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(d1.permissionDecision, 'allow');
+  appendTranscript({ timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_use', id: 'call_real_1', name: 'mcp__paseo__create_agent', input: { title: 'Real review 1' } }] } });
+  appendTranscript({ timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'call_real_1', is_error: false, content: JSON.stringify({ agentId: 'rev-uuid-111', cwd: repoReal }) }] } });
+
+  const d2 = invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtReal,
+    tool_use_id: 'call_real_2',
+    transcript_path: transcriptPath,
+    tool_input: { provider: 'anchasi', title: 'Real review 2', initialPrompt: 'Review' },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(d2.permissionDecision, 'allow');
+  appendTranscript({ timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_use', id: 'call_real_2', name: 'mcp__paseo__create_agent', input: { title: 'Real review 2' } }] } });
+  appendTranscript({ timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'call_real_2', is_error: false, content: JSON.stringify({ agentId: 'rev-uuid-222', cwd: repoReal }) }] } });
+
+  const d3 = invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtReal,
+    tool_use_id: 'call_real_3',
+    transcript_path: transcriptPath,
+    tool_input: { provider: 'anchasi', title: 'Real review 3', initialPrompt: 'Review' },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(d3.permissionDecision, 'deny');
+  assert.match(d3.permissionDecisionReason, /rev-uuid-222/);
+  assert.match(d3.permissionDecisionReason, /list_agents/);
+
+  // 3. BLOCKED in paseo-reviews.jsonl does NOT reset budget; PASS DOES reset for next delivery on same branch
+  const ledgerPath = path.join(repoReal, '.git', 'paseo-reviews.jsonl');
+  fs.appendFileSync(ledgerPath, `${JSON.stringify({ ts: Date.now(), mode: 'tier2', verdict: 'BLOCKED', reviewer: 'rev-uuid-222', sha: 'HEAD', branch: 'feat/budget-hardening' })}\n`);
+  const stillBlocked = invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtReal,
+    tool_use_id: 'call_real_4',
+    transcript_path: transcriptPath,
+    tool_input: { provider: 'anchasi', title: 'Still blocked', initialPrompt: 'Review' },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(stillBlocked.permissionDecision, 'deny');
+
+  fs.appendFileSync(ledgerPath, `${JSON.stringify({ ts: Date.now() + 50, mode: 'tier2', verdict: 'PASS', reviewer: 'rev-uuid-222', sha: 'HEAD', branch: 'feat/budget-hardening' })}\n`);
+  const postPass = invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtReal,
+    tool_use_id: 'call_post_pass',
+    transcript_path: transcriptPath,
+    tool_input: { provider: 'anchasi', title: 'Part B review', initialPrompt: 'Review' },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(postPass.permissionDecision, 'allow');
+
+  // 4. Primary-checkout fallback for rapid-crash reconciliation when workspaceId was omitted on worktree
+  const wtCrashPrimary = path.join(baseTmp, 'wt-crash-primary');
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/crash-primary', wtCrashPrimary, 'main');
+  const wtCrashReal = fs.realpathSync(wtCrashPrimary);
+  const primaryAgentsDir = path.join(pHome, 'agents', repoReal.replace(/^\/+/, '').replace(/[\\/]+/g, '-'));
+  fs.mkdirSync(primaryAgentsDir, { recursive: true });
+  for (let i = 1; i <= 2; i += 1) {
+    assert.equal(invokeHook(TOOL_GUARD, {
+      tool_name: 'mcp__paseo__create_agent',
+      cwd: wtCrashReal,
+      tool_input: { provider: 'anchasi', title: `Primary fallback crash ${i}`, initialPrompt: 'Review' },
+    }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir }).permissionDecision, 'allow');
+    const t = Date.now();
+    fs.writeFileSync(path.join(primaryAgentsDir, `p-crash-${i}.json`), JSON.stringify({
+      id: `p-crash-${i}`, provider: 'codex', model: 'gpt', title: `Primary fallback crash ${i}`,
+      labels: { 'pipeline.role': 'anchasi' }, lastStatus: 'error', error: 'HTTP 503',
+      createdAt: new Date(t + 200).toISOString(), lastActivityAt: new Date(t + 4_000).toISOString(),
+    }));
+  }
+  const afterPrimaryCrash = invokeHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wtCrashReal,
+    tool_input: { provider: 'anchasi', title: 'Primary fallback retry 3', initialPrompt: 'Review' },
+  }, { PASEO_HOME: pHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(afterPrimaryCrash.permissionDecision, 'allow');
+  assert.match(afterPrimaryCrash.additionalContext, /rapid codex\/gpt reviewer failures/i);
+});
+
 test('ADR-0012: tier2-verify runs fast Red-Proof by default and surfaces cross-worktree overlap radar', (t) => {
   const { baseTmp, repo, env } = initRepo(t, {
     'src/calc.mjs': 'export const double = (n) => n * 2;\n',

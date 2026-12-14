@@ -431,7 +431,7 @@ if (verdict === 'REVIEW_REQUIRED') {
   nextActions.push({
     kind: 'independent_review',
     briefCmd,
-    dispatchHint: 'create_agent(provider: "anchasi")',
+    dispatchHint: 'create_agent(provider: "anchasi") (async by default, omit run_in_background; reuse existing reviewer via list_agents + send_agent_prompt for delta/follow-up)',
     recordCmd,
   });
 } else if (verdict === 'PASS' && (risk.advisoryHits || []).length > 0) {
