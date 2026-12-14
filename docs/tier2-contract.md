@@ -12,7 +12,7 @@ openspec/changes/<name>/
   tasks.md
 ```
 
-**Fast Path:** Stay here (skip Tier 3 `SKILL.md`); omit `proposal.md`/`acceptance.md`. In linked worktree, run `prepare-author <dir> --schema paseo-tier2 --scaffold --hydrate` and batch writes. Parallel slices (`>=2` disjoint tracks, Net-ROI `>=1.35x` or context-hygiene): use `pipeline-run.mjs fanout <manifest.json> [--eval]` (no OpenSpec) or `freeze-check --light` + `execute --mode light` (`specs/`); serial relay uses `brief.mjs tier2 --task T-01` + `handoff-progress.md`.
+**Fast Path:** Skip Tier 3 `SKILL.md` (`proposal.md`/`acceptance.md` omitted). In a worktree, run `prepare-author <dir> --schema paseo-tier2 --scaffold --hydrate`. Emergent slices: `pipeline-run.mjs dispatch-slice` (radar + scope lock + JIT brief) + `land-slice`; planned 2–4 disjoint slices: `fanout` or `execute --mode light`. Optional `.paseo/harness.json` declares domain tests, invariants & risk paths.
 
 ## spec.md & tasks.md
 - `spec.md`: `## Purpose` (50+ chars, new only) + `## ADDED | MODIFIED | REMOVED Requirements`; `### Requirement:` (SHALL) + `#### Scenario: SCEN-<CAP>-NN <title>` (`WHEN`/`THEN`, `path:line`).
@@ -20,7 +20,7 @@ openspec/changes/<name>/
 
 ## Check, Delivery & Archive
 1. `openspec validate <name> --strict` exits 0 before coding.
-2. Precheck: `tier2-verify.mjs <base> --working-tree` (+ `pipeline-run.mjs radar`); close: `pipeline-run.mjs tier2-ship <base> [--auto-review]` or `tier2-verify.mjs <base> --change-dir openspec/changes/<name>` (fast Red-Proof on; `record-review` 1+1 cap).
-3. After `/ship` merges to `<default>`, run `openspec archive <name> -y` on `<default>` and start a fresh session.
+2. Precheck: `tier2-verify.mjs <base> --working-tree` (`radar`); close: `tier2-ship <base> [--auto-review]` / `land-slice` (runs invariants + narrow Red-Proof, `--ff-only` merges, and auto-runs `openspec archive <name> -y`).
+3. After `/ship`, confirm auto-archive on `<default>` and start a fresh session (Session Reset around ~130K before ~167K auto-compaction).
 
 Scales to Tier 3 (`tasks >= 4` and (`maxWidth >= 3`, `weightedSpeedup >= 1.6` or `maxWidth >= 2`, `weightedSpeedup >= 1.8`)): set `schema: paseo-pipeline` in `.openspec.yaml`, add `Depends on:` + `proposal.md`, run `acceptance sync` + `/paseo-pipeline` (`fanout` handles 2–4 bounded disjoint slices).

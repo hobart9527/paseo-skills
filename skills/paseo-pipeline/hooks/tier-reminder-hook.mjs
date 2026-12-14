@@ -5,10 +5,32 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { realOrResolved } from '../lib/paths.mjs';
+import { readLatestContextTokens } from '../lib/hook-core.mjs';
 import {
   TIER_RULES, tierGateIdleMs, readSessionMeta, writeSessionMeta,
   repoContext, takeSnapshot, skipInjection, logHookError,
 } from '../lib/tier-gate.mjs';
+
+const DEFAULT_CONTEXT_RESET_TOKENS = 130_000;
+
+function contextResetThreshold() {
+  const raw = String(process.env.PIPELINE_CONTEXT_RESET_TOKENS ?? '').trim().toLowerCase();
+  if (raw === '0' || raw === 'off' || raw === 'false') return 0;
+  const n = Number.parseInt(raw, 10);
+  return Number.isInteger(n) && n >= 20_000 ? n : DEFAULT_CONTEXT_RESET_TOKENS;
+}
+
+function maybeContextWatermarkNotice(sessionId, transcriptPath) {
+  const threshold = contextResetThreshold();
+  if (!threshold || typeof sessionId !== 'string' || !sessionId || !transcriptPath) return null;
+  const meta = readSessionMeta(sessionId);
+  if (meta.contextWatermarkWarnedAt) return null;
+  const tokens = readLatestContextTokens(transcriptPath);
+  if (!tokens || tokens < threshold) return null;
+  writeSessionMeta(sessionId, { contextWatermarkWarnedAt: Date.now(), contextWatermarkTokens: tokens });
+  const k = Math.round(tokens / 1000);
+  return `[context-watermark] 当前上下文已达 ~${k}K tokens（临近 ~167K 自动压缩阈值）。建议在本回合结束前将状态与剩余验证写入 \`handoff-progress.md\`，优先做 Session Reset 切干净会话或通过 \`pipeline-run.mjs dispatch-slice\` 移交切片，避免触发被动压缩失真。`;
+}
 
 export const REMINDER = [
   '[分级提醒·仅代码改动适用]',
@@ -84,14 +106,24 @@ async function main() {
   const cwd = payload?.cwd ?? process.cwd();
   const sessionId = payload?.session_id;
   const ctx = typeof cwd === 'string' && cwd.trim() ? repoContext(cwd) : null;
-  try { takeSnapshot({ cwd, sessionId, isHumanTurn: !isSystemNotification(payload?.prompt), ctx }); }
+  const isNotif = isSystemNotification(payload?.prompt);
+  try { takeSnapshot({ cwd, sessionId, isHumanTurn: !isNotif, ctx }); }
   catch (err) { logHookError('tier-reminder-hook/snapshot', err); }
-  if (!shouldRemind(payload?.prompt) || skipInjection(payload?.cwd, ctx)) return 0;
-  const cwdKey = normalizedCwd(cwd, ctx);
-  const now = Date.now();
-  if (refreshIfActive(sessionId, cwdKey, now)) return 0;
-  markReminded(sessionId, cwdKey, now);
-  fs.writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: REMINDER } })}\n`);
+  const contexts = [];
+  if (!isNotif) {
+    const wm = maybeContextWatermarkNotice(sessionId, payload?.transcript_path);
+    if (wm) contexts.push(wm);
+  }
+  if (shouldRemind(payload?.prompt) && !skipInjection(payload?.cwd, ctx)) {
+    const cwdKey = normalizedCwd(cwd, ctx);
+    const now = Date.now();
+    if (!refreshIfActive(sessionId, cwdKey, now)) {
+      markReminded(sessionId, cwdKey, now);
+      contexts.push(REMINDER);
+    }
+  }
+  if (!contexts.length) return 0;
+  fs.writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: contexts.join('\n\n') } })}\n`);
   return 0;
 }
 

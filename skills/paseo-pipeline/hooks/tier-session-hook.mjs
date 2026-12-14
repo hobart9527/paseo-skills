@@ -12,14 +12,14 @@ export const SESSION_CONTEXT = [
   TIER_RULES,
 ].join('\n');
 
-export const WORKTREE_COMPACT_REDLINE = `[worktree-compact] 压缩恢复红线：以 git status/log 与 handoff-progress.md 为准；隔离 worktree 内禁 cd 或写操作 git -C 主 checkout（只读 git -C 允许，切回用 ExitWorktree）；写文件用 Write/Edit、提交用 git commit -m/-F（禁 heredoc <<EOF）；满 2 次压缩或接近 200K 上下文先落盘 handoff-progress.md 做 Session Reset 切干净切片；搜索读码优先并行原生 Grep/Glob/Read；收口跑 tier2-verify；已获授权不重复问，未获授权不 push/deploy；脚本目录 PIPELINE_HOME=${PIPELINE_HOME}。`;
+export const WORKTREE_COMPACT_REDLINE = `[worktree-compact] 压缩恢复红线：以 git status/log 与 handoff-progress.md 为准；隔离 worktree 内禁 cd 或写操作 git -C 主 checkout（只读 git -C 允许，切回用 ExitWorktree）；写文件用 Write/Edit、提交用 git commit -m/-F（禁 heredoc <<EOF）；满 2 次压缩或接近 130K 上下文（自动压缩前）先落盘 handoff-progress.md 做 Session Reset 切干净切片；搜索读码优先并行原生 Grep/Glob/Read；收口跑 tier2-verify；已获授权不重复问，未获授权不 push/deploy；脚本目录 PIPELINE_HOME=${PIPELINE_HOME}。`;
 
 function compactHeavyNotice(compactCount, limit, cwd, isPrimary) {
   if (!limit || compactCount < limit) {
     return !isPrimary ? `脚本路径：\`PIPELINE_HOME=${PIPELINE_HOME}\`（不要用 find 搜索，直接 \`node "${PIPELINE_HOME}/pipeline-run.mjs" ...\`）。` : '';
   }
   if (isPrimary) {
-    return `[compact-count] 本会话已累计压缩 ${compactCount} 次；接近 200K 上下文建议先落盘 handoff-progress.md 做 Session Reset，搜索读码优先并行原生 Grep/Glob/Read；重任务先冻结契约再按切片移交 \`gongbu\`（\`PIPELINE_HOME=${PIPELINE_HOME}\`）。`;
+    return `[compact-count] 本会话已累计压缩 ${compactCount} 次；接近 130K 上下文（自动压缩前）建议先落盘 handoff-progress.md 做 Session Reset，搜索读码优先并行原生 Grep/Glob/Read；重任务先冻结契约再按切片移交 \`gongbu\`（\`PIPELINE_HOME=${PIPELINE_HOME}\`）。`;
   }
   const wtHint = typeof cwd === 'string' && cwd.trim() ? cwd.trim() : '<当前 worktree>';
   return [

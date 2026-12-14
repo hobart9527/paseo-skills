@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// PostToolUse hook (matcher: Bash|Read|Grep): deterministic O(1) output compaction above 8KB.
-// Spills oversized raw output to /tmp/paseo-tool-out/*.log (0o600) and preserves failures/head/tail.
+// PostToolUse hook (matcher: Bash): deterministic O(1) output compaction above 8KB for Bash logs.
+// For Read, normal source files (<=48KB) pass through untouched to avoid mid-file re-read thrashing (ADR-0013).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_MAX_BYTES = 8192;
+const READ_DEFAULT_MAX_BYTES = 49152;
 const MIN_MAX_BYTES = 2048;
 const MAX_MAX_BYTES = 65536;
 const SPILL_TTL_MS = 24 * 60 * 60 * 1000;
@@ -18,9 +19,13 @@ const PASSING_NOISE_RE = /^\s*(?:✔|✓|PASS\b|ok \d+|--- PASS:)/;
 
 const defaultSpillDir = () => process.env.PIPELINE_TOOL_OUT_DIR || path.join(os.tmpdir(), 'paseo-tool-out');
 
-function resolveMaxBytes(override) {
-  const raw = Number(override ?? process.env.PIPELINE_TOOL_OUT_MAX_BYTES ?? DEFAULT_MAX_BYTES);
-  if (!Number.isFinite(raw)) return DEFAULT_MAX_BYTES;
+function resolveMaxBytes(override, toolName = 'Bash') {
+  const fallback = toolName === 'Read' ? READ_DEFAULT_MAX_BYTES : DEFAULT_MAX_BYTES;
+  const envRaw = toolName === 'Read'
+    ? (process.env.PIPELINE_TOOL_OUT_READ_MAX_BYTES ?? process.env.PIPELINE_TOOL_OUT_MAX_BYTES)
+    : process.env.PIPELINE_TOOL_OUT_MAX_BYTES;
+  const raw = Number(override ?? envRaw ?? fallback);
+  if (!Number.isFinite(raw)) return fallback;
   return Math.max(MIN_MAX_BYTES, Math.min(MAX_MAX_BYTES, Math.floor(raw)));
 }
 
@@ -174,7 +179,7 @@ function compactHeadTailText(raw, maxBytes, rawBytes, spillPath) {
 
 export function compactText(raw, { maxBytes = undefined, toolName = 'Bash', spillDir = defaultSpillDir() } = {}) {
   if (typeof raw !== 'string') return null;
-  const limit = resolveMaxBytes(maxBytes);
+  const limit = resolveMaxBytes(maxBytes, toolName);
   const rawBytes = Buffer.byteLength(raw, 'utf8');
   if (rawBytes <= limit) return null;
 

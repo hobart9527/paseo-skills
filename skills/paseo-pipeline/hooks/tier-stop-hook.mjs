@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hasActiveChildSubscriptions, isInside, realOr } from '../lib/hook-core.mjs';
 
 function hasSnapFile(sessionId) {
   if (typeof sessionId !== 'string' || !sessionId) return false;
@@ -14,12 +15,20 @@ function hasSnapFile(sessionId) {
   return fs.existsSync(file);
 }
 
+function cwdMatchesAgentWorkspace(hookCwd) {
+  const agentCwd = String(process.env.PASEO_AGENT_CWD || '').trim();
+  if (!agentCwd || !hookCwd) return true;
+  return isInside(realOr(agentCwd), realOr(hookCwd));
+}
+
 async function main() {
   const chunks = [];
   for await (const c of process.stdin) chunks.push(c);
   let payload;
   try { payload = JSON.parse(Buffer.concat(chunks).toString()); } catch { return; }
   if (payload?.stop_hook_active || process.env.PIPELINE_TIER_GATE === 'off') return;
+  // Yield cleanly when active Paseo child subscriptions are awaiting async completion callbacks (ADR-0013).
+  if (cwdMatchesAgentWorkspace(payload?.cwd) && hasActiveChildSubscriptions().active) return;
   if (!hasSnapFile(payload?.session_id)) return;
   const { assessStop } = await import('../lib/tier-gate.mjs');
   const verdict = assessStop({ cwd: payload?.cwd ?? process.cwd(), sessionId: payload?.session_id });

@@ -149,6 +149,60 @@ export function detectPipelineAgentRole(roots, opts = {}) {
   return m ? m[1].toLowerCase() : null;
 }
 
+/** O(1) check against ~/.paseo/finish-subscriptions.json for active async child agents awaiting callback. */
+export function hasActiveChildSubscriptions({
+  agentId = String(process.env.PASEO_AGENT_ID || '').trim(),
+  paseoHome = process.env.PASEO_HOME || path.join(os.homedir(), '.paseo'),
+} = {}) {
+  if (!agentId) return { active: false, count: 0, childIds: [] };
+  const subPath = path.join(paseoHome, 'finish-subscriptions.json');
+  try {
+    const raw = JSON.parse(fs.readFileSync(subPath, 'utf8'));
+    if (!Array.isArray(raw)) return { active: false, count: 0, childIds: [] };
+    const hits = raw
+      .filter((entry) => entry && typeof entry === 'object' && String(entry.callerAgentId || '').trim() === agentId && typeof entry.childAgentId === 'string' && entry.childAgentId.trim())
+      .map((entry) => entry.childAgentId.trim());
+    return { active: hits.length > 0, count: hits.length, childIds: hits };
+  } catch {
+    return { active: false, count: 0, childIds: [] };
+  }
+}
+
+/** O(1) tail read of Claude session transcript to read the latest assistant turn context size in tokens. */
+export function readLatestContextTokens(transcriptPath, maxTailBytes = 48 * 1024) {
+  if (typeof transcriptPath !== 'string' || !transcriptPath) return null;
+  let fd;
+  try { fd = fs.openSync(transcriptPath, 'r'); } catch { return null; }
+  try {
+    const size = fs.fstatSync(fd).size;
+    if (size === 0) return null;
+    const readFrom = Math.max(0, size - maxTailBytes);
+    const buf = Buffer.alloc(size - readFrom);
+    const bytes = fs.readSync(fd, buf, 0, buf.length, readFrom);
+    let text = buf.subarray(0, bytes).toString('utf8');
+    if (readFrom > 0) {
+      const nl = text.indexOf('\n');
+      text = nl >= 0 ? text.slice(nl + 1) : '';
+    }
+    let latest = null;
+    for (const line of text.split('\n')) {
+      if (!line.trim() || !line.includes('"usage"')) continue;
+      try {
+        const entry = JSON.parse(line);
+        const u = entry?.message?.usage;
+        if (!u || typeof u !== 'object') continue;
+        const total = (Number(u.input_tokens) || 0)
+          + (Number(u.cache_read_input_tokens) || 0)
+          + (Number(u.cache_creation_input_tokens) || 0);
+        if (total > 0) latest = total;
+      } catch {}
+    }
+    return latest;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 const SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
 
 export function sleepMsSync(ms) {

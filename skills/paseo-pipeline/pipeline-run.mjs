@@ -10,6 +10,7 @@ import {
   gitDirOf, commonGitDir, repoTopLevel, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw, commitFilesZ, detectWorktreeOverlaps,
 } from './lib/git.mjs';
 import { realOrResolved, existingAncestor, walkFiles, filterDirtyPorcelain } from './lib/paths.mjs';
+import { loadHarnessConfig } from './lib/harness-config.mjs';
 
 const HOME = path.dirname(fileURLToPath(import.meta.url));
 const HOOKS_DIR = path.join(HOME, 'hooks', 'git');
@@ -35,8 +36,10 @@ const USAGE_HELP = {
   hydrate: 'hydrate [<dir>] [--json]',
   'record-review': 'record-review --mode r0|final|tier2|tier1 --verdict PASS|BLOCKED|INCOMPLETE|HUMAN_ACCEPT --reviewer <id> [--sha <ref>] [--change-dir <dir>] [--write-review-md] [--reason <text>] [--cwd <dir>] [--json]',
   'cp2-merge': 'cp2-merge <change-dir> [--base main] [--verify <cmd>]... [--timeout ms] [--skip-drift-verify] [--json]',
-  'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
-  'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--strict-scope] [--no-red-proof] [--strict-oracle] [--mutate] [--no-mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
+  'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--no-archive] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
+  'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--strict-scope] [--no-red-proof] [--strict-oracle] [--mutate] [--no-mutate] [--auto-review] [--no-archive] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
+  'dispatch-slice': 'dispatch-slice <slug> --goal "<text>" --scope "<p1,p2>" [--role gongbu|gaogong|jiangzuo] [--base main] [--verify <cmd>]... [--allow-overlap] [--prepare-only] [--dry-run] [--worktree-root <dir>] [--cwd <dir>] [--json]',
+  'land-slice': 'land-slice <branch> [--base main] [--verify <cmd>]... [--auto-verify] [--auto-review] [--cleanup] [--no-archive] [--timeout ms] [--cwd <dir>] [--json]',
   brief: 'brief <recon|author|revise|r0|final|tester|worker|reviewer|tier2|tier2-review> --change <name> --repo <path> [--task <id>] [--base <sha>] [--goal <text>] [--json]',
   'worker-check': 'worker-check <change-dir> <task-id> [--timeout ms] [--allow-test-infra] [--static-check <cmd>]',
   'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--no-red-proof] [--strict-oracle] [--mutate] [--no-mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
@@ -180,6 +183,17 @@ function resolveWithExistingRealpath(targetPath) {
 }
 
 function hydrateWorktree(worktreePath, { allowSymlink = true } = {}) {
+  const harnessCfg = loadHarnessConfig(worktreePath);
+  const customHydrate = harnessCfg?.worktree?.hydrate;
+  if (customHydrate) {
+    const startedAt = Date.now();
+    const res = spawnSync('/bin/bash', ['-c', customHydrate], { cwd: worktreePath, encoding: 'utf8', timeout: 120_000 });
+    const ok = !res.error && res.status === 0;
+    return {
+      attempted: true, tool: 'harness-hydrate', ok, status: res.status ?? 1, durationMs: Date.now() - startedAt,
+      ...(ok ? {} : { error: (res.error?.message || res.stderr || res.stdout || '').trim().slice(0, 240) }),
+    };
+  }
   if (!fs.existsSync(path.join(worktreePath, 'package.json'))) return { attempted: false, skippedReason: 'no-package-json' };
   if (fs.existsSync(path.join(worktreePath, 'node_modules'))) return { attempted: false, skippedReason: 'already-present' };
   const candidates = [
@@ -311,6 +325,43 @@ function hookWarnings(change, cwd = undefined) {
     return val && path.resolve(val) === path.resolve(HOOKS_DIR) ? []
       : [`WARN ${tree.branch} (${tree.path}) has no author hook: run \`node ${path.join(HOME, 'pipeline-run.mjs')} install-hook ${tree.path}\`, or its worker commits will exit 31`];
   });
+}
+
+function detectMergedChangeName(targetBaseWt, baseShaBefore, mergedSha, explicitChangeName = null) {
+  if (explicitChangeName) return explicitChangeName;
+  const changed = diffNamesZ(targetBaseWt, [`${baseShaBefore}..${mergedSha}`]);
+  const names = new Set();
+  for (const rel of changed) {
+    const m = rel.replace(/\\/g, '/').match(/^openspec\/changes\/([^/]+)\//);
+    if (m && m[1] !== 'archive') names.add(m[1]);
+  }
+  return names.size === 1 ? [...names][0] : null;
+}
+
+/**
+ * SDD Living-Spec auto-archive (ADR-0013): folds a merged OpenSpec change back into openspec/specs/
+ * and archives openspec/changes/<name> right after fast-forward landing on <base>.
+ */
+function tryArchiveOpenSpecChange(targetBaseWt, changeName, { skipArchive = false } = {}) {
+  if (skipArchive || !changeName) return { attempted: false, skippedReason: skipArchive ? 'opt-out' : 'no-change' };
+  const changeDir = path.join(targetBaseWt, 'openspec', 'changes', changeName);
+  if (!fs.existsSync(changeDir)) return { attempted: false, skippedReason: 'not-present', change: changeName };
+  const hasSpecs = fs.existsSync(path.join(changeDir, 'specs'));
+  const args = ['archive', changeName, '-y', ...(hasSpecs ? [] : ['--skip-specs'])];
+  const res = spawnSync('openspec', args, { cwd: targetBaseWt, encoding: 'utf8', timeout: 60_000 });
+  if (res.error || res.status !== 0) {
+    return {
+      attempted: true, ok: false, change: changeName,
+      error: (res.error?.message || res.stderr || res.stdout || `exit ${res.status}`).trim().slice(0, 240),
+    };
+  }
+  const dirty = porcelainRaw(targetBaseWt).trim();
+  if (!dirty) return { attempted: true, ok: true, change: changeName, committed: false };
+  const addRes = runGit(targetBaseWt, ['add', 'openspec']);
+  if (addRes.status !== 0) return { attempted: true, ok: false, change: changeName, error: `git add openspec failed: ${addRes.stderr.trim()}` };
+  const commitRes = runGit(targetBaseWt, ['commit', '-m', `chore(openspec): archive ${changeName}`]);
+  if (commitRes.status !== 0) return { attempted: true, ok: false, change: changeName, error: `git commit archive failed: ${commitRes.stderr.trim()}` };
+  return { attempted: true, ok: true, change: changeName, committed: true, archiveSha: shaOf(targetBaseWt, 'HEAD') };
 }
 
 function resolveTargetBaseWt({ root, baseBranch, commandName }) {
@@ -543,7 +594,7 @@ if (command === 'acceptance') {
     const lines = [
       `[report] window=${s.windowDays}d events=${s.totalEvents} file=${s.file}`,
       `- tool_guard: rewrite=${s.hookActions.rewrite} deny=${s.hookActions.deny} advise=${s.hookActions.advise}`,
-      `- tier2_verify: total=${s.verify.total} pass=${s.verify.pass} review_required=${s.verify.reviewRequired} fail=${s.verify.fail} unprovable=${s.verify.unprovableRejections}`,
+      `- tier2_verify: total=${s.verify.total} pass=${s.verify.pass} review_required=${s.verify.reviewRequired} fail=${s.verify.fail} unprovable=${s.verify.unprovableRejections}${s.verify.p50Ms !== null ? ` latency(p50=${(s.verify.p50Ms / 1000).toFixed(1)}s, p90=${(s.verify.p90Ms / 1000).toFixed(1)}s, max=${(s.verify.maxMs / 1000).toFixed(1)}s)` : ''}`,
       `- worker_check: total=${s.workerCheck.total} pass=${s.workerCheck.pass} fail=${s.workerCheck.fail}`,
       `- tier_stop blocks: total=${s.stopBlocks.total}`,
     ];
@@ -553,6 +604,7 @@ if (command === 'acceptance') {
     if (s.cp2Merge.total) lines.push(`- cp2_merge: total=${s.cp2Merge.total} pass=${s.cp2Merge.pass} fail=${s.cp2Merge.fail} drift_synced=${s.cp2Merge.driftSynced}`);
     if (s.reviews.total) lines.push(`- reviews: total=${s.reviews.total} pass=${s.reviews.pass} blocked=${s.reviews.blocked} incomplete=${s.reviews.incomplete} human_accept=${s.reviews.humanAccept}`);
     if (s.fanout?.evals || s.fanout?.runs) lines.push(`- fanout: evals=${s.fanout.evals} (parallel=${s.fanout.parallelRecommended}, serial=${s.fanout.serialRecommended}) runs=${s.fanout.runs} (pass=${s.fanout.passed}, fail=${s.fanout.failed})`);
+    if (s.slices?.dispatched || s.slices?.prepared) lines.push(`- slices: dispatched=${s.slices.dispatched} prepared=${s.slices.prepared}`);
     if (s.worktreeOverlap?.overlapsDetected) lines.push(`- worktree_overlap: detected=${s.worktreeOverlap.overlapsDetected}`);
     const ns = s.northStar || {};
     const nsItems = [['tier2_pass', ns.tier2PassRate], ['worker_pass', ns.workerFirstPassRate], ['merge_pass', ns.mergePassRate], ['tier3_handoff', ns.tier3HandoffRate]].filter(([, v]) => v !== null).map(([k, v]) => `${k}=${v}%`);
@@ -864,7 +916,7 @@ if (command === 'acceptance') {
     console.log(`title="${out.title}" label=pipeline.change=${change}`);
   });
 } else if (command === 'cp2-merge') {
-  const parsed = parseOrDie({ base: 'value', verify: 'repeat', timeout: 'value', 'skip-drift-verify': 'boolean', json: 'boolean' });
+  const parsed = parseOrDie({ base: 'value', verify: 'repeat', timeout: 'value', 'skip-drift-verify': 'boolean', 'no-archive': 'boolean', json: 'boolean' });
   if (parsed.positional.length !== 1) die('cp2-merge needs <change-dir>');
   const timeout = parseTimeout(parsed.options.timeout);
   const { resolved: dir, existingDir } = resolveWithExistingRealpath(parsed.positional[0]);
@@ -944,8 +996,9 @@ if (command === 'acceptance') {
     dirtyWtMessage: `integration worktree ${intWorktree} is dirty; commit or clean changes before retrying cp2-merge`,
     conflictHint: `resolve manually in ${intWorktree} and re-run Verify`,
   });
-  emitOut(parsed.options.json, { change, base: baseBranch, ...mergeOut }, () => {
-    console.log(`cp2-merge ok: ${integrationBranch} -> ${baseBranch} @ ${mergeOut.mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${mergeOut.driftedSynced ? `, synced main drift & verified (${mergeOut.driftVerifyResults.length} cmd)` : ''})`);
+  const archive = tryArchiveOpenSpecChange(targetBaseWt, change, { skipArchive: Boolean(parsed.options['no-archive']) });
+  emitOut(parsed.options.json, { change, base: baseBranch, ...mergeOut, archive }, () => {
+    console.log(`cp2-merge ok: ${integrationBranch} -> ${baseBranch} @ ${mergeOut.mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${mergeOut.driftedSynced ? `, synced main drift & verified (${mergeOut.driftVerifyResults.length} cmd)` : ''}${archive.attempted ? `, archive=${archive.ok ? 'ok' : 'warn'}` : ''})`);
   });
 } else if (command === 'status') {
   const parsed = parseOrDie({ json: 'boolean' });
@@ -1024,7 +1077,7 @@ if (command === 'acceptance') {
     `escalate-tier2${isInto ? ' --into' : ''} ok: ${isInto ? `${branch || wtPath} <- ${primaryRoot}` : `${branch} -> ${result.worktree}`} (base=${mig.baseSha.slice(0, 7)}, migrated=${mig.migratedFiles.length}, deleted=${mig.deletedFiles.length})`,
   ));
 } else if (command === 'tier2-merge') {
-  const parsed = parseOrDie({ base: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', json: 'boolean' });
+  const parsed = parseOrDie({ base: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'no-archive': 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', json: 'boolean' });
   if (parsed.positional.length !== 1) die('tier2-merge needs <branch>');
   const branch = parsed.positional[0];
   const timeout = parseTimeout(parsed.options.timeout);
@@ -1094,14 +1147,16 @@ if (command === 'acceptance') {
     dirtyWtMessage: `branch worktree ${branchWt} is dirty; commit or clean changes before retrying tier2-merge`,
     conflictHint: `resolve manually in ${branchWt} and re-run tier2-verify`,
   });
-  emitOut(parsed.options.json, { ok: true, branch, base: baseBranch, ...mergeOut }, () => {
-    console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergeOut.mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${mergeOut.driftedSynced ? `, synced drift & verified (${mergeOut.driftVerifyResults.length} cmd)` : ''})`);
+  const archiveTarget = detectMergedChangeName(targetBaseWt, baseShaBefore, mergeOut.mergedSha, changeName);
+  const archive = tryArchiveOpenSpecChange(targetBaseWt, archiveTarget, { skipArchive: Boolean(parsed.options['no-archive']) });
+  emitOut(parsed.options.json, { ok: true, branch, base: baseBranch, ...mergeOut, archive }, () => {
+    console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergeOut.mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${mergeOut.driftedSynced ? `, synced drift & verified (${mergeOut.driftVerifyResults.length} cmd)` : ''}${archive.attempted ? `, archive=${archive.ok ? 'ok' : 'warn'}` : ''})`);
   });
 } else if (command === 'tier2-ship') {
   const parsed = parseOrDie({
     base: 'value', branch: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean',
     'strict-scope': 'boolean', 'no-fail-fast': 'boolean', 'red-proof': 'boolean', 'no-red-proof': 'boolean',
-    'strict-oracle': 'boolean', mutate: 'boolean', 'no-mutate': 'boolean', 'auto-review': 'boolean', cwd: 'value', timeout: 'value',
+    'strict-oracle': 'boolean', mutate: 'boolean', 'no-mutate': 'boolean', 'auto-review': 'boolean', 'no-archive': 'boolean', cwd: 'value', timeout: 'value',
     'skip-drift-verify': 'boolean', 'no-cache': 'boolean', json: 'boolean',
   });
   if (parsed.positional.length > 1) die(`Usage: pipeline-run.mjs ${USAGE_HELP['tier2-ship']}`);
@@ -1151,6 +1206,7 @@ if (command === 'acceptance') {
   const mergeArgs = [
     'tier2-merge', branch, '--base', baseBranch, ...sharedFlags,
     ...(parsed.options['skip-drift-verify'] ? ['--skip-drift-verify'] : []),
+    ...(parsed.options['no-archive'] ? ['--no-archive'] : []),
     '--cwd', wtCwd, '--json',
   ];
   const mergeRes = runJsonSub('pipeline-run.mjs', mergeArgs, wtCwd);
@@ -1281,6 +1337,64 @@ if (command === 'acceptance') {
     console.log(`[radar] worktree=${out.currentWorktree || 'none'} base=${out.base || 'none'} checked=${out.checkedWorktrees} overlaps=${out.overlaps.length}`);
     for (const o of out.overlaps) console.log(`OVERLAP ${o.branch} (${o.worktree}): ${o.files.join(', ')}`);
   });
+} else if (command === 'dispatch-slice') {
+  const parsed = parseOrDie({
+    goal: 'value', scope: 'repeat', role: 'value', base: 'value', verify: 'repeat',
+    'allow-overlap': 'boolean', 'prepare-only': 'boolean', 'dry-run': 'boolean',
+    'worktree-root': 'value', cwd: 'value', json: 'boolean',
+  });
+  if (parsed.positional.length !== 1) die(`Usage: pipeline-run.mjs ${USAGE_HELP['dispatch-slice']}`);
+  const { dispatchSlice } = await import('./lib/slice-dispatch.mjs');
+  const out = dispatchSlice({
+    slug: parsed.positional[0],
+    goal: parsed.options.goal || '',
+    scope: parsed.options.scope || [],
+    role: parsed.options.role || 'gongbu',
+    base: parsed.options.base || null,
+    verify: parsed.options.verify || [],
+    worktreeRoot: parsed.options['worktree-root'] || null,
+    cwd: parsed.options.cwd || process.cwd(),
+    allowOverlap: Boolean(parsed.options['allow-overlap']),
+    prepareOnly: Boolean(parsed.options['prepare-only']),
+    dryRun: Boolean(parsed.options['dry-run']),
+    hydrateFn: hydrateWorktree,
+    installHooksFn: installHooks,
+  });
+  emitOut(parsed.options.json, out, () => {
+    if (!out.ok) {
+      console.error(`[dispatch-slice] FAILED (${out.stage}): ${out.error}`);
+      return;
+    }
+    console.log(`[dispatch-slice] ${out.slug}: branch=${out.branch} role=${out.role} worktree=${out.worktree}${out.agentId ? ` agent=${out.agentId}` : (out.dryRun ? ' (dry-run)' : ' (prepared)')}`);
+    if (out.verifyCommands?.length) console.log(`  verify: ${out.verifyCommands.join(' ; ')}`);
+  });
+  process.exit(out.ok ? 0 : (out.code ?? 1));
+} else if (command === 'land-slice') {
+  const parsed = parseOrDie({
+    base: 'value', verify: 'repeat', 'auto-verify': 'boolean', 'auto-review': 'boolean',
+    cleanup: 'boolean', 'no-archive': 'boolean', timeout: 'value', cwd: 'value', json: 'boolean',
+  });
+  if (parsed.positional.length !== 1) die(`Usage: pipeline-run.mjs ${USAGE_HELP['land-slice']}`);
+  const { landSlice } = await import('./lib/slice-dispatch.mjs');
+  const out = landSlice({
+    branch: parsed.positional[0],
+    base: parsed.options.base || null,
+    verify: parsed.options.verify || [],
+    autoVerify: parsed.options['auto-verify'] !== false,
+    autoReview: Boolean(parsed.options['auto-review']),
+    cleanup: Boolean(parsed.options.cleanup),
+    noArchive: Boolean(parsed.options['no-archive']),
+    timeout: parsed.options.timeout || null,
+    cwd: parsed.options.cwd || process.cwd(),
+  });
+  emitOut(parsed.options.json, out, () => {
+    if (!out.ok) {
+      console.error(`[land-slice] FAILED (${out.stage}): ${out.error}`);
+      return;
+    }
+    console.log(`[land-slice] ok: ${out.branch} -> ${out.base} @ ${out.mergedSha?.slice(0, 7) || 'HEAD'}${out.archive?.attempted ? ` (archive=${out.archive.ok ? 'ok' : 'warn'})` : ''}${out.cleanup ? ` (cleanup wt=${out.cleanup.removedWorktree} branch=${out.cleanup.deletedBranch})` : ''}`);
+  });
+  process.exit(out.ok ? 0 : (out.code ?? 1));
 } else {
-  die('usage: pipeline-run.mjs plan|execute|fanout|radar|prepare-author|prepare-integration|prepare-task|hydrate|record-review|merge|cp2-merge|tier2-merge|tier2-ship|status|cleanup|inspect|freeze|profiles|preflight|scenarios|acceptance|worker-check|tier2-verify|oracle-check|repo-map|escalate-tier2|brief|risk-scan|install-hook|role-spec|report ...', 2);
+  die('usage: pipeline-run.mjs plan|execute|fanout|radar|dispatch-slice|land-slice|prepare-author|prepare-integration|prepare-task|hydrate|record-review|merge|cp2-merge|tier2-merge|tier2-ship|status|cleanup|inspect|freeze|profiles|preflight|scenarios|acceptance|worker-check|tier2-verify|oracle-check|repo-map|escalate-tier2|brief|risk-scan|install-hook|role-spec|report ...', 2);
 }

@@ -150,15 +150,21 @@ test('2. B1 tool-output-hook: Bash object compaction keeps failure diagnostics, 
   assert.equal(fs.statSync(spillFile).mode & 0o777, 0o600);
 });
 
-test('3. B1 tool-output-hook: Read object compaction preserves metadata and keeps <=8KB UTF-8 valid', (t) => {
+test('3. B1 tool-output-hook: Read passes normal <=48KB files through and compacts catastrophic >48KB or explicit maxBytes with valid UTF-8', (t) => {
   const spillDir = fs.mkdtempSync(path.join(os.tmpdir(), 'waveb-read-'));
   t.after(() => fs.rmSync(spillDir, { recursive: true, force: true }));
 
-  const bigFile = Array.from({ length: 400 }, (_, i) => `export const row${i} = "中文测试_${'x'.repeat(30)}_${i}";`).join('\n');
+  const normalFile = Array.from({ length: 400 }, (_, i) => `export const row${i} = "中文测试_${'x'.repeat(30)}_${i}";`).join('\n');
+  const passRes = compactToolResponse('Read', {
+    type: 'text',
+    file: { filePath: '/repo/src/normal.ts', numLines: 400, startLine: 1, content: normalFile },
+  }, { spillDir });
+  assert.equal(passRes.changed, false, 'normal ~25KB Read must pass through untouched (ADR-0013)');
+
   const res = compactToolResponse('Read', {
     type: 'text',
-    file: { filePath: '/repo/src/huge.ts', numLines: 400, startLine: 1, content: bigFile },
-  }, { spillDir });
+    file: { filePath: '/repo/src/huge.ts', numLines: 400, startLine: 1, content: normalFile },
+  }, { spillDir, maxBytes: 8192 });
 
   assert.equal(res.changed, true);
   assert.equal(res.output.type, 'text');

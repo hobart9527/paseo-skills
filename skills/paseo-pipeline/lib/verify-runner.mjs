@@ -6,6 +6,31 @@ import { spawn } from 'node:child_process';
 import { runGit } from './git.mjs';
 import { realOrResolved, isTestPath, FIXTURE_DIR, isEphemeralScratch, EXEMPT } from './paths.mjs';
 import { missingDependency, dependencyMessage } from './toolchain.mjs';
+import { verifyLegs } from './tasks.mjs';
+import { proveVerifyCommand } from './verify-policy.mjs';
+import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
+
+const VAL_TOK = `(?:"[^"]+"|'[^']+'|\\S+)`;
+const CWD_OPT_RE = new RegExp(`(?:^|\\s)(?:--prefix|-C|--dir|--cwd)(?:=${VAL_TOK}|\\s+${VAL_TOK})(?=\\s|$)`, 'g');
+const NAMESPACED_TEST_LEG = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:npm|pnpm|yarn|bun)\s+(?:--\S+(?:=\S+)?\s+)*(?:run(?:-script)?\s+)?(?:--\S+(?:=\S+)?\s+)*[A-Za-z0-9._-]+:test(?=\s|$)/i;
+const NARROW_TEST_FILTER = /(?:^|\s)(?:-t|-g|-k|--grep|--test-name-pattern|--testNamePattern)(?:=|\s|$)|(?:^|\s)--\s+(?!-)\S/i;
+const RUN_ALL_LEG = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:bash|sh)\s+)?(?:\.\/)?(?:[\w.-]+\/)*run-all\.sh(?:\s|$)/i;
+
+export function isBroadVerifyLeg(leg) {
+  if (!leg) return false;
+  if (leg.paths.some((p) => /[*?[\]{}]/.test(p)) && !NARROW_TEST_FILTER.test(leg.command)) return true;
+  if (leg.broad) return !NARROW_TEST_FILTER.test(leg.command);
+  if (RUN_ALL_LEG.test(leg.command)) return leg.command.replace(RUN_ALL_LEG, '').trim().length === 0;
+  if (leg.paths.length > 0 || NARROW_TEST_FILTER.test(leg.command)) return false;
+  const stripped = leg.command.replace(CWD_OPT_RE, ' ').trim();
+  if (!NAMESPACED_TEST_LEG.test(stripped)) return false;
+  const tail = stripped.replace(NAMESPACED_TEST_LEG, '').trim();
+  return !tail || tail.split(/\s+/).every((tok) => tok.startsWith('-'));
+}
+
+export function isBroadVerifyCommand(command) {
+  return verifyLegs(command).some(isBroadVerifyLeg);
+}
 
 export function worktreeFingerprint(cwd) {
   const res = runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']);
@@ -245,6 +270,125 @@ function detectJsRunner(pkg) {
   return 'node';
 }
 
+/**
+ * Extract leading env vars (e.g. `MOCK_MODE=true NODE_ENV=test`) and node --test runner flags
+ * (e.g. `--import tsx`) from package.json `scripts.test` so narrow node:test runs match repo runtime.
+ */
+export function extractNodeTestPrefix(pkg) {
+  const script = String(pkg?.scripts?.test || '');
+  const segs = script.split(/\s*(?:&&|;)\s*/);
+  const testSeg = segs.find((s) => /\bnode\b[^\n]*--test\b/.test(s));
+  if (!testSeg) return 'node --test';
+  const m = testSeg.trim().match(/^((?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*)node\s+((?:(?!--test\b)[^\s]+\s+)*)--test((?:\s+(?:--(?:import|loader|require|experimental-[a-z-]+|test-reporter)(?:=\S+|\s+\S+)|-[rC]\s+\S+))*)/);
+  if (!m) return 'node --test';
+  const envPrefix = (m[1] || '').trim();
+  const preFlags = (m[2] || '').replace(/\s+/g, ' ').trim();
+  const postFlags = (m[3] || '').replace(/\s+/g, ' ').trim();
+  const flags = [preFlags, postFlags].filter(Boolean).join(' ');
+  const candidate = [envPrefix, 'node --test', flags].filter(Boolean).join(' ');
+  if (proveVerifyCommand(`${candidate} test/probe.test.mjs`).ok) return candidate;
+  return envPrefix ? `${envPrefix} node --test` : 'node --test';
+}
+
+export function buildNarrowTestCommandsForFiles(rootDir, testFiles) {
+  const realRoot = realOrResolved(rootDir);
+  const pkgCache = new Map();
+  const getPkg = (dir) => {
+    if (!pkgCache.has(dir)) pkgCache.set(dir, readPkgJson(dir));
+    return pkgCache.get(dir);
+  };
+  const nearestPkgDirFor = (rel) => walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (dir) => fs.existsSync(path.join(dir, 'package.json'))) || realRoot;
+
+  const jsByPkg = new Map();
+  const pyTests = new Set();
+  const goPkgs = new Set();
+  for (const raw of testFiles || []) {
+    const rel = String(raw || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!rel || !RUNNABLE_TEST_FILE_RE.test(rel)) continue;
+    if (!fs.existsSync(path.resolve(realRoot, rel))) continue;
+    if (rel.endsWith('.py')) pyTests.add(rel);
+    else if (rel.endsWith('_test.go')) {
+      const d = path.posix.dirname(rel);
+      goPkgs.add(d === '.' ? '.' : `./${d}`);
+    } else {
+      const pkgDir = nearestPkgDirFor(rel);
+      if (!jsByPkg.has(pkgDir)) jsByPkg.set(pkgDir, new Set());
+      jsByPkg.get(pkgDir).add(rel);
+    }
+  }
+  const commands = [];
+  for (const pkgDir of [...jsByPkg.keys()].sort()) {
+    const pkg = getPkg(pkgDir);
+    const runner = detectJsRunner(pkg);
+    const relPkg = path.relative(realRoot, pkgDir).split(path.sep).join('/') || '.';
+    const filesForPkg = [...jsByPkg.get(pkgDir)].sort();
+    const relFiles = filesForPkg.map((f) => (relPkg === '.' ? f : path.posix.relative(relPkg, f)));
+    const fileArgs = relFiles.map(shellArg).join(' ');
+    if (runner === 'vitest') {
+      commands.push(relPkg === '.' ? `npx vitest run ${fileArgs}` : `npx --prefix ${JSON.stringify(relPkg)} vitest run ${fileArgs}`);
+    } else if (runner === 'jest') {
+      commands.push(relPkg === '.' ? `npx jest ${fileArgs}` : `npx --prefix ${JSON.stringify(relPkg)} jest ${fileArgs}`);
+    } else {
+      const nodePrefix = extractNodeTestPrefix(pkg);
+      commands.push(`${nodePrefix} ${filesForPkg.map(shellArg).join(' ')}`);
+    }
+  }
+  if (pyTests.size) commands.push(`pytest -q ${[...pyTests].sort().map(shellArg).join(' ')}`);
+  if (goPkgs.size) commands.push(`go test ${[...goPkgs].sort().map(shellArg).join(' ')}`);
+  return commands;
+}
+
+function listPackageTestFiles(pkgDir, realRoot) {
+  const found = [];
+  const skip = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', '.next', 'fixtures']);
+  const roots = ['test', 'tests', '__tests__', 'src'].map((d) => path.join(pkgDir, d)).filter((d) => fs.existsSync(d));
+  const walk = (dir, depth = 0) => {
+    if (depth > 5 || found.length >= 250) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (skip.has(e.name)) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full, depth + 1);
+      else if (e.isFile()) {
+        const rel = path.relative(realRoot, full).split(path.sep).join('/');
+        if (RUNNABLE_TEST_FILE_RE.test(rel) && !FIXTURE_DIR.test(rel)) found.push({ rel, full });
+      }
+    }
+  };
+  for (const r of roots) walk(r);
+  return found;
+}
+
+function findReverseImportTests(relSource, pkgDir, realRoot, testIndexCache) {
+  if (!testIndexCache.has(pkgDir)) {
+    const entries = listPackageTestFiles(pkgDir, realRoot).map(({ rel, full }) => {
+      let head = '';
+      try {
+        const fd = fs.openSync(full, 'r');
+        const buf = Buffer.alloc(6144);
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        fs.closeSync(fd);
+        head = buf.subarray(0, n).toString('utf8');
+      } catch {}
+      return { rel, head };
+    });
+    testIndexCache.set(pkgDir, entries);
+  }
+  const baseName = path.posix.basename(relSource);
+  const ext = path.posix.extname(baseName);
+  const stem = baseName.slice(0, baseName.length - ext.length);
+  if (!stem || stem === 'index' || stem.length < 3) return [];
+  const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const importRe = new RegExp(`(?:from|import|require)\\s*\\(?\\s*['"][^'"]*(?:^|/)${escaped}(?:\\.[a-z]+)?['"]`, 'm');
+  const hits = [];
+  for (const entry of testIndexCache.get(pkgDir)) {
+    if (importRe.test(entry.head)) hits.push(entry.rel);
+    if (hits.length >= 8) break;
+  }
+  return hits;
+}
+
 const RUNNABLE_TEST_FILE_RE = /\.(?:test|spec|e2e)\.(?:[cm]?[jt]sx?)$|(?:^|\/)test_[^/]*\.py$|(?:^|\/)[^/]+_test\.py$|(?:^|\/)[^/]+_test\.go$/i;
 
 export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = null, workingTree = false } = {}) {
@@ -274,7 +418,25 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
   const changed = [...changedSet];
   if (!changed.length) return { commands: [], matchedTests: [], fallbackToFull: false };
 
+  const harnessCfg = loadHarnessConfig(realRoot);
+  const harnessDomainHit = harnessCfg ? matchHarnessDomains(harnessCfg, changed.filter((f) => !EXEMPT(f))) : null;
+  if (harnessDomainHit && harnessDomainHit.commands.length > 0 && harnessDomainHit.unmatchedFiles.length === 0) {
+    const cmds = [
+      ...(harnessCfg.verify.fast || []),
+      ...harnessDomainHit.commands,
+      ...(harnessCfg.verify.invariants || []),
+    ];
+    return {
+      commands: [...new Set(cmds)],
+      matchedTests: harnessDomainHit.matchedFiles,
+      unmappedSources: [],
+      fallbackToFull: false,
+      harnessDomainMatched: true,
+    };
+  }
+
   const pkgCache = new Map();
+  const testIndexCache = new Map();
   const getPkg = (dir) => {
     if (!pkgCache.has(dir)) pkgCache.set(dir, readPkgJson(dir));
     return pkgCache.get(dir);
@@ -368,6 +530,12 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
       for (const c of new Set(candidates)) {
         if (existsRel(c)) { addJsMatch(pkgDir, c); mappedForFile += 1; }
       }
+      if (mappedForFile === 0 && !EXEMPT(rel)) {
+        for (const revTest of findReverseImportTests(rel, pkgDir, realRoot, testIndexCache)) {
+          addJsMatch(pkgDir, revTest);
+          mappedForFile += 1;
+        }
+      }
     }
 
     if (mappedForFile === 0 && !EXEMPT(rel)) {
@@ -382,36 +550,23 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
   }
 
   const matchedTests = [...matchedSet].sort();
-  if (!matchedTests.length || unmappedSources.length > 0) {
+  const harnessMatchedSet = new Set(harnessDomainHit?.matchedFiles || []);
+  const uncoveredSources = unmappedSources.filter((f) => !harnessMatchedSet.has(f));
+  const domainFallbackCmds = harnessDomainHit?.commands || [];
+  if ((!matchedTests.length && !domainFallbackCmds.length) || uncoveredSources.length > 0) {
     const fullCmds = discoverPackageVerifyCommands(realRoot, baseRef, { files: changed });
     return {
       commands: [...new Set([...typecheckCommands, ...fullCmds])],
       matchedTests,
-      unmappedSources,
+      unmappedSources: uncoveredSources,
       fallbackToFull: true,
     };
   }
 
-  const commands = [...typecheckCommands];
-  for (const pkgDir of [...jsByPkg.keys()].sort()) {
-    const pkg = getPkg(pkgDir);
-    const runner = detectJsRunner(pkg);
-    const relPkg = path.relative(realRoot, pkgDir).split(path.sep).join('/') || '.';
-    const filesForPkg = [...jsByPkg.get(pkgDir)].sort();
-    const relFiles = filesForPkg.map((f) => (relPkg === '.' ? f : path.posix.relative(relPkg, f)));
-    const fileArgs = relFiles.map(shellArg).join(' ');
-    if (runner === 'vitest') {
-      commands.push(relPkg === '.' ? `npx vitest run ${fileArgs}` : `npx --prefix ${JSON.stringify(relPkg)} vitest run ${fileArgs}`);
-    } else if (runner === 'jest') {
-      commands.push(relPkg === '.' ? `npx jest ${fileArgs}` : `npx --prefix ${JSON.stringify(relPkg)} jest ${fileArgs}`);
-    } else {
-      commands.push(`node --test ${filesForPkg.map(shellArg).join(' ')}`);
-    }
-  }
-  if (pyTests.size) commands.push(`pytest -q ${[...pyTests].sort().map(shellArg).join(' ')}`);
+  const commands = [...typecheckCommands, ...domainFallbackCmds, ...buildNarrowTestCommandsForFiles(realRoot, matchedTests)];
   if (goPkgs.size) commands.push(`go test ${[...goPkgs].sort().map(shellArg).join(' ')}`);
-
-  return { commands, matchedTests, unmappedSources: [], fallbackToFull: false };
+  if (harnessCfg?.verify?.invariants?.length) commands.push(...harnessCfg.verify.invariants);
+  return { commands: [...new Set(commands)], matchedTests, unmappedSources: [], fallbackToFull: false };
 }
 
 export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null } = {}) {
@@ -424,6 +579,10 @@ export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null }
   }
   if (!changed.length) return [];
   const realRoot = realOrResolved(rootDir);
+  const harnessCfg = loadHarnessConfig(realRoot);
+  if (harnessCfg?.verify?.full?.length) {
+    return [...new Set(harnessCfg.verify.full)];
+  }
   const pkgDirs = new Set();
   const nearestPkgDir = new Map();
   for (const rel of changed) {

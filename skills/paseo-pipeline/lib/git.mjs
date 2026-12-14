@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { realOrResolved, filterDirtyPorcelain, isDocPath } from './paths.mjs';
+import { isPathWithinScopes } from './hook-core.mjs';
 
 /**
  * Run git and return the raw result (`status`, `stdout`, `stderr`, `error`).
@@ -156,8 +157,9 @@ export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targe
   const mineRaw = Array.isArray(targetFiles)
     ? targetFiles
     : [...diffNamesZ(currentRoot, [`${baseRef}...HEAD`]), ...dirtyPathsForWorktree(currentRoot)];
-  const mine = new Set(mineRaw.map((f) => String(f || '').replace(/\\/g, '/').replace(/^\.\//, '')).filter(isOverlapTrackable));
+  const mine = new Set(mineRaw.map((f) => String(f || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')).filter(isOverlapTrackable));
   if (!mine.size) return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: 0, overlaps: [] };
+  const mineArr = [...mine];
 
   let checked = 0;
   const overlaps = [];
@@ -171,7 +173,7 @@ export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targe
       for (const f of diffNamesZ(wtRoot, [`${baseRef}...HEAD`])) otherFiles.add(f.replace(/\\/g, '/'));
     }
     for (const f of dirtyPathsForWorktree(wtRoot)) otherFiles.add(f);
-    const shared = [...otherFiles].filter((f) => mine.has(f)).sort();
+    const shared = [...otherFiles].filter((f) => isOverlapTrackable(f) && (mine.has(f) || isPathWithinScopes(f, mineArr))).sort();
     if (shared.length) overlaps.push({ worktree: wtRoot, branch: wt.branch || (isPrimary ? 'primary' : 'detached'), files: shared });
   }
   return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: checked, overlaps };

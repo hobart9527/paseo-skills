@@ -7,7 +7,7 @@ import { runGit, primaryWorktree, gitDirOf, resolveCommit, parseNameStatusZ } fr
 import { isTestPath, UNCOUNTED, NON_SUBSTANTIVE_SCOPE } from './paths.mjs';
 import { verifyLegs } from './tasks.mjs';
 import { proveVerifyCommand } from './verify-policy.mjs';
-import { runVerifyCommand } from './verify-runner.mjs';
+import { runVerifyCommand, isBroadVerifyCommand, buildNarrowTestCommandsForFiles, discoverIncrementalVerifyCommands } from './verify-runner.mjs';
 import { recordEvent } from './telemetry.mjs';
 
 const STATIC_ONLY_CMD = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:node\s+--check|tsc\s+--noEmit|eslint\b|prettier\b|ruff\s+check|mypy\b|pyright\b|biome\s+check)/i;
@@ -63,18 +63,22 @@ export function isTestExecutionCommand(rawCmd) {
   return verifyLegs(proved.command).some((leg) => leg.paths.some((p) => isTestPath(p)));
 }
 
-function selectRelevantCommands(verifyCommands, targetFiles, fallbackAll = true) {
+function selectRelevantCommands(verifyCommands, targetFiles, { fallbackAll = true, allowBroad = true } = {}) {
   const execCmds = [...new Set((verifyCommands || [])
     .map((c) => proveVerifyCommand(c))
     .filter((p) => p.ok && isTestExecutionCommand(p.command))
     .map((p) => p.command))];
-  if (!execCmds.length) return [];
+  const pool = allowBroad ? execCmds : execCmds.filter((c) => !isBroadVerifyCommand(c));
+  if (!pool.length) return [];
   const fileSet = new Set(targetFiles.map((f) => f.replace(/\\/g, '/')));
-  const direct = execCmds.filter((cmd) => verifyLegs(cmd).some((leg) => leg.paths.some((p) => {
+  const direct = pool.filter((cmd) => verifyLegs(cmd).some((leg) => leg.paths.some((p) => {
     const norm = p.replace(/\\/g, '/').replace(/^\.\//, '');
     return fileSet.has(norm) || [...fileSet].some((tf) => tf.startsWith(`${norm}/`) || norm.startsWith(`${tf}/`));
   })));
-  return direct.length ? direct.slice(0, 3) : (fallbackAll ? execCmds.slice(0, 2) : []);
+  if (direct.length) return direct.slice(0, 3);
+  const narrow = pool.filter((c) => !isBroadVerifyCommand(c));
+  if (narrow.length) return narrow.slice(0, 2);
+  return fallbackAll ? pool.slice(0, 2) : [];
 }
 
 const skipRed = (reason, ok = true, testedFiles = []) => ({ ok, skipped: true, reason, tautological: false, testedFiles });
@@ -126,7 +130,12 @@ export async function runRedProof({ cwd = process.cwd(), base, head = 'HEAD', ve
   if (!baseSha) return skipRed(`invalid_base:${base}`, false);
   const changedTests = [...new Set(changedFilesBetween(cwd, baseSha, head, workingTree).filter((e) => ['A', 'M', '?'].includes(e.status) && isTestPath(e.file)).map((e) => e.file.replace(/\\/g, '/')))];
   if (!changedTests.length) return skipRed('no_changed_tests');
-  const selectedCmds = selectRelevantCommands(verifyCommands, changedTests, true);
+  let selectedCmds = selectRelevantCommands(verifyCommands, changedTests, { fallbackAll: true, allowBroad: false });
+  if (!selectedCmds.length) {
+    const synthesized = buildNarrowTestCommandsForFiles(cwd, changedTests)
+      .filter((c) => proveVerifyCommand(c).ok && isTestExecutionCommand(c));
+    selectedCmds = synthesized.length ? synthesized.slice(0, 2) : selectRelevantCommands(verifyCommands, changedTests, { fallbackAll: true, allowBroad: true });
+  }
   if (!selectedCmds.length) return skipRed('no_test_verify_command', true, changedTests);
 
   return withShadowWorktree(cwd, baseSha, async (shadowDir) => {
@@ -209,13 +218,23 @@ function collectDiffMutations(cwd, baseSha, headRef, maxMutants = 6) {
   return picked;
 }
 
-export async function runMicroMutation({ cwd = process.cwd(), base, head = 'HEAD', verifyCommands = [], maxMutants = 6, timeout = 120_000 } = {}) {
+export async function runMicroMutation({ cwd = process.cwd(), base, head = 'HEAD', verifyCommands = [], maxMutants = 6, timeout = 120_000, allowBroad = false } = {}) {
   const [baseSha, headSha] = [resolveCommit(cwd, base), resolveCommit(cwd, head)];
   if (!baseSha || !headSha) return skipMut('invalid_ref', false);
   const mutants = collectDiffMutations(cwd, baseSha, headSha, maxMutants);
   if (!mutants.length) return skipMut('no_mutatable_lines');
-  const testCmds = selectRelevantCommands(verifyCommands, mutants.map((m) => m.file), true);
-  if (!testCmds.length) return skipMut('no_test_verify_command');
+  const mutantFiles = [...new Set(mutants.map((m) => m.file))];
+  let testCmds = selectRelevantCommands(verifyCommands, mutantFiles, { fallbackAll: true, allowBroad });
+  if (!testCmds.length && !allowBroad) {
+    const inc = discoverIncrementalVerifyCommands(cwd, baseSha, { files: mutantFiles });
+    const narrowFromInc = (inc.commands || []).filter((c) => !isBroadVerifyCommand(c) && proveVerifyCommand(c).ok && isTestExecutionCommand(c));
+    if (narrowFromInc.length) testCmds = narrowFromInc.slice(0, 2);
+  }
+  if (!testCmds.length) {
+    const hadBroadOnly = (verifyCommands || []).some((c) => isBroadVerifyCommand(c) && isTestExecutionCommand(c));
+    return skipMut(hadBroadOnly ? 'broad_suite_only' : 'no_test_verify_command');
+  }
+  const mutantTimeout = Math.min(timeout, 30_000);
 
   return withShadowWorktree(cwd, headSha, async (shadowDir) => {
     let killed = 0;
@@ -232,7 +251,7 @@ export async function runMicroMutation({ cwd = process.cwd(), base, head = 'HEAD
       try {
         fs.writeFileSync(targetPath, lines.join('\n'));
         for (const cmd of testCmds) {
-          if (!(await runVerifyCommand(cmd, { cwd: shadowDir, timeout, streamToStdout: false, checkDirty: false })).ok) {
+          if (!(await runVerifyCommand(cmd, { cwd: shadowDir, timeout: mutantTimeout, streamToStdout: false, checkDirty: false })).ok) {
             anyFailed = true;
             break;
           }

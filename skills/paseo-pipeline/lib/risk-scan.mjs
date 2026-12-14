@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runGit, repoTopLevel, resolveCommit, parseNameStatusZ } from './git.mjs';
 import { DEFAULT_LIMIT, EXEMPT, UNCOUNTED, FIXTURE_DIR, isTestPath, scopeKey } from './paths.mjs';
+import { loadHarnessConfig, matchHarnessRiskPaths } from './harness-config.mjs';
 
 export const RISK_CLASSES = ['auth', 'concurrency', 'persistence', 'money', 'external-write'];
 export { parseNameStatusZ };
@@ -90,7 +91,7 @@ export function parseUnifiedDiff(diffText) {
   return byFile;
 }
 
-export function scanChanges({ entries = [], diffText = '', untrackedContents = new Map() } = {}) {
+export function scanChanges({ entries = [], diffText = '', untrackedContents = new Map(), harnessConfig = null } = {}) {
   const hunks = parseUnifiedDiff(diffText);
   const hits = [];
   const advisoryHits = [];
@@ -189,6 +190,12 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
       else if (presentationOnly && MONOLITH_PATH_DOWNGRADE_CLASSES.has(rule.riskClass)) recordAdvisory(rule.riskClass, file, `${rule.reason} (small presentation/logging-only diff)`, isUntracked);
       else recordHit(rule.riskClass, file, rule.reason, isUntracked);
     }
+    if (harnessConfig) {
+      for (const hRule of matchHarnessRiskPaths(harnessConfig, file)) {
+        if (nonBehavioralOnly) recordAdvisory(hRule.riskClass, file, `${hRule.reason} (non-behavioral diff only)`, isUntracked);
+        else recordHit(hRule.riskClass, file, hRule.reason, isUntracked);
+      }
+    }
     if (!skipDomainPathOnly) {
       for (const rule of LIGHT_PATH_RULES) {
         if (!seenHardFileClass.has(`${rule.riskClass}:${file}`) && rule.pattern.test(file)) recordAdvisory(rule.riskClass, file, rule.reason, isUntracked);
@@ -266,6 +273,6 @@ export function scanRepo({ cwd = process.cwd(), base, head = null, workingTree =
     repo: root, base: baseSha, mergeBase: mergeBaseSha, head: headSha,
     workingTree: useWorkingTree, trackedOnly: Boolean(trackedOnly),
     ...(fileFilter ? { filteredFiles: [...fileFilter].sort() } : {}),
-    ...scanChanges({ entries, diffText: diffOut.stdout, untrackedContents }),
+    ...scanChanges({ entries, diffText: diffOut.stdout, untrackedContents, harnessConfig: loadHarnessConfig(root) }),
   };
 }

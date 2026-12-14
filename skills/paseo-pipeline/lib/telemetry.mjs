@@ -128,6 +128,11 @@ export function recordEvent(event, fields = {}, { file = null, cwd = null } = {}
 
 const rate = (num, den) => (den > 0 ? Number(((num / den) * 100).toFixed(1)) : null);
 const inc = (obj, k, by = 1) => { obj[k] = (obj[k] || 0) + by; };
+const percentile = (sorted, p) => {
+  if (!sorted.length) return null;
+  const idx = Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p));
+  return Math.round(sorted[idx]);
+};
 
 export function summarizeTelemetry({ days = 7, file = null } = {}) {
   const parsedDays = Number(days);
@@ -138,13 +143,14 @@ export function summarizeTelemetry({ days = 7, file = null } = {}) {
   const summary = {
     windowDays, file: target, totalEvents: 0, byEvent: {},
     hookActions: { rewrite: 0, deny: 0, advise: 0 }, sanitizeBreakdown: {},
-    verify: { total: 0, pass: 0, fail: 0, reviewRequired: 0, unprovableRejections: 0 },
+    verify: { total: 0, pass: 0, fail: 0, reviewRequired: 0, unprovableRejections: 0, p50Ms: null, p90Ms: null, maxMs: null },
     oracle: { checks: 0, tautological: 0, mutationRuns: 0, mutationScoreAvg: null },
     workerCheck: { total: 0, pass: 0, fail: 0 }, stopBlocks: { total: 0, byReason: {} },
     tierWrite: { ask: 0, deny: 0, byReason: {} }, freezeCheck: { total: 0, pipeline: 0, handoff: 0, failed: 0 },
     mergeTask: { total: 0, pass: 0, fail: 0 }, cp2Merge: { total: 0, pass: 0, fail: 0, driftSynced: 0 },
     reviews: { total: 0, pass: 0, blocked: 0, incomplete: 0, humanAccept: 0 },
     fanout: { evals: 0, parallelRecommended: 0, serialRecommended: 0, runs: 0, passed: 0, failed: 0 },
+    slices: { dispatched: 0, prepared: 0 },
     worktreeOverlap: { checks: 0, overlapsDetected: 0 },
     northStar: {
       tier2PassRate: null, workerFirstPassRate: null, mergePassRate: null,
@@ -160,6 +166,7 @@ export function summarizeTelemetry({ days = 7, file = null } = {}) {
   let freezeFullTotal = 0;
   let unknownRepoCount = 0;
   const mutationScores = [];
+  const verifyDurations = [];
   const VERIFY_KEYS = { PASS: 'pass', REVIEW_REQUIRED: 'reviewRequired', FAIL: 'fail' };
 
   for (const line of raw.split('\n')) {
@@ -185,6 +192,7 @@ export function summarizeTelemetry({ days = 7, file = null } = {}) {
       summary.verify.total += 1;
       if (VERIFY_KEYS[e.verdict]) summary.verify[VERIFY_KEYS[e.verdict]] += 1;
       if (typeof e.unprovableCount === 'number' && e.unprovableCount > 0) summary.verify.unprovableRejections += e.unprovableCount;
+      if (typeof e.durationMs === 'number' && Number.isFinite(e.durationMs) && e.durationMs >= 0) verifyDurations.push(e.durationMs);
     } else if (ev === 'worker_check' || ev === 'merge_task') {
       const bucket = ev === 'worker_check' ? summary.workerCheck : summary.mergeTask;
       bucket.total += 1;
@@ -217,12 +225,21 @@ export function summarizeTelemetry({ days = 7, file = null } = {}) {
     } else if (ev === 'fanout_run') {
       summary.fanout.runs += 1;
       summary.fanout[e.ok === true ? 'passed' : 'failed'] += 1;
+    } else if (ev === 'slice_dispatch') {
+      if (e.verdict === 'dispatched') summary.slices.dispatched += 1;
+      else if (e.verdict === 'prepared') summary.slices.prepared += 1;
     } else if (ev === 'worktree_overlap') {
       summary.worktreeOverlap.checks += 1;
       if ((e.count || 0) > 0) summary.worktreeOverlap.overlapsDetected += 1;
     }
   }
 
+  if (verifyDurations.length > 0) {
+    verifyDurations.sort((a, b) => a - b);
+    summary.verify.p50Ms = percentile(verifyDurations, 0.5);
+    summary.verify.p90Ms = percentile(verifyDurations, 0.9);
+    summary.verify.maxMs = Math.round(verifyDurations[verifyDurations.length - 1]);
+  }
   if (mutationScores.length > 0) {
     summary.oracle.mutationRuns = mutationScores.length;
     summary.oracle.mutationScoreAvg = Number((mutationScores.reduce((a, b) => a + b, 0) / mutationScores.length).toFixed(1));

@@ -13,7 +13,8 @@ import { filterDirtyPorcelain, walkFiles } from './lib/paths.mjs';
 import { repoContext } from './lib/tier-gate.mjs';
 import { loadSpecTree, scanScenVerify, analyzeSpecTree, findStaleChanges } from './lib/spec-scan.mjs';
 import { parseTasks, isFileWithinScopes, verifyLegs } from './lib/tasks.mjs';
-import { runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest } from './lib/verify-runner.mjs';
+import { runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest, isBroadVerifyLeg } from './lib/verify-runner.mjs';
+import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { proveVerifyCommand } from './lib/verify-policy.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, recordReview } from './lib/review-record.mjs';
@@ -233,20 +234,17 @@ if (changeDir && scopeUnion.length > 0) {
   }
 }
 
-const VAL_TOK = `(?:"[^"]+"|'[^']+'|\\S+)`;
-const CWD_OPT_RE = new RegExp(`(?:^|\\s)(?:--prefix|-C|--dir|--cwd)(?:=${VAL_TOK}|\\s+${VAL_TOK})(?=\\s|$)`, 'g');
-const NAMESPACED_TEST_LEG = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:npm|pnpm|yarn|bun)\s+(?:--\S+(?:=\S+)?\s+)*(?:run(?:-script)?\s+)?(?:--\S+(?:=\S+)?\s+)*[A-Za-z0-9._-]+:test(?=\s|$)/i;
-const NARROW_TEST_FILTER = /(?:^|\s)(?:-t|-g|-k|--grep|--test-name-pattern|--testNamePattern)(?:=|\s|$)|(?:^|\s)--\s+(?!-)\S/i;
-const RUN_ALL_LEG = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:bash|sh)\s+)?(?:\.\/)?(?:[\w.-]+\/)*run-all\.sh(?:\s|$)/i;
+const isBroadLeg = isBroadVerifyLeg;
 
-function isBroadLeg(leg) {
-  if (leg.broad) return !NARROW_TEST_FILTER.test(leg.command);
-  if (RUN_ALL_LEG.test(leg.command)) return leg.command.replace(RUN_ALL_LEG, '').trim().length === 0;
-  if (leg.paths.length > 0 || NARROW_TEST_FILTER.test(leg.command)) return false;
-  const stripped = leg.command.replace(CWD_OPT_RE, ' ').trim();
-  if (!NAMESPACED_TEST_LEG.test(stripped)) return false;
-  const tail = stripped.replace(NAMESPACED_TEST_LEG, '').trim();
-  return !tail || tail.split(/\s+/).every((tok) => tok.startsWith('-'));
+const harnessCfg = loadHarnessConfig(ctx.root);
+if (harnessCfg?.verify?.invariants?.length && verifyCommands.length > 0) {
+  for (const invCmd of harnessCfg.verify.invariants) {
+    if (!verifyCommands.includes(invCmd)) {
+      verifyCommands.push(invCmd);
+      pushUnique(autoDiscoveredVerify, invCmd);
+      advisories.push(`HARNESS_INVARIANTS: appended repo invariant suite (${invCmd})`);
+    }
+  }
 }
 
 const risk = scanRepo({ cwd, base, head: workingTreeMode ? null : tip, workingTree: workingTreeMode });
@@ -288,13 +286,19 @@ let emptyTestRun = false;
 let skippedTestCount = 0;
 const scenTrace = [];
 const contractDigest = computeContractDigest(changeDir);
+const treeRes = runGit(cwd, ['rev-parse', '--verify', 'HEAD^{tree}']);
+const treeSha = treeRes.status === 0 ? treeRes.stdout.trim() : null;
 const rFile = (workingTreeMode || verifyLayer === 'incremental') ? null : receiptFile(cwd);
 if (prechecksOk) {
   let cachedHit = null;
   if (!workingTreeMode && !parsed.options['no-cache'] && rFile && fs.existsSync(rFile)) {
     try {
       const saved = JSON.parse(fs.readFileSync(rFile, 'utf8'));
-      const tipMatches = saved && (saved.tip === tip || isSignoffOnlyDescendant(ctx.root, saved.tip, tip, currentChangeName));
+      const tipMatches = saved && (
+        saved.tip === tip
+        || (Boolean(treeSha) && saved.treeSha === treeSha)
+        || isSignoffOnlyDescendant(ctx.root, saved.tip, tip, currentChangeName)
+      );
       if (saved && tipMatches && saved.contractDigest === contractDigest && JSON.stringify(saved.commands) === JSON.stringify(orderedProvableCommands)
         && saved.allVerifyPassed === true && saved.verifyResults?.length === orderedProvableCommands.length) cachedHit = saved;
     } catch {}
@@ -328,7 +332,7 @@ if (prechecksOk) {
       }
     }
     if (allVerifyPassed && rFile && !workingTreeMode && filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText === '') {
-      try { fs.writeFileSync(rFile, JSON.stringify({ tip, contractDigest, commands: orderedProvableCommands, allVerifyPassed: true, verifyResults, scenTrace, at: Date.now() })); } catch {}
+      try { fs.writeFileSync(rFile, JSON.stringify({ tip, ...(treeSha ? { treeSha } : {}), contractDigest, commands: orderedProvableCommands, allVerifyPassed: true, verifyResults, scenTrace, at: Date.now() })); } catch {}
     }
   }
 }
