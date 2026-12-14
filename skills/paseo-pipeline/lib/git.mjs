@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { realOrResolved, filterDirtyPorcelain, isDocPath } from './paths.mjs';
-import { isPathWithinScopes } from './hook-core.mjs';
+import { isPathWithinScopes, readJsonObject } from './hook-core.mjs';
 
 /**
  * Run git and return the raw result (`status`, `stdout`, `stderr`, `error`).
@@ -126,10 +126,22 @@ export function parseNameStatusZ(raw) {
   return out;
 }
 
+const normalizeTrackPath = (file) => String(file || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+
 const isOverlapTrackable = (file) => {
-  const norm = String(file || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const norm = normalizeTrackPath(file);
   return Boolean(norm) && !norm.startsWith('openspec/') && !norm.startsWith('.superpowers/') && !isDocPath(norm);
 };
+
+const pathsOverlap = (a, b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+
+function guardedScopesForWorktree(wtPath) {
+  const gDir = gitDirOf(wtPath);
+  if (!gDir) return [];
+  const guard = readJsonObject(path.join(gDir, 'paseo-task-guard.json'));
+  if (!guard || guard.readOnly === true || !Array.isArray(guard.scopes)) return [];
+  return [...new Set(guard.scopes.map(normalizeTrackPath).filter(isOverlapTrackable))];
+}
 
 function dirtyPathsForWorktree(wtPath) {
   const { realDirtyLines } = filterDirtyPorcelain(porcelainRaw(wtPath));
@@ -144,8 +156,9 @@ function dirtyPathsForWorktree(wtPath) {
 }
 
 /**
- * Cross-worktree active file overlap radar: compares `targetFiles` (or current worktree's diff vs `base`)
- * against committed + dirty files in all other live worktrees of the same repository.
+ * Cross-worktree active file & reserved-scope overlap radar: compares `targetFiles` (or current
+ * worktree's diff/dirty/guard scopes vs `base`) against committed, dirty, and `paseo-task-guard.json`
+ * reserved scopes across all other live worktrees of the same repository.
  */
 export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targetFiles = null } = {}) {
   const currentRoot = repoTopLevel(cwd);
@@ -153,11 +166,16 @@ export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targe
   const trees = listWorktreesMaybe(currentRoot).filter((wt) => !wt.prunable && wt.path && fs.existsSync(wt.path));
   const baseRef = base || defaultBranchOf(currentRoot) || 'HEAD';
   const primaryRoot = trees[0]?.path ? realOrResolved(trees[0].path) : null;
+  const currentIsPrimary = Boolean(primaryRoot && currentRoot === primaryRoot);
 
   const mineRaw = Array.isArray(targetFiles)
     ? targetFiles
-    : [...diffNamesZ(currentRoot, [`${baseRef}...HEAD`]), ...dirtyPathsForWorktree(currentRoot)];
-  const mine = new Set(mineRaw.map((f) => String(f || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')).filter(isOverlapTrackable));
+    : [
+        ...diffNamesZ(currentRoot, [`${baseRef}...HEAD`]),
+        ...dirtyPathsForWorktree(currentRoot),
+        ...(!currentIsPrimary ? guardedScopesForWorktree(currentRoot) : []),
+      ];
+  const mine = new Set(mineRaw.map(normalizeTrackPath).filter(isOverlapTrackable));
   if (!mine.size) return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: 0, overlaps: [] };
   const mineArr = [...mine];
 
@@ -170,11 +188,22 @@ export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targe
     const isPrimary = primaryRoot && wtRoot === primaryRoot;
     const otherFiles = new Set();
     if (!isPrimary && wt.branch && wt.branch !== baseRef) {
-      for (const f of diffNamesZ(wtRoot, [`${baseRef}...HEAD`])) otherFiles.add(f.replace(/\\/g, '/'));
+      for (const f of diffNamesZ(wtRoot, [`${baseRef}...HEAD`])) otherFiles.add(normalizeTrackPath(f));
     }
-    for (const f of dirtyPathsForWorktree(wtRoot)) otherFiles.add(f);
-    const shared = [...otherFiles].filter((f) => isOverlapTrackable(f) && (mine.has(f) || isPathWithinScopes(f, mineArr))).sort();
-    if (shared.length) overlaps.push({ worktree: wtRoot, branch: wt.branch || (isPrimary ? 'primary' : 'detached'), files: shared });
+    for (const f of dirtyPathsForWorktree(wtRoot)) otherFiles.add(normalizeTrackPath(f));
+    const reservedScopes = !isPrimary ? guardedScopesForWorktree(wtRoot) : [];
+
+    const matchedFiles = [...otherFiles].filter((f) => isOverlapTrackable(f) && (mine.has(f) || isPathWithinScopes(f, mineArr) || mineArr.some((m) => pathsOverlap(f, m))));
+    const matchedReserved = reservedScopes.filter((s) => mineArr.some((m) => pathsOverlap(s, m))).sort();
+    const shared = [...new Set([...matchedFiles, ...matchedReserved])].sort();
+    if (shared.length) {
+      overlaps.push({
+        worktree: wtRoot,
+        branch: wt.branch || (isPrimary ? 'primary' : 'detached'),
+        files: shared,
+        ...(matchedReserved.length ? { reserved: matchedReserved } : {}),
+      });
+    }
   }
   return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: checked, overlaps };
 }

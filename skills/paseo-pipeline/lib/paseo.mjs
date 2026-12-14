@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { realOrResolved } from './paths.mjs';
 import { ROLES, profileIdOf } from './roles.mjs';
 
@@ -59,6 +59,20 @@ function runPaseoJson(args, timeout = 10_000) {
   return { ok, status: res.status ?? 1, res, data, detail };
 }
 
+function runPaseoJsonAsync(args, timeout = 10_000) {
+  return new Promise((resolve) => {
+    execFile('paseo', args, { encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+      const out = String(stdout || '');
+      const errText = String(stderr || '');
+      const data = tryJson(out);
+      const status = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
+      const ok = !error && status === 0;
+      const detail = (errText || error?.message || out || '').trim();
+      resolve({ ok, status, res: { error: error || null, status, stdout: out, stderr: errText }, data, detail });
+    });
+  });
+}
+
 export function listAgents() {
   const r = runPaseoJson(['ls', '--all', '--json']);
   if (!r.ok) return { error: 'cannot resolve agent provider/model from `paseo ls --all --json`' };
@@ -98,11 +112,18 @@ export function listPaseoAgents({ label = null, timeout = 10_000 } = {}) {
   return Array.isArray(r.data) ? { agents: r.data } : { error: 'invalid Paseo agent list' };
 }
 
-export function listPaseoWorkspaces({ timeout = 10_000 } = {}) {
-  const r = runPaseoJson(['workspace', 'ls', '--background', '--json'], timeout);
+function parseWorkspacesList(r) {
   if (!r.ok) return { error: `cannot read Paseo workspaces (\`paseo workspace ls --background --json\`${r.detail ? `: ${r.detail}` : ''})` };
   if (r.data === null) return { error: 'invalid JSON from `paseo workspace ls --background --json`' };
   return Array.isArray(r.data) ? { workspaces: r.data } : { error: 'invalid Paseo workspace list' };
+}
+
+export function listPaseoWorkspaces({ timeout = 10_000 } = {}) {
+  return parseWorkspacesList(runPaseoJson(['workspace', 'ls', '--background', '--json'], timeout));
+}
+
+export async function listPaseoWorkspacesAsync({ timeout = 10_000 } = {}) {
+  return parseWorkspacesList(await runPaseoJsonAsync(['workspace', 'ls', '--background', '--json'], timeout));
 }
 
 export function resolveProfileForRole(roleQuery, { configPath = null, home = null } = {}) {
@@ -115,29 +136,43 @@ export function resolveProfileForRole(roleQuery, { configPath = null, home = nul
   }) || null;
 }
 
-export function ensureLocalWorkspace(dir, { title = null, background = true, timeout = 15_000 } = {}) {
-  const realDir = realOrResolved(dir);
-  const existing = listPaseoWorkspaces({ timeout: Math.min(timeout, 10_000) }).workspaces?.find((ws) => ws?.cwd && realOrResolved(ws.cwd) === realDir);
-  if (existing?.workspaceId) return { ok: true, reused: true, workspaceId: existing.workspaceId, cwd: realDir, workspace: existing };
-  const args = [
+function buildWorkspaceCreateArgs(realDir, { title = null, background = true } = {}) {
+  return [
     'workspace', 'create', '--isolation', 'local', '--path', realDir,
     ...(title ? ['--title', String(title).slice(0, 80)] : []),
     ...(background === true ? ['--background'] : background === false ? ['--no-background'] : []),
     '--json',
   ];
-  const r = runPaseoJson(args, timeout);
+}
+
+function parseWorkspaceCreateResult(r, realDir) {
   return (!r.ok || !r.data?.workspaceId)
     ? { ok: false, error: `paseo workspace create failed: ${r.detail}` }
     : { ok: true, reused: false, workspaceId: r.data.workspaceId, cwd: realDir, workspace: r.data };
 }
 
-export function dispatchPaseoAgent({
+export function ensureLocalWorkspace(dir, { title = null, background = true, timeout = 15_000 } = {}) {
+  const realDir = realOrResolved(dir);
+  const existing = listPaseoWorkspaces({ timeout: Math.min(timeout, 10_000) }).workspaces?.find((ws) => ws?.cwd && realOrResolved(ws.cwd) === realDir);
+  if (existing?.workspaceId) return { ok: true, reused: true, workspaceId: existing.workspaceId, cwd: realDir, workspace: existing };
+  return parseWorkspaceCreateResult(runPaseoJson(buildWorkspaceCreateArgs(realDir, { title, background }), timeout), realDir);
+}
+
+export async function ensureLocalWorkspaceAsync(dir, { title = null, background = true, timeout = 15_000 } = {}) {
+  const realDir = realOrResolved(dir);
+  const listed = await listPaseoWorkspacesAsync({ timeout: Math.min(timeout, 10_000) });
+  const existing = listed.workspaces?.find((ws) => ws?.cwd && realOrResolved(ws.cwd) === realDir);
+  if (existing?.workspaceId) return { ok: true, reused: true, workspaceId: existing.workspaceId, cwd: realDir, workspace: existing };
+  return parseWorkspaceCreateResult(await runPaseoJsonAsync(buildWorkspaceCreateArgs(realDir, { title, background }), timeout), realDir);
+}
+
+function buildDispatchRequest({
   role = null, provider = null, model = null, thinkingOptionId = null, modeId = null,
-  title, prompt, workspaceId = null, cwd = null, labels = null, wait = false, timeout = 30_000, configPath = null,
+  title, prompt, workspaceId = null, cwd = null, labels = null, wait = false, configPath = null,
 } = {}) {
   const prof = !provider && role ? resolveProfileForRole(role, { configPath }) : null;
   const p = provider || prof?.provider;
-  if (!p || !prompt) return { ok: false, error: 'provider (or resolvable role) and prompt are required' };
+  if (!p || !prompt) return { error: 'provider (or resolvable role) and prompt are required' };
   const args = ['run', ...(wait ? [] : ['--no-wait'])];
   const pairs = [
     ['--title', title ? String(title).slice(0, 60) : null],
@@ -151,23 +186,47 @@ export function dispatchPaseoAgent({
   for (const [flag, val] of pairs) if (val) args.push(flag, val);
   for (const [k, v] of Object.entries(labels || {})) if (v !== undefined && v !== null) args.push('--label', `${k}=${v}`);
   args.push('--json', String(prompt));
-  const r = runPaseoJson(args, timeout);
+  return { args };
+}
+
+function parseDispatchResult(r) {
   return (!r.ok || !r.data?.agentId)
     ? { ok: false, error: `paseo run failed: ${r.detail}` }
     : { ok: true, agentId: r.data.agentId, status: r.data.status, data: r.data };
 }
 
-export function waitPaseoAgent(agentId, { timeoutSeconds = 600 } = {}) {
-  const secs = Math.max(1, Math.round(timeoutSeconds));
-  const r = runPaseoJson(['wait', agentId, '--timeout', `${secs}s`, '--json'], (secs + 15) * 1000);
+export function dispatchPaseoAgent(options = {}) {
+  const req = buildDispatchRequest(options);
+  if (req.error) return { ok: false, error: req.error };
+  return parseDispatchResult(runPaseoJson(req.args, options.timeout ?? 30_000));
+}
+
+export async function dispatchPaseoAgentAsync(options = {}) {
+  const req = buildDispatchRequest(options);
+  if (req.error) return { ok: false, error: req.error };
+  return parseDispatchResult(await runPaseoJsonAsync(req.args, options.timeout ?? 30_000));
+}
+
+function parseWaitResult(agentId, r) {
   if (r.res.error || (!r.ok && !r.data)) {
     return { ok: false, agentId, status: 'error', error: (r.res.stderr || r.res.error?.message || 'paseo wait failed').trim() };
   }
   return { ok: r.data?.status === 'idle', agentId: r.data?.agentId || agentId, status: r.data?.status || 'error', message: r.data?.message || '', data: r.data };
 }
 
-export function getPaseoAgentLogs(agentId, { tail = 20, filter = 'text', timeout = 10_000 } = {}) {
-  const r = runPaseoJson(['logs', agentId, '--tail', String(tail), '--filter', filter, '--json'], timeout);
+export function waitPaseoAgent(agentId, { timeoutSeconds = 600 } = {}) {
+  const secs = Math.max(1, Math.round(timeoutSeconds));
+  const r = runPaseoJson(['wait', agentId, '--timeout', `${secs}s`, '--json'], (secs + 15) * 1000);
+  return parseWaitResult(agentId, r);
+}
+
+export async function waitPaseoAgentAsync(agentId, { timeoutSeconds = 600 } = {}) {
+  const secs = Math.max(1, Math.round(timeoutSeconds));
+  const r = await runPaseoJsonAsync(['wait', agentId, '--timeout', `${secs}s`, '--json'], (secs + 15) * 1000);
+  return parseWaitResult(agentId, r);
+}
+
+function parseLogsResult(r) {
   if (!r.ok) return { ok: false, entries: [], lastText: '', error: (r.res.stderr || r.res.error?.message || 'paseo logs failed').trim() };
   const entries = Array.isArray(r.data) ? r.data
     : (Array.isArray(r.data?.entries) ? r.data.entries : String(r.res.stdout || '').split('\n').map(tryJson).filter(Boolean));
@@ -175,14 +234,38 @@ export function getPaseoAgentLogs(agentId, { tail = 20, filter = 'text', timeout
   return { ok: true, entries, lastText: parts.at(-1) || parts.join('\n') };
 }
 
+export function getPaseoAgentLogs(agentId, { tail = 20, filter = 'text', timeout = 10_000 } = {}) {
+  const r = runPaseoJson(['logs', agentId, '--tail', String(tail), '--filter', filter, '--json'], timeout);
+  return parseLogsResult(r);
+}
+
+export async function getPaseoAgentLogsAsync(agentId, { tail = 20, filter = 'text', timeout = 10_000 } = {}) {
+  const r = await runPaseoJsonAsync(['logs', agentId, '--tail', String(tail), '--filter', filter, '--json'], timeout);
+  return parseLogsResult(r);
+}
+
+function parseSendResult(agentId, r) {
+  if (!r.ok || !r.data) return { ok: false, agentId, error: r.detail || 'paseo send failed' };
+  return { ok: true, agentId: r.data.agentId || agentId, status: r.data.status, message: r.data.message || '', data: r.data };
+}
+
 export function sendPaseoPrompt(agentId, prompt, { behavior = null, wait = false, timeout = 30_000 } = {}) {
-  const tmpFile = path.join(os.tmpdir(), `paseo-send-${process.pid}-${Date.now()}.txt`);
+  const tmpFile = path.join(os.tmpdir(), `paseo-send-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
   fs.writeFileSync(tmpFile, String(prompt || ''), 'utf8');
   try {
     const args = ['send', agentId, '--prompt-file', tmpFile, ...(behavior ? ['--behavior', behavior] : []), ...(wait ? [] : ['--no-wait']), '--json'];
-    const r = runPaseoJson(args, timeout);
-    if (!r.ok || !r.data) return { ok: false, agentId, error: r.detail || 'paseo send failed' };
-    return { ok: true, agentId: r.data.agentId || agentId, status: r.data.status, message: r.data.message || '', data: r.data };
+    return parseSendResult(agentId, runPaseoJson(args, timeout));
+  } finally {
+    try { fs.rmSync(tmpFile, { force: true }); } catch {}
+  }
+}
+
+export async function sendPaseoPromptAsync(agentId, prompt, { behavior = null, wait = false, timeout = 30_000 } = {}) {
+  const tmpFile = path.join(os.tmpdir(), `paseo-send-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
+  fs.writeFileSync(tmpFile, String(prompt || ''), 'utf8');
+  try {
+    const args = ['send', agentId, '--prompt-file', tmpFile, ...(behavior ? ['--behavior', behavior] : []), ...(wait ? [] : ['--no-wait']), '--json'];
+    return parseSendResult(agentId, await runPaseoJsonAsync(args, timeout));
   } finally {
     try { fs.rmSync(tmpFile, { force: true }); } catch {}
   }

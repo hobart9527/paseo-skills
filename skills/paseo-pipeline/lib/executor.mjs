@@ -17,14 +17,15 @@ import { runShell } from './verify-runner.mjs';
 import { recordReview } from './review-record.mjs';
 import { recordEvent } from './telemetry.mjs';
 import {
-  ensureLocalWorkspace, dispatchPaseoAgent, waitPaseoAgent,
-  sendPaseoPrompt, getPaseoAgentLogs, resolveProfileForRole, parseReviewVerdict,
+  ensureLocalWorkspaceAsync, dispatchPaseoAgentAsync, waitPaseoAgentAsync,
+  sendPaseoPromptAsync, getPaseoAgentLogsAsync, resolveProfileForRole, parseReviewVerdict,
 } from './paseo.mjs';
 
 const execFileAsync = promisify(execFile);
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const script = (name) => path.join(SKILL_DIR, name);
 const RECOVERABLE_WORKER_EXIT = new Set([1, 20, 30, 31, 34, 36, 38, 39]);
+const IN_PLACE_STEER_EXITS = new Set([1, 20, 30, 31, 34, 36, 39]);
 const ROLE_LABELS = { gongbu: 'gongbu', gaogong: 'gaogong', jiangzuo: 'jiangzuo', ceshi: 'ceshi' };
 
 const HINT_BY_CODE = {
@@ -49,9 +50,15 @@ async function runNodeAsync(scriptPath, args, { cwd, env } = {}) {
     const { stdout, stderr } = await execFileAsync(process.execPath, [scriptPath, ...args], {
       cwd, encoding: 'utf8', env: env ? { ...process.env, ...env } : process.env, maxBuffer: 4 * 1024 * 1024,
     });
-    return { status: 0, stdout: stdout || '', stderr: stderr || '' };
+    const out = stdout || '';
+    let json = null;
+    if (args.includes('--json') && out) try { json = JSON.parse(out); } catch {}
+    return { status: 0, stdout: out, stderr: stderr || '', json };
   } catch (err) {
-    return { status: typeof err.code === 'number' ? err.code : 1, stdout: err.stdout || '', stderr: err.stderr || err.message || '' };
+    const out = err.stdout || '';
+    let json = null;
+    if (args.includes('--json') && out) try { json = JSON.parse(out); } catch {}
+    return { status: typeof err.code === 'number' ? err.code : 1, stdout: out, stderr: err.stderr || err.message || '', json };
   }
 }
 
@@ -64,11 +71,11 @@ export function resolveExecutionMode(changeDir, requestedMode = 'auto') {
 }
 
 const defaultPaseoDriver = () => ({
-  ensureWorkspace: ensureLocalWorkspace,
-  dispatchAgent: dispatchPaseoAgent,
-  waitAgent: waitPaseoAgent,
-  sendPrompt: sendPaseoPrompt,
-  getAgentLogs: getPaseoAgentLogs,
+  ensureWorkspace: ensureLocalWorkspaceAsync,
+  dispatchAgent: dispatchPaseoAgentAsync,
+  waitAgent: waitPaseoAgentAsync,
+  sendPrompt: sendPaseoPromptAsync,
+  getAgentLogs: getPaseoAgentLogsAsync,
 });
 
 function buildSteerMessage({ task, checkResult, strictOracle }) {
@@ -142,7 +149,7 @@ async function tryDeterministicHeal({ task, change, taskWorktree, baseSha, origi
   }
 
   if (checkRes.status === 36) {
-    const hyd = runNodeSync(script('pipeline-run.mjs'), ['hydrate', taskWorktree, '--json'], { cwd: taskWorktree });
+    const hyd = await runNodeAsync(script('pipeline-run.mjs'), ['hydrate', taskWorktree, '--json'], { cwd: taskWorktree });
     return hyd.status === 0 && hyd.json?.ok ? 'hydrate_deps' : null;
   }
 
@@ -226,7 +233,7 @@ async function runSingleTask({
   const healedAll = [];
 
   if (initialBriefKind === 'tester' && (!customMode || driver.supportsRedPhase === true)) {
-    const redBrief = runNodeSync(script('brief.mjs'), ['tester', '--change', change, '--repo', repoRoot, '--task', task.id, '--base', baseSha || 'HEAD', '--json'], { cwd: repoRoot });
+    const redBrief = await runNodeAsync(script('brief.mjs'), ['tester', '--change', change, '--repo', repoRoot, '--task', task.id, '--base', baseSha || 'HEAD', '--json'], { cwd: repoRoot });
     const redPrompt = redBrief.json?.prompt || `Write failing Red tests for ${task.id}: ${task.title}`;
     if (customMode) {
       await driver.runTask({
@@ -242,7 +249,7 @@ async function runSingleTask({
       }
     }
     if (!dispatchErr) {
-      const rePrep = runNodeSync(script('pipeline-run.mjs'), ['prepare-task', intChangeDir, task.id, '--worktree-root', worktreeRoot, '--json'], { cwd: taskWorktree });
+      const rePrep = await runNodeAsync(script('pipeline-run.mjs'), ['prepare-task', intChangeDir, task.id, '--worktree-root', worktreeRoot, '--json'], { cwd: taskWorktree });
       if (rePrep.json?.role && rePrep.json.role !== 'ceshi') activeRole = rePrep.json.role;
     }
   } else if (activeRole === 'ceshi' && customMode && !driver.supportsRedPhase) {
@@ -251,23 +258,23 @@ async function runSingleTask({
 
   const briefRoot = briefRepoRoot || repoRoot;
   let cachedInitialPrompt = typeof initialPrompt === 'string' && initialPrompt.trim() ? initialPrompt : null;
-  const renderWorkerBrief = () => {
+  const renderWorkerBrief = async () => {
     if (cachedInitialPrompt) {
       const p = cachedInitialPrompt;
       cachedInitialPrompt = null;
       return p;
     }
-    const res = runNodeSync(script('brief.mjs'), ['worker', '--change', change, '--repo', briefRoot, '--task', task.id, '--base', baseSha || 'HEAD', '--json'], { cwd: briefRoot });
+    const res = await runNodeAsync(script('brief.mjs'), ['worker', '--change', change, '--repo', briefRoot, '--task', task.id, '--base', baseSha || 'HEAD', '--json'], { cwd: briefRoot });
     if (res.json?.prompt) return res.json.prompt;
     if (briefRoot !== repoRoot) {
-      const fallback = runNodeSync(script('brief.mjs'), ['worker', '--change', change, '--repo', repoRoot, '--task', task.id, '--base', baseSha || 'HEAD', '--json'], { cwd: repoRoot });
+      const fallback = await runNodeAsync(script('brief.mjs'), ['worker', '--change', change, '--repo', repoRoot, '--task', task.id, '--base', baseSha || 'HEAD', '--json'], { cwd: repoRoot });
       if (fallback.json?.prompt) return fallback.json.prompt;
     }
     return `Implement ${task.id}: ${task.title}\nScope: ${task.scope.join(', ')}\nVerify: ${task.verify}`;
   };
 
   if (!dispatchErr) {
-    const briefPrompt = renderWorkerBrief();
+    const briefPrompt = await renderWorkerBrief();
     if (customMode) {
       lastOutcome = await driver.runTask({
         task, change, worktree: taskWorktree, branch: taskBranch, base: baseSha,
@@ -305,25 +312,37 @@ async function runSingleTask({
   let steered = 0;
   while (checkRes.status !== 0 && RECOVERABLE_WORKER_EXIT.has(checkRes.status) && steered < maxSteers) {
     steered += 1;
-    if (activeRole !== 'gaogong') {
+    const canSteerInPlace = steered === 1 && IN_PLACE_STEER_EXITS.has(checkRes.status);
+    let newlyEscalated = false;
+    if (!canSteerInPlace && activeRole !== 'gaogong') {
       activeRole = 'gaogong';
       escalated = true;
+      newlyEscalated = true;
     }
     const steerFeedback = buildSteerMessage({ task, checkResult: checkRes, strictOracle });
     if (customMode) {
       lastOutcome = await driver.runTask({
         task, change, worktree: taskWorktree, branch: taskBranch, base: baseSha,
-        brief: renderWorkerBrief(), attempt: 1 + steered, phase: 'impl', role: activeRole, steerFeedback, strictOracle, escalated,
+        brief: await renderWorkerBrief(), attempt: 1 + steered, phase: 'impl', role: activeRole, steerFeedback, strictOracle, escalated,
       });
       if (lastOutcome?.agentId) agentId = lastOutcome.agentId;
-    } else if (escalated) {
-      const escDisp = await dispatchPaseoRole({ driver, roleName: 'gaogong', task, change, taskWorktree, prompt: `${renderWorkerBrief()}\n\n${steerFeedback}` });
-      if (escDisp.ok) {
-        agentId = escDisp.agentId;
-        await driver.waitAgent(agentId, { timeoutSeconds: pollTimeoutSec });
-      }
     } else {
-      await driver.sendPrompt(agentId, steerFeedback, { wait: true });
+      let steeredLive = false;
+      if (!newlyEscalated && agentId && typeof driver.sendPrompt === 'function') {
+        const sent = await driver.sendPrompt(agentId, steerFeedback, { wait: true, timeout: (pollTimeoutSec + 15) * 1000 });
+        steeredLive = sent?.ok !== false;
+      }
+      if (!steeredLive) {
+        if (activeRole !== 'gaogong') {
+          activeRole = 'gaogong';
+          escalated = true;
+        }
+        const escDisp = await dispatchPaseoRole({ driver, roleName: activeRole, task, change, taskWorktree, prompt: `${await renderWorkerBrief()}\n\n${steerFeedback}` });
+        if (escDisp.ok) {
+          agentId = escDisp.agentId;
+          await driver.waitAgent(agentId, { timeoutSeconds: pollTimeoutSec });
+        }
+      }
     }
     checkRes = await runHealLoop(await runNodeAsync(script('worker-check.mjs'), wcArgs, { cwd: taskWorktree }));
   }
@@ -386,7 +405,7 @@ async function runFullAutoFinalClosure({
         reviewerId = disp.agentId;
         const waited = await driver.waitAgent(disp.agentId, { timeoutSeconds: pollTimeoutSec });
         if (!waited?.ok) dispatchErr = waited?.error || waited?.message || 'wait failed';
-        const logs = driver.getAgentLogs ? driver.getAgentLogs(disp.agentId, { tail: 20, filter: 'text' }) : { lastText: '' };
+        const logs = driver.getAgentLogs ? await driver.getAgentLogs(disp.agentId, { tail: 20, filter: 'text' }) : { lastText: '' };
         rawText = logs?.lastText || waited?.message || '';
       }
     }
@@ -522,7 +541,8 @@ export async function runExecute({
   }
   if (!freezeOk) return failOut({ route: freezeSummary.route ?? null, blocking: freezeSummary.blocking || [], error: `freeze-check rejected ${change} (${resolvedMode})` });
 
-  const prepInt = runNodeSync(script('pipeline-run.mjs'), ['prepare-integration', absChangeDir, '--hydrate', '--json'], { cwd: originRoot });
+  const runStartedAt = Date.now();
+  const prepInt = await runNodeAsync(script('pipeline-run.mjs'), ['prepare-integration', absChangeDir, '--hydrate', '--json'], { cwd: originRoot });
   const intWorktreeRaw = prepInt.json?.worktree || prepInt.json?.integrationWorktree;
   if (prepInt.status !== 0 || !intWorktreeRaw) return failOut({ error: `prepare-integration failed: ${prepInt.stderr || prepInt.stdout}` });
 
@@ -614,7 +634,7 @@ export async function runExecute({
         const task = byId.get(tid);
         if (!task || [...inFlightTasks.values()].some((runningTask) => scopesClash(task, runningTask))) continue;
 
-        const prepTask = runNodeSync(script('pipeline-run.mjs'), ['prepare-task', intChangeDir, tid, '--worktree-root', worktreeRoot, '--hydrate', '--json'], { cwd: intWorktree });
+        const prepTask = await runNodeAsync(script('pipeline-run.mjs'), ['prepare-task', intChangeDir, tid, '--worktree-root', worktreeRoot, '--hydrate', '--json'], { cwd: intWorktree });
         if (prepTask.status !== 0 || !prepTask.json?.worktree) {
           stalledReason = `prepare-task failed for ${tid}: ${prepTask.stderr || prepTask.stdout}`;
           break;
@@ -723,9 +743,33 @@ export async function runExecute({
     }
   }
 
+  const runOk = !stalledReason && (once ? true : (allDone && (closure ? closure.ok : true)));
+  const durationMs = Math.max(0, Date.now() - runStartedAt);
+  const taskWallSumMs = dispatchTimeline.reduce((sum, item) => (
+    typeof item.startedAt === 'number' && typeof item.finishedAt === 'number' && item.finishedAt >= item.startedAt
+      ? sum + (item.finishedAt - item.startedAt)
+      : sum
+  ), 0);
+  const speedupX = taskWallSumMs > 0 && durationMs > 0
+    ? Number((taskWallSumMs / durationMs).toFixed(2))
+    : null;
+  if (!once) {
+    recordEvent('execute_run', {
+      tier: resolvedMode === 'light' ? '2' : '3',
+      ok: runOk,
+      verdict: resolvedMode,
+      reasonCode: stalledReason ? 'stalled' : (runOk ? 'completed' : 'failed'),
+      count: taskOutcomes.length,
+      durationMs,
+      ...(speedupX !== null ? { speedupX } : {}),
+      repo: originRoot,
+    }, { cwd: originRoot });
+  }
+
   return {
-    ok: !stalledReason && (once ? true : (allDone && (closure ? closure.ok : true))),
+    ok: runOk,
     mode: resolvedMode, route: freezeSummary.route ?? null, change, repo: originRoot,
     integrationWorktree: intWorktree, wavesExecuted, taskOutcomes, dispatchTimeline, allDone, stalledReason, closure,
+    metrics: { durationMs, taskWallSumMs, speedupX },
   };
 }

@@ -604,7 +604,10 @@ if (command === 'acceptance') {
     if (s.cp2Merge.total) lines.push(`- cp2_merge: total=${s.cp2Merge.total} pass=${s.cp2Merge.pass} fail=${s.cp2Merge.fail} drift_synced=${s.cp2Merge.driftSynced}`);
     if (s.reviews.total) lines.push(`- reviews: total=${s.reviews.total} pass=${s.reviews.pass} blocked=${s.reviews.blocked} incomplete=${s.reviews.incomplete} human_accept=${s.reviews.humanAccept}`);
     if (s.fanout?.evals || s.fanout?.runs) lines.push(`- fanout: evals=${s.fanout.evals} (parallel=${s.fanout.parallelRecommended}, serial=${s.fanout.serialRecommended}) runs=${s.fanout.runs} (pass=${s.fanout.passed}, fail=${s.fanout.failed})`);
-    if (s.slices?.dispatched || s.slices?.prepared) lines.push(`- slices: dispatched=${s.slices.dispatched} prepared=${s.slices.prepared}`);
+    if (s.execute?.runs) lines.push(`- execute: runs=${s.execute.runs} (pass=${s.execute.passed}, fail=${s.execute.failed})${s.execute.p50Ms !== null ? ` p50=${(s.execute.p50Ms / 1000).toFixed(1)}s` : ''}${s.execute.avgSpeedupX !== null ? ` avg_speedup=${s.execute.avgSpeedupX}x` : ''}`);
+    if (s.slices?.dispatched || s.slices?.prepared || s.slices?.landed || s.slices?.landFailed) {
+      lines.push(`- slices: dispatched=${s.slices.dispatched} prepared=${s.slices.prepared} landed=${s.slices.landed} failed=${s.slices.landFailed}${s.slices.landP50Ms !== null ? ` land_p50=${(s.slices.landP50Ms / 1000).toFixed(1)}s` : ''}`);
+    }
     if (s.worktreeOverlap?.overlapsDetected) lines.push(`- worktree_overlap: detected=${s.worktreeOverlap.overlapsDetected}`);
     const ns = s.northStar || {};
     const nsItems = [['tier2_pass', ns.tier2PassRate], ['worker_pass', ns.workerFirstPassRate], ['merge_pass', ns.mergePassRate], ['tier3_handoff', ns.tier3HandoffRate]].filter(([, v]) => v !== null).map(([k, v]) => `${k}=${v}%`);

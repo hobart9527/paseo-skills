@@ -85,6 +85,7 @@ export function dispatchSlice({
   installHooksFn = null,
   driver = null,
 } = {}) {
+  const startedAt = Date.now();
   const cleanSlug = String(slug || '').trim();
   if (!cleanSlug || !VALID_SLUG.test(cleanSlug)) {
     return { ok: false, code: 2, stage: 'validate', error: `invalid slice slug "${cleanSlug}" (expected [a-z0-9][a-z0-9._-]{0,47})` };
@@ -206,7 +207,10 @@ export function dispatchSlice({
   const labels = { 'pipeline.slice': cleanSlug, 'pipeline.role': cleanRole };
 
   if (prepareOnly) {
-    recordEvent('slice_dispatch', { tier: '2', ok: true, verdict: 'prepared', repo: originRoot }, { cwd: originRoot });
+    recordEvent('slice_dispatch', {
+      tier: '2', ok: true, verdict: 'prepared', count: scopes.length,
+      durationMs: Math.max(0, Date.now() - startedAt), repo: originRoot,
+    }, { cwd: originRoot });
     return {
       ok: true, prepared: true, slug: cleanSlug, branch, base: baseBranch, worktree: wtPath,
       createdBranch, createdWorktree, role: cleanRole, scopes, verifyCommands, guardPath, hydration,
@@ -232,7 +236,10 @@ export function dispatchSlice({
   if (!disp?.ok) {
     return { ok: false, code: 1, stage: 'dispatch', slug: cleanSlug, branch, worktree: wtPath, workspaceId: ws.workspaceId, error: disp?.error || 'dispatchPaseoAgent failed' };
   }
-  recordEvent('slice_dispatch', { tier: '2', ok: true, verdict: 'dispatched', repo: originRoot }, { cwd: originRoot });
+  recordEvent('slice_dispatch', {
+    tier: '2', ok: true, verdict: 'dispatched', count: scopes.length,
+    durationMs: Math.max(0, Date.now() - startedAt), repo: originRoot,
+  }, { cwd: originRoot });
   return {
     ok: true,
     dispatched: true,
@@ -261,6 +268,7 @@ export function landSlice({
   timeout = null,
   cwd = process.cwd(),
 } = {}) {
+  const startedAt = Date.now();
   const root = repoTopLevel(path.resolve(cwd));
   if (!root) return { ok: false, code: 3, stage: 'validate', error: `not a git repository: ${cwd}` };
   const originRoot = primaryWorktree(root) || root;
@@ -287,15 +295,29 @@ export function landSlice({
   let shipData = null;
   try { shipData = JSON.parse(shipRes.stdout || '{}'); } catch {}
   if (shipRes.status !== 0 || !shipData?.ok) {
+    const failStage = shipData?.stage || 'tier2-ship';
+    recordEvent('slice_land', {
+      tier: '2', ok: false, verdict: 'failed', reasonCode: failStage,
+      durationMs: Math.max(0, Date.now() - startedAt), repo: originRoot,
+    }, { cwd: originRoot });
     return {
       ok: false,
       code: shipRes.status ?? 1,
-      stage: shipData?.stage || 'tier2-ship',
+      stage: failStage,
       branch: targetBranch,
       base: baseBranch,
       ship: shipData,
       error: shipData?.error || (shipRes.stderr || shipRes.stdout || 'tier2-ship failed').trim(),
     };
+  }
+
+  // Release the slice's reserved guard lock even when --cleanup is omitted, so subsequent slices
+  // are not blocked by an already-landed worktree.
+  if (wtPath && wtPath !== originRoot) {
+    const gDir = gitDirOf(wtPath);
+    if (gDir) {
+      try { fs.rmSync(path.join(gDir, 'paseo-task-guard.json'), { force: true }); } catch {}
+    }
   }
 
   let cleaned = null;
@@ -306,6 +328,10 @@ export function landSlice({
     const deletedBranch = runGit(originRoot, ['branch', '-d', targetBranch]).status === 0;
     cleaned = { removedWorktree, deletedBranch };
   }
+  recordEvent('slice_land', {
+    tier: '2', ok: true, verdict: 'landed', reasonCode: 'clean',
+    durationMs: Math.max(0, Date.now() - startedAt), repo: originRoot,
+  }, { cwd: originRoot });
   return {
     ok: true,
     stage: 'landed',

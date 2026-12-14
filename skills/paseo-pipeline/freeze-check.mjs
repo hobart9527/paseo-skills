@@ -727,8 +727,9 @@ if (!light && graphValid && !openHardDecisionBlock && substantiveIds.size >= 4
     ? `ADVISORY_LOW_ROI_HANDOFF: netSpeedup=${concurrency.netSpeedup} (< 1.0 after ${concurrency.overheadMin}m Tier 3 overhead); routing to Tier 2 handoff (or use \`pipeline-run.mjs fanout\`)`
     : `ADVISORY_LOW_ROI_HANDOFF: substantiveMaxWidth=${substantiveMaxWidth} with weightedSpeedup=${weighted} (< ${reqSpeedup}); routing to Tier 2 handoff (use Tier 2 slices (serial, or <=2 disjoint vertical slices with frozen/no shared interfaces) or widen parallelism to >=${reqSpeedup}x)`);
 }
-if (!light && graphValid && concurrency && concurrency.recommend === 'serial' && roiMet) {
-  advisories.push(`ADVISORY_NET_SPEEDUP_LOW: netSpeedup=${concurrency.netSpeedup} (after ${concurrency.overheadMin}m fixed overhead; reason=${concurrency.reason}) — consider Tier 2 or \`pipeline-run.mjs fanout\` instead of heavy Tier 3`);
+const marginalNetRoi = Boolean(!light && graphValid && concurrency && concurrency.recommend === 'serial' && roiMet);
+if (marginalNetRoi) {
+  advisories.push(`ADVISORY_NET_SPEEDUP_LOW: marginal netSpeedup=${concurrency.netSpeedup}x (below ${concurrency.thresholds.minNetSpeedup}x target after ${concurrency.overheadMin}m Tier 3 overhead; reason=${concurrency.reason}) — route=pipeline allowed, or prefer Tier 2 \`dispatch-slice\` / \`fanout\` for lower ceremony`);
 }
 const route = graphValid
   ? (openHardDecisionBlock ? null : (light ? (lightParallelMet ? 'parallel-tier2' : 'handoff') : (roiMet ? 'pipeline' : 'handoff')))
@@ -753,7 +754,8 @@ const summary = {
   criticalChain,
   speedup,
   weightedSpeedup: weighted,
-  ...(light || explain ? { netSpeedup, concurrency } : {}),
+  ...(light || explain || marginalNetRoi ? { netSpeedup } : {}),
+  ...(light || explain ? { concurrency } : {}),
   weightedSpeedupMeaning: 'unmeasured worker implementation weights; excludes coordination and FINAL review',
   route,
   blocking: [...new Set(blocking)],
@@ -766,9 +768,18 @@ emitFreezeResult(summary, {
   afterText: (s) => {
     console.log(`[freeze-check] ${s.change}${light ? ' (light)' : ''}`);
     if (graphValid) {
-      console.log(`tasks=${tasks.length} waves=${waveList.length} maxWidth=${maxWidth} criticalPath=${waveList.length}${(light || explain) && netSpeedup !== null ? ` netSpeedup=${netSpeedup}` : ''}`);
+      console.log(`tasks=${tasks.length} waves=${waveList.length} maxWidth=${maxWidth} criticalPath=${waveList.length}${(light || explain || marginalNetRoi) && netSpeedup !== null ? ` netSpeedup=${netSpeedup}` : ''}`);
       console.log('maxWidth is a wave-width heuristic, not exact maximum concurrency; weighted estimates are unmeasured.');
-      console.log(`[ROUTE] ${route}${openHardDecisionBlock ? ': undecided hard decision; resolve OPEN-DECISION' : route === 'pipeline' ? ': wave-width gate met' : route === 'parallel-tier2' ? ': light parallel Tier 2 gate met' : ': wave-width/task-count gate not met; use Tier 2 handoff'}`);
+      const routeDetail = openHardDecisionBlock
+        ? 'undecided hard decision; resolve OPEN-DECISION'
+        : route === 'pipeline'
+          ? (marginalNetRoi
+            ? `marginal netSpeedup=${netSpeedup}x; consider Tier 2 dispatch-slice/fanout for lower overhead`
+            : 'wave-width gate met')
+          : route === 'parallel-tier2'
+            ? 'light parallel Tier 2 gate met'
+            : 'wave-width/task-count gate not met; use Tier 2 handoff';
+      console.log(`[ROUTE] ${route}: ${routeDetail}`);
       for (const wave of waveList) console.log(`WAVE ${wave.wave}: ${wave.ids.join(', ')}`);
       console.log(`CRITICAL ${criticalChain.map((step) => (step.via ? `-${step.via}-> ` : '') + step.id).join(' ')}`);
     } else console.log('[ROUTE] invalid: task graph invalid; fix graph errors before routing');

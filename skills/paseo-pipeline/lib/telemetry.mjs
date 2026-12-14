@@ -7,7 +7,7 @@ import path from 'node:path';
 const MAX_BYTES = 200;
 const DAY_MS = 86_400_000;
 const STRING_KEYS = ['verdict', 'action', 'reasonCode', 'subCode', 'tier', 'role', 'repo'];
-const NUM_KEYS = ['exit', 'durationMs', 'count', 'unprovableCount', 'scorePct'];
+const NUM_KEYS = ['exit', 'durationMs', 'count', 'unprovableCount', 'scorePct', 'speedupX'];
 
 export const SAFETY_INVARIANT_RULES = [
   'builtin_agent_review', 'worker_nested_dispatch', 'tier3_per_task_review',
@@ -150,7 +150,8 @@ export function summarizeTelemetry({ days = 7, file = null } = {}) {
     mergeTask: { total: 0, pass: 0, fail: 0 }, cp2Merge: { total: 0, pass: 0, fail: 0, driftSynced: 0 },
     reviews: { total: 0, pass: 0, blocked: 0, incomplete: 0, humanAccept: 0 },
     fanout: { evals: 0, parallelRecommended: 0, serialRecommended: 0, runs: 0, passed: 0, failed: 0 },
-    slices: { dispatched: 0, prepared: 0 },
+    execute: { runs: 0, passed: 0, failed: 0, p50Ms: null, avgSpeedupX: null },
+    slices: { dispatched: 0, prepared: 0, landed: 0, landFailed: 0, landP50Ms: null },
     worktreeOverlap: { checks: 0, overlapsDetected: 0 },
     northStar: {
       tier2PassRate: null, workerFirstPassRate: null, mergePassRate: null,
@@ -167,6 +168,9 @@ export function summarizeTelemetry({ days = 7, file = null } = {}) {
   let unknownRepoCount = 0;
   const mutationScores = [];
   const verifyDurations = [];
+  const executeDurations = [];
+  const executeSpeedups = [];
+  const sliceLandDurations = [];
   const VERIFY_KEYS = { PASS: 'pass', REVIEW_REQUIRED: 'reviewRequired', FAIL: 'fail' };
 
   for (const line of raw.split('\n')) {
@@ -225,9 +229,18 @@ export function summarizeTelemetry({ days = 7, file = null } = {}) {
     } else if (ev === 'fanout_run') {
       summary.fanout.runs += 1;
       summary.fanout[e.ok === true ? 'passed' : 'failed'] += 1;
+    } else if (ev === 'execute_run') {
+      summary.execute.runs += 1;
+      summary.execute[e.ok === true ? 'passed' : 'failed'] += 1;
+      if (typeof e.durationMs === 'number' && Number.isFinite(e.durationMs) && e.durationMs >= 0) executeDurations.push(e.durationMs);
+      if (typeof e.speedupX === 'number' && Number.isFinite(e.speedupX) && e.speedupX > 0) executeSpeedups.push(e.speedupX);
     } else if (ev === 'slice_dispatch') {
       if (e.verdict === 'dispatched') summary.slices.dispatched += 1;
       else if (e.verdict === 'prepared') summary.slices.prepared += 1;
+    } else if (ev === 'slice_land') {
+      if (e.ok === true || e.verdict === 'landed') summary.slices.landed += 1;
+      else summary.slices.landFailed += 1;
+      if (typeof e.durationMs === 'number' && Number.isFinite(e.durationMs) && e.durationMs >= 0) sliceLandDurations.push(e.durationMs);
     } else if (ev === 'worktree_overlap') {
       summary.worktreeOverlap.checks += 1;
       if ((e.count || 0) > 0) summary.worktreeOverlap.overlapsDetected += 1;
@@ -239,6 +252,17 @@ export function summarizeTelemetry({ days = 7, file = null } = {}) {
     summary.verify.p50Ms = percentile(verifyDurations, 0.5);
     summary.verify.p90Ms = percentile(verifyDurations, 0.9);
     summary.verify.maxMs = Math.round(verifyDurations[verifyDurations.length - 1]);
+  }
+  if (executeDurations.length > 0) {
+    executeDurations.sort((a, b) => a - b);
+    summary.execute.p50Ms = percentile(executeDurations, 0.5);
+  }
+  if (executeSpeedups.length > 0) {
+    summary.execute.avgSpeedupX = Number((executeSpeedups.reduce((a, b) => a + b, 0) / executeSpeedups.length).toFixed(2));
+  }
+  if (sliceLandDurations.length > 0) {
+    sliceLandDurations.sort((a, b) => a - b);
+    summary.slices.landP50Ms = percentile(sliceLandDurations, 0.5);
   }
   if (mutationScores.length > 0) {
     summary.oracle.mutationRuns = mutationScores.length;

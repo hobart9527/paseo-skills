@@ -249,6 +249,8 @@ export async function runFanout({
     ok: Boolean(execRes.ok),
     reasonCode: execRes.ok ? 'completed' : 'failed',
     count: parsed.slices.length,
+    ...(typeof execRes.metrics?.durationMs === 'number' ? { durationMs: execRes.metrics.durationMs } : {}),
+    ...(typeof execRes.metrics?.speedupX === 'number' ? { speedupX: execRes.metrics.speedupX } : {}),
     repo: originRoot,
   }, { cwd: originRoot });
 
