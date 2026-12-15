@@ -92,15 +92,66 @@ test('serverId one or two edits from this host is a typo and is stripped; distan
   assert.deepEqual(guard({ tool_name: 'mcp__paseo__list_agents', tool_input: { serverId: 'srv_Remote123456' } }, { PASEO_HOME }), {});
 });
 
-test('create_agent: bare provider is denied with the valid provider/model pairs', (t) => {
+test('create_agent: bare provider is denied with its own provider/model pairs, not every profile', (t) => {
   const PASEO_HOME = paseoHome(t);
   const out = guard({ tool_name: 'mcp__paseo__create_agent', tool_input: { provider: 'claude', title: 't', initialPrompt: 'p' } }, { PASEO_HOME });
   assert.equal(out.permissionDecision, 'deny');
   assert.match(out.permissionDecisionReason, /claude\/flash/);
-  assert.match(out.permissionDecisionReason, /codex\/gpt/);
+  assert.doesNotMatch(out.permissionDecisionReason, /codex\/gpt/);
 });
 
-test('create_agent: bare provider auto-resolves only on explicit model or unambiguous role in title/intro', (t) => {
+test('create_agent: a bare provider with no role anywhere in the call stands in for the default implementer', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tool-guard-bare-default-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const PASEO_HOME = path.join(tmp, 'home');
+  fs.mkdirSync(PASEO_HOME);
+  // Mirrors the live config: five profiles share provider "claude" across four models.
+  fs.writeFileSync(path.join(PASEO_HOME, 'config.json'), JSON.stringify({ daemon: { agentProfiles: [
+    { id: 'agent_profile_shangshu', name: '协调（尚书）', provider: 'claude', model: 'flash', modeId: 'bypassPermissions', thinkingOptionId: 'high' },
+    { id: 'agent_profile_chanpin', name: '调研（中书）', provider: 'antigravity', model: 'gemini-4-hydrogen', modeId: 'full-access' },
+    { id: 'agent_profile_gongbu', name: '开发（工部）', provider: 'claude', model: 'flash', modeId: 'auto', thinkingOptionId: 'high' },
+    { id: 'agent_profile_gaogong', name: '攻坚（高工）', provider: 'claude', model: 'glm', modeId: 'auto' },
+    { id: 'agent_profile_anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt', modeId: 'full-access' },
+    { id: 'agent_profile_jiangzuo', name: '界面（将作）', provider: 'claude', model: 'kimi', modeId: 'auto' },
+  ] } }));
+  const tel = path.join(tmp, 'metrics.jsonl');
+  const call = (tool_input) => guard({ tool_name: 'mcp__paseo__create_agent', tool_input: { initialPrompt: 'p', ...tool_input } }, { PASEO_HOME, PIPELINE_TELEMETRY_FILE: tel, state: tmp });
+  const GONGBU = { provider: 'claude/flash', initialPrompt: 'p', settings: { modeId: 'auto', thinkingOptionId: 'high' } };
+
+  // The real calls that hit this deny, in the shape the model sent them.
+  const implement = call({ provider: 'claude', title: '实现钉钉审批类型区分', settings: { modeId: 'auto', thinkingOptionId: 'high' } });
+  assert.equal(implement.permissionDecision, 'allow');
+  assert.deepEqual(implement.updatedInput, { ...GONGBU, title: '实现钉钉审批类型区分' });
+
+  // "复审修复" fixes review findings; the write word wins, and gongbu (not shangshu, which shares the pair) is pinned.
+  const fixFindings = call({ provider: 'claude', title: '财务 P1 复审修复（3 项）' });
+  assert.equal(fixFindings.permissionDecision, 'allow');
+  assert.deepEqual(fixFindings.updatedInput, { ...GONGBU, title: '财务 P1 复审修复（3 项）' });
+
+  // A review is not guessed onto a writer: the deny names the reviewer to retry with, first.
+  const review = call({ provider: 'claude', title: '独立评审 validation UX 改动', settings: { features: {} } });
+  assert.equal(review.permissionDecision, 'deny');
+  assert.match(review.permissionDecisionReason, /^create_agent provider "claude" names no role.*Retry with provider: "anchasi" for an independent review \(codex\/gpt\), provider: "gongbu"/);
+
+  // A role named under another provider, the caller's own settings matching a different profile, a pipeline
+  // dispatch that lost its role, and a provider without the default implementer are all conflicts.
+  const otherProvider = call({ provider: 'claude', title: 'Auth scope', initialPrompt: '你是 chanpin，只读调研鉴权边界。' });
+  assert.equal(otherProvider.permissionDecision, 'deny');
+  assert.match(otherProvider.permissionDecisionReason, /names chanpin 调研（中书）=antigravity\/gemini-4-hydrogen, which is not a claude profile\. Retry with provider: "chanpin"/);
+  const shangshuSettings = call({ provider: 'claude', title: '实现钉钉审批类型区分', settings: { modeId: 'bypassPermissions', thinkingOptionId: 'high' } });
+  assert.equal(shangshuSettings.permissionDecision, 'deny');
+  assert.match(shangshuSettings.permissionDecisionReason, /Other claude profiles: shangshu 协调（尚书）=claude\/flash/);
+  assert.equal(call({ provider: 'claude', title: '[Pipeline] FULL c1', labels: { 'pipeline.change': 'c1' } }).permissionDecision, 'deny');
+  const noImplementer = call({ provider: 'codex', title: '整理发票类型' });
+  assert.equal(noImplementer.permissionDecision, 'deny');
+  assert.match(noImplementer.permissionDecisionReason, /matches 1 profile\. Retry with provider: "gongbu" for implementation \(claude\/flash\)/);
+
+  // The assumption is measurable apart from an explicit role, so a wrong guess can be found in telemetry.
+  const binds = fs.readFileSync(tel, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.reasonCode === 'role_late_bind');
+  assert.deepEqual(binds.map((e) => e.subCode), ['role_assumed_default', 'role_assumed_default']);
+});
+
+test('create_agent: bare provider auto-resolves on an explicit model or an unambiguous role in title/intro', (t) => {
   const PASEO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'tool-guard-multi-codex-'));
   t.after(() => fs.rmSync(PASEO_HOME, { recursive: true, force: true }));
   fs.writeFileSync(path.join(PASEO_HOME, 'config.json'), JSON.stringify({ daemon: { agentProfiles: [
@@ -159,6 +210,8 @@ test('create_agent: bare provider auto-resolves only on explicit model or unambi
     tool_input: { provider: 'codex', model: 'nonexistent', title: 'Typo', initialPrompt: 'p' },
   }, { PASEO_HOME });
   assert.equal(badModel.permissionDecision, 'deny');
+  // The deny names the pair that failed; "codex" alone would read as a bad provider.
+  assert.match(badModel.permissionDecisionReason, /"codex\/nonexistent" matches no profile/);
 });
 
 test('create_agent: role name, Chinese alias, or profile ID materializes live profile and settings', (t) => {

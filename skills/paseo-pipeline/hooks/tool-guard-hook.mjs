@@ -182,12 +182,63 @@ function resolvedBareProvider(input, profiles, { profilePair, profileMatchTokens
   return hit ? { ...input, provider: profilePair(hit) } : null;
 }
 
-function bareProviderReason(input, profiles, profilePair) {
+// A bare provider such as "claude" names a harness, not a role. One reading of the call serves both the
+// default-implementer fallback and the deny text.
+function describeBareProvider(input, profiles, { profileMatchTokens, profilePair, roleOf, defaultRole }) {
   const provider = typeof input?.provider === 'string' ? input.provider.trim() : '';
-  if (!provider || provider.includes('/')) return null;
-  const pairs = profiles.map((p) => profilePair(p) && `${String(p.name ?? p.id).split(/\s/)[0]}=${profilePair(p)}`).filter(Boolean);
-  return `create_agent provider must be a role name or "<profile.provider>/<profile.model>", not "${provider}".`
-    + (pairs.length ? ` Current profiles: ${pairs.join(', ')}.` : '');
+  if (!isPlainObject(input) || !provider || provider.includes('/')) return null;
+  const key = provider.toLowerCase();
+  const withPair = profiles.filter((p) => profilePair(p));
+  const isUnder = (p) => p.provider.trim().toLowerCase() === key;
+  const same = withPair.filter(isUnder);
+  const nested = isPlainObject(input.settings) ? input.settings : null;
+  const [topModel, nestedModel] = [typeof input.model === 'string' ? input.model.trim() : '', typeof nested?.model === 'string' ? nested.model.trim() : ''];
+  const named = selectProfileByText(withPair, input, profileMatchTokens);
+  const title = typeof input.title === 'string' ? input.title : '';
+  const implementer = same.find((p) => roleOf(p) === defaultRole);
+  const stated = nested ?? input;
+  return {
+    provider,
+    same,
+    // Conflicting top-level and nested models settle nothing, so they read as "no model".
+    model: topModel && nestedModel && topModel.toLowerCase() !== nestedModel.toLowerCase() ? '' : (topModel || nestedModel),
+    named,
+    other: named && !isUnder(named) ? named : null,
+    implementer,
+    // Settings the default implementer does not use point at some other profile.
+    off: Boolean(implementer) && SETTINGS.some((field) => !isUnset(field, stated[field])
+      && !isUnset(field, profileFieldValue(implementer, field)) && !sameValue(profileFieldValue(implementer, field), stated[field])),
+    review: asksForReview(title),
+    // Pipeline dispatches copy a role from the plan; a missing one is a copy error, not a default.
+    pipeline: /^\[Pipeline\]/i.test(title) || hasChangeLabel(input),
+  };
+}
+
+// A bare provider stands in for the default implementer only when nothing else in the call points at a role.
+const standsForImplementer = (bare) => Boolean(bare?.implementer) && !bare.model && !bare.named && !bare.review && !bare.pipeline && !bare.off;
+
+function bareProviderReason(bare, profiles, { roleOf, defaultRole, profilePair }) {
+  if (!bare) return null;
+  const { provider, same, model, other, review } = bare;
+  const label = (p) => `${roleOf(p) ? `${roleOf(p)} ` : ''}${String(p.name ?? p.id).trim()}=${profilePair(p)}`;
+  const listed = profiles.filter((p) => profilePair(p));
+  if (!same.length) {
+    return `create_agent provider must be a role name or "<profile.provider>/<profile.model>", not "${provider}".`
+      + (listed.length ? ` Current profiles: ${listed.map(label).join(', ')}.` : '');
+  }
+  const byRole = (role) => listed.find((p) => roleOf(p) === role);
+  const cause = other
+    ? ` and its title/prompt names ${label(other)}, which is not a ${provider} profile`
+    : `: ${model ? `"${provider}/${model}" matches no profile` : `matches ${same.length} profile${same.length === 1 ? '' : 's'}${review ? ' and the title reads as a review' : ''}`}`;
+  const retry = (role, what) => (byRole(role) ? `provider: "${role}" for ${what} (${profilePair(byRole(role))})` : '');
+  // The retry the title asks for comes first.
+  const offers = [[defaultRole, 'implementation'], ['anchasi', 'an independent review']];
+  if (review) offers.reverse();
+  const namedRole = other && roleOf(other);
+  const retries = namedRole ? [`provider: "${namedRole}" for that role`] : offers.map(([role, what]) => retry(role, what));
+  const rest = same.filter((p) => p !== other && p !== byRole(defaultRole) && p !== byRole('anchasi'));
+  return `create_agent provider "${provider}" names no role${cause}. Retry with ${retries.filter(Boolean).join(', ')}, or an exact "<provider>/<model>" pair.`
+    + (rest.length ? ` Other ${provider} profiles: ${rest.map(label).join(', ')}.` : '');
 }
 
 function findLocalWorkspaceIdForDir(paseoHomeFn, targetDir, realOrResolved) {
@@ -319,7 +370,9 @@ function pipelineLabelReason(input) {
 const STRICT_READ_ONLY_MODES = new Set(['plan', 'read-only']);
 const WRITE_MODES = new Set(['auto', 'accept-edits', 'acceptedits', 'bypasspermissions', 'full-access']);
 const READ_ONLY_TITLE_RE = /(?:^|\b)(?:review|tier2-review|r0|final|recon|audit)(?:\b|$)|审查|按察司|中书/i;
-const WRITE_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch)(?:\b|$)|工部|高工|将作|翰林/i;
+const WRITE_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch)(?:\b|$)|修复|工部|高工|将作|翰林/i;
+const REVIEW_TITLE_RE = /(?:review|audit|tier2|r0|final|审查|评审|复审|复核|签注|按察)/i;
+const asksForReview = (title) => (REVIEW_TITLE_RE.test(title) || READ_ONLY_TITLE_RE.test(title)) && !WRITE_TITLE_RE.test(title);
 
 function resolveTargetProfile(input, pinnedProfile, profiles, { profilePair, profileMatchTokens }) {
   if (pinnedProfile) return pinnedProfile;
@@ -378,7 +431,7 @@ function isReviewerDispatch(input, rawProvider, pinnedProfile, profiles, deps) {
   const title = typeof input?.title === 'string' ? input.title : '';
   if (prof?.id === 'agent_profile_anchasi' || /^(?:anchasi|agent_profile_anchasi|按察司|审查)$/i.test(rawKey)) return true;
   const prov = typeof input?.provider === 'string' ? input.provider.trim().toLowerCase() : '';
-  return prov === 'codex/gpt' && /(?:review|audit|tier2|r0|final|审查|评审|复审|复核|签注|按察)/i.test(title);
+  return prov === 'codex/gpt' && REVIEW_TITLE_RE.test(title);
 }
 
 function resolveTargetDirForAgent(input, hookCwd, paseoHomeFn, realOrResolved) {
@@ -564,6 +617,7 @@ async function main() {
   let updated = input;
   let changed = false;
   let roleLateBound = false;
+  let assumedRole = false;
   let sanitizedError = false;
   let extraContext = null;
   let pendingReviewCheck = null;
@@ -582,7 +636,7 @@ async function main() {
   };
 
   if (name.startsWith('mcp__paseo__')) {
-    const [{ paseoHome, loadProfiles, profilePair, profileMatchTokens }, { ROLES, profileIdOf }, { repoContext }, { realOrResolved }] = await Promise.all([
+    const [{ paseoHome, loadProfiles, profilePair, profileMatchTokens }, { ROLES, ROLE_NAMES, profileIdOf, recommendedWorkerRole }, { repoContext }, { realOrResolved }] = await Promise.all([
       import('../lib/paseo.mjs'), import('../lib/roles.mjs'), import('../lib/tier-gate.mjs'), import('../lib/paths.mjs'),
     ]);
     const isObject = isPlainObject(updated);
@@ -594,9 +648,17 @@ async function main() {
     applySanitize(sanitizedPaseoInput(name, updated), 'branch_off_extras');
     if (isObject && name === 'mcp__paseo__create_agent') {
       const profiles = loadProfiles();
-      const profileDeps = { profilePair, profileMatchTokens };
+      const roleOf = (p) => ROLE_NAMES.find((role) => profileIdOf(role).toLowerCase() === String(p?.id ?? '').trim().toLowerCase());
+      const defaultRole = recommendedWorkerRole({});
+      const profileDeps = { profilePair, profileMatchTokens, roleOf, defaultRole };
       let pinnedProfile = null;
-      const roleMatch = resolvedRoleProvider(updated, profiles, { profileIdOf, ...profileDeps });
+      const bare = describeBareProvider(updated, profiles, profileDeps);
+      let roleMatch = resolvedRoleProvider(updated, profiles, { profileIdOf, ...profileDeps });
+      if (!roleMatch && standsForImplementer(bare)) {
+        // The caller named no role: bind the default implementer as if it had.
+        roleMatch = resolvedRoleProvider({ ...updated, provider: defaultRole }, profiles, { profileIdOf, ...profileDeps });
+        assumedRole = true;
+      }
       if (roleMatch) {
         updated = roleMatch.updated;
         pinnedProfile = roleMatch.matchedProfile;
@@ -604,8 +666,8 @@ async function main() {
         roleLateBound = true;
       }
       applySanitize(resolvedBareProvider(updated, profiles, profileDeps), 'bare_provider_resolved');
-      const bare = bareProviderReason(updated, profiles, profilePair);
-      if (bare) return deny(bare, 'bare_provider', logEvent);
+      const bareReason = bareProviderReason(describeBareProvider(updated, profiles, profileDeps), profiles, profileDeps);
+      if (bareReason) return deny(bareReason, 'bare_provider', logEvent);
       const { updated: reconciled, denyReason } = reconciledAgentSettings(updated, profiles, pinnedProfile, profileDeps);
       if (denyReason) return deny(denyReason, 'settings_mismatch', logEvent);
       applySanitize(reconciled, 'settings_reconciled');
@@ -699,7 +761,7 @@ async function main() {
   }
   if (changed) {
     const reasonCode = name === 'mcp__paseo__create_workspace' ? 'sanitize_workspace' : (roleLateBound && !sanitizedError ? 'role_late_bind' : 'sanitize_paseo');
-    const subCode = sanitizeSubCodes.length ? [...new Set(sanitizeSubCodes)].slice(0, 2).join('+') : (roleLateBound ? 'role_late_bind' : undefined);
+    const subCode = sanitizeSubCodes.length ? [...new Set(sanitizeSubCodes)].slice(0, 2).join('+') : (roleLateBound ? (assumedRole ? 'role_assumed_default' : 'role_late_bind') : undefined);
     logEvent('tool_guard', { action: 'rewrite', reasonCode, ...(subCode ? { subCode } : {}) });
     output({ permissionDecision: 'allow', updatedInput: updated, ...(extraContext ? { additionalContext: extraContext } : {}) });
   } else if (extraContext) {

@@ -22,6 +22,7 @@ Production trace forensic analysis (`approval-hub` sessions `0e598619`, `5036292
    - Allowlist read/dispatch `mcp__paseo__*` tools in `~/.claude/settings.json` to remove `auto_mode` classifier latency on parallel fan-out.
 3. **Role-Name Late Binding & Slim Profiles (`tool-guard-hook.mjs`, `profiles-check.mjs`):**
    - `create_agent` accepts a role token, Chinese alias, or profile ID (`chanpin`/`中书`, `gongbu`, `anchasi`, `hanlin`) as `provider` and materializes live `provider/model` + launch settings from `~/.paseo/config.json`.
+   - **Amendment 2026-12-15 (bare provider):** a bare `provider` (`claude`) that names no role binds the default implementer (`gongbu`) only when nothing in the call points elsewhere. A review-like title, a role named under another provider, settings belonging to another profile, or a `[Pipeline]` dispatch without a role is still denied, with the exact role to retry (telemetry: `role_late_bind` + `role_assumed_default`, or `bare_provider`).
    - Drop mandatory 6-field `notes` boilerplate and `diff-check` prose checks in `profiles-check.mjs`; infer `family` from `provider/model` (with optional `family:` override) and report family overlap as non-blocking `ADVISORY_FAMILY_CLASH`.
 4. **Lift Hard Thinking Cap (`ADR-0007` Amendment):**
    - Keep user-configured `thinkingOptionId` (including `high`) freely hot-swappable in `~/.paseo/config.json`; bound cost and latency via Stage 0/1/2 isolation, parallel subagent fan-out, cache stability, and single-script batched remote diagnostics.
