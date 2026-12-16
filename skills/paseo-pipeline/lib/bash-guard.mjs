@@ -285,6 +285,138 @@ function isLegitimateLocalWatchLoop(command) {
   return false;
 }
 
+const SED_READ_SCRIPT_RE = /^(?:(?:\d+|\$|\/(?:\\.|[^/\\])*\/)(?:\s*,\s*(?:\d+|\$|\/(?:\\.|[^/\\])*\/))?\s*)?p$/;
+
+function splitReadSegments(command) {
+  const segs = [];
+  let cur = '';
+  let q = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (q) {
+      cur += ch;
+      if (ch === '\\' && q === '"' && i + 1 < command.length) {
+        i += 1;
+        cur += command[i];
+      } else if (ch === q) q = null;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      cur += ch + command[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      q = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '&' && command[i + 1] === '&') {
+      if (cur.trim()) segs.push(cur);
+      cur = '';
+      i += 1;
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      if (cur.trim()) segs.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segs.push(cur);
+  return segs;
+}
+
+function tokenizeReadSegment(seg) {
+  const tokens = [];
+  for (const m of seg.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) {
+    const tok = m[1] ?? m[2] ?? m[3] ?? '';
+    if (tok !== '') tokens.push(tok);
+  }
+  return tokens;
+}
+
+function classifyReadSegment(tokens) {
+  const [cmd, ...args] = tokens;
+  if (!cmd) return { read: false, allowed: true };
+  if (cmd === 'echo') return { read: false, allowed: true };
+  if (cmd === 'cat') {
+    let fileCount = 0;
+    for (const arg of args) {
+      if (arg === '--') continue;
+      if (arg === '-') return { read: false, allowed: false };
+      if (arg.startsWith('-')) {
+        if (!/^-[nbsvET]+$/.test(arg)) return { read: false, allowed: false };
+        continue;
+      }
+      fileCount += 1;
+    }
+    return { read: fileCount > 0, allowed: fileCount > 0 };
+  }
+  if (cmd === 'sed') {
+    const files = [];
+    const flagArgs = args.filter((a) => a.startsWith('-'));
+    const nonFlags = args.filter((a) => !a.startsWith('-'));
+    if (flagArgs.some((a) => /i/.test(a) && a !== '--')) return { read: false, allowed: false };
+    if (!flagArgs.some((a) => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(a))) return { read: false, allowed: false };
+    if (flagArgs.some((a) => !/^-[nEr]+$/.test(a))) return { read: false, allowed: false };
+    if (nonFlags.length < 2) return { read: false, allowed: false };
+    const script = nonFlags[0].trim();
+    if (!SED_READ_SCRIPT_RE.test(script)) return { read: false, allowed: false };
+    files.push(...nonFlags.slice(1));
+    return { read: files.length > 0, allowed: files.length > 0 };
+  }
+  if (cmd === 'head' || cmd === 'tail') {
+    const files = [];
+    let expectValue = false;
+    for (const arg of args) {
+      if (expectValue) {
+        if (!/^[+-]?\d+$/.test(arg)) return { read: false, allowed: false };
+        expectValue = false;
+        continue;
+      }
+      if (arg === '--') continue;
+      if (arg === '-n' || arg === '-c') { expectValue = true; continue; }
+      if (arg.startsWith('-')) {
+        if (!/^-(?:[nc]\d+|\d+)$/.test(arg)) return { read: false, allowed: false };
+        continue;
+      }
+      files.push(arg);
+    }
+    if (expectValue) return { read: false, allowed: false };
+    return { read: files.length > 0, allowed: files.length > 0 };
+  }
+  return { read: false, allowed: false };
+}
+
+/**
+ * Pure Bash file-dump/slice read guard: detects `cat`, `sed -n '<range>p'`, `head`, `tail`
+ * (plus separator `echo`) joined by `&&`/`;`. Pipelines, redirections, heredocs, mutating or
+ * git commands all pass through so native Read(offset, limit) is only forced for bare dumps
+ * that would be truncated at 8KB and trigger a re-read.
+ */
+export function assessBashFileRead(command) {
+  if (typeof command !== 'string' || !command.trim()) return null;
+  const raw = String(process.env.PIPELINE_BASH_READ_GUARD ?? '').trim().toLowerCase();
+  if (raw === 'off' || raw === '0' || raw === 'false') return null;
+  const unquoted = stripQuotedArgs(command).replace(/&&/g, '  ');
+  if (/[|><`&]/.test(unquoted) || /\$\(/.test(unquoted)) return null;
+  const segments = splitReadSegments(command);
+  if (!segments.length) return null;
+  let sawRead = false;
+  for (const seg of segments) {
+    const verdict = classifyReadSegment(tokenizeReadSegment(seg));
+    if (!verdict.allowed) return null;
+    if (verdict.read) sawRead = true;
+  }
+  if (!sawRead) return null;
+  return {
+    reasonCode: 'bash_file_read_use_native',
+    reason: '[tool-guard] Use native Read(file_path, offset, limit) instead of reading source files with Bash `cat`/`sed -n`/`head`/`tail`. Bash output is truncated at 8KB by tool-output-hook, forcing a second Read and doubling context usage.',
+  };
+}
+
 /**
  * Targeted busy-wait guard (ADR-0013):
  * - Allows non-Paseo local Monitor / CI / test-log / readiness watches (`gh run`, `grep /tmp/*.log`, `curl localhost`).

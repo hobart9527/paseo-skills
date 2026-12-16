@@ -11,6 +11,7 @@ import {
 } from '../lib/hook-core.mjs';
 import {
   assessBashWriteEscape,
+  assessBashFileRead,
   isBusyWaitPolling,
   primaryCheckoutWarning,
   shouldEmitCdPrimaryWarning,
@@ -531,6 +532,11 @@ async function main() {
     if (bashEscape) {
       const { recordEvent } = await import('../lib/telemetry.mjs');
       return deny(bashEscape.reason, bashEscape.reasonCode, (ev, fields) => recordEvent(ev, fields, { cwd: hookCwd }));
+    }
+    const bashRead = assessBashFileRead(command);
+    if (bashRead) {
+      const { recordEvent } = await import('../lib/telemetry.mjs');
+      return deny(bashRead.reason, bashRead.reasonCode, (ev, fields) => recordEvent(ev, fields, { cwd: hookCwd }));
     }
     const needsPaseoWait = /\bpaseo\s+(?:run|send)\b/.test(command) && !/(?:^|\s)--wait(?:\s|=|$)/.test(command) && !/\bpaseo\s+wait\b/.test(command);
     const hasCdOrGitC = /\bcd\b/.test(command) || /\bgit\b[^;&|\n]*\s-C\s/.test(command);
