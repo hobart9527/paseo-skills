@@ -670,7 +670,7 @@ test('Bash and Read: ordinary read-only exploration never injects mid-turn cache
 
   const tel = path.join(state, 'metrics.jsonl');
   const env = { PIPELINE_RECON_WARN_READS: '2', PIPELINE_WORKTREE_READ_WARN: '2', PIPELINE_TELEMETRY_FILE: tel, state };
-  for (const cmd of ['rg a src/', 'sed -n 1,5p src/a.js', 'git status --short', 'cat src/a.js']) {
+  for (const cmd of ['rg a src/', 'git status --short', 'git show --stat HEAD', 'sed -n 1,5p src/a.js | wc -l']) {
     assert.deepEqual(guard({ tool_name: 'Bash', cwd: repo, session_id: 'recon-1', tool_input: { command: cmd } }, env), {});
     assert.deepEqual(guard({ tool_name: 'Bash', cwd: wt, session_id: 'recon-wt', tool_input: { command: cmd } }, env), {});
   }
@@ -847,4 +847,43 @@ test('create_agent telemetry separates clean role_late_bind from sanitize_paseo 
   assert.equal(lines.length, 2);
   assert.equal(lines[0].reasonCode, 'role_late_bind');
   assert.equal(lines[1].reasonCode, 'sanitize_paseo');
+});
+
+test('Bash file-read guard: denies pure cat/sed -n/head/tail dumps and chained slices', () => {
+  const denied = [
+    'cat src/a.js',
+    "sed -n '1,80p' src/a.js",
+    'sed -n 40,90p src/a.js',
+    'head -n 120 src/a.js',
+    'tail -n 80 src/a.js',
+    'head -50 src/a.js && tail -50 src/a.js',
+    "sed -n '1,40p' src/a.js && sed -n '41,80p' src/b.js",
+    'echo "--- a.js" && sed -n 1,20p src/a.js ; cat src/b.js',
+  ];
+  for (const command of denied) {
+    const out = guard({ tool_name: 'Bash', tool_input: { command } });
+    assert.equal(out.permissionDecision, 'deny', command);
+    assert.match(out.permissionDecisionReason, /Read\(file_path, offset, limit\)/, command);
+  }
+});
+
+test('Bash file-read guard: allows rg/grep/git, analysis pipelines, sed -i, heredoc and env off', () => {
+  const allowed = [
+    'rg foo src/',
+    'rg foo src/ | head -200',
+    'grep -rn "foo" src/',
+    'cat src/a.js | grep foo',
+    "sed -n '1,5p' src/a.js | wc -l",
+    'git show HEAD:src/a.js',
+    'git diff --stat',
+    'git log --oneline -5',
+    "sed -i 's/a/b/' src/a.js",
+    'cat <<EOF\nhello\nEOF',
+    'cat > /tmp/out.txt <<EOF\nhi\nEOF',
+    'echo hello',
+  ];
+  for (const command of allowed) {
+    assert.deepEqual(guard({ tool_name: 'Bash', tool_input: { command }, cwd: os.tmpdir() }), {}, command);
+  }
+  assert.deepEqual(guard({ tool_name: 'Bash', tool_input: { command: 'cat src/a.js' } }, { PIPELINE_BASH_READ_GUARD: 'off' }), {});
 });
