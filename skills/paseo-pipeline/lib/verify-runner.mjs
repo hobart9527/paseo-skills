@@ -1,9 +1,10 @@
 // Shared deterministic command runner for worker-check, merge-task, tier2-verify, and acceptance-run.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { runGit } from './git.mjs';
-import { realOrResolved, isTestPath, FIXTURE_DIR, isEphemeralScratch, EXEMPT, walkFiles } from './paths.mjs';
+import { realOrResolved, isTestPath, FIXTURE_DIR, isEphemeralScratch, filterDirtyPorcelain, EXEMPT, walkFiles } from './paths.mjs';
 import { readJsonObject, normalizeRelPath } from './hook-core.mjs';
 import { missingDependency, dependencyMessage } from './toolchain.mjs';
 import { verifyLegs } from './tasks.mjs';
@@ -33,15 +34,17 @@ export function isBroadVerifyLeg(leg) {
 
 export const isBroadVerifyCommand = (command) => verifyLegs(command).some(isBroadVerifyLeg);
 
-export function worktreeFingerprint(cwd) {
+export function worktreeFingerprint(cwd, { ephemeralPaths = [] } = {}) {
   const res = runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']);
-  return res.status === 0 ? res.stdout : null;
+  if (res.status !== 0) return null;
+  if (!Array.isArray(ephemeralPaths) || !ephemeralPaths.length) return res.stdout;
+  return filterDirtyPorcelain(res.stdout, { ephemeralPaths }).dirtyText;
 }
 
 /** O(K) streaming shell execution (integer byte counter replaces O(K^2) Buffer.byteLength). */
-export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capture = true, streamToStdout = false, maxBytes = 1024 * 1024 } = {}) {
+export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capture = true, streamToStdout = false, maxBytes = 1024 * 1024, extraEnv = null } = {}) {
   return new Promise((resolve) => {
-    const childEnv = { ...process.env };
+    const childEnv = { ...process.env, ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}) };
     delete childEnv.NODE_TEST_CONTEXT;
     if (process.env.NODE_TEST_CONTEXT && !childEnv.PIPELINE_TELEMETRY_FILE && !childEnv.PIPELINE_TELEMETRY) childEnv.PIPELINE_TELEMETRY = 'off';
     const child = spawn('/bin/bash', ['-c', `set -o pipefail; ${command}`], {
@@ -182,14 +185,29 @@ export function extractFailureDigest(output, { maxLines = 15, maxBytes = 2048 } 
 }
 
 export async function runVerifyCommand(command, { cwd = process.cwd(), timeout = 120_000, streamToStdout = false, checkDirty = true } = {}) {
-  const before = checkDirty ? worktreeFingerprint(cwd) : null;
-  const startedAt = Date.now();
-  const res = await runShell(command, { cwd, timeout, capture: true, streamToStdout });
-  const durationMs = Date.now() - startedAt;
-  const after = checkDirty ? worktreeFingerprint(cwd) : null;
-  const dirtyChanged = checkDirty && before !== null && after !== null && after !== before;
-  const testSummary = parseTestOutput(res.output);
-  return { ...res, durationMs, dirtyChanged, testSummary, ok: !res.error && res.status === 0 && !res.signal && !res.timedOut && !res.overflow && !dirtyChanged };
+  const harnessCfg = loadHarnessConfig(cwd);
+  const ephemeralPaths = harnessCfg?.verify?.ephemeralPaths || [];
+  let tmpVerifyDir = null;
+  const extraEnv = {};
+  try {
+    tmpVerifyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-verify-'));
+    extraEnv.PASEO_TEST_TMPDIR = tmpVerifyDir;
+    for (const [k, v] of Object.entries(harnessCfg?.verify?.env || {})) {
+      extraEnv[k] = String(v).replace(/\$\{PASEO_TEST_TMPDIR\}/g, tmpVerifyDir);
+    }
+  } catch {}
+  try {
+    const before = checkDirty ? worktreeFingerprint(cwd, { ephemeralPaths }) : null;
+    const startedAt = Date.now();
+    const res = await runShell(command, { cwd, timeout, capture: true, streamToStdout, extraEnv });
+    const durationMs = Date.now() - startedAt;
+    const after = checkDirty ? worktreeFingerprint(cwd, { ephemeralPaths }) : null;
+    const dirtyChanged = checkDirty && before !== null && after !== null && after !== before;
+    const testSummary = parseTestOutput(res.output);
+    return { ...res, durationMs, dirtyChanged, testSummary, ok: !res.error && res.status === 0 && !res.signal && !res.timedOut && !res.overflow && !dirtyChanged };
+  } finally {
+    if (tmpVerifyDir) { try { fs.rmSync(tmpVerifyDir, { recursive: true, force: true }); } catch {} }
+  }
 }
 
 function walkAncestors(startDir, rootDir, visit) {

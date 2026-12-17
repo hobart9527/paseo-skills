@@ -265,7 +265,7 @@ async function dispatch() {
     const parsed = parseOrFail({ mode: 'value', 'worker-cap': 'value', 'max-steers': 'value', 'strict-oracle': 'boolean', 'auto-final': 'boolean', 'dry-run': 'boolean', once: 'boolean', base: 'value', 'poll-timeout': 'value', timeout: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length !== 1) fail(`Usage: pipeline-run.mjs ${USAGE.execute}`);
     const nOpt = (k, d) => (parsed.options[k] !== undefined ? Number(parsed.options[k]) : d);
-    const out = await (await import('./lib/executor.mjs')).runExecute({ changeDir: parsed.positional[0], mode: parsed.options.mode || 'auto', workerCap: nOpt('worker-cap', 3), maxSteers: nOpt('max-steers', 1), dryRun: Boolean(parsed.options['dry-run']), once: Boolean(parsed.options.once), strictOracle: Boolean(parsed.options['strict-oracle']), autoFinal: Boolean(parsed.options['auto-final']), base: parsed.options.base || 'main', pollTimeoutSec: nOpt('poll-timeout', 600), timeoutMs: nOpt('timeout', 1_800_000) });
+    const out = await (await import('./lib/executor.mjs')).runExecute({ changeDir: parsed.positional[0], mode: parsed.options.mode || 'auto', workerCap: nOpt('worker-cap', 5), maxSteers: nOpt('max-steers', 1), dryRun: Boolean(parsed.options['dry-run']), once: Boolean(parsed.options.once), strictOracle: Boolean(parsed.options['strict-oracle']), autoFinal: Boolean(parsed.options['auto-final']), base: parsed.options.base || 'main', pollTimeoutSec: nOpt('poll-timeout', 600), timeoutMs: nOpt('timeout', 1_800_000) });
     emitOut(parsed.options.json, out, () => { console.log(`[execute] ${out.change || parsed.positional[0]} mode=${out.mode} route=${out.route || 'none'} ok=${out.ok}`); if (out.dryRun) console.log(`ready=[${(out.ready || []).join(', ')}] wouldDispatch=[${(out.wouldDispatch || []).join(', ')}]`); else for (const w of out.wavesExecuted || []) console.log(`wave ${w.wave}: dispatched=[${w.dispatched.join(', ')}] merged=[${w.merged.join(', ')}] failed=${w.failed.length}`); if (out.stalledReason) console.error(`[execute] STALLED: ${out.stalledReason}`); for (const b of out.blocking || []) console.error(`BLOCK ${b}`); });
     return out.ok ? 0 : 1;
   }
@@ -294,7 +294,7 @@ async function dispatch() {
       return ev.ok ? 0 : 1;
     }
     const nOpt = (k, d) => (parsed.options[k] !== undefined ? Number(parsed.options[k]) : d);
-    const out = await runFanout({ manifest, cwd: targetCwd, dryRun: Boolean(parsed.options['dry-run']), force: Boolean(parsed.options.force), workerCap: nOpt('worker-cap', 3), maxSteers: nOpt('max-steers', 1), strictOracle: Boolean(parsed.options['strict-oracle']), base: parsed.options.base || null, pollTimeoutSec: nOpt('poll-timeout', 600), timeoutMs: nOpt('timeout', 1_800_000) });
+    const out = await runFanout({ manifest, cwd: targetCwd, dryRun: Boolean(parsed.options['dry-run']), force: Boolean(parsed.options.force), workerCap: nOpt('worker-cap', 5), maxSteers: nOpt('max-steers', 1), strictOracle: Boolean(parsed.options['strict-oracle']), base: parsed.options.base || null, pollTimeoutSec: nOpt('poll-timeout', 600), timeoutMs: nOpt('timeout', 1_800_000) });
     emitOut(parsed.options.json, out, () => { console.log(`[fanout] ${manifest.name}: ok=${out.ok}${out.dryRun ? ' (dry-run)' : ''}${out.stage ? ` stage=${out.stage}` : ''}`); if (out.error) console.error(out.error); if (out.wouldDispatch) console.log(`wouldDispatch=[${out.wouldDispatch.join(', ')}]`); });
     return out.ok ? 0 : 1;
   }

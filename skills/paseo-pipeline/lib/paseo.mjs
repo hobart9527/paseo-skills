@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawnSync } from 'node:child_process';
 import { realOrResolved } from './paths.mjs';
-import { ROLES, profileIdOf } from './roles.mjs';
+import { ROLES, profileIdOf, roleFallbackChain } from './roles.mjs';
 
 const GENERIC_ROLE_PREFIXES = /^(?:兼容入口|测试|开发|审查|调研|架构|协调|攻坚|界面)$/;
 const profileCache = new Map();
@@ -80,6 +80,10 @@ export function listAgents() {
 
 export function inspectAgent(agentId, { timeout = 10_000 } = {}) {
   const r = runPaseoJson(['inspect', agentId, '--json'], timeout);
+  return r.ok && r.data && typeof r.data === 'object' && !Array.isArray(r.data) ? r.data : null;
+}
+export async function inspectAgentAsync(agentId, { timeout = 10_000 } = {}) {
+  const r = await runPaseoJsonAsync(['inspect', agentId, '--json'], timeout);
   return r.ok && r.data && typeof r.data === 'object' && !Array.isArray(r.data) ? r.data : null;
 }
 export const inspectPaseoAgent = inspectAgent;
@@ -164,6 +168,124 @@ const parseWait = (id, r) => (r.res.error || (!r.ok && !r.data)
   : { ok: r.data?.status === 'idle', agentId: r.data?.agentId || id, status: r.data?.status || 'error', message: r.data?.message || '', data: r.data });
 export const waitPaseoAgent = (id, { timeoutSeconds = 600 } = {}) => { const s = Math.max(1, Math.round(timeoutSeconds)); return parseWait(id, runPaseoJson(['wait', id, '--timeout', `${s}s`, '--json'], (s + 15) * 1000)); };
 export const waitPaseoAgentAsync = async (id, { timeoutSeconds = 600 } = {}) => { const s = Math.max(1, Math.round(timeoutSeconds)); return parseWait(id, await runPaseoJsonAsync(['wait', id, '--timeout', `${s}s`, '--json'], (s + 15) * 1000)); };
+
+const TERMINAL_AGENT_STATUSES = new Set(['idle', 'closed', 'error', 'permission']);
+const PROVIDER_FAULT_RE = /(?:unexpected status\s+(?:429|50[234])|503\s+Service\s+Unavailable|429\s+Too\s+Many\s+Requests|Individual\s+quota\s+reached|quota\s+(?:reached|exceeded)|rate[_\s-]?limit(?:ed)?|overloaded_error|ECONNRESET|service\s+unavailable)/i;
+const QUOTA_FAULT_RE = /(?:Individual\s+quota\s+reached|quota\s+(?:reached|exceeded))/i;
+
+export const isProviderFaultText = (text) => PROVIDER_FAULT_RE.test(String(text || ''));
+
+export function providerHealthPath(home = null) {
+  if (process.env.PIPELINE_PROVIDER_HEALTH_FILE) return process.env.PIPELINE_PROVIDER_HEALTH_FILE;
+  return path.join(home || paseoHome(), 'provider-health.json');
+}
+
+export function readProviderHealth({ home = null } = {}) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(providerHealthPath(home), 'utf8'));
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch { return {}; }
+}
+
+export function isProviderCoolingDown(pair, { home = null, now = Date.now() } = {}) {
+  if (!pair) return false;
+  const rec = readProviderHealth({ home })[pair];
+  return Boolean(rec && typeof rec.cooldownUntil === 'number' && rec.cooldownUntil > now);
+}
+
+export function markProviderUnhealthy(pair, { reason = 'provider_fault', cooldownMs = null, home = null, now = Date.now() } = {}) {
+  if (!pair) return null;
+  const file = providerHealthPath(home);
+  const current = readProviderHealth({ home });
+  const ms = typeof cooldownMs === 'number' && cooldownMs > 0
+    ? cooldownMs
+    : (QUOTA_FAULT_RE.test(String(reason)) ? 30 * 60_000 : 5 * 60_000);
+  const entry = { cooldownUntil: now + ms, reason: String(reason || 'provider_fault').slice(0, 180), updatedAt: new Date(now).toISOString() };
+  current[pair] = entry;
+  // Prune stale expired entries
+  for (const [k, v] of Object.entries(current)) {
+    if (!v || typeof v.cooldownUntil !== 'number' || v.cooldownUntil <= now - 60_000) delete current[k];
+  }
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${now}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(current, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, file);
+  } catch {}
+  return entry;
+}
+
+export function resolveHealthyProfileForRole(roleQuery, { configPath = null, home = null, now = Date.now(), excludePairs = [] } = {}) {
+  const excluded = new Set(excludePairs || []);
+  const chain = roleFallbackChain(roleQuery);
+  const skipped = [];
+  let primary = null;
+  for (const candidateRole of chain) {
+    const prof = resolveProfileForRole(candidateRole, { configPath, home });
+    if (!prof) continue;
+    const pair = profilePair(prof);
+    if (!primary) primary = { profile: prof, roleUsed: candidateRole, pair };
+    if (pair && (excluded.has(pair) || isProviderCoolingDown(pair, { home, now }))) {
+      skipped.push({ role: candidateRole, pair });
+      continue;
+    }
+    return { profile: prof, roleUsed: candidateRole, pair, failedOver: candidateRole !== chain[0], skipped };
+  }
+  return primary
+    ? { ...primary, failedOver: false, allCoolingDown: true, skipped }
+    : { profile: null, roleUsed: chain[0] || null, pair: null, failedOver: false, skipped };
+}
+
+/** Activity-driven terminal waiter (ADR-0014): never mistakes a live running agent for finished. */
+export async function waitPaseoAgentUntilTerminalAsync(id, {
+  sliceSec = 120, stallSec = 360, maxWallSec = 2400,
+  waitFn = waitPaseoAgentAsync, inspectFn = inspectAgentAsync, nowFn = Date.now,
+} = {}) {
+  const startedAt = nowFn();
+  let lastProgressAt = startedAt;
+  let lastActivityKey = null;
+  const maxMs = Math.max(sliceSec, maxWallSec) * 1000;
+  const stallMs = Math.max(sliceSec, stallSec) * 1000;
+
+  for (;;) {
+    const elapsedMs = nowFn() - startedAt;
+    const remSec = Math.max(1, Math.min(sliceSec, Math.ceil((maxMs - elapsedMs) / 1000)));
+    const waited = await waitFn(id, { timeoutSeconds: remSec });
+    const st = String(waited?.status || '').toLowerCase();
+    if (st === 'idle' || st === 'closed') return { ...waited, ok: true, status: st, terminal: true };
+    if (st === 'permission') return { ...waited, ok: false, status: 'permission', terminal: true };
+    if (st === 'error' && waited?.error && !/timed?\s*out/i.test(String(waited.error))) {
+      return { ...waited, ok: false, status: 'error', terminal: true };
+    }
+
+    const inspected = await inspectFn(id).catch(() => null);
+    const inspSt = String(inspected?.status || inspected?.lastStatus || '').toLowerCase();
+    if (inspSt === 'idle' || inspSt === 'closed') {
+      return { ok: true, agentId: id, status: inspSt, terminal: true, message: inspected?.lastMessage || waited?.message || '', data: inspected };
+    }
+    if (inspSt === 'error' || inspSt === 'permission') {
+      return { ok: false, agentId: id, status: inspSt, terminal: true, error: inspected?.error || waited?.error || inspSt, data: inspected };
+    }
+
+    const now = nowFn();
+    if (inspected) {
+      const key = JSON.stringify([inspected.updatedAt || null, inspected.lastActivityAt || null, inspected.updateCount ?? null, inspected.turnCount ?? null]);
+      if (lastActivityKey === null || key !== lastActivityKey) {
+        lastActivityKey = key;
+        lastProgressAt = now;
+      }
+    }
+    if (now - startedAt >= maxMs) {
+      return { ok: false, agentId: id, status: 'timeout', terminal: false, error: `agent ${id} exceeded max wall time (${maxWallSec}s) while still ${inspSt || 'running'}` };
+    }
+    if (now - lastProgressAt >= stallMs) {
+      return { ok: false, agentId: id, status: 'stalled', terminal: false, error: `agent ${id} stalled with no activity progress for ${stallSec}s` };
+    }
+    if (!inspected && !TERMINAL_AGENT_STATUSES.has(st)) {
+      return { ok: false, agentId: id, status: st || 'timeout', terminal: false, error: waited?.error || waited?.message || `wait timed out and inspect failed for ${id}` };
+    }
+  }
+}
 
 const parseLogs = (r) => {
   if (!r.ok) return { ok: false, entries: [], lastText: '', error: (r.res.stderr || r.res.error?.message || 'paseo logs failed').trim() };

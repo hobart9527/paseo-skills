@@ -237,12 +237,16 @@ export function evaluateWriteBoundary({
   }
   if (checkCallerInWt && typeof callerCwd === 'string' && callerCwd && !isInside(root, realOr(callerCwd))) return null;
   if (Array.isArray(guard.immutablePaths) && guard.immutablePaths.includes(rel)) {
-    return {
-      reasonCode: 'ceshi_red_immutable',
-      reason: isShell
-        ? `${prefix} Shell write blocked on immutable ceshi Red test path: ${rel}`
-        : `${prefix} ceshi Red test path is immutable: ${rel} (fix implementation or report blocked: instead of weakening Red tests)`,
-    };
+    const callerId = String(process.env.PASEO_AGENT_ID || '').trim();
+    const isOriginalCeshi = Boolean(callerId && Array.isArray(guard.ceshiAuthors) && guard.ceshiAuthors.includes(callerId));
+    if (!isOriginalCeshi) {
+      return {
+        reasonCode: 'ceshi_red_immutable',
+        reason: isShell
+          ? `${prefix} Shell write blocked on immutable ceshi Red test path: ${rel}`
+          : `${prefix} ceshi Red test path is immutable: ${rel} (fix implementation or report blocked: instead of weakening Red tests)`,
+      };
+    }
   }
   if (guard.change && (rel === `openspec/changes/${guard.change}` || rel.startsWith(`openspec/changes/${guard.change}/`))) {
     return {

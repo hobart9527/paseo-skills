@@ -43,6 +43,29 @@ export function changeDirOf(arg, { allowBranchOnly = false, cwd = process.cwd() 
 const warnHydration = (h, quiet) => { if (!quiet && h?.attempted && !h.ok) console.error(`[pipeline-run] WARN hydration via ${h.tool} failed (exit=${h.status}): ${h.error || 'unknown error'}`); };
 export const logHydration = (h) => { if (h) console.log(`hydration: attempted=${h.attempted}${h.tool ? ` tool=${h.tool} ok=${h.ok}` : ` reason=${h.skippedReason}`}`); };
 
+function copyTsBuildInfoCaches(pRoot, wtReal) {
+  let copied = 0;
+  const skip = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', '.next']);
+  const walk = (relDir, depth) => {
+    if (depth > 3) return;
+    let entries;
+    try { entries = fs.readdirSync(relDir ? path.join(pRoot, relDir) : pRoot, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (skip.has(ent.name)) continue;
+      const rel = relDir ? `${relDir}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) walk(rel, depth + 1);
+      else if (ent.isFile() && ent.name.endsWith('.tsbuildinfo')) {
+        const dest = path.join(wtReal, rel);
+        if (!fs.existsSync(dest)) {
+          try { fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.copyFileSync(path.join(pRoot, rel), dest); copied += 1; } catch {}
+        }
+      }
+    }
+  };
+  walk('', 0);
+  return copied;
+}
+
 export function hydrateWorktree(wt, { allowSymlink = true } = {}) {
   const runCmd = (cmd, args, tool) => {
     const t0 = Date.now();
@@ -77,7 +100,8 @@ export function hydrateWorktree(wt, { allowSymlink = true } = {}) {
               excludedInGitInfo = true;
             } catch {}
           }
-          return { attempted: true, tool: 'symlink', ok: true, durationMs: Date.now() - t0, excludedInGitInfo };
+          const buildCachesCopied = copyTsBuildInfoCaches(pRoot, wtReal);
+          return { attempted: true, tool: 'symlink', ok: true, durationMs: Date.now() - t0, excludedInGitInfo, ...(buildCachesCopied ? { buildCachesCopied } : {}) };
         } catch {}
       }
     }
@@ -303,19 +327,30 @@ export async function prepareTask(argv, { cwd = process.cwd(), quiet = false } =
   } else worktreePath = ensureBranchWorktree(root, branch, parsed.options['worktree-root'] || null, `task-${change}-${taskId}${branch.match(/-a\d+$/)?.[0] ?? ''}`, 'worktree').worktreePath;
 
   const hydration = applyHooksAndHydrate(worktreePath, { replaceHooks: Boolean(parsed.options['replace-hooks']), hydrate: Boolean(parsed.options.hydrate), quiet });
-  const commits = runGit(worktreePath, ['log', '--format=%H%x00%(trailers:key=Pipeline-Role,valueonly)', '--no-merges', `${baseBranch}..${branch}`]);
+  const commits = runGit(worktreePath, ['log', '--format=%H%x00%(trailers:key=Pipeline-Role,valueonly,separator=%x1d)%x00%(trailers:key=Pipeline-Author,valueonly,separator=%x1d)', '--no-merges', `${baseBranch}..${branch}`]);
   const immutableSet = new Set();
+  const ceshiAuthorSet = new Set();
   let hasCeshi = false;
   if (commits.status === 0) {
     for (const line of commits.stdout.split(/\r?\n/).filter(Boolean)) {
-      const [sha, cRole] = line.split('\0');
-      if (String(cRole || '').trim().toLowerCase() === 'ceshi') { hasCeshi = true; for (const f of commitFilesZ(worktreePath, sha) || []) immutableSet.add(f.replace(/\\/g, '/')); }
+      const [sha, cRoleRaw, cAuthorRaw] = line.split('\0');
+      const cRole = String(cRoleRaw || '').split('\x1d')[0]?.trim().toLowerCase();
+      if (cRole === 'ceshi') {
+        hasCeshi = true;
+        for (const a of String(cAuthorRaw || '').split('\x1d').map((s) => s.trim()).filter(Boolean)) ceshiAuthorSet.add(a);
+        for (const f of commitFilesZ(worktreePath, sha) || []) immutableSet.add(f.replace(/\\/g, '/'));
+      }
     }
   }
   const briefKind = task.review === 'strict' && !hasCeshi ? 'tester' : 'worker';
   const role = briefKind === 'tester' ? 'ceshi' : recommendedWorkerRole(task);
   const testScopes = task.scope.filter(isTestPath);
-  const guardPath = writeTaskGuard(gitDirOf(worktreePath), { change, taskId, role, readOnly: false, scopes: briefKind === 'tester' && testScopes.length ? testScopes : task.scope, immutablePaths: briefKind === 'tester' ? [] : [...immutableSet].sort() });
+  const guardPath = writeTaskGuard(gitDirOf(worktreePath), {
+    change, taskId, role, readOnly: false,
+    scopes: briefKind === 'tester' && testScopes.length ? testScopes : task.scope,
+    immutablePaths: briefKind === 'tester' ? [] : [...immutableSet].sort(),
+    ...(ceshiAuthorSet.size ? { ceshiAuthors: [...ceshiAuthorSet].sort() } : {}),
+  });
   const briefRes = await runBrief([briefKind, '--change', change, '--repo', root, '--task', taskId, '--json'], { cwd: root, quiet: true });
   if (briefRes.status !== 0) fail(`brief failed:\n${briefRes.stderr}`, briefRes.status);
   const suffix = branch.slice(`task/${change}/`.length);

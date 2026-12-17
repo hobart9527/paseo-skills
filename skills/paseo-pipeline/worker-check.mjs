@@ -4,7 +4,8 @@ import path from 'node:path';
 import { isFileWithinScopes, isTestPath } from './lib/tasks.mjs';
 import { runGit, primaryWorktree, defaultBranchOf, diffNamesZ, repoTopLevel, resolveCommit } from './lib/git.mjs';
 import { filterDirtyPorcelain } from './lib/paths.mjs';
-import { loadValidatedTask, validateTaskRange } from './lib/task-gate.mjs';
+import { loadValidatedTaskFromChange, validateTaskRange } from './lib/task-gate.mjs';
+import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { runVerifyCommand } from './lib/verify-runner.mjs';
 import { resolveTaskStaticCheck } from './lib/verify-policy.mjs';
 import { parseOptions, isMain } from './lib/cli.mjs';
@@ -47,13 +48,15 @@ export async function runWorkerCheck(argv = process.argv.slice(2), { cwd = proce
     return r.status === 0 ? { ok: true, out: r.stdout.trim() } : { ok: false, err: `[worker-check] git ${args.join(' ')} failed: ${r.stderr}` };
   };
 
+  const harnessCfg = loadHarnessConfig(repoTopLevel(cwd) || cwd);
+  const ephemeralPaths = harnessCfg?.verify?.ephemeralPaths || [];
   const st = git(['status', '--porcelain=v1', '--untracked-files=all']);
   if (!st.ok) return fail(st.err, 1, 'git_error');
-  const dirtyState = filterDirtyPorcelain(st.out);
+  const dirtyState = filterDirtyPorcelain(st.out, { ephemeralPaths });
   if (dirtyState.dirtyText) return fail('[worker-check] worktree has uncommitted changes; commit your work first', 1, 'dirty_worktree');
   if (dirtyState.scratchUntracked.length) log(`[worker-check] ADVISE ignoring ephemeral scratch: ${dirtyState.scratchUntracked.join(', ')}`);
 
-  const loaded = loadValidatedTask(path.join(changeDir, 'tasks.md'), taskId);
+  const loaded = loadValidatedTaskFromChange(changeDir, taskId);
   if (!loaded.ok) return fail(`[worker-check] ${loaded.message}`, 1, loaded.reasonCode);
   const { task } = loaded;
 

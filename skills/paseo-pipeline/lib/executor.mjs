@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { runGit, primaryWorktree, repoTopLevel, gitDirOf } from './git.mjs';
-import { parseTasks, graphErrors, isFileWithinScopes, computeWaves } from './tasks.mjs';
+import { parseTasks, graphErrors, isFileWithinScopes, computeWaves, isTestPath } from './tasks.mjs';
 import { readyIds, mergeDeps, pathWithin, LIVE_MODEL } from './schedule.mjs';
 import { recommendedWorkerRole } from './roles.mjs';
 import { readTaskGuard, writeTaskGuard, clearTaskGuard } from './hook-core.mjs';
@@ -15,8 +15,10 @@ import { recordReview } from './review-record.mjs';
 import { recordEvent } from './telemetry.mjs';
 import { ensureIntegrationCheckout, prepareTask, hydrateWorktree, taskAttemptRefs } from './worktree-ops.mjs';
 import {
-  ensureLocalWorkspaceAsync, dispatchPaseoAgentAsync, waitPaseoAgentAsync,
-  sendPaseoPromptAsync, getPaseoAgentLogsAsync, resolveProfileForRole, parseAutoReviewOutput,
+  ensureLocalWorkspaceAsync, dispatchPaseoAgentAsync, waitPaseoAgentAsync, waitPaseoAgentUntilTerminalAsync,
+  inspectAgentAsync, sendPaseoPromptAsync, getPaseoAgentLogsAsync,
+  resolveProfileForRole, resolveHealthyProfileForRole, profilePair,
+  isProviderFaultText, markProviderUnhealthy, parseAutoReviewOutput,
 } from './paseo.mjs';
 
 const RECOVERABLE_WORKER_EXIT = new Set([1, 20, 30, 31, 34, 36, 38, 39]);
@@ -37,7 +39,15 @@ export function resolveExecutionMode(changeDir, requestedMode = 'auto') {
   return !fs.existsSync(path.join(changeDir, 'proposal.md')) && !fs.existsSync(path.join(changeDir, 'acceptance.md')) ? 'light' : 'full';
 }
 
-const defaultPaseoDriver = () => ({ ensureWorkspace: ensureLocalWorkspaceAsync, dispatchAgent: dispatchPaseoAgentAsync, waitAgent: waitPaseoAgentAsync, sendPrompt: sendPaseoPromptAsync, getAgentLogs: getPaseoAgentLogsAsync });
+const defaultPaseoDriver = () => ({
+  ensureWorkspace: ensureLocalWorkspaceAsync,
+  dispatchAgent: dispatchPaseoAgentAsync,
+  waitAgent: waitPaseoAgentAsync,
+  waitAgentUntilTerminal: waitPaseoAgentUntilTerminalAsync,
+  inspectAgent: inspectAgentAsync,
+  sendPrompt: sendPaseoPromptAsync,
+  getAgentLogs: getPaseoAgentLogsAsync,
+});
 const buildSteerMessage = ({ task, checkResult, strictOracle }) => [
   `[supervisor steer] \`worker-check\` failed for ${task.id} (exit=${checkResult.status}${strictOracle ? ', --strict-oracle' : ''}).`,
   `Required fix: ${HINT_BY_CODE[checkResult.status] || 'Resolve every reported failure, commit cleanly in this worktree, and re-verify.'}`,
@@ -76,10 +86,15 @@ function commitWorktreeChanges(wt, msg, role, writerUuid) {
     && runGit(wt, ['commit', '-qm', msg, '-m', `Pipeline-Role: ${role}`], { env: { ...process.env, PASEO_AGENT_ID: writerUuid } }).status === 0;
 }
 
-async function tryDeterministicHeal({ task, change, taskWorktree, originRoot, checkRes, activeRole, writerUuid }) {
+async function tryDeterministicHeal({ task, change, taskWorktree, originRoot, checkRes, activeRole, writerUuid, agentId = null, driver = null }) {
   if (!checkRes || checkRes.status === 0) return null;
   const combined = `${checkRes.stderr}\n${checkRes.stdout}`;
   if (checkRes.status === 1 && /uncommitted changes/i.test(combined)) {
+    if (agentId && typeof driver?.inspectAgent === 'function') {
+      const insp = await driver.inspectAgent(agentId).catch(() => null);
+      const st = String(insp?.status || insp?.lastStatus || '').toLowerCase();
+      if (st === 'running' || st === 'busy') return null;
+    }
     return writerUuid && allDirtyFilesSafeForCommit(taskWorktree, task, change) && commitWorktreeChanges(taskWorktree, `chore(${task.id}): auto-commit in-scope worker edits`, activeRole, writerUuid) ? 'auto_commit_dirty' : null;
   }
   if (checkRes.status === 36) return hydrateWorktree(taskWorktree).ok ? 'hydrate_deps' : null;
@@ -102,16 +117,85 @@ async function tryDeterministicHeal({ task, change, taskWorktree, originRoot, ch
   return null;
 }
 
-function profileLaunchArgs(roleName) {
-  const prof = resolveProfileForRole(roleName) || resolveProfileForRole('gongbu') || resolveProfileForRole('worker');
-  return prof ? { provider: prof.provider, model: prof.model, thinkingOptionId: prof.thinkingOptionId, modeId: prof.modeId } : {};
+function profileLaunchArgs(roleName, { excludePairs = [] } = {}) {
+  const resolved = resolveHealthyProfileForRole(roleName, { excludePairs });
+  const prof = resolved.profile || resolveProfileForRole(roleName) || resolveProfileForRole('gongbu') || resolveProfileForRole('worker');
+  return {
+    args: prof ? { provider: prof.provider, model: prof.model, thinkingOptionId: prof.thinkingOptionId, modeId: prof.modeId } : {},
+    pair: profilePair(prof),
+    roleUsed: resolved.roleUsed || roleName,
+    failedOver: Boolean(resolved.failedOver),
+  };
 }
 
-async function dispatchPaseoRole({ driver, roleName, title, wsTitle, change, worktree, prompt, labels = {} }) {
+async function dispatchPaseoRole({ driver, roleName, title, wsTitle, change, worktree, prompt, labels = {}, excludePairs = [], originRoot = null }) {
   const ws = await driver.ensureWorkspace(worktree, { title: wsTitle });
-  if (!ws?.ok) return { ok: false, exit: 3, error: ws?.error || 'workspace setup failed' };
-  const disp = await driver.dispatchAgent({ role: roleName, ...profileLaunchArgs(roleName), title: title.slice(0, 60), prompt, workspaceId: ws.workspaceId, cwd: worktree, labels: { 'pipeline.change': change, 'pipeline.role': roleName, ...labels } });
-  return disp?.ok && disp.agentId ? { ok: true, agentId: disp.agentId } : { ok: false, exit: 1, error: disp?.error || 'dispatch failed' };
+  if (!ws?.ok) return { ok: false, exit: 3, error: ws?.error || 'workspace setup failed', pair: null };
+  const launch = profileLaunchArgs(roleName, { excludePairs });
+  if (launch.failedOver && originRoot) {
+    recordEvent('provider_failover', { tier: '3', ok: true, reasonCode: `${roleName}->${launch.roleUsed}`, repo: originRoot }, { cwd: originRoot });
+  }
+  const disp = await driver.dispatchAgent({ role: launch.roleUsed, ...launch.args, title: title.slice(0, 60), prompt, workspaceId: ws.workspaceId, cwd: worktree, labels: { 'pipeline.change': change, 'pipeline.role': roleName, ...labels } });
+  return disp?.ok && disp.agentId
+    ? { ok: true, agentId: disp.agentId, pair: launch.pair, roleUsed: launch.roleUsed }
+    : { ok: false, exit: 1, error: disp?.error || 'dispatch failed', pair: launch.pair, roleUsed: launch.roleUsed };
+}
+
+function cleanupAdversarialWorktree(repoRoot, dir) {
+  if (!dir) return;
+  runGit(repoRoot, ['worktree', 'remove', '--force', dir]);
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+}
+
+export async function startAdversarialTester({ task, change, intChangeDir, repoRoot, originRoot, baseSha, driver, resolvedMode }) {
+  if (!baseSha || !repoRoot) return null;
+  const dir = path.join(os.tmpdir(), `paseo-adv-${change}-${task.id}-${process.pid}-${Date.now()}`);
+  const add = runGit(repoRoot, ['worktree', 'add', '--detach', dir, baseSha]);
+  if (add.status !== 0) return null;
+  let advDir = dir;
+  try { advDir = fs.realpathSync(dir); hydrateWorktree(advDir); } catch {}
+  const prompt = [
+    `[adversarial tester] ${task.id} ${task.title} (change ${change})`,
+    'You are an INDEPENDENT adversarial test author running in parallel with the implementer. Do NOT edit production code or any non-test file.',
+    `Frozen contract specs live at ${path.join(intChangeDir, 'specs')}; task scenarios: ${task.scenarios.join(', ') || '(none)'}.`,
+    `Read the specs and baseline code at your worktree ${advDir}. Write narrow adversarial tests (boundary, invalid input, idempotency, concurrency, authorization) covering the listed scenarios, in test files allowed by Write scope: ${task.scope.filter(isTestPath).join(', ') || task.scope.join(', ')}.`,
+    'Run your tests only to confirm they fail against the unimplemented baseline for missing behavior (not syntax/import errors).',
+    `Commit your tests: \`git add -A && git commit -m "test(adversarial): ${task.id} independent tests" -m "Pipeline-Role: ceshi"\`. Do not merge, rebase, or touch other branches.`,
+    'Return a brief summary: files changed, scenarios covered, commit SHA.',
+  ].join('\n');
+  const d = await dispatchPaseoRole({ driver, roleName: 'ceshi', title: `[Pipeline] adversarial ${task.id} ${change}`, wsTitle: `[${change}] ${task.id} adv`, change, worktree: advDir, prompt, labels: { 'pipeline.task': task.id, 'pipeline.role': 'adversarial' }, originRoot });
+  if (!d.ok || !d.agentId) { cleanupAdversarialWorktree(originRoot || repoRoot, advDir); return null; }
+  recordEvent('adversarial_dispatch', { tier: resolvedMode === 'light' ? '2' : '3', ok: true, reasonCode: task.id, repo: originRoot }, { cwd: originRoot || repoRoot });
+  return { dir: advDir, agentId: d.agentId, baseSha, repoRoot: originRoot || repoRoot };
+}
+
+export async function finishAdversarialTester({ adv, task, taskWorktree, driver, pollTimeoutSec, originRoot, resolvedMode }) {
+  const result = { ok: false, files: [], reason: '' };
+  try {
+    const waited = typeof driver.waitAgentUntilTerminal === 'function'
+      ? await driver.waitAgentUntilTerminal(adv.agentId, { sliceSec: Math.min(120, pollTimeoutSec), stallSec: Math.max(120, Math.min(360, pollTimeoutSec)), maxWallSec: Math.max(pollTimeoutSec, 2400) })
+      : await driver.waitAgent(adv.agentId, { timeoutSeconds: pollTimeoutSec });
+    const st = String(waited?.status || '').toLowerCase();
+    if (waited?.ok === false || (st && !['idle', 'closed'].includes(st))) { result.reason = `tester_status=${st || 'error'}`; return result; }
+    runGit(adv.dir, ['add', '-A']);
+    const names = runGit(adv.dir, ['diff', '--cached', '--name-only', adv.baseSha]).stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (!names.length) { result.reason = 'empty'; return result; }
+    const patch = runGit(adv.dir, ['diff', '--cached', '--binary', adv.baseSha]);
+    if (patch.status !== 0 || !patch.stdout) { result.reason = 'patch_failed'; return result; }
+    const applied = runGit(taskWorktree, ['apply', '--binary', '--3way', '--whitespace=nowarn', '-'], { input: patch.stdout });
+    if (applied.status !== 0) { result.reason = `apply_failed: ${(applied.stderr || '').trim().slice(0, 200)}`; return result; }
+    runGit(taskWorktree, ['add', '--', ...names]);
+    const commit = runGit(taskWorktree, ['commit', '--no-verify', '-qm', `test(adversarial): ${task.id} independent tests`, '-m', 'Pipeline-Role: ceshi', '-m', `Pipeline-Author: ${adv.agentId}`], { env: { ...process.env, PASEO_AGENT_ID: adv.agentId } });
+    if (commit.status !== 0) { result.reason = `commit_failed: ${(commit.stderr || '').trim().slice(0, 200)}`; return result; }
+    const gitDir = gitDirOf(taskWorktree);
+    const guard = readTaskGuard(gitDir);
+    if (guard) writeTaskGuard(gitDir, { ...guard, immutablePaths: [...new Set([...(guard.immutablePaths || []), ...names])], ceshiAuthors: [...new Set([...(guard.ceshiAuthors || []), adv.agentId])] });
+    result.ok = true; result.files = names;
+    return result;
+  } finally {
+    cleanupAdversarialWorktree(adv.repoRoot || originRoot, adv.dir);
+    recordEvent('adversarial_result', { tier: resolvedMode === 'light' ? '2' : '3', ok: result.ok, reasonCode: result.reason || (result.files.length ? 'merged' : 'empty'), count: result.files.length, repo: originRoot }, { cwd: originRoot || adv.repoRoot });
+  }
 }
 
 async function runSingleTask({
@@ -125,11 +209,37 @@ async function runSingleTask({
   const healedAll = [];
 
   const dispatchAndWait = async (roleName, prompt) => {
-    const d = await dispatchPaseoRole({ driver, roleName, title: `[Pipeline] ${roleName} ${task.id} ${change}`, wsTitle: `[${change}] ${task.id}`, change, worktree: taskWorktree, prompt, labels: { 'pipeline.task': task.id } });
-    if (!d.ok) { dispatchErr = d.error; initExit = d.exit; return null; }
-    const waited = await driver.waitAgent(d.agentId, { timeoutSeconds: pollTimeoutSec });
-    if (waited?.status === 'permission' || waited?.status === 'error') dispatchErr = waited.message || waited.error || waited.status;
-    return d.agentId;
+    const excludePairs = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const d = await dispatchPaseoRole({ driver, roleName, title: `[Pipeline] ${roleName} ${task.id} ${change}`, wsTitle: `[${change}] ${task.id}`, change, worktree: taskWorktree, prompt, labels: { 'pipeline.task': task.id }, excludePairs, originRoot });
+      if (!d.ok) {
+        if (attempt < 2 && d.pair && isProviderFaultText(d.error)) {
+          markProviderUnhealthy(d.pair, { reason: d.error });
+          excludePairs.push(d.pair);
+          recordEvent('provider_failover', { tier: resolvedMode === 'light' ? '2' : '3', ok: false, reasonCode: 'dispatch_fault', repo: originRoot }, { cwd: originRoot });
+          continue;
+        }
+        dispatchErr = d.error; initExit = d.exit; return null;
+      }
+      const waited = typeof driver.waitAgentUntilTerminal === 'function'
+        ? await driver.waitAgentUntilTerminal(d.agentId, { sliceSec: Math.min(120, pollTimeoutSec), stallSec: Math.max(120, Math.min(360, pollTimeoutSec)), maxWallSec: Math.max(pollTimeoutSec, 2400) })
+        : await driver.waitAgent(d.agentId, { timeoutSeconds: pollTimeoutSec });
+      const status = String(waited?.status || '').toLowerCase();
+      const finishedCleanly = waited?.ok !== false && (!status || status === 'idle' || status === 'closed');
+      if (!finishedCleanly) {
+        const errText = waited?.error || waited?.message || `agent did not finish cleanly (status=${status || 'unknown'})`;
+        if (attempt < 2 && d.pair && isProviderFaultText(errText)) {
+          markProviderUnhealthy(d.pair, { reason: errText });
+          excludePairs.push(d.pair);
+          recordEvent('provider_failover', { tier: resolvedMode === 'light' ? '2' : '3', ok: false, reasonCode: 'runtime_fault', repo: originRoot }, { cwd: originRoot });
+          continue;
+        }
+        dispatchErr = errText;
+        return d.agentId;
+      }
+      return d.agentId;
+    }
+    return null;
   };
 
   if (initialBriefKind === 'tester' && (!customMode || driver.supportsRedPhase === true)) {
@@ -154,6 +264,10 @@ async function runSingleTask({
     return `Implement ${task.id}: ${task.title}\nScope: ${task.scope.join(', ')}\nVerify: ${task.verify}`;
   };
 
+  let advRun = null;
+  if (task.review === 'adversarial' && !customMode && !dispatchErr) {
+    try { advRun = await startAdversarialTester({ task, change, intChangeDir, repoRoot, originRoot, baseSha, driver, resolvedMode }); } catch { advRun = null; }
+  }
   if (!dispatchErr) {
     const briefPrompt = await renderWorkerBrief();
     if (customMode) {
@@ -161,10 +275,14 @@ async function runSingleTask({
       if (lastOutcome?.agentId) agentId = lastOutcome.agentId;
     } else agentId = await dispatchAndWait(activeRole, briefPrompt);
   }
+  let adversarial = null;
+  if (advRun) {
+    adversarial = await finishAdversarialTester({ adv: advRun, task, taskWorktree, driver, pollTimeoutSec, originRoot, resolvedMode });
+  }
 
   const outcome = (ok, steered, exitCode, diagnostic, extra = {}) => ({
     taskId: task.id, role: activeRole, escalated, ...(agentId ? { agentId } : {}),
-    branch: taskBranch, worktree: taskWorktree, ok, steered, healed: healedAll, exitCode, diagnostic, ...extra,
+    branch: taskBranch, worktree: taskWorktree, ok, steered, healed: healedAll, exitCode, diagnostic, ...(adversarial ? { adversarial } : {}), ...extra,
   });
   if (dispatchErr) return outcome(false, 0, initExit, dispatchErr);
 
@@ -174,7 +292,7 @@ async function runSingleTask({
     const healed = [];
     let cur = res;
     for (let pass = 0; pass < 2 && cur.status !== 0; pass += 1) {
-      const action = await tryDeterministicHeal({ task, change, taskWorktree, originRoot, checkRes: cur, activeRole, writerUuid });
+      const action = await tryDeterministicHeal({ task, change, taskWorktree, originRoot, checkRes: cur, activeRole, writerUuid, agentId, driver });
       if (!action || healed.includes(action)) break;
       healed.push(action);
       cur = await runWorkerCheck(wcArgs, { cwd: taskWorktree, quiet: true });
@@ -275,7 +393,7 @@ async function runFullAutoFinalClosure({ change, intWorktree, intChangeDir, base
 }
 
 export async function runExecute({
-  changeDir, mode = 'auto', workerCap = 3, maxSteers = 1, dryRun = false, once = false,
+  changeDir, mode = 'auto', workerCap = 5, maxSteers = 1, dryRun = false, once = false,
   strictOracle = false, autoFinal = false, base = 'main', pollTimeoutSec = 600, timeoutMs = 1_800_000, driver = null,
 } = {}) {
   const absChangeDir = path.resolve(changeDir);

@@ -1,12 +1,14 @@
 // Shared task contract, scope, base-drift, and provenance validation for worker-check and merge-task.
 import fs from 'node:fs';
+import path from 'node:path';
 import { parseTasks, isFileWithinScopes, taskErrorsFor, graphErrors, auditTestInfra } from './tasks.mjs';
+import { readTasksMarkdown } from './tasks-source.mjs';
 import { runGit, diffNamesZ } from './git.mjs';
 import { scanWriterCommits } from './provenance.mjs';
 
-export function loadValidatedTask(tasksFile, taskId) {
-  if (!fs.existsSync(tasksFile)) return { ok: false, reasonCode: 'missing_tasks', message: `missing ${tasksFile}` };
-  const parsed = parseTasks(fs.readFileSync(tasksFile, 'utf8'));
+export function loadValidatedTaskFromMarkdown(markdown, taskId, sourceLabel = 'tasks.md') {
+  if (typeof markdown !== 'string') return { ok: false, reasonCode: 'missing_tasks', message: `missing ${sourceLabel}` };
+  const parsed = parseTasks(markdown);
   const gErrs = graphErrors(parsed.errors);
   if (gErrs.length) return { ok: false, reasonCode: 'invalid_graph', message: `invalid tasks graph:\n${gErrs.map((x) => `${x.code}: ${x.message}`).join('\n')}` };
   const task = parsed.tasks.find((item) => item.id === taskId);
@@ -14,6 +16,25 @@ export function loadValidatedTask(tasksFile, taskId) {
   const tErrs = taskErrorsFor(parsed.errors, taskId);
   if (tErrs.length) return { ok: false, reasonCode: 'invalid_task', message: `invalid task ${taskId}:\n${tErrs.map((x) => `${x.code}: ${x.message}`).join('\n')}` };
   return { ok: true, parsed, task };
+}
+
+export function loadValidatedTask(tasksFile, taskId) {
+  if (!fs.existsSync(tasksFile)) return { ok: false, reasonCode: 'missing_tasks', message: `missing ${tasksFile}` };
+  return loadValidatedTaskFromMarkdown(fs.readFileSync(tasksFile, 'utf8'), taskId, tasksFile);
+}
+
+/** Single-source task loader: prefers `refs/heads/integration/<change>` over local worktree (ADR-0014). */
+export function loadValidatedTaskFromChange(changeDir, taskId) {
+  const change = path.basename(changeDir);
+  try {
+    const { markdown, source } = readTasksMarkdown(changeDir, change);
+    const res = loadValidatedTaskFromMarkdown(markdown, taskId, `${change}/tasks.md (${source})`);
+    return res.ok ? { ...res, source } : res;
+  } catch (e) {
+    const tasksFile = path.join(changeDir, 'tasks.md');
+    if (fs.existsSync(tasksFile)) return loadValidatedTask(tasksFile, taskId);
+    return { ok: false, reasonCode: 'missing_tasks', message: e.message || `missing ${tasksFile}` };
+  }
 }
 
 export function validateTaskRange({ cwd, base, tip, task, taskId, allowTestInfra, callerAgentId = '' }) {

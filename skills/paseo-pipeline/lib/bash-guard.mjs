@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   realOr, isInside, inspectWorktreeAt, primaryRootFromGitDir,
   readTaskGuard, detectPipelineAgentRole, evaluateWriteBoundary,
@@ -253,6 +254,14 @@ function collectCommandTargets(seg, unqSeg) {
   return { hasOp, targets };
 }
 
+function isStrictlyUntrackedInWorktree(wtRoot, rel) {
+  if (!wtRoot || !rel || rel === '.git' || rel.startsWith('.git/') || rel === 'openspec' || rel.startsWith('openspec/')) return false;
+  const abs = path.resolve(wtRoot, rel);
+  if (!fs.existsSync(abs)) return false;
+  const tracked = spawnSync('git', ['-C', wtRoot, 'ls-files', '--', rel], { encoding: 'utf8', timeout: 3000 });
+  return tracked.status === 0 && !String(tracked.stdout || '').trim();
+}
+
 export function assessBashWriteEscape(rawCommand, hookCwd) {
   const command = stripHeredocBodies(rawCommand);
   const unquoted = stripQuotedArgs(command);
@@ -280,24 +289,31 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     return { reasonCode: 'task_destructive_git', reason: `[tool-guard] Guarded task worker (${guard.taskId || 'task'}) cannot run destructive git push/reset/clean.` };
   }
 
-  const writeTargets = [...extractRedirTargets(command)];
+  const writeTargets = [...extractRedirTargets(command).map((raw) => ({ raw, op: 'redir' }))];
   for (const seg of splitSegments(command, { splitAll: true })) {
-    const { hasOp, targets } = collectCommandTargets(seg, stripQuotedArgs(seg));
+    const unqSeg = stripQuotedArgs(seg);
+    const isPureRmSeg = /(?:^|\s)rm\b/.test(unqSeg) && !/(?:^|\s)(?:sed\s+-[^\s]*i|perl\s+-[^\s]*i|tee|mv|cp|truncate|patch)\b/.test(unqSeg);
+    const { hasOp, targets } = collectCommandTargets(seg, unqSeg);
     if (hasOp && !targets.length) {
       if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: '[tool-guard] Author role (hanlin) may only modify files under openspec/; unparsed mutating command blocked.' };
       if (guard?.scopes?.length) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Unparsed mutating shell command blocked under ${guard.taskId || 'task'} Write scope guard.` };
     }
-    writeTargets.push(...targets);
+    for (const raw of targets) writeTargets.push({ raw, op: isPureRmSeg ? 'rm' : 'write' });
   }
   if (!wtRoot) return null;
 
-  for (const raw of writeTargets) {
+  for (const { raw, op } of writeTargets) {
     if (isEphemeralPath(raw, wtRoot)) continue;
     const abs = path.isAbsolute(raw) ? realOr(raw) : realOr(path.resolve(hookCwd || wtRoot, raw));
     const rel = path.relative(wtRoot, abs).split(path.sep).join('/');
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
       if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: `[tool-guard] Author role (hanlin) may only modify files under openspec/; shell write outside worktree blocked: ${raw}` };
       if (guard?.scopes?.length) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Shell write to ${raw} escapes ${guard.taskId || 'task'} worktree/Write scope` };
+      continue;
+    }
+    if (op === 'rm' && guard && !guard.readOnly && agentRole !== 'hanlin'
+      && !(Array.isArray(guard.immutablePaths) && guard.immutablePaths.includes(rel))
+      && isStrictlyUntrackedInWorktree(wtRoot, rel)) {
       continue;
     }
     const violation = evaluateWriteBoundary({

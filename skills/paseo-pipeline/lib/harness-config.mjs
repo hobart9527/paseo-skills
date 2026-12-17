@@ -28,10 +28,18 @@ export function loadHarnessConfig(repoRoot) {
     }
   }
   const arr = (v) => (Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean) : (typeof v === 'string' && v.trim() ? [v.trim()] : []));
+  const envMap = {};
+  if (verifyRaw.env && typeof verifyRaw.env === 'object' && !Array.isArray(verifyRaw.env)) {
+    for (const [k, v] of Object.entries(verifyRaw.env)) {
+      const key = String(k || '').trim();
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof v === 'string') envMap[key] = v;
+    }
+  }
+  const ephemeralPaths = arr(verifyRaw.ephemeralPaths).map(normalizeRelPath).filter(Boolean);
   const wtRaw = raw.worktree && typeof raw.worktree === 'object' && !Array.isArray(raw.worktree) ? raw.worktree : {};
   return {
     path: file,
-    verify: { fast: arr(verifyRaw.fast), domains, invariants: arr(verifyRaw.invariants), full: arr(verifyRaw.full) },
+    verify: { fast: arr(verifyRaw.fast), domains, invariants: arr(verifyRaw.invariants), full: arr(verifyRaw.full), ephemeralPaths, env: envMap },
     riskPaths,
     worktree: { hydrate: typeof wtRaw.hydrate === 'string' && wtRaw.hydrate.trim() ? wtRaw.hydrate.trim() : null },
   };

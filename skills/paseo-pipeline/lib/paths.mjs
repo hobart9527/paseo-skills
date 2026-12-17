@@ -92,12 +92,14 @@ export function unquotePorcelainPath(rawPath) {
     ? t.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\') : t;
 }
 
-export function filterDirtyPorcelain(porcelainText) {
+export function filterDirtyPorcelain(porcelainText, { ephemeralPaths = [] } = {}) {
   const realDirtyLines = [];
   const scratchUntracked = [];
+  const extraScopes = Array.isArray(ephemeralPaths) ? ephemeralPaths.filter(Boolean) : [];
   for (const line of String(porcelainText || '').split(/\r?\n/).filter(Boolean)) {
     const rel = unquotePorcelainPath(line.slice(3));
-    if (line.slice(0, 2) === '??' && isEphemeralScratch(rel)) scratchUntracked.push(rel);
+    const isUntracked = line.slice(0, 2) === '??';
+    if (isUntracked && (isEphemeralScratch(rel) || (extraScopes.length > 0 && isPathWithinScopes(rel, extraScopes)))) scratchUntracked.push(rel);
     else realDirtyLines.push(line);
   }
   return { realDirtyLines, scratchUntracked, dirtyText: realDirtyLines.join('\n') };
