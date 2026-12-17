@@ -89,7 +89,7 @@ async function assessHeavyWorktreeWrite(wtInfo, sessionId) {
     `[tier-gate] 当前 worktree 会话已累计压缩 ${count} 次（≥${limit} 次重上下文红线），正试图继续修改源码 \`${wtInfo.rel}\`。`,
     '重/已压缩会话禁止无契约硬扩或连写业务代码；请先暂停业务编码：',
     '- 先将已完成改动做本地 checkpoint commit，把进展与验证命令写入 `handoff-progress.md`，并冻结或更新 OpenSpec Tier 2 契约。',
-    `- 如需继续拆片，使用 \`node "${PIPELINE_HOME}/pipeline-run.mjs" dispatch-slice ...\` 在独立 worktree 派发干净切片，或在确认无并发写者后再由干净会话接力（切勿在同一脏 worktree 并发派发多个写者）。`,
+    `- 如需继续拆片，使用 \`node "${PIPELINE_HOME}/pipeline-run.mjs" dispatch-slice ...\` 准备独立 worktree 并通过 \`mcp__paseo__create_agent\` 派发干净切片，或在确认无并发写者后再由干净会话接力（切勿在同一脏 worktree 并发派发多个写者）。`,
     '- 只有用户在确认框明确放行时，才继续在本重上下文中写入源码（`openspec/` 与 `*.md` 交接/契约文件随时放行）。',
   ].join('\n'));
 }

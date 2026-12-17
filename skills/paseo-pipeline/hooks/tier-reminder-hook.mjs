@@ -90,7 +90,7 @@ async function main() {
           Object.assign(metaPatch, { contextWatermarkWarnedAt: 0, contextWatermarkEpoch: compactEpoch });
         } else if (!alreadyWarned && snap.tokens >= threshold) {
           Object.assign(metaPatch, { contextWatermarkWarnedAt: Date.now(), contextWatermarkTokens: snap.tokens, contextWatermarkEpoch: compactEpoch });
-          contexts.push(`[context-watermark] 当前上下文已达 ~${Math.round(snap.tokens / 1000)}K tokens（临近 ~${Math.round(wall / 1000)}K 自动压缩线）。建议先将已完成改动 commit 并更新 \`handoff-progress.md\`，优先切干净会话或通过 \`pipeline-run.mjs dispatch-slice\` 移交独立切片。`);
+          contexts.push(`[context-watermark] 当前上下文已达 ~${Math.round(snap.tokens / 1000)}K tokens（临近 ~${Math.round(wall / 1000)}K 自动压缩线）。建议先将已完成改动 commit 并更新 \`handoff-progress.md\`，优先切干净会话或通过 \`pipeline-run.mjs dispatch-slice\` 准备切片后用 \`mcp__paseo__create_agent\` 移交。`);
         }
       }
     }

@@ -406,7 +406,10 @@ async function main() {
     const bashRead = assessBashFileRead(command);
     if (bashRead) return denyBash(bashRead.reason, bashRead.reasonCode);
 
-    const needsPaseoWait = /\bpaseo\s+(?:run|send)\b/.test(command) && !/(?:^|\s)--wait(?:\s|=|$)/.test(command) && !/\bpaseo\s+wait\b/.test(command);
+    const needsPaseoWait = (
+      /\bpaseo\s+(?:run|send)\b/.test(command) && !/(?:^|\s)--wait(?:\s|=|$)/.test(command)
+      || (/\bpipeline-run\.mjs\s+dispatch-slice\b/.test(command) && /(?:^|\s)--cli(?:\s|=|$)/.test(command))
+    ) && !/\bpaseo\s+wait\b/.test(command);
     const cdWarn = primaryCheckoutWarning(payload.cwd, command);
     const emitCd = Boolean(cdWarn && shouldEmitCdPrimaryWarning(payload.session_id, cdWarn.wtRoot, cdWarn.isMutating, tierGateStateDir()));
     if (!needsPaseoWait && !emitCd) return;
@@ -415,7 +418,7 @@ async function main() {
     const contexts = [];
     if (needsPaseoWait) {
       recordEvent('tool_guard', { action: 'advise', reasonCode: 'paseo_cli_wait' }, { cwd: hookCwd });
-      contexts.push('CLI dispatch registers no completion callback; ending this turn will not wake the parent. Use MCP create_agent, or immediately start paseo wait <id> --timeout 540 in the background.');
+      contexts.push('CLI dispatch registers no completion callback; ending this turn will not wake the parent. Use MCP create_agent (or dispatch-slice without --cli), or immediately start paseo wait <id> --timeout 540 in the background.');
     }
     if (emitCd) {
       recordEvent('tool_guard', { action: 'advise', reasonCode: 'worktree_cd_primary' }, { cwd: hookCwd });

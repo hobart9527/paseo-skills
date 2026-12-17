@@ -12,7 +12,7 @@ openspec/changes/<name>/
   tasks.md
 ```
 
-**Fast Path:** Skip Tier 3 `SKILL.md` (`proposal.md`/`acceptance.md` omitted). In a worktree, run `prepare-author <dir> --schema paseo-tier2 --scaffold --hydrate`. Emergent slices: `pipeline-run.mjs dispatch-slice` (radar + scope lock + JIT brief) + `land-slice`; planned 2–4 disjoint slices: `fanout` or `execute --mode light`. Optional `.paseo/harness.json` declares domain tests, invariants & risk paths.
+**Fast Path:** Skip Tier 3 `SKILL.md` (`proposal.md`/`acceptance.md` omitted). In a worktree, run `prepare-author <dir> --schema paseo-tier2 --scaffold --hydrate`. Emergent slices: `pipeline-run.mjs dispatch-slice` (radar + scope lock + workspace + JIT brief) → `mcp__paseo__create_agent` + `land-slice`; planned 2–4 disjoint slices: `fanout` or `execute --mode light`. Optional `.paseo/harness.json` declares domain tests, invariants & risk paths.
 
 ## spec.md & tasks.md
 - `spec.md`: `## Purpose` (50+ chars, new only) + `## ADDED | MODIFIED | REMOVED Requirements`; `### Requirement:` (SHALL) + `#### Scenario: SCEN-<CAP>-NN <title>` (`WHEN`/`THEN`, `path:line`).

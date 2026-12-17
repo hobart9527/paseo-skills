@@ -23,6 +23,7 @@ import { runMicroMutation } from '../lib/oracle-check.mjs';
 import { scanRepo } from '../lib/risk-scan.mjs';
 import { checkAndTrackReviewBudget } from '../lib/review-budget.mjs';
 import { summarizeTelemetry } from '../lib/telemetry.mjs';
+import { dispatchSlice } from '../lib/slice-dispatch.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PIPELINE_DIR = path.resolve(HERE, '..');
@@ -246,6 +247,52 @@ test('5. Step 1: runMicroMutation skips broad-only suites instead of multiplying
   assert.equal(mut.reason, 'broad_suite_only');
 });
 
+test('11. dispatchSlice defaults to MCP-ready workspace + payload (notifyOnFinish) and supports explicit cli mode', (t) => {
+  const { repo } = initRepo(t, {
+    'package.json': JSON.stringify({ name: 'mcp-slice', type: 'module', scripts: { test: 'node --test test/*.test.mjs' } }),
+    'src/app.mjs': 'export const app = () => 1;\n',
+    'test/app.test.mjs': "import test from 'node:test'; import assert from 'node:assert/strict'; test('app', () => assert.equal(1, 1));\n",
+  });
+
+  let ensured = 0;
+  const mcpOut = dispatchSlice({
+    slug: 'mcp-default',
+    goal: 'add feature',
+    scope: 'src/app.mjs',
+    cwd: repo,
+    driver: {
+      ensureWorkspace: (wt) => { ensured += 1; return { ok: true, workspaceId: 'wks_test123', cwd: wt }; },
+    },
+  });
+  assert.equal(mcpOut.ok, true);
+  assert.equal(ensured, 1);
+  assert.equal(mcpOut.prepared, true);
+  assert.equal(mcpOut.dispatchMode, 'mcp');
+  assert.equal(mcpOut.agentId, undefined);
+  assert.equal(mcpOut.workspaceId, 'wks_test123');
+  assert.equal(mcpOut.createAgentPayload.workspaceId, 'wks_test123');
+  assert.equal(mcpOut.createAgentPayload.notifyOnFinish, true);
+  assert.equal(mcpOut.createAgentPayload.provider, 'gongbu');
+
+  let dispatched = 0;
+  const cliOut = dispatchSlice({
+    slug: 'cli-optin',
+    goal: 'cli feature',
+    scope: 'src/app.mjs',
+    allowOverlap: true,
+    cli: true,
+    cwd: repo,
+    driver: {
+      ensureWorkspace: (wt) => ({ ok: true, workspaceId: 'wks_cli456', cwd: wt }),
+      dispatchAgent: () => { dispatched += 1; return { ok: true, agentId: 'agt_cli999' }; },
+    },
+  });
+  assert.equal(cliOut.ok, true);
+  assert.equal(dispatched, 1);
+  assert.equal(cliOut.dispatchMode, 'cli');
+  assert.equal(cliOut.agentId, 'agt_cli999');
+});
+
 test('6. Step 2: .paseo/harness.json drives domains, invariants, full suite, riskPaths, and tree-hash receipt cache', (t) => {
   const { baseTmp, repo } = initRepo(t, {
     'package.json': JSON.stringify({
@@ -451,4 +498,50 @@ test('10. Anchasi review fixes: partial harness fallback, Go pkg commands, comma
   const mut = await runMicroMutation({ cwd: repo, base: baseSha, head: 'HEAD', verifyCommands: ['node --test test/*.test.mjs'], maxMutants: 2 });
   assert.equal(mut.skipped, true);
   assert.equal(mut.reason, 'broad_suite_only');
+});
+
+test('11. dispatchSlice defaults to MCP-ready workspace + payload (notifyOnFinish) and supports explicit cli mode', (t) => {
+  const { repo } = initRepo(t, {
+    'package.json': JSON.stringify({ name: 'mcp-slice', type: 'module', scripts: { test: 'node --test test/*.test.mjs' } }),
+    'src/app.mjs': 'export const app = () => 1;\n',
+    'test/app.test.mjs': "import test from 'node:test'; import assert from 'node:assert/strict'; test('app', () => assert.equal(1, 1));\n",
+  });
+
+  let ensured = 0;
+  const mcpOut = dispatchSlice({
+    slug: 'mcp-default',
+    goal: 'add feature',
+    scope: 'src/app.mjs',
+    cwd: repo,
+    driver: {
+      ensureWorkspace: (wt) => { ensured += 1; return { ok: true, workspaceId: 'wks_test123', cwd: wt }; },
+    },
+  });
+  assert.equal(mcpOut.ok, true);
+  assert.equal(ensured, 1);
+  assert.equal(mcpOut.prepared, true);
+  assert.equal(mcpOut.dispatchMode, 'mcp');
+  assert.equal(mcpOut.agentId, undefined);
+  assert.equal(mcpOut.workspaceId, 'wks_test123');
+  assert.equal(mcpOut.createAgentPayload.workspaceId, 'wks_test123');
+  assert.equal(mcpOut.createAgentPayload.notifyOnFinish, true);
+  assert.equal(mcpOut.createAgentPayload.provider, 'gongbu');
+
+  let dispatched = 0;
+  const cliOut = dispatchSlice({
+    slug: 'cli-optin',
+    goal: 'cli feature',
+    scope: 'src/app.mjs',
+    allowOverlap: true,
+    cli: true,
+    cwd: repo,
+    driver: {
+      ensureWorkspace: (wt) => ({ ok: true, workspaceId: 'wks_cli456', cwd: wt }),
+      dispatchAgent: () => { dispatched += 1; return { ok: true, agentId: 'agt_cli999' }; },
+    },
+  });
+  assert.equal(cliOut.ok, true);
+  assert.equal(dispatched, 1);
+  assert.equal(cliOut.dispatchMode, 'cli');
+  assert.equal(cliOut.agentId, 'agt_cli999');
 });

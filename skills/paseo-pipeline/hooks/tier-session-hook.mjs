@@ -36,7 +36,7 @@ function compactHeavyNotice(compactCount, limit, isPrimary, isWorker = false) {
     '请立刻收口当前增量：1) 已通过验证的改动先做本地 `git commit`；2) 把已完成/未完成项、卡点与精确验证命令写入 `handoff-progress.md`（标明 `PARTIAL` 或 `BLOCKED`）；3) 立即结束本回合交回父编排者，由父级决定是否新开干净切片。',
   ].join('\n') : [
     `[worktree-compact-heavy] 本会话已累计压缩 ${compactCount} 次（≥${limit} 次硬红线），禁止继续在当前重上下文里无契约扩张新功能或连写业务代码。`,
-    `请先收口当前增量：1) 把已完成改动做本地 checkpoint commit，并将状态与验证命令写入 \`handoff-progress.md\`；2) 若需继续拆片，冻结契约后通过 \`node "${PIPELINE_HOME}/pipeline-run.mjs" dispatch-slice\`（独立 worktree，避免同目录并发写）或新开干净会话承接，切勿在同一脏 worktree 并发派发多个写者。`,
+    `请先收口当前增量：1) 把已完成改动做本地 checkpoint commit，并将状态与验证命令写入 \`handoff-progress.md\`；2) 若需继续拆片，冻结契约后通过 \`node "${PIPELINE_HOME}/pipeline-run.mjs" dispatch-slice\` 准备独立 worktree 并用 \`mcp__paseo__create_agent\` 派发（保证完成回调，避免同目录并发写），或新开干净会话承接，切勿在同一脏 worktree 并发派发多个写者。`,
   ].join('\n');
 }
 

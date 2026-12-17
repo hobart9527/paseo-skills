@@ -839,7 +839,14 @@ function toolGuard(payload) {
 test('tool guard reminds only for CLI dispatch without a wait', () => {
   const bash = (command) => toolGuard({ tool_name: 'Bash', tool_input: { command } });
   assert.match(bash('paseo run x').additionalContext, /no completion callback/);
-  for (const command of ['paseo run --wait x', 'paseo ls', 'paseo send x; paseo wait x --timeout 540']) {
+  assert.match(bash('node pipeline-run.mjs dispatch-slice s1 --goal g --scope a.ts --cli').additionalContext, /no completion callback/);
+  for (const command of [
+    'paseo run --wait x',
+    'paseo ls',
+    'paseo send x; paseo wait x --timeout 540',
+    'node pipeline-run.mjs dispatch-slice s1 --goal g --scope a.ts',
+    'node pipeline-run.mjs dispatch-slice s1 --goal g --scope a.ts --cli; paseo wait x --timeout 540',
+  ]) {
     assert.deepEqual(bash(command), {});
   }
 });

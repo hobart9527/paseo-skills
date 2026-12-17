@@ -26,7 +26,7 @@ const USAGE = {
   'cp2-merge': 'cp2-merge <change-dir> [--base main] [--verify <cmd>]... [--timeout ms] [--skip-drift-verify] [--json]',
   'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--no-archive] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
   'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--strict-scope] [--no-red-proof] [--strict-oracle] [--mutate] [--no-mutate] [--auto-review] [--no-archive] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
-  'dispatch-slice': 'dispatch-slice <slug> --goal "<text>" --scope "<p1,p2>" [--role gongbu|gaogong|jiangzuo] [--base main] [--verify <cmd>]... [--allow-overlap] [--prepare-only] [--dry-run] [--worktree-root <dir>] [--cwd <dir>] [--json]',
+  'dispatch-slice': 'dispatch-slice <slug> --goal "<text>" --scope "<p1,p2>" [--role gongbu|gaogong|jiangzuo] [--base main] [--verify <cmd>]... [--allow-overlap] [--prepare-only] [--dry-run] [--cli] [--worktree-root <dir>] [--cwd <dir>] [--json]',
   'land-slice': 'land-slice <branch> [--base main] [--verify <cmd>]... [--auto-verify] [--auto-review] [--cleanup] [--no-archive] [--timeout ms] [--cwd <dir>] [--json]',
   brief: 'brief <recon|author|revise|r0|final|tester|worker|reviewer|tier2|tier2-review> --change <name> --repo <path> [--task <id>] [--base <sha>] [--goal <text>] [--json]',
   'worker-check': 'worker-check <change-dir> <task-id> [--timeout ms] [--allow-test-infra] [--static-check <cmd>]',
@@ -306,11 +306,21 @@ async function dispatch() {
     return 0;
   }
   if (command === 'dispatch-slice') {
-    const parsed = parseOrFail({ goal: 'value', scope: 'repeat', role: 'value', base: 'value', verify: 'repeat', 'allow-overlap': 'boolean', 'prepare-only': 'boolean', 'dry-run': 'boolean', 'worktree-root': 'value', cwd: 'value', json: 'boolean' }, rest);
+    const parsed = parseOrFail({ goal: 'value', scope: 'repeat', role: 'value', base: 'value', verify: 'repeat', 'allow-overlap': 'boolean', 'prepare-only': 'boolean', 'dry-run': 'boolean', cli: 'boolean', 'worktree-root': 'value', cwd: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length !== 1) fail(`Usage: pipeline-run.mjs ${USAGE['dispatch-slice']}`);
     const [{ dispatchSlice }, { hydrateWorktree, installHooks }] = await Promise.all([import('./lib/slice-dispatch.mjs'), wt()]);
-    const out = dispatchSlice({ slug: parsed.positional[0], goal: parsed.options.goal || '', scope: parsed.options.scope || [], role: parsed.options.role || 'gongbu', base: parsed.options.base || null, verify: parsed.options.verify || [], worktreeRoot: parsed.options['worktree-root'] || null, cwd: parsed.options.cwd || process.cwd(), allowOverlap: Boolean(parsed.options['allow-overlap']), prepareOnly: Boolean(parsed.options['prepare-only']), dryRun: Boolean(parsed.options['dry-run']), hydrateFn: hydrateWorktree, installHooksFn: installHooks });
-    emitOut(parsed.options.json, out, () => { if (!out.ok) { console.error(`[dispatch-slice] FAILED (${out.stage}): ${out.error}`); return; } console.log(`[dispatch-slice] ${out.slug}: branch=${out.branch} role=${out.role} worktree=${out.worktree}${out.agentId ? ` agent=${out.agentId}` : (out.dryRun ? ' (dry-run)' : ' (prepared)')}`); if (out.verifyCommands?.length) console.log(`  verify: ${out.verifyCommands.join(' ; ')}`); });
+    const out = dispatchSlice({ slug: parsed.positional[0], goal: parsed.options.goal || '', scope: parsed.options.scope || [], role: parsed.options.role || 'gongbu', base: parsed.options.base || null, verify: parsed.options.verify || [], worktreeRoot: parsed.options['worktree-root'] || null, cwd: parsed.options.cwd || process.cwd(), allowOverlap: Boolean(parsed.options['allow-overlap']), prepareOnly: Boolean(parsed.options['prepare-only']), dryRun: Boolean(parsed.options['dry-run']), cli: Boolean(parsed.options.cli), hydrateFn: hydrateWorktree, installHooksFn: installHooks });
+    emitOut(parsed.options.json, out, () => {
+      if (!out.ok) { console.error(`[dispatch-slice] FAILED (${out.stage}): ${out.error}`); return; }
+      const stateLabel = out.agentId ? ` agent=${out.agentId}` : (out.dryRun ? ' (dry-run)' : (out.workspaceId ? ` workspace=${out.workspaceId} (ready for mcp__paseo__create_agent)` : ' (prepared)'));
+      console.log(`[dispatch-slice] ${out.slug}: branch=${out.branch} role=${out.role} worktree=${out.worktree}${stateLabel}`);
+      if (out.verifyCommands?.length) console.log(`  verify: ${out.verifyCommands.join(' ; ')}`);
+      if (out.cliWarning) console.log(`  warning: ${out.cliWarning}`);
+      if (!out.agentId && !out.dryRun && out.workspaceId) {
+        console.log('  next: call mcp__paseo__create_agent with the payload below (auto-registers finish callback):');
+        console.log(`  payload: ${JSON.stringify(out.createAgentPayload)}`);
+      }
+    });
     return out.ok ? 0 : (out.code ?? 1);
   }
   if (command === 'land-slice') {

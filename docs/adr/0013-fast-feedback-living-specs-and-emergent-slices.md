@@ -25,7 +25,7 @@
    - Delivery-anchored `1+1` review budget ([`lib/review-budget.mjs`](../../skills/paseo-pipeline/lib/review-budget.mjs)) resets when `merge-base` advances or a prior `PASS`/`HUMAN_ACCEPT` lands.
 
 5. **Emergent Slice Primitives & Hook Modularization:**
-   - Add single-action `pipeline-run.mjs dispatch-slice` (pre-dispatch `radar` overlap block + warm worktree + `paseo-task-guard.json` + 3-layer JIT brief + Paseo dispatch) and `land-slice` (Merge-on-Green + optional cleanup) via [`lib/slice-dispatch.mjs`](../../skills/paseo-pipeline/lib/slice-dispatch.mjs).
+   - Add single-action `pipeline-run.mjs dispatch-slice` (pre-dispatch `radar` overlap block + warm worktree + `paseo-task-guard.json` + 3-layer JIT brief + Paseo workspace/`createAgentPayload` for `mcp__paseo__create_agent` with `notifyOnFinish: true`, with `--cli` opt-in for scripted `paseo wait` callers) and `land-slice` (Merge-on-Green + optional cleanup) via [`lib/slice-dispatch.mjs`](../../skills/paseo-pipeline/lib/slice-dispatch.mjs).
    - Extract Bash guards and review-budget accounting out of [`tool-guard-hook.mjs`](../../skills/paseo-pipeline/hooks/tool-guard-hook.mjs) to keep the hook thin and maintainable.
 
 ## Consequences

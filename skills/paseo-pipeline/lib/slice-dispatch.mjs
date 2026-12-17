@@ -39,7 +39,7 @@ function buildSliceBrief({ slug, goal, branch, baseBranch, scopes, verifyCommand
 
 export function dispatchSlice({
   slug, goal = '', scope = [], role = 'gongbu', base = null, verify = [], worktreeRoot = null,
-  cwd = process.cwd(), allowOverlap = false, prepareOnly = false, dryRun = false, hydrateFn = null, installHooksFn = null, driver = null,
+  cwd = process.cwd(), allowOverlap = false, prepareOnly = false, dryRun = false, cli = false, hydrateFn = null, installHooksFn = null, driver = null,
 } = {}) {
   const [cleanSlug, cleanGoal, chosenRole, scopes] = [String(slug || '').trim(), String(goal || '').trim(), String(role || 'gongbu').trim().toLowerCase(), normalizeScopes(scope)];
   if (!cleanSlug || !VALID_SLUG.test(cleanSlug)) return { ok: false, code: 2, stage: 'validate', error: `invalid slice slug "${cleanSlug}" (expected [a-z0-9][a-z0-9._-]{0,47})` };
@@ -70,7 +70,7 @@ export function dispatchSlice({
 
   const title = `[Slice] ${chosenRole} ${cleanSlug}`.slice(0, 60);
   const brief = buildSliceBrief({ slug: cleanSlug, goal: cleanGoal, branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot: originRoot });
-  const createAgentPayload = { provider: chosenRole, title, initialPrompt: brief, labels: { 'pipeline.slice': cleanSlug, 'pipeline.role': chosenRole } };
+  const createAgentPayload = { provider: chosenRole, title, initialPrompt: brief, notifyOnFinish: true, labels: { 'pipeline.slice': cleanSlug, 'pipeline.role': chosenRole } };
   if (dryRun) return { ok: true, dryRun: true, slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: targetWt, scopes, verifyCommands, overlaps: radar.overlaps, createAgentPayload };
 
   const createdBranch = !resolveCommit(originRoot, `refs/heads/${branch}`);
@@ -92,18 +92,26 @@ export function dispatchSlice({
   const guardPath = writeTaskGuard(gitDirOf(worktreePath), { taskId: `slice:${cleanSlug}`, role: chosenRole, change: cleanSlug, scopes, immutablePaths: [] });
   if (prepareOnly) {
     recordEvent('slice_dispatch', { tier: '2', ok: true, verdict: 'prepared', count: scopes.length, repo: originRoot }, { cwd: originRoot });
-    return { ok: true, prepared: true, slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, createAgentPayload };
+    return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, createAgentPayload };
   }
 
   const ws = (driver?.ensureWorkspace || ensureLocalWorkspace)(worktreePath, { title: `[slice] ${cleanSlug}` });
   if (!ws?.ok) return { ok: false, code: 3, stage: 'workspace', worktree: worktreePath, branch, error: ws?.error || 'workspace setup failed' };
+  const mcpPayload = { ...createAgentPayload, workspaceId: ws.workspaceId };
+  if (!cli && typeof driver?.dispatchAgent !== 'function') {
+    recordEvent('slice_dispatch', { tier: '2', ok: true, verdict: 'prepared', dispatchMode: 'mcp', count: scopes.length, repo: originRoot }, { cwd: originRoot });
+    return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, createAgentPayload: mcpPayload };
+  }
   const disp = (driver?.dispatchAgent || dispatchPaseoAgent)({ role: chosenRole, title, prompt: brief, workspaceId: ws.workspaceId, cwd: worktreePath, labels: createAgentPayload.labels });
   if (!disp?.ok) {
     recordEvent('slice_dispatch', { tier: '2', ok: false, verdict: 'dispatch_failed', reasonCode: 'dispatch_failed', repo: originRoot }, { cwd: originRoot });
     return { ok: false, code: 1, stage: 'dispatch', worktree: worktreePath, branch, workspaceId: ws.workspaceId, error: disp?.error || 'dispatch failed' };
   }
   recordEvent('slice_dispatch', { tier: '2', ok: true, verdict: 'dispatched', count: scopes.length, repo: originRoot }, { cwd: originRoot });
-  return { ok: true, slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, agentId: disp.agentId, scopes, verifyCommands, guardPath, hydration, createAgentPayload: { ...createAgentPayload, workspaceId: ws.workspaceId } };
+  const cliWarning = cli && typeof driver?.dispatchAgent !== 'function'
+    ? 'CLI dispatch registers no completion callback; run `paseo wait <agentId>` if parent wakeup is needed.'
+    : undefined;
+  return { ok: true, dispatchMode: 'cli', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, agentId: disp.agentId, scopes, verifyCommands, guardPath, hydration, createAgentPayload: mcpPayload, ...(cliWarning ? { cliWarning } : {}) };
 }
 
 export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, noArchive = false, timeout = null, cwd = process.cwd() } = {}) {
