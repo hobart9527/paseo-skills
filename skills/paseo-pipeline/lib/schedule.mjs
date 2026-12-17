@@ -4,21 +4,30 @@ import { pathsOverlap } from './hook-core.mjs';
 export const pathWithin = pathsOverlap;
 export const DEFAULT_MODEL = {
   redMin: 20, implMin: { S: 15, M: 25, L: 45 },
-  reviewMin: { strict: 30, standard: 25, deferred: 0, mechanical: 0 },
+  reviewMin: { strict: 30, standard: 25, adversarial: 25, deferred: 0, mechanical: 0 },
   reworkMin: 20, mergeMin: 5, regressionMinPerTask: 2, reviewerCap: 4, writerCap: 6,
-  reworkRate: { strict: 0.35, standard: 0.2, deferred: 0.2, mechanical: 0 },
+  reworkRate: { strict: 0.35, standard: 0.2, adversarial: 0.25, deferred: 0.2, mechanical: 0 },
   minSpeedup: 1.8,
 };
 export const MIN_WIDE_SPEEDUP = 1.6;
 export const CONCURRENCY_POLICY = {
   light: { minTasks: 2, minWidth: 2, minSerialMin: 30, minNetSpeedup: 1.35, overheadBaseMin: 5, perTaskOverheadMin: 1.5 },
   full: { minTasks: 4, minWidth: 2, minSerialMin: 60, minNetSpeedup: 1.25, overheadBaseMin: 25, perTaskOverheadMin: 2 },
+  lean: { minTasks: 4, minWidth: 2, minSerialMin: 60, minNetSpeedup: 1.25, overheadBaseMin: 8, perTaskOverheadMin: 1.5 },
   contextHygiene: { minNetSpeedup: 1.2, minDiffLines: 400, minTotalWeight: 7.5 },
 };
 export const LIVE_MODEL = {
   redMin: 0,
-  reviewMin: { strict: 0, standard: 0, deferred: 0, mechanical: 0 },
-  reworkRate: { strict: 0, standard: 0, deferred: 0, mechanical: 0 },
+  reviewMin: { strict: 0, standard: 0, adversarial: 0, deferred: 0, mechanical: 0 },
+  reworkRate: { strict: 0, standard: 0, adversarial: 0, deferred: 0, mechanical: 0 },
+};
+// Tier 3 v2 (lean contract) live model: single-owner inline TDD costs one short red slice;
+// serial `Review: strict` carries the full ceshi -> implementer cold-handoff penalty, while
+// `standard` and parallel `adversarial` stay in one hot worker context.
+export const LEAN_MODEL = {
+  redMin: 6,
+  reviewMin: { strict: 30, standard: 0, adversarial: 0, deferred: 0, mechanical: 0 },
+  reworkRate: { strict: 0.35, standard: 0.1, adversarial: 0.15, deferred: 0.2, mechanical: 0 },
 };
 
 export function resolveModel(model = {}) {
@@ -115,7 +124,7 @@ export function weightedSpeedup(tasks, model) {
 /** Memoized O(N^2) concurrency ROI evaluator (replaces unmemoized O(N^4) reachability walk). */
 export function assessConcurrency(tasks, { mode = 'light', model = LIVE_MODEL, estimatedDiffLines = null } = {}) {
   const list = Array.isArray(tasks) ? tasks : [];
-  const pol = CONCURRENCY_POLICY[mode === 'full' ? 'full' : 'light'];
+  const pol = CONCURRENCY_POLICY[mode === 'full' || mode === 'lean' ? mode : 'light'];
   const ch = CONCURRENCY_POLICY.contextHygiene;
   const resolved = resolveModel(model);
   const known = byId(list);

@@ -11,17 +11,12 @@ import { unprovableVerifyReason } from './lib/verify-policy.mjs';
 const esc = (t) => String(t || '').replace(/(?<!\\)\|/g, '\\|');
 const HEADER = '| Scenario | Entry | Tasks | Verify | Required | Result | Evidence |\n| --- | --- | --- | --- | --- | --- | --- |';
 
-export function runAcceptanceSync(args = process.argv.slice(2), { quiet = false } = {}) {
-  const dryRun = args.includes('--dry-run');
-  const positional = args.filter((a) => !a.startsWith('--'));
-  const fail = (msg, code = 1) => { if (!quiet) console.error(msg); return { status: code, stderr: msg }; };
-  if (positional.length !== 1) return fail('Usage: acceptance-sync.mjs <change-dir> [--dry-run]', 2);
-
-  const changeDir = path.resolve(positional[0]);
+export function compileAcceptanceMarkdown(changeDirInput) {
+  const changeDir = path.resolve(changeDirInput);
   const tasksPath = path.join(changeDir, 'tasks.md');
-  if (!fs.existsSync(tasksPath)) return fail(`[acceptance-sync] missing ${tasksPath}`);
+  if (!fs.existsSync(tasksPath)) return { ok: false, error: `[acceptance-sync] missing ${tasksPath}` };
   const { tasks, errors } = parseTasks(fs.readFileSync(tasksPath, 'utf8'));
-  if (errors.length) return fail(`[acceptance-sync] invalid tasks.md: ${errors.map((e) => e.message).join('; ')}`);
+  if (errors.length) return { ok: false, error: `[acceptance-sync] invalid tasks.md: ${errors.map((e) => e.message).join('; ')}` };
 
   const tasksByScen = new Map();
   for (const t of tasks) for (const s of t.scenarios) (tasksByScen.get(s.toUpperCase()) ?? tasksByScen.set(s.toUpperCase(), []).get(s.toUpperCase())).push(t);
@@ -44,7 +39,7 @@ export function runAcceptanceSync(args = process.argv.slice(2), { quiet = false 
     if (vs.length > 1) {
       verify = vs.join(' && ');
       const reason = unprovableVerifyReason(verify);
-      if (reason) return fail(`[acceptance-sync] cannot compose Verify for ${scen.id}: ${reason}`);
+      if (reason) return { ok: false, error: `[acceptance-sync] cannot compose Verify for ${scen.id}: ${reason}` };
     }
     const reqs = claimants.map(requiredForScenario).filter(Boolean);
     const required = reqs.length ? (reqs.includes('yes') ? 'yes' : 'no')
@@ -52,12 +47,23 @@ export function runAcceptanceSync(args = process.argv.slice(2), { quiet = false 
     rows.push(`| ${scen.id} | ${esc(entry)} | ${claimants.map((t) => t.id).join(',') || '<unclaimed>'} | ${esc(verify)} | ${required} | PENDING | pending |`);
   }
   const content = `# Acceptance Matrix\n\n${HEADER}\n${rows.join('\n')}\n`;
-  if (dryRun) { if (!quiet) process.stdout.write(content); }
+  return { ok: true, content, rowCount: rows.length, acceptancePath };
+}
+
+export function runAcceptanceSync(args = process.argv.slice(2), { quiet = false } = {}) {
+  const dryRun = args.includes('--dry-run');
+  const positional = args.filter((a) => !a.startsWith('--'));
+  const fail = (msg, code = 1) => { if (!quiet) console.error(msg); return { status: code, stderr: msg }; };
+  if (positional.length !== 1) return fail('Usage: acceptance-sync.mjs <change-dir> [--dry-run]', 2);
+
+  const compiled = compileAcceptanceMarkdown(positional[0]);
+  if (!compiled.ok) return fail(compiled.error);
+  if (dryRun) { if (!quiet) process.stdout.write(compiled.content); }
   else {
-    fs.writeFileSync(acceptancePath, content);
-    if (!quiet) console.log(`[acceptance-sync] wrote ${rows.length} row(s) to ${acceptancePath}`);
+    fs.writeFileSync(compiled.acceptancePath, compiled.content);
+    if (!quiet) console.log(`[acceptance-sync] wrote ${compiled.rowCount} row(s) to ${compiled.acceptancePath}`);
   }
-  return { status: 0, data: { rows: rows.length, acceptancePath } };
+  return { status: 0, data: { rows: compiled.rowCount, acceptancePath: compiled.acceptancePath } };
 }
 
 if (isMain(import.meta.url)) process.exit(runAcceptanceSync().status);

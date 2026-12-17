@@ -12,7 +12,7 @@ const TASK_ID = /^[A-Za-z][A-Za-z0-9]*-\d+$/;
 const DONE_LINE = /^source=([0-9a-f]{7,40})\s+review=(\S+)$/;
 const REVIEWER_ID = String.raw`mechanical|deferred|[0-9a-f]{7,40}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`;
 const REVIEW_TAG = new RegExp(String.raw`^pass\((${REVIEWER_ID})@([0-9a-f]{7,40})\/([0-9a-f]{7,40})\)$`);
-export const REVIEW_MODES = ['standard', 'strict', 'mechanical', 'deferred'];
+export const REVIEW_MODES = ['standard', 'strict', 'adversarial', 'mechanical', 'deferred'];
 const INTERFACE_SYMBOL = /^[^\s#]+$/;
 const DECISION_ID = /^D-\d+$/;
 

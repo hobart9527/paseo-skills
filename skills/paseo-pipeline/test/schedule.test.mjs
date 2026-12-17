@@ -21,13 +21,13 @@ test('default model matches the frozen contract and deep-merges overrides', () =
   assert.deepEqual(DEFAULT_MODEL, {
     redMin: 20,
     implMin: { S: 15, M: 25, L: 45 },
-    reviewMin: { strict: 30, standard: 25, deferred: 0, mechanical: 0 },
+    reviewMin: { strict: 30, standard: 25, adversarial: 25, deferred: 0, mechanical: 0 },
     reworkMin: 20,
     mergeMin: 5,
     regressionMinPerTask: 2,
     reviewerCap: 4,
     writerCap: 6,
-    reworkRate: { strict: 0.35, standard: 0.2, deferred: 0.2, mechanical: 0 },
+    reworkRate: { strict: 0.35, standard: 0.2, adversarial: 0.25, deferred: 0.2, mechanical: 0 },
     minSpeedup: 1.8,
   });
   const resolved = resolveModel({ implMin: { M: 10 }, reviewerCap: 2 });
@@ -194,4 +194,12 @@ test('live weights exclude historical Red and per-task review without changing b
   const { LIVE_MODEL } = await import('../lib/schedule.mjs');
   assert.equal(nodeCost(task({ est: 'M', review: 'strict' }), LIVE_MODEL), DEFAULT_MODEL.implMin.M);
   assert.equal(nodeCost(task({ est: 'M', review: 'standard' })), 74);
+});
+
+
+test('LEAN_MODEL prices serial strict and charges no red handoff for standard/adversarial', async () => {
+  const { LEAN_MODEL, CONCURRENCY_POLICY, nodeCost } = await import('../lib/schedule.mjs');
+  assert.ok(nodeCost(task({ est: 'M', review: 'strict' }), LEAN_MODEL) > nodeCost(task({ est: 'M', review: 'adversarial' }), LEAN_MODEL));
+  assert.ok(nodeCost(task({ est: 'M', review: 'adversarial' }), LEAN_MODEL) >= nodeCost(task({ est: 'M', review: 'standard' }), LEAN_MODEL));
+  assert.ok(CONCURRENCY_POLICY.lean.overheadBaseMin < CONCURRENCY_POLICY.full.overheadBaseMin);
 });

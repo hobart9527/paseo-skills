@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isMain, emitOut } from './lib/cli.mjs';
 import { parseTaskLine, parseTasks, graphErrors, computeWaves, normalizeScope, isFileWithinScopes, isTestPath, isTaskId, verifyLegs } from './lib/tasks.mjs';
-import { dispatchDeps, weightedSpeedup, weightedCriticalPath, assessConcurrency, verifyScope, readsOnlyEdges, pathWithin, resolveModel, LIVE_MODEL, MIN_WIDE_SPEEDUP } from './lib/schedule.mjs';
+import { dispatchDeps, weightedSpeedup, weightedCriticalPath, assessConcurrency, verifyScope, readsOnlyEdges, pathWithin, resolveModel, LIVE_MODEL, LEAN_MODEL, MIN_WIDE_SPEEDUP } from './lib/schedule.mjs';
 import { runGit, primaryWorktree, repoTopLevel, defaultBranchOf, diffNamesZ, resolveCommit } from './lib/git.mjs';
 import { realOrResolved, NON_SUBSTANTIVE_SCOPE } from './lib/paths.mjs';
 import { loadSpecTree, visibleLines, scanRequirements, analyzeSpecTree } from './lib/spec-scan.mjs';
@@ -58,6 +58,7 @@ const CLAIMABLE_FILE = /\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|swift|php|sh|bash)
 const SHELL_CONSTRUCT = /\b(?:for|while|if|case|until)\b/;
 const CONTROL_LEG = /^(?:set(?:\s|$)|exit(?:\s|$)|true$|false$|do(?:\s|$)|done$|fi$|else$|then$|esac$)/;
 const USER_ENTRY = /(?:^|\s)UI(?:\s|$)|\b(?:GET|POST|PUT|PATCH|DELETE|HEAD)\s+\/\S/i;
+const HIGH_RISK_PATH = /(?:^|\/)(?:auth|authz|permissions?|payments?|billing|money|ledger|state-?machine|concurren\w*|locks?|migrations?)(?:\/|[-_.]|$)/i;
 const HELPER_DIR = /(?:^|\/)(?:utils?|helpers?|libs?|lib|domain|types?|constants?|models?)(?:\/|$)/i;
 const ENTRY_DIR = /(?:^|\/)(?:routes?|routers?|controllers?|handlers?|endpoints?|services?|api|pages?|views?|components?|screens?|app)(?:\/|$)/i;
 const RENDER_FILE = /\.(?:tsx|jsx|vue|svelte|html)$/i;
@@ -119,6 +120,7 @@ export async function runFreezeCheck(args = process.argv.slice(2), { quiet = fal
   const rawMeta = read(path.join(changeDir, '.openspec.yaml')) || '';
   const skipSpecs = /^skip_specs:\s*true\s*$/m.test(rawMeta);
   const isFanoutChange = /^fanout:\s*true\s*$/m.test(rawMeta);
+  const lean = /^schema:\s*paseo-pipeline-v2\s*$/m.test(rawMeta);
   const light = lightFlag || ((/^schema:\s*paseo-tier2\s*$/m.test(rawMeta) || isFanoutChange) && !fs.existsSync(path.join(changeDir, 'proposal.md')) && !fs.existsSync(path.join(changeDir, 'acceptance.md')));
 
   const tasksMarkdown = read(path.join(changeDir, 'tasks.md'));
@@ -308,7 +310,7 @@ export async function runFreezeCheck(args = process.argv.slice(2), { quiet = fal
   const isHelperOnly = (s) => HELPER_DIR.test(s) && !ENTRY_DIR.test(s) && !RENDER_FILE.test(s);
 
   const acceptanceMarkdown = read(path.join(changeDir, 'acceptance.md'));
-  if (!acceptanceMarkdown) { if (!light) blocking.push('MISSING_ACCEPTANCE: acceptance.md not found'); }
+  if (!acceptanceMarkdown) { if (!light && !lean) blocking.push('MISSING_ACCEPTANCE: acceptance.md not found'); }
   else {
     const [acceptanceScenarios, requiredRows, rowsByScen, claimsByScen] = [new Set(), [], new Map(), new Map()];
     for (const t of tasks) for (const s of t.scenarios) (claimsByScen.get(s.toUpperCase()) ?? claimsByScen.set(s.toUpperCase(), new Set()).get(s.toUpperCase())).add(t.id);
@@ -391,7 +393,7 @@ export async function runFreezeCheck(args = process.argv.slice(2), { quiet = fal
     }
   }
 
-  if (!proposalMarkdown && !light) blocking.push('MISSING_PROPOSAL: proposal.md not found');
+  if (!proposalMarkdown && !light && !lean) blocking.push('MISSING_PROPOSAL: proposal.md not found');
   const dec = openDecisionFindings({ proposal: proposalMarkdown, tasks: tasksMarkdown, specText: currentSpecText });
   blocking.push(...dec.blocking);
   advisories.push(...dec.advisories);
@@ -400,13 +402,21 @@ export async function runFreezeCheck(args = process.argv.slice(2), { quiet = fal
     const reviewMd = read(path.join(changeDir, 'review.md'));
     const signoffs = reviewMd ? [
       ...[...reviewMd.matchAll(/^R0:\s*pass\(([^@)]+)@([a-f0-9]{7,40})\)/gim)].map((m) => ({ kind: 'pass', signer: m[1].trim(), sha: m[2], index: m.index })),
+      ...(lean ? [...reviewMd.matchAll(/^R0:\s*mechanical\(@([a-f0-9]{7,40})\)/gim)].map((m) => ({ kind: 'mechanical', sha: m[1], index: m.index })) : []),
       ...[...reviewMd.matchAll(/^R0:\s*human-accept\(@([a-f0-9]{7,40})\)/gim)].map((m) => ({ kind: 'human-accept', sha: m[1], index: m.index })),
     ].sort((a, b) => a.index - b.index) : [];
     const r0Match = signoffs.at(-1);
     const inWorkTree = runGit(changeDir, ['rev-parse', '--is-inside-work-tree']).status === 0;
     const shaCommit = r0Match && inWorkTree ? resolveCommit(changeDir, `${r0Match.sha}^{commit}`) : null;
     if (!r0Match) blocking.push('MISSING_R0_SIGNOFF: review.md must contain `R0: pass(<reviewer-uuid>@<sha>)` — run anchasi R0 review before freeze — or `R0: human-accept(@<sha>)` when the human accepted the residual risk');
-    else if (r0Match.kind === 'human-accept') {
+    else if (r0Match.kind === 'mechanical') {
+      const factsText = read(path.join(changeDir, 'baseline-facts.md')) || '';
+      const openDecision = /OPEN-DECISION/.test(`${factsText}\n${tasksMarkdown}`) && !/Decided:\s*\S/.test(`${factsText}\n${tasksMarkdown}`);
+      const risky = tasks.filter((t) => t.review === 'adversarial' || t.review === 'strict' || t.scope.some((sc) => HIGH_RISK_PATH.test(sc)));
+      if (!tasks.some((t) => t.kind === 'skeleton')) blocking.push('R0_MECHANICAL_INELIGIBLE: no Wave 0 `Kind: skeleton` task; run a Fast R0 (`R0: pass(<uuid>@<sha>)`) instead');
+      if (openDecision) blocking.push('R0_MECHANICAL_INELIGIBLE: unresolved OPEN-DECISION; resolve it or run a Fast R0');
+      if (risky.length) blocking.push(`R0_MECHANICAL_INELIGIBLE: high-risk surface (${risky.map((t) => t.id).join(', ')}: auth/money/state-machine path or strict/adversarial review); run a single-round Fast R0`);
+    } else if (r0Match.kind === 'human-accept') {
       const runLog = read(path.join(changeDir, 'run-log.md'));
       if (!runLog || !new RegExp(`^Approval: R0 residual risk accepted for ${r0Match.sha}\\s*[-—:]\\s*\\S`, 'm').test(runLog)) {
         blocking.push(`R0_HUMAN_ACCEPT_UNRECORDED: review.md records \`R0: human-accept(@${r0Match.sha})\` but run-log.md has no matching \`Approval: R0 residual risk accepted for ${r0Match.sha} — <reason>\` line; record the human approval verbatim before freezing`);
@@ -473,10 +483,11 @@ export async function runFreezeCheck(args = process.argv.slice(2), { quiet = fal
 
   if (!tasks.length) blocking.push('EMPTY_TASKS: tasks.md parsed to zero tasks');
   const speedup = graphValid ? Number((tasks.length / waveList.length).toFixed(2)) : null;
-  const weighted = graphValid ? weightedSpeedup(tasks, LIVE_MODEL) : null;
-  const concurrency = graphValid ? assessConcurrency(tasks, { mode: light ? 'light' : 'full', model: LIVE_MODEL }) : null;
+  const evalModel = lean ? LEAN_MODEL : LIVE_MODEL;
+  const weighted = graphValid ? weightedSpeedup(tasks, evalModel) : null;
+  const concurrency = graphValid ? assessConcurrency(tasks, { mode: light ? 'light' : (lean ? 'lean' : 'full'), model: evalModel }) : null;
   const netSpeedup = concurrency ? concurrency.netSpeedup : null;
-  const criticalChain = graphValid ? weightedCriticalPath(tasks, LIVE_MODEL).chain.map((id, idx, arr) => {
+  const criticalChain = graphValid ? weightedCriticalPath(tasks, evalModel).chain.map((id, idx, arr) => {
     const [prev, cur] = [idx > 0 ? byId.get(arr[idx - 1]) : null, byId.get(id)];
     const via = !prev || !cur ? null : (cur.uses?.includes(prev.id) && !cur.depends?.includes(prev.id)) ? 'uses' : scopesClash(prev, cur) ? 'scope' : (prev.reads?.length && cur.reads?.some((r) => prev.reads.some((o) => pathWithin(r, o)))) ? 'reads' : 'logical';
     return { id, via };
@@ -513,6 +524,20 @@ export async function runFreezeCheck(args = process.argv.slice(2), { quiet = fal
     if (t.scenarios.length > 10 || srcCount > 10) advisories.push(`ADVISORY_OVERSIZED_TASK ${t.id}: ${t.scenarios.length} scenarios / ${srcCount} source scopes (>10); split slice or use Review: strict (ceshi Red) on risky surfaces`);
   }
 
+  const fanOut = new Map(tasks.map((t) => [t.id, tasks.filter((o) => o.id !== t.id && dispatchDeps(o, tasks).includes(t.id)).length]));
+  for (const t of tasks) {
+    if (t.kind === 'skeleton') continue;
+    const fo = fanOut.get(t.id) ?? 0;
+    if (fo >= 2 && (t.est === 'L' || t.scenarios.length > 6)) {
+      (lean || flags.has('--strict-hub') ? blocking : advisories).push(`${lean || flags.has('--strict-hub') ? 'BLOCK_HUB_BOTTLENECK' : 'ADVISORY_HUB_BOTTLENECK'} ${t.id}: fanOut=${fo}, Est=${t.est || 'M'}, scenarios=${t.scenarios.length}; move shared types/contracts/stubs into a Wave 0 \`Kind: skeleton\` task and let consumers use \`Uses: ${t.id}\`, or split into orthogonal slices of <=5 scenarios`);
+    }
+    if (t.review === 'strict' && fo >= 1) advisories.push(`ADVISORY_SERIAL_STRICT_PENALTY ${t.id}: Review: strict serializes ceshi -> implementer on a task with ${fo} downstream consumer(s); prefer Review: standard or adversarial`);
+  }
+  if (lean) {
+    const bytes = ['baseline-facts.md', 'tasks.md', 'proposal.md', 'design.md', 'acceptance.md'].reduce((n, f) => n + Buffer.byteLength(read(path.join(changeDir, f)) || ''), 0) + specTree.current.reduce((n, e) => n + Buffer.byteLength(read(e.file) || ''), 0);
+    if (bytes > 20 * 1024) advisories.push(`ADVISORY_CONTRACT_BLOAT: contract is ${(bytes / 1024).toFixed(1)}KB (> 20KB lean budget); cut prose, keep SCEN assertions and tasks.md only`);
+  }
+
   const openHardDecisionBlock = blocking.some((i) => i.startsWith('UNDECIDED_HARD_DECISION '));
   const lightParallelMet = graphValid && !openHardDecisionBlock && substantiveIds.size >= 2 && substantiveMaxWidth >= 2 && concurrency?.recommend === 'parallel';
   const netNegativeFull = Boolean(concurrency && concurrency.netSpeedup < 1.0);
@@ -524,7 +549,7 @@ export async function runFreezeCheck(args = process.argv.slice(2), { quiet = fal
   const marginalNetRoi = Boolean(!light && graphValid && concurrency && concurrency.recommend === 'serial' && roiMet);
   if (marginalNetRoi) advisories.push(`ADVISORY_NET_SPEEDUP_LOW: marginal netSpeedup=${concurrency.netSpeedup}x (below ${concurrency.thresholds.minNetSpeedup}x target after ${concurrency.overheadMin}m Tier 3 overhead; reason=${concurrency.reason}) — route=pipeline allowed, or prefer Tier 2 \`dispatch-slice\` / \`fanout\` for lower ceremony`);
   const route = graphValid ? (openHardDecisionBlock ? null : (light ? (lightParallelMet ? 'parallel-tier2' : 'handoff') : (roiMet ? 'pipeline' : 'handoff'))) : null;
-  if (!light && /^schema:\s*paseo-pipeline\s*$/m.test(rawMeta) && route === 'pipeline' && !fs.existsSync(path.join(changeDir, 'baseline-facts.md'))) {
+  if (!light && /^schema:\s*paseo-pipeline(?:-v2)?\s*$/m.test(rawMeta) && route === 'pipeline' && !fs.existsSync(path.join(changeDir, 'baseline-facts.md'))) {
     advisories.push('ADVISORY_MISSING_BASELINE_FACTS: baseline-facts.md is missing for paseo-pipeline change; run Stage 0 prepare-author + Stage 1 chanpin recon before Stage 2 hanlin authoring (ADR-0006)');
   }
 

@@ -14,7 +14,7 @@ const REPO_ROOT = path.resolve(HERE, '..', '..');
 const ROLES = ['recon', 'author', 'revise', 'r0', 'final', 'tester', 'worker', 'reviewer', 'tier2', 'tier2-review'];
 const TPL_FILE = { recon: 'templates/recon.md', author: 'templates/author.md', revise: 'templates/author.md', r0: 'templates/reviewer.md', final: 'templates/reviewer.md', reviewer: 'templates/reviewer.md', tester: 'templates/tester.md', worker: 'templates/worker.md' };
 const JIT_BUDGET = 14000;
-const USAGE = `Usage: brief.mjs <${ROLES.join('|')}> --change <name> --repo <path> [--task <id>] [--base <sha>] [--goal <text>] [--json]`;
+const USAGE = `Usage: brief.mjs <${ROLES.join('|')}> --change <name> --repo <path> [--task <id>] [--base <sha>] [--goal <text>] [--inherit-facts <file>] [--json]`;
 const MODEL_ID_RE = /(?<![/.\w-])(?:claude|gpt|codex|anthropic|openai|gemini|opus|sonnet|haiku)[-/](?![\w.-]*\.(?:md|mjs|cjs|js|ts|tsx|jsx|json|ya?ml|sh|txt)\b)[\w.-]+/i;
 const RUNTIME_RE = /^(?:your-|agent-id$|reviewer-id$|reviewed-HEAD-sha(?:-7-chars)?$|reviewed-commit-sha$|tip$|new[-_]tip$|old[-_]tip$|child-full-uuid$|this file$|capability$|seconds$)/;
 
@@ -33,8 +33,8 @@ function appendBounded(sections, budget = JIT_BUDGET) {
 export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd(), quiet = false } = {}) {
   const fail = (msg, code = 2) => { if (!quiet) console.error(msg); return { status: code, data: null, stderr: msg }; };
   const json = args.includes('--json');
-  const role = positionalArgs(args, ['change', 'repo', 'task', 'base', 'goal'])[0];
-  const [change, repoArg, taskId, baseArg, goalArg] = ['change', 'repo', 'task', 'base', 'goal'].map((k) => argValue(args, k));
+  const role = positionalArgs(args, ['change', 'repo', 'task', 'base', 'goal', 'inherit-facts'])[0];
+  const [change, repoArg, taskId, baseArg, goalArg, inheritFactsArg] = ['change', 'repo', 'task', 'base', 'goal', 'inherit-facts'].map((k) => argValue(args, k));
   if (!role || !repoArg || (!change && !['recon', 'tier2', 'tier2-review'].includes(role))) return fail(USAGE);
   if (!ROLES.includes(role)) return fail(`[brief] unknown role "${role}"; expected one of ${ROLES.join(', ')}`);
 
@@ -192,6 +192,16 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
     if (items.length) lines.push('', `## Adversarial cases (required, Risk-surface: ${task.riskSurfaceRaw})`, ...items.map((i) => `- [ ] ${i}`));
   };
 
+  if (['recon', 'author', 'revise', 'tier2'].includes(role) && inheritFactsArg) {
+    const absInherit = path.resolve(cwd, inheritFactsArg);
+    if (!fs.existsSync(absInherit)) return fail(`[brief] --inherit-facts file not found: ${absInherit}`);
+    let inherited = fs.readFileSync(absInherit, 'utf8').trim();
+    if (inherited) {
+      const MAX = 10 * 1024;
+      if (Buffer.byteLength(inherited, 'utf8') > MAX) inherited = `${inherited.slice(0, MAX)}\n... [truncated at 10KB inherit-facts budget]`;
+      appendSection(['## Inherited Audit Facts (do NOT re-scan already-verified files)', inherited]);
+    }
+  }
   if (['author', 'revise', 'tier2'].includes(role)) {
     let facts = readBaselineFacts();
     if (facts) {

@@ -13,6 +13,7 @@ const PRIMARY_FRESHNESS_COMPACT_LIMIT = 3;
 export const REMINDER = `[分级提醒·仅代码改动适用]\n${TIER_RULES}`;
 
 const WRITE_OR_ACTION_RE = /(?:修改|改动|改写|改一下|改掉|重构|实现|修复|修一下|写代码|写测试|补测试|加上|删掉|删了|删除|移除|执行|动手|按方案|按上面|开始做|去改|去修|建一个|写一个|\b(?:fix|edit|write|implement|refactor|patch|create|update|add|remove|delete|go ahead|ok go|proceed)\b)/i;
+const TIER3_HINT_RE = /(?:tier\s*3|tier3|pipeline|并行|并发|编排)/i;
 const BARE_MUTATION_RE = /(?:提交|推送|部署|合并|\b(?:commit|push|deploy|merge)\b)/i;
 const QUESTION_OR_DIAG_RE = /(?:为什么|为何|怎么回事|什么原因|是不是|怎么看|你觉得|调研|分析|评估|诊断|排查|核对|检查一下|看看|解释|总结|对比|梳理|\b(?:why|how\s+(?:does|do|is|are|did|to)|what\s+(?:is|are|caused)|explain|analy[sz]e|research|investigate|diagnose|compare|summari[sz]e|inspect|audit)\b)/i;
 const LEADING_EN_QUESTION_RE = /^\s*(?:why\s+(?:does|do|did|is|are|was|were)|how\s+(?:does|do|did|is|are)|what\s+(?:is|are|caused|does|do)|explain\b)/i;
@@ -91,6 +92,10 @@ async function main() {
         } else if (!alreadyWarned && snap.tokens >= threshold) {
           Object.assign(metaPatch, { contextWatermarkWarnedAt: Date.now(), contextWatermarkTokens: snap.tokens, contextWatermarkEpoch: compactEpoch });
           contexts.push(`[context-watermark] 当前上下文已达 ~${Math.round(snap.tokens / 1000)}K tokens（临近 ~${Math.round(wall / 1000)}K 自动压缩线）。建议先将已完成改动 commit 并更新 \`handoff-progress.md\`，优先切干净会话或通过 \`pipeline-run.mjs dispatch-slice\` 准备切片后用 \`mcp__paseo__create_agent\` 移交。`);
+        }
+        if (snap.tokens >= 100_000 && meta.tier3DetachEpoch !== compactEpoch && TIER3_HINT_RE.test(String(payload.prompt || '')) && shouldRemind(payload.prompt) && isPrimary) {
+          Object.assign(metaPatch, { tier3DetachEpoch: compactEpoch });
+          contexts.push(`[tier3-v2-detach] 当前上下文已 ~${Math.round(snap.tokens / 1000)}K tokens，进入 Tier 3 前先把走查结论写入 fact-pack 并用 \`brief.mjs author --inherit-facts <file>\` 直传，避免作者重复探索；\`executor.mjs\` 运行期间不要挂巡检 heartbeat，进程退出即完成回调，主会话零轮询。`);
         }
       }
     }

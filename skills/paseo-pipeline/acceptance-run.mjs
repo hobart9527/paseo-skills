@@ -6,6 +6,7 @@ import { runGit, listWorktrees, commonGitDir, repoTopLevel } from './lib/git.mjs
 import { realOrResolved, isInsideDir, filterDirtyPorcelain } from './lib/paths.mjs';
 import { parseOptions, isMain } from './lib/cli.mjs';
 import { parseAcceptanceTable } from './lib/acceptance.mjs';
+import { compileAcceptanceMarkdown } from './acceptance-sync.mjs';
 import { runShell, parseTestOutput, extractFailureDigest } from './lib/verify-runner.mjs';
 
 const fail = (m) => { throw new Error(m); };
@@ -58,11 +59,28 @@ export async function runAcceptance(argv = process.argv.slice(2), { cwd = proces
     if (!isInsideDir(root, dir)) fail('change must be in current worktree');
     const matrix = path.join(dir, 'acceptance.md');
     if (!isInsideDir(root, realOrResolved(matrix))) fail('matrix must be in current worktree');
-    const relative = path.relative(root, matrix);
-    git(root, ['ls-files', '--error-unmatch', '--', relative]);
-    const text = fs.readFileSync(matrix, 'utf8');
-    const committedMatrix = runGit(root, ['show', `HEAD:${relative}`]);
-    if (committedMatrix.status !== 0 || committedMatrix.stdout !== text) fail('matrix differs from HEAD');
+    const rawMeta = fs.existsSync(path.join(dir, '.openspec.yaml')) ? fs.readFileSync(path.join(dir, '.openspec.yaml'), 'utf8') : '';
+    const isV2Lean = /^schema:\s*paseo-pipeline-v2\s*$/m.test(rawMeta);
+    let relative = path.relative(root, matrix);
+    let text;
+    if (fs.existsSync(matrix)) {
+      git(root, ['ls-files', '--error-unmatch', '--', relative]);
+      text = fs.readFileSync(matrix, 'utf8');
+      const committedMatrix = runGit(root, ['show', `HEAD:${relative}`]);
+      if (committedMatrix.status !== 0 || committedMatrix.stdout !== text) fail('matrix differs from HEAD');
+    } else if (isV2Lean) {
+      const tasksRel = path.relative(root, path.join(dir, 'tasks.md'));
+      git(root, ['ls-files', '--error-unmatch', '--', tasksRel]);
+      const committedTasks = runGit(root, ['show', `HEAD:${tasksRel}`]);
+      if (committedTasks.status !== 0 || committedTasks.stdout !== fs.readFileSync(path.join(dir, 'tasks.md'), 'utf8')) fail('tasks.md differs from HEAD');
+      const compiled = compileAcceptanceMarkdown(dir);
+      if (!compiled.ok) fail(compiled.error || 'failed to compile v2 lean acceptance matrix');
+      relative = tasksRel;
+      text = compiled.content;
+    } else {
+      git(root, ['ls-files', '--error-unmatch', '--', relative]);
+      text = fs.readFileSync(matrix, 'utf8');
+    }
     const rows = rowsOf(text);
     const changeName = path.basename(dir).replace(/^\d{4}-\d{2}-\d{2}-/, '');
     const branch = `integration/${changeName}`;
