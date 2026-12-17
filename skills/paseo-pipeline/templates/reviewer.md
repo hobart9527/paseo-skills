@@ -32,7 +32,7 @@ Judge `main...<reviewed-full-SHA>` against finite approved inputs: frozen SCENs,
 **Fast Risk-First Audit & Adversarial Falsification:**
 1. Consume JIT-inlined `Diff summary`, `risk-scan`, `Deterministic Oracle Proof`, and `Scenario Execution Traceability` first (do not rerun supplied machine checks without concrete suspicion).
 2. Inspect changed hunks on boundaries, state transitions, error/rollback paths, and data/auth/concurrency invariants plus direct callers; skip unchanged boilerplate.
-3. For each Requirement and risky hunk, try to construct **one concrete breaking input, interleaving, fallback priority bug, or crash sequence**; raise a blocker only with concrete trigger, wrong result, `path:line`, and minimal fix.
+3. Test changed boundaries, state transitions, and risky hunks against **realistic caller inputs, races, or fallback paths**; raise a blocker only with a concrete realistic trigger, wrong result, `path:line`, and minimal fix (never speculative edge-case hunting).
 4. Audit Oracle fidelity: confirm real entries run and tests would fail if the production change were reverted or broken (no mocked-out core logic or silently loosened assertions).
 
 Return full SHA and verdict bound only to that SHA; a new SHA gets delta review with ledger carried across reviewers.

@@ -244,7 +244,7 @@ test('brief: tier2 and tier2-review strip CALLER-ONLY blocks and emit allowlist-
   assert.equal(t2.status, 0, t2.out);
   const t2Prompt = JSON.parse(t2.stdout).prompt;
   assert.doesNotMatch(t2Prompt, /## Pre-dispatch check|CALLER-ONLY|create_agent/);
-  assert.match(t2Prompt, /Baseline-First -> Tight Red -> Green/);
+  assert.match(t2Prompt, /Baseline-First & Behavioral Verification/);
 
   const rev = run(['tier2-review', '--repo', cwd, '--base', 'HEAD', '--json']);
   assert.equal(rev.status, 0, rev.out);

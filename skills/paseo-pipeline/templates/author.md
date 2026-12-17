@@ -21,7 +21,7 @@ Mode: `FULL | REVISE`. Change: `<change>`. Output: `openspec/changes/<change>/`.
 ## Deliverables and decisions
 
 - Return assumptions with verification methods; mark unverified external/prod premises `[ASSUMPTION]` and surface material ones in `OPEN-DECISION`. Separate material product choices from ordinary ones: state options (weighing 2nd-order impacts), consequences, and the strongest counter-argument against the recommended pick. Record unresolved choices as `OPEN-DECISION`; open hard decision: commit and return `BLOCKED (decision)` with options before specs/tasks.
-- **Counterexample-First Scenarios:** Keep behavior requirements observable with concrete input/output examples, and pair each Requirement's happy path with at least one boundary/failure/idempotency scenario (invalid input, partial failure, duplicate/concurrent call, or rollback). Avoid invented behavior, ownership or dependencies. Prefer a Wave 0 `Kind: skeleton` typed stub for shared cross-layer types instead of copying TS interfaces into Markdown.
+- **Counterexample-First Scenarios:** Keep behavior requirements observable with concrete input/output examples, and pair each stateful, input-accepting, or risky Requirement's happy path with a concrete boundary/failure/idempotency scenario (skip artificial failure cases for trivial or static rules). Avoid invented behavior, ownership or dependencies. Prefer a Wave 0 `Kind: skeleton` typed stub for shared cross-layer types instead of copying TS interfaces into Markdown.
 
 ## Four checks before the structural check
 
@@ -41,7 +41,7 @@ Claim source: `tasks.md` `Scenarios:`; `acceptance sync` compiles `Tasks`, `Entr
 ## Scope budget
 
 1. **Artifact milestones (checkable, no wall-clock guessing):**
-   - Milestone 1 (≤3 reads): commit `proposal.md` rule-list before reading baseline code.
+   - Milestone 1: read only contract templates and supplied `baseline-facts.md`, then commit `proposal.md` rule-list before reading baseline code.
    - Milestone 2 (targeted gap reads only, zero full-suite runs): check `namespace.mjs` (if absent from `baseline-facts.md`), write `specs/`, run `--stage specs`, and commit.
    - Milestone 3: add concise `design.md` if warranted, finish `tasks.md` + `acceptance sync`, record baseline suite status in `## Baseline` from Stage 0 or one targeted run once (never pre-spec), commit, and run full structural check (checked SHA must match `HEAD`).
 2. Every commit ends with `Pipeline-Role: <role>` and `Pipeline-Author: $(echo $PASEO_AGENT_ID)`.

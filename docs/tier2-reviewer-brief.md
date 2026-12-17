@@ -25,7 +25,7 @@ Read-only: leave files, commits, and workspace state untouched (report any exter
 **Fast Risk-First Audit & Adversarial Falsification:**
 1. Start from JIT-inlined `Diff summary`, `risk-scan`, `Deterministic Oracle Proof`, and `Scenario Execution Traceability` — skip rerunning supplied machine checks absent concrete suspicion.
 2. Read only changed hunks on boundaries, state transitions, error/rollback paths, and risky invariants plus direct callers; skip unchanged boilerplate.
-3. For each Requirement and risky hunk, attempt to construct **one concrete breaking input, interleaving, fallback priority bug, or crash sequence**. Report only findings backed by a concrete trigger + wrong outcome at `path:line`.
+3. Test changed boundaries, state transitions, and risky hunks against **realistic caller inputs, races, or fallback paths**. Report only blockers with a concrete realistic trigger + wrong outcome at `path:line` on a Requirement or the 5 fixed standards (never speculative edge-case hunting).
 4. Audit **Oracle fidelity**: verify tests exercise the real entry (not source-text regex or mocked-out core logic) and fail if the production fix is reverted, with zero silent assertion weakening.
 5. If the target patch is unreadable, answer `INCOMPLETE` immediately (caller follow-up, not a code blocker).
 
