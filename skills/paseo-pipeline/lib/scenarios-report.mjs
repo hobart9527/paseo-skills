@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Read-only derived view of a change's scenario/task/acceptance relations. Exit: 0 ok, 1 error, 2 usage.
+// Read-only derived view of a change's scenario/task/acceptance relations (O(S+F) indexed).
 import fs from 'node:fs';
 import path from 'node:path';
 import { repoTopLevel } from './git.mjs';
 import { existingAncestor } from './paths.mjs';
 import { parseTasks, isTaskId } from './tasks.mjs';
-import { loadSpecTree, scanScenarios } from './spec-scan.mjs';
+import { loadSpecTree, scanScenarios, indexExternalScenarios } from './spec-scan.mjs';
 import { parseAcceptanceTable } from './acceptance.mjs';
 
 const errorOf = (code, message, extra = {}) => ({ code, message, ...extra });
@@ -14,29 +14,16 @@ const failure = (errors) => ({ scenarios: undefined, undeclaredClaims: undefined
 function readOptionalFile(filePath, errCode, errors) {
   if (!fs.existsSync(filePath)) return null;
   try { return fs.readFileSync(filePath, 'utf8'); }
-  catch (error) {
-    errors.push(errorOf(errCode, `${filePath}: ${error.message}`));
-    return null;
-  }
+  catch (error) { errors.push(errorOf(errCode, `${filePath}: ${error.message}`)); return null; }
 }
 
-/**
- * Build the report from exactly one read of each input. `change` is the change directory.
- * Returned shape:
- *   { scenarios: [{ id, file, section, identity, claimants, acceptanceRows, gaps, candidate }],
- *     undeclaredClaims: [{ task, scen }], undeclaredRows: [{ line, scen }],
- *     acceptance: { present, headerOk }, errors: [] }
- * `scenarios` is undefined whenever `errors` is non-empty.
- */
 export function buildScenariosReport(changeDir) {
   const errors = [];
   const repoRoot = repoTopLevel(existingAncestor(changeDir));
 
   const tasksMarkdown = readOptionalFile(path.join(changeDir, 'tasks.md'), 'UNREADABLE_TASKS', errors);
   const parsedTasks = tasksMarkdown === null ? { tasks: [], errors: [] } : parseTasks(tasksMarkdown);
-  for (const error of parsedTasks.errors) {
-    errors.push(errorOf(error.code, error.message, { task: error.task, line: error.line }));
-  }
+  for (const error of parsedTasks.errors) errors.push(errorOf(error.code, error.message, { task: error.task, line: error.line }));
 
   const specTree = loadSpecTree({ repoRoot, changeDir });
   for (const problem of specTree.problems) errors.push(errorOf('UNREADABLE_SPEC', problem.reason, { file: problem.path }));
@@ -58,35 +45,39 @@ export function buildScenariosReport(changeDir) {
   const acceptanceMarkdown = readOptionalFile(path.join(changeDir, 'acceptance.md'), 'UNREADABLE_ACCEPTANCE', errors);
   const acceptancePresent = acceptanceMarkdown !== null;
   const table = acceptancePresent ? parseAcceptanceTable(acceptanceMarkdown) : { rows: [], malformed: [], headerOk: false };
-  for (const malformed of table.malformed) {
-    errors.push(errorOf('MALFORMED_ACCEPTANCE_ROW', `${malformed.cells} cells, header has ${malformed.expectedColumns}`, { file: 'acceptance.md', line: malformed.line }));
-  }
-  if (acceptancePresent && !table.headerOk) {
-    errors.push(errorOf('BAD_ACCEPTANCE_HEADER', 'acceptance.md needs exactly Scenario, Entry, Tasks, Verify, Required, Result, Evidence in that order', { file: 'acceptance.md' }));
-  }
-
+  for (const m of table.malformed) errors.push(errorOf('MALFORMED_ACCEPTANCE_ROW', `${m.cells} cells, header has ${m.expectedColumns}`, { file: 'acceptance.md', line: m.line }));
+  if (acceptancePresent && !table.headerOk) errors.push(errorOf('BAD_ACCEPTANCE_HEADER', 'acceptance.md needs exactly Scenario, Entry, Tasks, Verify, Required, Result, Evidence in that order', { file: 'acceptance.md' }));
   if (errors.length) return failure(errors);
 
-  // Cross-source relations. Claim maps are keyed by upper-case id, as the gate keys them.
   const claimsByScen = new Map();
   for (const task of parsedTasks.tasks) {
     for (const scen of task.scenarios) {
       const id = scen.toUpperCase();
-      if (!claimsByScen.has(id)) claimsByScen.set(id, new Set());
-      claimsByScen.get(id).add(task.id);
+      (claimsByScen.get(id) ?? claimsByScen.set(id, new Set()).get(id)).add(task.id);
     }
   }
-  const taskIds = new Set(parsedTasks.tasks.map((task) => task.id));
+  const taskIds = new Set(parsedTasks.tasks.map((t) => t.id));
   const rowsByScen = new Map();
   for (const row of table.rows) {
-    if (!rowsByScen.has(row.scen)) rowsByScen.set(row.scen, []);
     const listed = row.tasksRaw.split(',').map((item) => item.trim()).filter(Boolean);
-    const badIds = listed.filter((item) => !isTaskId(item));
-    const unknownIds = listed.filter((item) => isTaskId(item) && !taskIds.has(item));
-    for (const id of badIds) errors.push(errorOf('BAD_ACCEPTANCE_TASKS', `${row.scen} acceptance.md:${row.line}: Tasks token ${id} is not a task id`, { file: 'acceptance.md', line: row.line }));
-    for (const id of unknownIds) errors.push(errorOf('UNKNOWN_ACCEPTANCE_TASK', `${row.scen} acceptance.md:${row.line}: ${id} is not a task in tasks.md`, { file: 'acceptance.md', line: row.line }));
-    rowsByScen.get(row.scen).push({ ...row, listed, ids: listed.filter((item) => isTaskId(item) && taskIds.has(item)) });
+    for (const id of listed.filter((i) => !isTaskId(i))) errors.push(errorOf('BAD_ACCEPTANCE_TASKS', `${row.scen} acceptance.md:${row.line}: Tasks token ${id} is not a task id`, { file: 'acceptance.md', line: row.line }));
+    for (const id of listed.filter((i) => isTaskId(i) && !taskIds.has(i))) errors.push(errorOf('UNKNOWN_ACCEPTANCE_TASK', `${row.scen} acceptance.md:${row.line}: ${id} is not a task in tasks.md`, { file: 'acceptance.md', line: row.line }));
+    (rowsByScen.get(row.scen) ?? rowsByScen.set(row.scen, []).get(row.scen)).push({ ...row, listed, ids: listed.filter((i) => isTaskId(i) && taskIds.has(i)) });
   }
+
+  const externalIndex = indexExternalScenarios(specTree, repoRoot);
+  const identityOf = (entry) => {
+    const hits = externalIndex.get(entry.id) || [];
+    if (!hits.length) return { kind: 'new', files: [] };
+    const baseline = hits.filter((h) => h.baseline);
+    const others = hits.filter((h) => !h.baseline);
+    const files = [...baseline, ...others].map((h) => h.file);
+    const same = (h) => h.title === entry.title && h.body === entry.body;
+    const allowed = /^(?:MODIFIED|REMOVED) Requirements$/i.test(entry.section || '');
+    if (others.some((h) => !same(h))) return { kind: 'conflict', files };
+    if (baseline.length) return { kind: allowed ? 'baseline-reuse' : 'baseline-id-unreused', files };
+    return { kind: 'shared-identical', files };
+  };
 
   const scenarios = declared.map((entry) => {
     const claimants = [...(claimsByScen.get(entry.id) ?? [])].sort();
@@ -96,9 +87,7 @@ export function buildScenariosReport(changeDir) {
     if (!rows.length) gaps.push('NO_ACCEPTANCE_ROW');
     const union = new Set();
     for (const row of rows) {
-      // Rows must explicitly project their owners; the union must cover every claimant.
-      const owners = row.ids;
-      owners.forEach((id) => union.add(id));
+      row.ids.forEach((id) => union.add(id));
       if (!row.tasksRaw) errors.push(errorOf('BLANK_ACCEPTANCE_TASKS', `${entry.id} acceptance.md:${row.line}: Tasks cell is empty; list claimant task id(s): ${claimants.join(', ') || '(none)'}`));
       for (const id of row.ids) {
         if (!claimants.includes(id)) {
@@ -107,57 +96,22 @@ export function buildScenariosReport(changeDir) {
         }
       }
     }
-    // A missing row is already the whole gap; the union only says something once rows exist.
     if (rows.length) for (const id of claimants) if (!union.has(id)) {
       gaps.push(`ROW_UNION_MISSING ${id}`);
       errors.push(errorOf('UNACCEPTED_TASK_SCEN', `${id} claims ${entry.id}, but no acceptance row lists ${id}`, { file: 'acceptance.md' }));
     }
     return {
-      id: entry.id,
-      title: entry.title,
-      file: entry.file,
-      section: entry.section,
-      identity: identityOf(entry, specTree, repoRoot),
-      claimants,
-      acceptanceRows: rows.map((row) => ({
-        line: row.line,
-        tasks: row.ids,
-        tasksCell: row.tasksRaw,
-        entry: row.entry,
-        verify: row.verify,
-        required: row.required,
-        result: row.result,
-      })),
+      id: entry.id, title: entry.title, file: entry.file, section: entry.section,
+      identity: identityOf(entry), claimants,
+      acceptanceRows: rows.map((r) => ({ line: r.line, tasks: r.ids, tasksCell: r.tasksRaw, entry: r.entry, verify: r.verify, required: r.required, result: r.result })),
       gaps,
-      // Claimant task ids are derived from tasks.md; Entry, business expectation and Required are
-      // authored judgements and are deliberately absent.
       ...(table.rows.length ? {} : { candidate: { Scenario: entry.id, Tasks: claimants.join(', ') } }),
     };
   });
 
   if (errors.length) return failure(errors);
-
-  const declaredIds = new Set(declared.map((entry) => entry.id));
-  const undeclaredClaims = parsedTasks.tasks.flatMap((task) => task.scenarios
-    .map((scen) => scen.toUpperCase())
-    .filter((id) => !declaredIds.has(id))
-    .map((id) => ({ task: task.id, scen: id })));
-  const undeclaredRows = table.rows.filter((row) => !declaredIds.has(row.scen)).map((row) => ({ line: row.line, scen: row.scen }));
+  const declaredIds = new Set(declared.map((e) => e.id));
+  const undeclaredClaims = parsedTasks.tasks.flatMap((t) => t.scenarios.map((s) => s.toUpperCase()).filter((id) => !declaredIds.has(id)).map((id) => ({ task: t.id, scen: id })));
+  const undeclaredRows = table.rows.filter((r) => !declaredIds.has(r.scen)).map((r) => ({ line: r.line, scen: r.scen }));
   return { scenarios, undeclaredClaims, undeclaredRows, acceptance: { present: acceptancePresent, headerOk: table.headerOk }, errors: [] };
-}
-
-function identityOf(entry, specTree, repoRoot) {
-  const same = (hit) => hit.title === entry.title && hit.body === entry.body;
-  const collectHits = (sources) => sources.flatMap((source) => scanScenarios(source.text)
-    .filter((found) => found.id === entry.id)
-    .map((found) => ({ file: source.file, ...found })));
-  const baseline = collectHits(specTree.baseline);
-  const others = collectHits(specTree.others);
-  const files = [...baseline, ...others]
-    .map((hit) => (repoRoot ? path.relative(repoRoot, hit.file) : hit.file).split(path.sep).join('/'));
-  if (!baseline.length && !others.length) return { kind: 'new', files: [] };
-  const allowed = /^(?:MODIFIED|REMOVED) Requirements$/i.test(entry.section || '');
-  if (others.some((hit) => !same(hit))) return { kind: 'conflict', files };
-  if (baseline.length) return { kind: allowed ? 'baseline-reuse' : 'baseline-id-unreused', files };
-  return { kind: 'shared-identical', files };
 }

@@ -17,34 +17,27 @@ function appendUniqueLine(filePath, line) {
     const st = fs.statSync(filePath);
     if (st.size > 0) {
       const fd = fs.openSync(filePath, 'r');
-      try {
-        const buf = Buffer.alloc(1);
-        fs.readSync(fd, buf, 0, 1, st.size - 1);
-        if (buf[0] !== 0x0a) prefix = '\n';
-      } finally {
-        fs.closeSync(fd);
-      }
+      try { const buf = Buffer.alloc(1); fs.readSync(fd, buf, 0, 1, st.size - 1); if (buf[0] !== 0x0a) prefix = '\n'; }
+      finally { fs.closeSync(fd); }
     }
   } catch {}
   fs.appendFileSync(filePath, `${prefix}${line}\n`, 'utf8');
 }
 
-function readLedgerEntries(root) {
-  const files = [...new Set([commonGitDir(root), gitDirOf(root)].filter(Boolean).map((d) => path.join(d, 'paseo-reviews.jsonl')))];
+/** Single authoritative reader for `paseo-reviews.jsonl` shared by review-record & review-budget. */
+export function readReviewLedger(gitDirs) {
   const entries = [];
   const seen = new Set();
-  for (const file of files) {
+  for (const dir of [...new Set((gitDirs || []).filter(Boolean))]) {
     let raw;
-    try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    try { raw = fs.readFileSync(path.join(dir, 'paseo-reviews.jsonl'), 'utf8'); } catch { continue; }
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue;
       try {
         const e = JSON.parse(line);
         if (!e || typeof e !== 'object') continue;
         const key = `${e.ts ?? ''}\0${e.mode ?? ''}\0${e.verdict ?? ''}\0${e.sha ?? ''}\0${e.reviewer ?? ''}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        entries.push(e);
+        if (!seen.has(key)) { seen.add(key); entries.push(e); }
       } catch {}
     }
   }
@@ -52,13 +45,13 @@ function readLedgerEntries(root) {
   return entries;
 }
 
+const readLedgerEntries = (root) => readReviewLedger([commonGitDir(root), gitDirOf(root)]);
+
 function countActiveBlockedInLedger(entries, mode, branch) {
-  const targetBranch = branch || 'detached';
+  const target = branch || 'detached';
   let blocked = 0;
   for (const e of entries) {
-    if (e.mode !== mode) continue;
-    const entryBranch = e.branch || 'detached';
-    if (entryBranch !== targetBranch) continue;
+    if (e.mode !== mode || (e.branch || 'detached') !== target) continue;
     const v = String(e.verdict || '').toUpperCase();
     if (v === 'PASS' || v === 'HUMAN_ACCEPT') blocked = 0;
     else if (v === 'BLOCKED') blocked += 1;
@@ -77,7 +70,7 @@ function formatSignoffLine(mode, verdict, reviewer, fullSha, reason) {
 export function recordReview({
   cwd = process.cwd(), mode, verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false,
 } = {}) {
-    const rawMode = String(mode || '').trim().toLowerCase();
+  const rawMode = String(mode || '').trim().toLowerCase();
   const normalizedVerdict = String(verdict || '').trim().toUpperCase();
   if (!REVIEW_MODES.includes(rawMode)) throw new Error(`--mode must be one of ${REVIEW_MODES.join(', ')}, got "${mode || ''}"`);
   if (!REVIEW_VERDICTS.includes(normalizedVerdict)) throw new Error(`--verdict must be one of ${REVIEW_VERDICTS.join(', ')}, got "${verdict || ''}"`);
@@ -90,18 +83,17 @@ export function recordReview({
   const branch = branchRes.status === 0 ? branchRes.stdout.trim() : null;
 
   const resolvedChangeDir = changeDir ? path.resolve(root, changeDir) : null;
-  const isBoundedMode = rawMode === 'r0' || rawMode === 'final';
-  if (isBoundedMode && !resolvedChangeDir) throw new Error(`--change-dir is required for mode ${rawMode}`);
+  const isBounded = rawMode === 'r0' || rawMode === 'final';
+  if (isBounded && !resolvedChangeDir) throw new Error(`--change-dir is required for mode ${rawMode}`);
   if (resolvedChangeDir && !fs.existsSync(resolvedChangeDir)) throw new Error(`missing change directory: ${resolvedChangeDir}`);
 
   const targets = [];
   const line = formatSignoffLine(rawMode, normalizedVerdict, cleanReviewer || 'human', fullSha, reason);
   let existingBlocked = 0;
 
-  if (isBoundedMode) {
+  if (isBounded) {
     const reviewFile = path.join(resolvedChangeDir, 'review.md');
-    const lockBase = commonGitDir(root) || gitDirOf(root) || os.tmpdir();
-    const lockPath = path.join(lockBase, `paseo-review-${crypto.createHash('sha1').update(resolvedChangeDir).digest('hex').slice(0, 12)}.lock`);
+    const lockPath = path.join(commonGitDir(root) || gitDirOf(root) || os.tmpdir(), `paseo-review-${crypto.createHash('sha1').update(resolvedChangeDir).digest('hex').slice(0, 12)}.lock`);
     const lockRes = withDirLock(lockPath, () => {
       let existingText = '';
       try { existingText = fs.readFileSync(reviewFile, 'utf8'); } catch {}
@@ -113,22 +105,19 @@ export function recordReview({
       appendUniqueLine(reviewFile, line);
       targets.push(reviewFile);
       if (normalizedVerdict === 'HUMAN_ACCEPT' && reason && String(reason).trim()) {
-        const runLogFile = path.join(resolvedChangeDir, 'run-log.md');
-        appendUniqueLine(runLogFile, `Approval: ${rawMode.toUpperCase()} residual risk accepted for ${fullSha} — ${String(reason).trim().replace(/\r?\n+/g, ' ')}`);
-        targets.push(runLogFile);
+        const runLog = path.join(resolvedChangeDir, 'run-log.md');
+        appendUniqueLine(runLog, `Approval: ${upper} residual risk accepted for ${fullSha} — ${String(reason).trim().replace(/\r?\n+/g, ' ')}`);
+        targets.push(runLog);
       }
     });
     if (!lockRes.acquired) throw new Error('Could not acquire review lock (concurrent record-review in flight); retry.');
-  } else if (rawMode === 'tier2' || rawMode === 'tier1') {
+  } else {
     const ledgerDir = commonGitDir(root) || gitDirOf(root);
     if (!ledgerDir) throw new Error(`not a git repository: ${root}`);
-    const lockPath = path.join(ledgerDir, 'paseo-reviews.lock');
-    const lockRes = withDirLock(lockPath, () => {
-      const ledgerEntries = readLedgerEntries(root);
-      existingBlocked = countActiveBlockedInLedger(ledgerEntries, rawMode, branch);
+    const lockRes = withDirLock(path.join(ledgerDir, 'paseo-reviews.lock'), () => {
+      existingBlocked = countActiveBlockedInLedger(readLedgerEntries(root), rawMode, branch);
       if (existingBlocked >= 2 && normalizedVerdict !== 'HUMAN_ACCEPT') {
-        const upper = rawMode.toUpperCase();
-        throw new Error(`${upper} review 1+1 budget (max 2 rounds) is exhausted (${existingBlocked} prior BLOCKED rounds in paseo-reviews.jsonl on ${branch || 'detached'}). Escalate unresolved items verbatim to the human for --verdict HUMAN_ACCEPT or fix/abort.`);
+        throw new Error(`${rawMode.toUpperCase()} review 1+1 budget (max 2 rounds) is exhausted (${existingBlocked} prior BLOCKED rounds in paseo-reviews.jsonl on ${branch || 'detached'}). Escalate unresolved items verbatim to the human for --verdict HUMAN_ACCEPT or fix/abort.`);
       }
       const ledger = path.join(ledgerDir, 'paseo-reviews.jsonl');
       appendUniqueLine(ledger, JSON.stringify({
@@ -145,36 +134,25 @@ export function recordReview({
     if (!lockRes.acquired) throw new Error('Could not acquire review ledger lock (concurrent record-review in flight); retry.');
   }
 
-  recordEvent('review_verdict', {
-    tier: rawMode === 'tier1' ? '1' : rawMode === 'tier2' ? '2' : '3',
-    verdict: normalizedVerdict.toLowerCase(),
-    role: rawMode,
-  }, { cwd: root });
-
+  recordEvent('review_verdict', { tier: rawMode === 'tier1' ? '1' : rawMode === 'tier2' ? '2' : '3', verdict: normalizedVerdict.toLowerCase(), role: rawMode }, { cwd: root });
   const blockedRounds = existingBlocked + (normalizedVerdict === 'BLOCKED' ? 1 : 0);
-  return {
-    ok: true, mode: rawMode, verdict: normalizedVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
-    ...(branch ? { branch } : {}), line, targets, blockedRounds, budgetExhausted: blockedRounds >= 2,
-  };
+  return { ok: true, mode: rawMode, verdict: normalizedVerdict, reviewer: cleanReviewer || 'human', sha: fullSha, ...(branch ? { branch } : {}), line, targets, blockedRounds, budgetExhausted: blockedRounds >= 2 };
 }
 
 function shaMatches(recordedSha, targetSha) {
-  const a = String(recordedSha || '').trim().toLowerCase();
-  const b = String(targetSha || '').trim().toLowerCase();
-  if (!a || !b) return false;
-  return a === b || (a.length >= 7 && b.startsWith(a)) || (b.length >= 7 && a.startsWith(b));
+  const [a, b] = [String(recordedSha || '').trim().toLowerCase(), String(targetSha || '').trim().toLowerCase()];
+  return Boolean(a && b) && (a === b || (a.length >= 7 && b.startsWith(a)) || (b.length >= 7 && a.startsWith(b)));
 }
 
 export function isSignoffOnlyDescendant(root, recordedSha, targetFullSha, changeName = null) {
-  if (!recordedSha || !targetFullSha) return false;
-  if (!/^[a-f0-9]{40,64}$/i.test(recordedSha) || !/^[a-f0-9]{40,64}$/i.test(targetFullSha)) return false;
+  if (!recordedSha || !targetFullSha || !/^[a-f0-9]{40,64}$/i.test(recordedSha) || !/^[a-f0-9]{40,64}$/i.test(targetFullSha)) return false;
   if (recordedSha.toLowerCase() === targetFullSha.toLowerCase()) return false;
   if (runGit(root, ['merge-base', '--is-ancestor', recordedSha, targetFullSha]).status !== 0) return false;
   const files = diffNamesZ(root, [recordedSha, targetFullSha]);
   if (!files.length) return false;
   const escaped = changeName ? changeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '[^/]+';
   const signoffOnly = new RegExp(`^openspec/changes/(?:archive/\\d{4}-\\d{2}-\\d{2}-)?${escaped}/(?:review\\.md|rulings\\.md|run-log\\.md|evidence/.*)$`);
-  return files.every((file) => signoffOnly.test(file.replace(/\\/g, '/')));
+  return files.every((f) => signoffOnly.test(f.replace(/\\/g, '/')));
 }
 
 export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, ref = null, mode = 'tier2' } = {}) {
@@ -184,26 +162,20 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
   const resolvedTargetSha = resolveCommit(root, targetInput);
   const targetSha = resolvedTargetSha || String(targetInput).trim();
   const targetMode = String(mode || 'tier2').trim().toLowerCase();
-  const exactMatches = [];
-  const ancestorMatches = [];
+  const [exactMatches, ancestorMatches] = [[], []];
   const changeName = changeDir ? path.basename(path.resolve(root, changeDir)) : null;
 
   const pushRecord = (record, entrySha, resolvedEntrySha) => {
     const exact = shaMatches(resolvedEntrySha || entrySha, targetSha);
-    const ancestor = !exact && Boolean(resolvedTargetSha && resolvedEntrySha)
-      && isSignoffOnlyDescendant(root, resolvedEntrySha, resolvedTargetSha, changeName);
     if (exact) exactMatches.push(record);
-    else if (ancestor) ancestorMatches.push(record);
+    else if (resolvedTargetSha && resolvedEntrySha && isSignoffOnlyDescendant(root, resolvedEntrySha, resolvedTargetSha, changeName)) ancestorMatches.push(record);
   };
 
-  // Read untimestamped review.md first, then timestamp-ordered git-ledger entries so a newer
-  // paseo-reviews.jsonl signoff (e.g. PASS/HUMAN_ACCEPT) is never shadowed by an older review.md BLOCKED line.
   if (changeDir) {
     const reviewFile = path.join(path.resolve(root, changeDir), 'review.md');
     const readAtRef = (gitRef) => {
       const repoRoot = repoTopLevel(root) || root;
-      const relReview = path.relative(repoRoot, reviewFile).replace(/\\/g, '/');
-      const show = runGit(repoRoot, ['show', `${gitRef}:${relReview}`]);
+      const show = runGit(repoRoot, ['show', `${gitRef}:${path.relative(repoRoot, reviewFile).replace(/\\/g, '/')}`]);
       return show.status === 0 ? show.stdout : null;
     };
     let raw = ref ? readAtRef(ref) : null;
@@ -213,8 +185,9 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
       const re = new RegExp(`^${targetMode.toUpperCase()}:\\s*(pass|human-accept|blocked|incomplete)\\((?:([^@)]+)@)?([^)\\s]+)\\)`, 'gim');
       for (const m of raw.matchAll(re)) {
         const rawRef = m[3].trim();
+        const isFullHex = /^[a-f0-9]{40,64}$/i.test(rawRef);
         const isHex = /^[a-f0-9]{7,40}$/i.test(rawRef);
-        const resolvedEntrySha = resolveCommit(root, rawRef);
+        const resolvedEntrySha = isFullHex ? rawRef : resolveCommit(root, rawRef);
         const rawVerdict = m[1].toUpperCase();
         pushRecord({
           source: 'review.md', mode: targetMode,
@@ -227,8 +200,12 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
 
   for (const e of readLedgerEntries(root)) {
     if (e.mode !== targetMode) continue;
-    pushRecord({ source: 'git-ledger', mode: e.mode, verdict: e.verdict, reviewer: e.reviewer, sha: e.sha, ts: e.ts ?? null, reason: e.reason ?? null },
-      e.sha, resolveCommit(root, e.sha) || e.sha);
+    const isFullHex = /^[a-f0-9]{40,64}$/i.test(String(e.sha || ''));
+    pushRecord(
+      { source: 'git-ledger', mode: e.mode, verdict: e.verdict, reviewer: e.reviewer, sha: e.sha, ts: e.ts ?? null, reason: e.reason ?? null },
+      e.sha,
+      isFullHex ? e.sha : (resolveCommit(root, e.sha) || e.sha),
+    );
   }
   return exactMatches.at(-1) ?? ancestorMatches.at(-1) ?? null;
 }

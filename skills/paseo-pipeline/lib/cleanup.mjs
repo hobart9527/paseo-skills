@@ -1,8 +1,8 @@
-// Read-only cleanup listing for a finished change (Paseo workspaces, Git worktrees & branches).
+// Read-only cleanup listing for a finished change (batched git for-each-ref, zero N+1 ref probes).
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseOptions } from './cli.mjs';
-import { runGit, listWorktrees, commonGitDir, resolveCommit } from './git.mjs';
+import { runGit, listWorktrees, commonGitDir } from './git.mjs';
 import { realOrResolved } from './paths.mjs';
 import { listPaseoWorkspaces } from './paseo.mjs';
 import { parseTasks } from './tasks.mjs';
@@ -16,10 +16,7 @@ const STAGE_PREFIXES = ['integration', 'author', 'r0', 'final'];
 const SHELL_SAFE = /^[A-Za-z0-9._/+=:@%,-]+$/;
 
 const escapeRe = (v) => String(v).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const shellQuote = (v) => {
-  const t = String(v);
-  return t && SHELL_SAFE.test(t) ? t : `'${t.replace(/'/g, `'\\''`)}'`;
-};
+const shellQuote = (v) => { const t = String(v); return t && SHELL_SAFE.test(t) ? t : `'${t.replace(/'/g, `'\\''`)}'`; };
 
 function changeDirShape(changeDir, change) {
   if (path.basename(path.dirname(changeDir)) === 'archive') {
@@ -28,16 +25,23 @@ function changeDirShape(changeDir, change) {
   return path.basename(changeDir) === change ? 'live' : null;
 }
 
-function ownedBranch(branch, change) {
-  return Boolean(branch) && (STAGE_PREFIXES.some((p) => branch === `${p}/${change}`)
-    || new RegExp(`^task/${escapeRe(change)}/${TASK_ID}(?:-a\\d+)?$`).test(branch));
-}
+const ownedBranch = (branch, change) => Boolean(branch) && (
+  STAGE_PREFIXES.some((p) => branch === `${p}/${change}`)
+  || new RegExp(`^task/${escapeRe(change)}/${TASK_ID}(?:-a\\d+)?$`).test(branch)
+);
 
-function listBranches(cwd, change) {
+/** Single batched `for-each-ref` returning branch name, tip SHA, and upstream ref in 1 git spawn. */
+function listBranchInfos(cwd, change) {
   const stageRefs = STAGE_PREFIXES.map((p) => `refs/heads/${p}/${change}`);
-  const res = runGit(cwd, ['for-each-ref', '--format=%(refname:short)', ...stageRefs, `refs/heads/task/${change}/`]);
+  const res = runGit(cwd, ['for-each-ref', '--format=%(refname:short)%00%(objectname)%00%(upstream)', ...stageRefs, `refs/heads/task/${change}/`]);
   if (res.error || res.status !== 0) throw new Error(`git for-each-ref failed: ${(res.stderr || res.error?.message || '').trim()}`);
-  return res.stdout.split('\n').map((l) => l.trim()).filter((b) => b && ownedBranch(b, change));
+  const out = [];
+  for (const line of res.stdout.split('\n')) {
+    if (!line) continue;
+    const [branch = '', tip = '', upstream = ''] = line.split('\0');
+    if (branch && ownedBranch(branch, change)) out.push({ branch, tip, upstream });
+  }
+  return out;
 }
 
 function ownedWorkspace(byPath, target) {
@@ -57,9 +61,7 @@ export function discoverObjects({ cwd, change }) {
   const seen = new Set();
   const trees = listWorktrees(cwd);
   const foreignPrunable = trees.filter((t) => t.prunable && !ownedBranch(t.branch, change)).map((t) => t.path);
-  if (foreignPrunable.length) {
-    console.warn(`[pipeline-run] not listing stale registrations owned by other changes: ${foreignPrunable.join(', ')}`);
-  }
+  if (foreignPrunable.length) console.warn(`[pipeline-run] not listing stale registrations owned by other changes: ${foreignPrunable.join(', ')}`);
   for (const tree of trees) {
     if (!ownedBranch(tree.branch, change)) continue;
     const key = realOrResolved(tree.path);
@@ -70,8 +72,8 @@ export function discoverObjects({ cwd, change }) {
       ? { kind: 'paseo-workspace', id: ws.workspaceId, branch: tree.branch, path: tree.path, command: `paseo workspace archive ${shellQuote(ws.workspaceId)}` }
       : { kind: 'git-worktree', id: tree.path, branch: tree.branch, path: tree.path, command: `git worktree remove ${shellQuote(tree.path)}` });
   }
-  for (const branch of listBranches(cwd, change)) {
-    objects.push({ kind: 'branch', id: branch, branch, path: null, command: `git branch -d ${shellQuote(branch)}` });
+  for (const { branch, tip, upstream } of listBranchInfos(cwd, change)) {
+    objects.push({ kind: 'branch', id: branch, branch, path: null, _tip: tip, _upstream: upstream, command: `git branch -d ${shellQuote(branch)}` });
   }
   return { change, objects, trees };
 }
@@ -80,20 +82,15 @@ function annotate(objects, { cwd, trees }) {
   const listed = new Set(objects.filter((o) => o.path).map((o) => realOrResolved(o.path)));
   for (const obj of objects) {
     if (obj.kind === 'branch') {
-      const tip = resolveCommit(cwd, `refs/heads/${obj.branch}`);
-      if (tip) obj.tip = tip;
-      const up = runGit(cwd, ['rev-parse', '--symbolic-full-name', `${obj.branch}@{upstream}`]);
-      const checked = up.status === 0 && up.stdout.trim() ? up.stdout.trim() : 'HEAD';
+      if (obj._tip) obj.tip = obj._tip;
+      const checked = obj._upstream || 'HEAD';
       obj.deleteCheck = { ref: checked, merged: runGit(cwd, ['merge-base', '--is-ancestor', `refs/heads/${obj.branch}`, checked]).status === 0 };
       obj.heldBy = trees.filter((t) => t.branch === obj.branch)
         .map((t) => ({ path: t.path, stale: !fs.existsSync(t.path), listed: listed.has(realOrResolved(t.path)) }));
       continue;
     }
     if (!obj.path) continue;
-    if (!fs.existsSync(obj.path)) {
-      obj.stale = true;
-      continue;
-    }
+    if (!fs.existsSync(obj.path)) { obj.stale = true; continue; }
     const status = runGit(obj.path, ['--no-optional-locks', 'status', '--porcelain']);
     if (status.error || status.status !== 0) obj.unreadable = true;
     else obj.dirty = status.stdout.trim() !== '';
@@ -119,10 +116,17 @@ function taskStatus(changeDir, change) {
   };
 }
 
+/** Single `for-each-ref` probe discovers existing merge-failure refs before reading blobs. */
 function pendingMerges(cwd, change, taskIds) {
+  const prefix = `refs/pipeline/merge-failures/${change}/`;
+  const listed = runGit(cwd, ['for-each-ref', '--format=%(refname)', prefix]);
+  const presentTasks = listed.status === 0
+    ? new Set(listed.stdout.split('\n').map((r) => r.trim()).filter((r) => r.startsWith(prefix)).map((r) => r.slice(prefix.length)))
+    : new Set(taskIds);
   const pending = [];
   const errors = [];
   for (const task of taskIds) {
+    if (!presentTasks.has(task)) continue;
     try {
       const state = readMergeState(cwd, change, task);
       if (state?.status === 'pending') pending.push({ task, tip: state.tip });
@@ -151,10 +155,7 @@ function notes(obj) {
 }
 
 export function runCleanup(argv, { cwd = process.cwd(), stdout = (l) => console.log(l), stderr = (l) => console.error(l) } = {}) {
-  const fail = (msg, code = 2) => {
-    stderr(`[pipeline-run] ${msg}`);
-    return code;
-  };
+  const fail = (msg, code = 2) => { stderr(`[pipeline-run] ${msg}`); return code; };
   let parsed;
   try { parsed = parseOptions(argv, { json: 'boolean', change: 'value' }); }
   catch (err) { return fail(err.message); }
@@ -176,15 +177,12 @@ export function runCleanup(argv, { cwd = process.cwd(), stdout = (l) => console.
   if (!acting) return fail(`cannot determine the repository ${cwd} acts on`, 3);
   const target = commonGitDir(changeDir);
   if (!target) return fail(`cannot determine the repository for ${changeDir}`, 3);
-  if (target !== acting) {
-    return fail(`${changeDir} (${target}) belongs to a different repository than the one this command acts on, ${cwd} (${acting}); run cleanup from that repository's checkout`);
-  }
+  if (target !== acting) return fail(`${changeDir} (${target}) belongs to a different repository than the one this command acts on, ${cwd} (${acting}); run cleanup from that repository's checkout`);
 
   let discovered;
   try { discovered = discoverObjects({ cwd, change }); }
   catch (err) { return fail(err.message, err.code ?? 3); }
-  const { objects, trees } = discovered;
-  annotate(objects, { cwd, trees });
+  annotate(discovered.objects, { cwd, trees: discovered.trees });
   const tasks = taskStatus(changeDir, change);
   const { pending, errors: markerErrors } = pendingMerges(cwd, change, tasks.ids);
   const exit = markerErrors.length || tasks.errors.length ? 3 : 0;
@@ -192,7 +190,7 @@ export function runCleanup(argv, { cwd = process.cwd(), stdout = (l) => console.
   if (parsed.options.json) {
     stdout(JSON.stringify({
       change, repository: acting, tasks: { source: tasks.source, open: tasks.open, errors: tasks.errors },
-      pendingMerges: pending, pendingMergeErrors: markerErrors, objects: objects.map(shape), exit,
+      pendingMerges: pending, pendingMergeErrors: markerErrors, objects: discovered.objects.map(shape), exit,
     }, null, 2));
     return exit;
   }
@@ -201,7 +199,7 @@ export function runCleanup(argv, { cwd = process.cwd(), stdout = (l) => console.
   if (tasks.errors.length) stdout(`tasks errors: ${tasks.errors.join('; ')}`);
   for (const m of pending) stdout(`pending merge marker: ${m.task} @ ${m.tip}`);
   for (const e of markerErrors) stdout(`unreadable merge marker: ${e.task}: ${e.error}; pending merge state cannot be determined for it`);
-  for (const o of objects) stdout(`[${o.kind}] ${o.id}${o.path ? ` ${o.path}` : ''} -> ${o.command}${o.tip ? ` (tip ${o.tip})` : ''}${notes(o)}`);
+  for (const o of discovered.objects) stdout(`[${o.kind}] ${o.id}${o.path ? ` ${o.path}` : ''} -> ${o.command}${o.tip ? ` (tip ${o.tip})` : ''}${notes(o)}`);
   stdout('read-only: nothing was executed; obtain approval and run each command by hand');
   return exit;
 }

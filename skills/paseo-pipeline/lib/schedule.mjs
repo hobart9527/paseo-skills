@@ -1,6 +1,7 @@
-// Pure scheduling model for the frozen DAG. No fs, no process, no clock, no randomness:
-// every number here is an expectation, so two runs on the same contract are identical.
+// Pure scheduling model for the frozen DAG: memoized critical path, Net-ROI evaluator & simulator.
+import { pathsOverlap } from './hook-core.mjs';
 
+export const pathWithin = pathsOverlap;
 export const DEFAULT_MODEL = {
   redMin: 20, implMin: { S: 15, M: 25, L: 45 },
   reviewMin: { strict: 30, standard: 25, deferred: 0, mechanical: 0 },
@@ -8,7 +9,6 @@ export const DEFAULT_MODEL = {
   reworkRate: { strict: 0.35, standard: 0.2, deferred: 0.2, mechanical: 0 },
   minSpeedup: 1.8,
 };
-
 export const MIN_WIDE_SPEEDUP = 1.6;
 export const CONCURRENCY_POLICY = {
   light: { minTasks: 2, minWidth: 2, minSerialMin: 30, minNetSpeedup: 1.35, overheadBaseMin: 5, perTaskOverheadMin: 1.5 },
@@ -30,17 +30,14 @@ export function resolveModel(model = {}) {
   };
 }
 
-const byId = (tasks) => new Map(tasks.map((task) => [task.id, task]));
-const estOf = (task) => (['S', 'M', 'L'].includes(task.est) ? task.est : 'M');
-const reviewOf = (task) => (task.kind === 'skeleton' ? 'mechanical' : task.review || 'standard');
+const byId = (tasks) => new Map(tasks.map((t) => [t.id, t]));
+const estOf = (t) => (['S', 'M', 'L'].includes(t.est) ? t.est : 'M');
+const reviewOf = (t) => (t.kind === 'skeleton' ? 'mechanical' : t.review || 'standard');
+export const taskWeight = (t) => ({ S: 1, M: 2.5, L: 5 }[estOf(t)]);
+export const mergeDeps = (t) => [...new Set([...(t.depends || []), ...(t.uses || [])])];
+export const verifyScope = (t) => [...new Set([...(t.scope || []), ...(t.reads || [])])];
 
-export function taskWeight(task) {
-  return { S: 1, M: 2.5, L: 5 }[estOf(task)];
-}
-
-/** Dispatch readiness edges: explicit Depends on plus the skeleton ancestors of every Uses target. */
-export function dispatchDeps(task, tasks) {
-  const known = byId(tasks);
+function dispatchDepsWithMap(task, known) {
   const out = new Set(task.depends || []);
   for (const target of task.uses || []) {
     const stack = [target];
@@ -59,39 +56,30 @@ export function dispatchDeps(task, tasks) {
   return [...out];
 }
 
-/** Merge gate edges: a Uses target's implementation must be merged before the consumer. */
-export function mergeDeps(task) {
-  return [...new Set([...(task.depends || []), ...(task.uses || [])])];
-}
-
-/** Paths a Verify leg may name: Write scope plus read-only anchors. Reads never authorise edits. */
-export function verifyScope(task) {
-  return [...new Set([...(task.scope || []), ...(task.reads || [])])];
-}
+export const dispatchDeps = (task, tasks) => dispatchDepsWithMap(task, byId(tasks));
 
 export function nodeCost(task, model) {
-  const resolved = resolveModel(model);
+  const r = resolveModel(model);
   const review = reviewOf(task);
-  const impl = resolved.implMin[estOf(task)] ?? resolved.implMin.M;
-  // `Review: mechanical` has no Red commit, in either policy (see simulate's activate()).
-  // Charging redMin here made the critical path disagree with the simulated makespan for
-  // the same DAG and overstated a skeleton's cost by redMin.
-  const red = review === 'mechanical' ? 0 : resolved.redMin;
-  const inlineReview = resolved.reviewMin[review] ?? 0;
-  const rework = (resolved.reworkRate[review] ?? 0) * resolved.reworkMin;
-  return red + impl + inlineReview + rework;
+  return (review === 'mechanical' ? 0 : r.redMin)
+    + (r.implMin[estOf(task)] ?? r.implMin.M)
+    + (r.reviewMin[review] ?? 0)
+    + (r.reworkRate[review] ?? 0) * r.reworkMin;
 }
 
-function criticalPath(tasks, depFn, model) {
+function precomputeDispatchMap(tasks, known) {
+  return new Map(tasks.map((t) => [t.id, dispatchDepsWithMap(t, known)]));
+}
+
+function criticalPath(tasks, depFor, model, known = byId(tasks)) {
   const resolved = resolveModel(model);
-  const known = byId(tasks);
   const [memo, visiting] = [new Map(), new Set()];
   const solve = (task) => {
     if (memo.has(task.id)) return memo.get(task.id);
     if (visiting.has(task.id)) return { minutes: nodeCost(task, resolved), chain: [task.id] };
     visiting.add(task.id);
     let best = { minutes: 0, chain: [] };
-    for (const dep of depFn(task, tasks)) {
+    for (const dep of depFor(task)) {
       const node = known.get(dep);
       if (node && node.id !== task.id) {
         const sub = solve(node);
@@ -111,90 +99,79 @@ function criticalPath(tasks, depFn, model) {
   return best;
 }
 
-export const weightedCriticalPath = (tasks, model) => criticalPath(tasks, dispatchDeps, model);
+export function weightedCriticalPath(tasks, model) {
+  const known = byId(tasks);
+  const deps = precomputeDispatchMap(tasks, known);
+  return criticalPath(tasks, (t) => deps.get(t.id) || [], model, known);
+}
 
 export function weightedSpeedup(tasks, model) {
   const resolved = resolveModel(model);
-  const serial = tasks.reduce((sum, task) => sum + nodeCost(task, resolved), 0);
-  const path = weightedCriticalPath(tasks, resolved).minutes;
-  return path > 0 ? Number((serial / path).toFixed(2)) : 0;
+  const serial = tasks.reduce((sum, t) => sum + nodeCost(t, resolved), 0);
+  const cp = weightedCriticalPath(tasks, resolved).minutes;
+  return cp > 0 ? Number((serial / cp).toFixed(2)) : 0;
 }
 
-function dispatchWaveMaxWidth(tasks) {
-  const known = byId(tasks);
-  const memo = new Map();
-  const visiting = new Set();
-  const depthOf = (task) => {
-    if (memo.has(task.id)) return memo.get(task.id);
-    if (visiting.has(task.id)) return 1;
-    visiting.add(task.id);
-    let maxParent = 0;
-    for (const depId of dispatchDeps(task, tasks)) {
-      const parent = known.get(depId);
-      if (parent && parent.id !== task.id) maxParent = Math.max(maxParent, depthOf(parent));
-    }
-    visiting.delete(task.id);
-    const d = maxParent + 1;
-    memo.set(task.id, d);
-    return d;
-  };
-  const counts = new Map();
-  for (const task of tasks) {
-    const w = depthOf(task);
-    counts.set(w, (counts.get(w) || 0) + 1);
-  }
-  return counts.size ? Math.max(...counts.values()) : 0;
-}
-
-/**
- * Orthogonal concurrency ROI evaluator (ADR-0012):
- * Accounts for fixed + per-task orchestration overhead (`netSpeedup`) and context-hygiene splitting
- * (preventing single-session compaction on heavy multi-slice changes), independent of OpenSpec ceremony.
- */
+/** Memoized O(N^2) concurrency ROI evaluator (replaces unmemoized O(N^4) reachability walk). */
 export function assessConcurrency(tasks, { mode = 'light', model = LIVE_MODEL, estimatedDiffLines = null } = {}) {
   const list = Array.isArray(tasks) ? tasks : [];
   const pol = CONCURRENCY_POLICY[mode === 'full' ? 'full' : 'light'];
   const ch = CONCURRENCY_POLICY.contextHygiene;
   const resolved = resolveModel(model);
-  const serialMin = Number(list.reduce((sum, task) => sum + nodeCost(task, resolved), 0).toFixed(2));
-  const criticalMin = Number(weightedCriticalPath(list, resolved).minutes.toFixed(2));
+  const known = byId(list);
+  const depsMap = precomputeDispatchMap(list, known);
+
+  const serialMin = Number(list.reduce((sum, t) => sum + nodeCost(t, resolved), 0).toFixed(2));
+  const criticalMin = Number(criticalPath(list, (t) => depsMap.get(t.id) || [], resolved, known).minutes.toFixed(2));
   const rawSpeedup = criticalMin > 0 ? Number((serialMin / criticalMin).toFixed(2)) : 0;
-  const maxWidth = dispatchWaveMaxWidth(list);
+
+  // Single memoized pass for wave depth & transitive ancestor sets.
+  const depthMemo = new Map();
+  const ancestorsMemo = new Map();
+  const visiting = new Set();
+  const computeNode = (id) => {
+    if (depthMemo.has(id)) return { depth: depthMemo.get(id), ancestors: ancestorsMemo.get(id) };
+    if (visiting.has(id)) return { depth: 1, ancestors: new Set() };
+    visiting.add(id);
+    let maxParent = 0;
+    const anc = new Set();
+    for (const depId of depsMap.get(id) || []) {
+      if (depId === id || !known.has(depId)) continue;
+      anc.add(depId);
+      const sub = computeNode(depId);
+      if (sub.depth > maxParent) maxParent = sub.depth;
+      for (const a of sub.ancestors) anc.add(a);
+    }
+    visiting.delete(id);
+    const depth = maxParent + 1;
+    depthMemo.set(id, depth);
+    ancestorsMemo.set(id, anc);
+    return { depth, ancestors: anc };
+  };
+  const waveCounts = new Map();
+  for (const t of list) {
+    const { depth } = computeNode(t.id);
+    waveCounts.set(depth, (waveCounts.get(depth) || 0) + 1);
+  }
+  const maxWidth = waveCounts.size ? Math.max(...waveCounts.values()) : 0;
   const overheadMin = list.length ? Number((pol.overheadBaseMin + list.length * pol.perTaskOverheadMin).toFixed(2)) : 0;
   const netSpeedup = (criticalMin + overheadMin) > 0 ? Number((serialMin / (criticalMin + overheadMin)).toFixed(2)) : 0;
-  const totalWeight = Number(list.reduce((sum, task) => sum + taskWeight(task), 0).toFixed(2));
+  const totalWeight = Number(list.reduce((sum, t) => sum + taskWeight(t), 0).toFixed(2));
 
-  // Detect unordered scope overlaps that would serialize parallel workers.
-  // Match `dispatchDeps` semantics: `Uses` waits only on skeleton ancestors, NOT non-skeleton producers,
-  // so two non-skeleton tasks sharing a write scope connected only by `Uses` will clash at dispatch.
-  const known = byId(list);
-  const dispatchReaches = (fromId, targetId) => {
-    const start = known.get(fromId);
-    const stack = start ? [...dispatchDeps(start, list)] : [];
-    const seen = new Set();
-    while (stack.length) {
-      const id = stack.pop();
-      if (id === targetId) return true;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const node = known.get(id);
-      if (node) stack.push(...dispatchDeps(node, list));
-    }
-    return false;
-  };
   const scopeConflicts = [];
   for (let i = 0; i < list.length; i += 1) {
+    const a = list[i];
+    const ancA = ancestorsMemo.get(a.id);
     for (let j = i + 1; j < list.length; j += 1) {
-      const [a, b] = [list[i], list[j]];
-      if (dispatchReaches(a.id, b.id) || dispatchReaches(b.id, a.id)) continue;
-      const overlap = (a.scope || []).some((sa) => (b.scope || []).some((sb) => pathWithin(sa, sb)));
-      if (overlap) scopeConflicts.push(`${a.id} <-> ${b.id}`);
+      const b = list[j];
+      if (ancA.has(b.id) || ancestorsMemo.get(b.id).has(a.id)) continue;
+      if ((a.scope || []).some((sa) => (b.scope || []).some((sb) => pathWithin(sa, sb)))) {
+        scopeConflicts.push(`${a.id} <-> ${b.id}`);
+      }
     }
   }
 
-  const contextHygiene = list.length >= pol.minTasks
-    && maxWidth >= pol.minWidth
-    && scopeConflicts.length === 0
+  const contextHygiene = list.length >= pol.minTasks && maxWidth >= pol.minWidth && scopeConflicts.length === 0
     && netSpeedup >= ch.minNetSpeedup
     && ((typeof estimatedDiffLines === 'number' && Number.isFinite(estimatedDiffLines) && estimatedDiffLines >= ch.minDiffLines)
       || totalWeight >= ch.minTotalWeight);
@@ -205,40 +182,21 @@ export function assessConcurrency(tasks, { mode = 'light', model = LIVE_MODEL, e
   else if (maxWidth < pol.minWidth) reason = 'insufficient_width';
   else if (scopeConflicts.length > 0) reason = 'scope_conflict';
   else if (serialMin < pol.minSerialMin) reason = 'below_min_serial';
-  else if (netSpeedup >= pol.minNetSpeedup) {
-    recommend = 'parallel';
-    reason = 'net_speedup_met';
-  } else if (contextHygiene) {
-    recommend = 'parallel';
-    reason = 'context_hygiene_override';
-  }
+  else if (netSpeedup >= pol.minNetSpeedup) { recommend = 'parallel'; reason = 'net_speedup_met'; }
+  else if (contextHygiene) { recommend = 'parallel'; reason = 'context_hygiene_override'; }
 
   return {
-    mode: mode === 'full' ? 'full' : 'light',
-    recommend,
-    reason,
-    tasks: list.length,
-    maxWidth,
-    serialMin,
-    criticalMin,
-    overheadMin,
-    rawSpeedup,
-    netSpeedup,
-    totalWeight,
-    contextHygiene,
-    scopeConflicts,
+    mode: mode === 'full' ? 'full' : 'light', recommend, reason, tasks: list.length, maxWidth,
+    serialMin, criticalMin, overheadMin, rawSpeedup, netSpeedup, totalWeight, contextHygiene, scopeConflicts,
     thresholds: { ...pol },
   };
 }
 
-// Longest path starting at each task over a dependency function, used to order the ready frontier
-// (longest downstream first) without re-walking the graph per comparison.
-function remainingWeights(tasks, depFn, model, done = new Set()) {
+function remainingWeights(tasks, depFor, model, done = new Set(), known = byId(tasks)) {
   const resolved = resolveModel(model);
-  const known = byId(tasks);
-  const dependents = new Map(tasks.map((task) => [task.id, []]));
-  for (const task of tasks) {
-    if (!done.has(task.id)) for (const dep of depFn(task, tasks)) if (!done.has(dep) && dependents.has(dep)) dependents.get(dep).push(task.id);
+  const dependents = new Map(tasks.map((t) => [t.id, []]));
+  for (const t of tasks) {
+    if (!done.has(t.id)) for (const dep of depFor(t)) if (!done.has(dep) && dependents.has(dep)) dependents.get(dep).push(t.id);
   }
   const [memo, visiting] = [new Map(), new Set()];
   const remaining = (id) => {
@@ -248,26 +206,23 @@ function remainingWeights(tasks, depFn, model, done = new Set()) {
     let downstream = 0;
     for (const next of dependents.get(id) || []) downstream = Math.max(downstream, remaining(next));
     visiting.delete(id);
-    const value = nodeCost(known.get(id), resolved) + downstream;
-    memo.set(id, value);
-    return value;
+    const val = nodeCost(known.get(id), resolved) + downstream;
+    memo.set(id, val);
+    return val;
   };
-  return new Map(tasks.map((task) => [task.id, remaining(task.id)]));
+  return new Map(tasks.map((t) => [t.id, remaining(t.id)]));
 }
 
 export function readyIds(tasks, doneIds, model) {
   const done = new Set(doneIds);
   const known = byId(tasks);
-  const remaining = remainingWeights(tasks, dispatchDeps, model, done);
+  const deps = precomputeDispatchMap(tasks, known);
+  const remaining = remainingWeights(tasks, (t) => deps.get(t.id) || [], model, done, known);
   return tasks
-    .filter((task) => !done.has(task.id) && dispatchDeps(task, tasks).every((dep) => !known.has(dep) || done.has(dep)))
-    .sort((a, b) => (remaining.get(b.id) - remaining.get(a.id))
-      || (a.kind === 'skeleton' ? -1 : b.kind === 'skeleton' ? 1 : 0)
-      || a.id.localeCompare(b.id))
-    .map((task) => task.id);
+    .filter((t) => !done.has(t.id) && (deps.get(t.id) || []).every((dep) => !known.has(dep) || done.has(dep)))
+    .sort((a, b) => (remaining.get(b.id) - remaining.get(a.id)) || (a.kind === 'skeleton' ? -1 : b.kind === 'skeleton' ? 1 : 0) || a.id.localeCompare(b.id))
+    .map((t) => t.id);
 }
-
-export const pathWithin = (a, b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 
 export function regressionReplays(task, doneTasks, changedFiles = null) {
   const surfaces = [...new Set([...(changedFiles ?? task.scope ?? []), ...(task.reads || [])])].filter(Boolean);
@@ -279,16 +234,13 @@ export function regressionReplays(task, doneTasks, changedFiles = null) {
 
 export function readsOnlyEdges(tasks) {
   const known = byId(tasks);
-  const sinks = new Set(tasks
-    .filter((task) => !tasks.some((other) => (other.depends || []).includes(task.id) || (other.uses || []).includes(task.id)))
-    .map((task) => task.id));
+  const sinks = new Set(tasks.filter((t) => !tasks.some((o) => (o.depends || []).includes(t.id) || (o.uses || []).includes(t.id))).map((t) => t.id));
   const out = [];
   for (const task of tasks) {
     for (const depId of task.depends || []) {
       const dep = known.get(depId);
-      if (!dep || sinks.has(task.id)) continue;
-      if ((task.scope || []).some((a) => (dep.scope || []).some((b) => pathWithin(a, b)))) continue;
-      const shared = (task.reads || []).filter((read) => (dep.reads || []).some((other) => pathWithin(read, other)));
+      if (!dep || sinks.has(task.id) || (task.scope || []).some((a) => (dep.scope || []).some((b) => pathWithin(a, b)))) continue;
+      const shared = (task.reads || []).filter((r) => (dep.reads || []).some((o) => pathWithin(r, o)));
       if (shared.length) out.push({ task: task.id, dep: dep.id, shared });
     }
   }
@@ -299,112 +251,79 @@ export function simulate(tasks, { policy = 'legacy', model } = {}) {
   const resolved = resolveModel(model);
   const converged = policy === 'converged';
   const known = byId(tasks);
-  const depFn = converged ? dispatchDeps : (task) => task.depends || [];
-  const mergeDepFn = converged ? mergeDeps : (task) => task.depends || [];
-  const writerCap = converged ? resolved.writerCap : 4;
-  const reviewerCap = converged ? resolved.reviewerCap : 2;
-  const remaining = remainingWeights(tasks, depFn, resolved);
+  const depsMap = converged ? precomputeDispatchMap(tasks, known) : null;
+  const depFor = converged ? (t) => depsMap.get(t.id) || [] : (t) => t.depends || [];
+  const mergeDepFor = converged ? mergeDeps : (t) => t.depends || [];
+  const [writerCap, reviewerCap] = converged ? [resolved.writerCap, resolved.reviewerCap] : [4, 2];
+  const remaining = remainingWeights(tasks, depFor, resolved, new Set(), known);
   const [done, activated, finalBatch] = [new Set(), new Set(), new Set()];
-  const [workQueue, reviewQueue, mergeQueue, phases, running] = [[], [], [], [], []];
+  const [workQ, reviewQ, mergeQ, phases, running] = [[], [], [], [], []];
   const busy = { writer: 0, reviewer: 0 };
   let [mergeFreeAt, now, seq] = [0, 0, 0];
 
-  const depsReady = (fn, task) => fn(task, tasks).every((dep) => !known.has(dep) || done.has(dep));
-  const priority = (id) => (converged && known.get(id)?.kind === 'skeleton' ? -1 : 0);
-  const byPriority = (a, b) => (priority(a.id ?? a) - priority(b.id ?? b))
-    || (remaining.get(b.id ?? b) - remaining.get(a.id ?? a))
-    || (a.id ?? a).localeCompare(b.id ?? b);
-
-  const reworkMinutes = (task) => (resolved.reworkRate[reviewOf(task)] ?? 0) * resolved.reworkMin;
-  const enqueue = (resource, id, phase, minutes, onZero) => {
-    if (minutes <= 0) return onZero(id, phase);
+  const depsReady = (fn, t) => fn(t).every((d) => !known.has(d) || done.has(d));
+  const prio = (id) => (converged && known.get(id)?.kind === 'skeleton' ? -1 : 0);
+  const byPrio = (a, b) => (prio(a.id ?? a) - prio(b.id ?? b)) || (remaining.get(b.id ?? b) - remaining.get(a.id ?? a)) || (a.id ?? a).localeCompare(b.id ?? b);
+  const enqueue = (resource, id, phase, mins, onZero) => {
+    if (mins <= 0) return onZero(id, phase);
     phases.push({ at: now, id, phase });
     busy[resource] += 1;
-    running.push({ seq: seq++, id, phase, resource, endAt: now + minutes });
+    running.push({ seq: seq++, id, phase, resource, endAt: now + mins });
   };
-  const enqueueMerge = (id) => {
-    if (converged && ['standard', 'deferred'].includes(reviewOf(known.get(id)))) finalBatch.add(id);
-    mergeQueue.push(id);
-  };
-  const afterReview = (id) => {
-    const rw = reworkMinutes(known.get(id));
-    if (rw > 0) workQueue.push({ id, stage: 'rework', minutes: rw });
-    else enqueueMerge(id);
-  };
+  const enqueueMerge = (id) => { if (converged && ['standard', 'deferred'].includes(reviewOf(known.get(id)))) finalBatch.add(id); mergeQ.push(id); };
+  const afterReview = (id) => { const rw = (resolved.reworkRate[reviewOf(known.get(id))] ?? 0) * resolved.reworkMin; if (rw > 0) workQ.push({ id, stage: 'rework', minutes: rw }); else enqueueMerge(id); };
   const afterImpl = (id) => {
-    const review = reviewOf(known.get(id));
-    const reviewMinutes = resolved.reviewMin[review] ?? 0;
-    if ((!converged && reviewMinutes > 0) || (converged && review === 'strict')) reviewQueue.push({ id, minutes: reviewMinutes });
+    const rev = reviewOf(known.get(id));
+    const mins = resolved.reviewMin[rev] ?? 0;
+    if ((!converged && mins > 0) || (converged && rev === 'strict')) reviewQ.push({ id, minutes: mins });
     else afterReview(id);
   };
-  const finishStage = (id, stage) => {
-    if (stage === 'red') workQueue.push({ id, stage: 'impl', minutes: resolved.implMin[estOf(known.get(id))] ?? resolved.implMin.M });
+  const finish = (id, stage) => {
+    if (stage === 'red') workQ.push({ id, stage: 'impl', minutes: resolved.implMin[estOf(known.get(id))] ?? resolved.implMin.M });
     else if (stage === 'impl') afterImpl(id);
     else if (stage === 'rework') enqueueMerge(id);
     else afterReview(id);
   };
   const activate = () => {
-    for (const task of tasks) {
-      if (activated.has(task.id) || !depsReady(depFn, task)) continue;
-      activated.add(task.id);
-      const first = reviewOf(task) === 'mechanical' ? 'impl' : 'red';
-      workQueue.push({ id: task.id, stage: first, minutes: first === 'red' ? resolved.redMin : (resolved.implMin[estOf(task)] ?? resolved.implMin.M) });
+    for (const t of tasks) {
+      if (activated.has(t.id) || !depsReady(depFor, t)) continue;
+      activated.add(t.id);
+      const first = reviewOf(t) === 'mechanical' ? 'impl' : 'red';
+      workQ.push({ id: t.id, stage: first, minutes: first === 'red' ? resolved.redMin : (resolved.implMin[estOf(t)] ?? resolved.implMin.M) });
     }
   };
-  const pumpQueue = (queue, cap, resource, phaseOf, onZero) => {
-    while (busy[resource] < cap && queue.length) {
-      const entry = queue.sort(byPriority).shift();
-      enqueue(resource, entry.id, phaseOf(entry), entry.minutes, onZero);
-    }
-  };
-  const mergeCost = (task) => {
-    // `merge-task` replays already-Done tasks whose Verify can observe a file this merge
-    // writes, under either policy (the code has no policy branch). The model charges the
-    // same set through `regressionReplays`, so the two cannot drift.
-    const regressions = regressionReplays(task, [...done].map((id) => known.get(id)).filter(Boolean)).length;
-    return resolved.mergeMin + resolved.regressionMinPerTask * regressions;
-  };
-  const pumpMerges = () => {
-    if (running.some((event) => event.resource === 'merge')) return;
-    const ready = mergeQueue.filter((id) => depsReady(mergeDepFn, known.get(id)));
-    if (!ready.length) return;
-    const id = ready.sort(byPriority)[0];
-    mergeQueue.splice(mergeQueue.indexOf(id), 1);
-    const start = Math.max(now, mergeFreeAt);
-    mergeFreeAt = start + mergeCost(known.get(id));
-    phases.push({ at: start, id, phase: 'merge' });
-    running.push({ seq: seq++, id, phase: 'merge', resource: 'merge', endAt: mergeFreeAt });
-  };
+  const pump = (q, cap, res, phaseOf, onZero) => { while (busy[res] < cap && q.length) { const e = q.sort(byPrio).shift(); enqueue(res, e.id, phaseOf(e), e.minutes, onZero); } };
 
   activate();
-  while (true) {
-    pumpQueue(workQueue, writerCap, 'writer', (e) => e.stage, finishStage);
-    pumpQueue(reviewQueue, reviewerCap, 'reviewer', () => 'review', (x) => afterReview(x));
-    pumpMerges();
+  for (;;) {
+    pump(workQ, writerCap, 'writer', (e) => e.stage, finish);
+    pump(reviewQ, reviewerCap, 'reviewer', () => 'review', (x) => afterReview(x));
+    if (!running.some((e) => e.resource === 'merge')) {
+      const ready = mergeQ.filter((id) => depsReady(mergeDepFor, known.get(id)));
+      if (ready.length) {
+        const id = ready.sort(byPrio)[0];
+        mergeQ.splice(mergeQ.indexOf(id), 1);
+        const start = Math.max(now, mergeFreeAt);
+        const regs = regressionReplays(known.get(id), [...done].map((d) => known.get(d)).filter(Boolean)).length;
+        mergeFreeAt = start + resolved.mergeMin + resolved.regressionMinPerTask * regs;
+        phases.push({ at: start, id, phase: 'merge' });
+        running.push({ seq: seq++, id, phase: 'merge', resource: 'merge', endAt: mergeFreeAt });
+      }
+    }
     if (!running.length) break;
-    now = Math.min(...running.map((event) => event.endAt));
-    const finished = running.filter((event) => event.endAt === now).sort((a, b) => a.seq - b.seq);
-    for (const event of finished) {
-      running.splice(running.indexOf(event), 1);
-      if (event.resource !== 'merge') busy[event.resource] -= 1;
-      if (event.phase === 'merge') done.add(event.id);
-      else finishStage(event.id, event.phase);
+    now = Math.min(...running.map((e) => e.endAt));
+    for (const ev of running.filter((e) => e.endAt === now).sort((a, b) => a.seq - b.seq)) {
+      running.splice(running.indexOf(ev), 1);
+      if (ev.resource !== 'merge') busy[ev.resource] -= 1;
+      if (ev.phase === 'merge') done.add(ev.id); else finish(ev.id, ev.phase);
     }
     activate();
   }
-
   let makespan = now;
   if (converged && finalBatch.size) {
-    const finalReview = Math.max(...[...finalBatch].map((id) => resolved.reviewMin[reviewOf(known.get(id))] ?? 0));
-    if (finalReview > 0) {
-      phases.push({ at: makespan, id: 'FINAL', phase: 'review' });
-      makespan += finalReview;
-    }
+    const finalRev = Math.max(...[...finalBatch].map((id) => resolved.reviewMin[reviewOf(known.get(id))] ?? 0));
+    if (finalRev > 0) { phases.push({ at: makespan, id: 'FINAL', phase: 'review' }); makespan += finalRev; }
   }
   phases.sort((a, b) => (a.at - b.at) || a.id.localeCompare(b.id) || a.phase.localeCompare(b.phase));
-  return {
-    makespan: Number(makespan.toFixed(2)),
-    phases,
-    criticalChain: criticalPath(tasks, depFn, resolved).chain,
-  };
+  return { makespan: Number(makespan.toFixed(2)), phases, criticalChain: criticalPath(tasks, depFor, resolved, known).chain };
 }

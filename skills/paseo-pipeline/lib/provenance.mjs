@@ -1,11 +1,7 @@
-// Cherry-pick provenance: a hand-recreated commit has the same patch as the commit it copies but
-// a fresh author, so `merge-task` compares patch-ids. This module owns that lookup; the caller owns
-// the trailers and the exit code.
-import { commitFilesZ, commitTrailers, runGit } from './git.mjs';
+// Cherry-pick provenance & batched writer-commit verification (1 git log spawn vs 3N).
+import { runGit } from './git.mjs';
 import { WRITER_ROLES } from './roles.mjs';
 
-// git log -p over the touched paths is buffered whole. Above this the scan is refused rather than
-// silently skipped: an unverified commit must not merge.
 export const PATCH_LOG_LIMIT = 256 * 1024 * 1024;
 
 export function patchIdOf(commit, { git = runGit, cwd = undefined } = {}) {
@@ -16,14 +12,6 @@ export function patchIdOf(commit, { git = runGit, cwd = undefined } = {}) {
   return String(result.stdout || '').trim().split(/\r?\n/)[0]?.split(/\s+/)[0] || null;
 }
 
-/**
- * Commits that share `commit`'s patch-id, excluding itself. Two commits with the same patch-id
- * necessarily touch the same paths, so the path-filtered log is exact and its size follows the
- * file's history instead of the repository's.
- *
- * Returns `null` when the scan cannot be trusted (git error, missing patch-id, or the log exceeds
- * `limit` bytes); callers must treat null as "unknown" and refuse the merge.
- */
 export function samePatchCommits(commit, { git = runGit, cwd = undefined, limit = PATCH_LOG_LIMIT } = {}) {
   const files = git(cwd, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit]);
   if (files.status !== 0) return null;
@@ -32,8 +20,7 @@ export function samePatchCommits(commit, { git = runGit, cwd = undefined, limit 
   const target = patchIdOf(commit, { git, cwd });
   if (!target) return null;
   const log = git(cwd, ['log', '--all', '--no-merges', '--no-color', '-p', '--', ...paths], { maxBuffer: limit });
-  if (log.error || log.status !== 0) return null;
-  if (Buffer.byteLength(log.stdout || '') >= limit) return null;
+  if (log.error || log.status !== 0 || Buffer.byteLength(log.stdout || '') >= limit) return null;
   const ids = git(cwd, ['patch-id', '--stable'], { input: log.stdout, maxBuffer: limit });
   if (ids.error || ids.status !== 0) return null;
   const out = [];
@@ -44,26 +31,49 @@ export function samePatchCommits(commit, { git = runGit, cwd = undefined, limit 
   return out;
 }
 
+/** Single batched `git log --no-walk=unsorted` scan replacing 3N serial git invocations. */
 export function scanWriterCommits({ cwd, commits, allowTestInfra = false, callerAgentId = '' }) {
   const authors = new Set();
   const ceshiFiles = new Set();
+  const list = Array.isArray(commits) ? commits.filter(Boolean) : [];
+  if (!list.length) return { ok: true, authors, ceshiFiles };
+
+  const res = runGit(cwd, [
+    'log', '--no-walk=unsorted', '--no-renames', '--name-only', '-z',
+    '--format=%x1e%H%x1f%(trailers:key=Pipeline-Role,valueonly,separator=%x1d)%x1f%(trailers:key=Pipeline-Author,valueonly,separator=%x1d)%x1f',
+    ...list,
+  ], { maxBuffer: 64 * 1024 * 1024 });
+
+  const bySha = new Map();
+  if (res.status === 0 && res.stdout) {
+    for (const rec of res.stdout.split('\x1e')) {
+      if (!rec) continue;
+      const parts = rec.split('\x1f');
+      if (parts.length < 4) continue;
+      const sha = parts[0].trim();
+      const roles = parts[1].split('\x1d').map((x) => x.trim().toLowerCase()).filter(Boolean);
+      const ids = parts[2].split('\x1d').map((x) => x.trim()).filter(Boolean);
+      const filesRaw = parts.slice(3).join('\x1f').replace(/^\0?\r?\n?/, '');
+      const files = filesRaw.split('\0').map((f) => f.replace(/^\r?\n/, '')).filter(Boolean);
+      bySha.set(sha, { roles, ids, files });
+    }
+  }
+
   const callerLower = String(callerAgentId || '').trim().toLowerCase();
-  for (const commit of commits) {
-    const roles = commitTrailers(cwd, commit, 'Pipeline-Role').map((x) => x.toLowerCase());
-    const ids = commitTrailers(cwd, commit, 'Pipeline-Author');
-    if (!roles.length || roles.some((role) => !WRITER_ROLES.has(role)) || !ids.length) {
+  for (const commit of list) {
+    const info = bySha.get(commit);
+    if (!info) return { ok: false, kind: 'bad_commit_files', commit, authors, ceshiFiles };
+    if (!info.roles.length || info.roles.some((r) => !WRITER_ROLES.has(r)) || !info.ids.length) {
       return { ok: false, kind: 'missing_trailers', commit, authors, ceshiFiles };
     }
-    if (callerLower && ids.some((id) => id.toLowerCase() === callerLower)) {
+    if (callerLower && info.ids.some((id) => id.toLowerCase() === callerLower)) {
       return { ok: false, kind: 'self_author', commit, authors, ceshiFiles };
     }
-    for (const id of ids) authors.add(id.toLowerCase());
-    const commitFiles = commitFilesZ(cwd, commit);
-    if (commitFiles === null) return { ok: false, kind: 'bad_commit_files', commit, authors, ceshiFiles };
-    if (roles.includes('ceshi')) {
-      for (const f of commitFiles) ceshiFiles.add(f);
+    for (const id of info.ids) authors.add(id.toLowerCase());
+    if (info.roles.includes('ceshi')) {
+      for (const f of info.files) ceshiFiles.add(f);
     } else if (!allowTestInfra) {
-      const tampered = commitFiles.filter((f) => ceshiFiles.has(f));
+      const tampered = info.files.filter((f) => ceshiFiles.has(f));
       if (tampered.length) return { ok: false, kind: 'ceshi_tampered', commit, tampered, authors, ceshiFiles };
     }
   }

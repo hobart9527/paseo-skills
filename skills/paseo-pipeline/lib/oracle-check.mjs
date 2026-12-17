@@ -1,10 +1,10 @@
-// Deterministic SDD Oracle Checks: Red-Proof (tautological oracle detection) and Diff-Scoped Micro-Mutation.
-// Runs in ephemeral detached Git shadow worktrees inside os.tmpdir() and leaves zero workspace dirt.
+// Deterministic SDD Oracle Checks: Red-Proof & Diff-Scoped Micro-Mutation in ephemeral shadow checkouts.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runGit, primaryWorktree, gitDirOf, resolveCommit, parseNameStatusZ } from './git.mjs';
 import { isTestPath, UNCOUNTED, NON_SUBSTANTIVE_SCOPE } from './paths.mjs';
+import { readJsonObject, normalizeRelPath, pathsOverlap } from './hook-core.mjs';
 import { verifyLegs } from './tasks.mjs';
 import { proveVerifyCommand } from './verify-policy.mjs';
 import { runVerifyCommand, isBroadVerifyCommand, buildNarrowTestCommandsForFiles, discoverIncrementalVerifyCommands } from './verify-runner.mjs';
@@ -15,66 +15,42 @@ const TEST_EXEC_HINT = /\b(?:node\s+--test|pytest|unittest|vitest|jest|mocha|car
 const NON_BEHAVIORAL_SRC = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!)|import\s+(?:type\s+)?[\w*{]|import\s*['"]|export\s+(?:type|interface)\b|type\s+\w+\s*=|interface\s+\w+\s*[{<]|console\.(?:log|debug|info)\s*\()/;
 
 const MUTATION_OPS = [
-  { name: 'strict_eq_flip', pattern: /===/, replace: '!==' },
-  { name: 'strict_neq_flip', pattern: /!==/, replace: '===' },
-  { name: 'gte_flip', pattern: />=/, replace: '>' },
-  { name: 'lte_flip', pattern: /<=/, replace: '<' },
-  { name: 'and_to_or', pattern: /&&/, replace: '||' },
-  { name: 'or_to_and', pattern: /\|\|/, replace: '&&' },
-  { name: 'return_true_flip', pattern: /\breturn\s+true\b/, replace: 'return false' },
-  { name: 'return_false_flip', pattern: /\breturn\s+false\b/, replace: 'return true' },
-  { name: 'gt_flip', pattern: /(?<![=<>!])\s>\s(?!=)/, replace: ' >= ' },
-  { name: 'lt_flip', pattern: /(?<![=<>!])\s<\s(?!=)/, replace: ' <= ' },
-  { name: 'plus_to_minus', pattern: /(\w)\s*\+\s*(\d+)/, replace: '$1 - $2' },
-  { name: 'minus_to_plus', pattern: /(\w)\s*-\s*(\d+)/, replace: '$1 + $2' },
-  { name: 'return_null_flip', pattern: /\breturn\s+(?!true\b|false\b|null\b|undefined\b|;)[A-Za-z_$\[{][^;\n]*/, replace: 'return null' },
+  ['strict_eq_flip', /===/, '!=='], ['strict_neq_flip', /!==/, '==='],
+  ['gte_flip', />=/, '>'], ['lte_flip', /<=/, '<'],
+  ['and_to_or', /&&/, '||'], ['or_to_and', /\|\|/, '&&'],
+  ['return_true_flip', /\breturn\s+true\b/, 'return false'], ['return_false_flip', /\breturn\s+false\b/, 'return true'],
+  ['gt_flip', /(?<![=<>!])\s>\s(?!=)/, ' >= '], ['lt_flip', /(?<![=<>!])\s<\s(?!=)/, ' <= '],
+  ['plus_to_minus', /(\w)\s*\+\s*(\d+)/, '$1 - $2'], ['minus_to_plus', /(\w)\s*-\s*(\d+)/, '$1 + $2'],
+  ['return_null_flip', /\breturn\s+(?!true\b|false\b|null\b|undefined\b|;)[A-Za-z_$\[{][^;\n]*/, 'return null'],
 ];
 
-export function oracleProofPath(cwd) {
-  const gitDir = gitDirOf(cwd);
-  return gitDir ? path.join(gitDir, 'paseo-oracle-proof.json') : null;
-}
+export const oracleProofPath = (cwd) => { const g = gitDirOf(cwd); return g ? path.join(g, 'paseo-oracle-proof.json') : null; };
 
 export function writeOracleProof(cwd, proof) {
   const target = oracleProofPath(cwd);
   if (!target) return null;
-  try {
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, JSON.stringify({ ...proof, at: Date.now() }, null, 2));
-    return target;
-  } catch { return null; }
+  try { fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, JSON.stringify({ ...proof, at: Date.now() }, null, 2)); return target; }
+  catch { return null; }
 }
 
 export function readOracleProof(cwd, expectedTip = null) {
   const target = oracleProofPath(cwd);
-  if (!target || !fs.existsSync(target)) return null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
-    if (!parsed || typeof parsed !== 'object') return null;
-    return (!expectedTip || parsed.tip === expectedTip) ? parsed : null;
-  } catch { return null; }
+  const parsed = target ? readJsonObject(target) : null;
+  return parsed && (!expectedTip || parsed.tip === expectedTip) ? parsed : null;
 }
 
 export function isTestExecutionCommand(rawCmd) {
   const proved = proveVerifyCommand(rawCmd);
-  if (!proved.ok) return false;
-  if (STATIC_ONLY_CMD.test(proved.command)) return false;
-  if (TEST_EXEC_HINT.test(proved.command)) return true;
-  return verifyLegs(proved.command).some((leg) => leg.paths.some((p) => isTestPath(p)));
+  if (!proved.ok || STATIC_ONLY_CMD.test(proved.command)) return false;
+  return TEST_EXEC_HINT.test(proved.command) || verifyLegs(proved.command).some((leg) => leg.paths.some((p) => isTestPath(p)));
 }
 
 function selectRelevantCommands(verifyCommands, targetFiles, { fallbackAll = true, allowBroad = true } = {}) {
-  const execCmds = [...new Set((verifyCommands || [])
-    .map((c) => proveVerifyCommand(c))
-    .filter((p) => p.ok && isTestExecutionCommand(p.command))
-    .map((p) => p.command))];
+  const execCmds = [...new Set((verifyCommands || []).map((c) => proveVerifyCommand(c)).filter((p) => p.ok && !STATIC_ONLY_CMD.test(p.command) && (TEST_EXEC_HINT.test(p.command) || verifyLegs(p.command).some((l) => l.paths.some(isTestPath)))).map((p) => p.command))];
   const pool = allowBroad ? execCmds : execCmds.filter((c) => !isBroadVerifyCommand(c));
   if (!pool.length) return [];
-  const fileSet = new Set(targetFiles.map((f) => f.replace(/\\/g, '/')));
-  const direct = pool.filter((cmd) => verifyLegs(cmd).some((leg) => leg.paths.some((p) => {
-    const norm = p.replace(/\\/g, '/').replace(/^\.\//, '');
-    return fileSet.has(norm) || [...fileSet].some((tf) => tf.startsWith(`${norm}/`) || norm.startsWith(`${tf}/`));
-  })));
+  const targets = targetFiles.map(normalizeRelPath);
+  const direct = pool.filter((cmd) => verifyLegs(cmd).some((leg) => leg.paths.some((p) => targets.some((tf) => pathsOverlap(p, tf)))));
   if (direct.length) return direct.slice(0, 3);
   const narrow = pool.filter((c) => !isBroadVerifyCommand(c));
   if (narrow.length) return narrow.slice(0, 2);
@@ -90,10 +66,9 @@ async function withShadowWorktree(cwd, ref, fn) {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-shadow-'));
   const realBase = fs.realpathSync(tmpBase);
   const shadowDir = path.join(realBase, 'wt');
-  const tmpIndex = path.join(realBase, 'index');
   fs.mkdirSync(shadowDir, { recursive: true });
   try {
-    const gitEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+    const gitEnv = { ...process.env, GIT_INDEX_FILE: path.join(realBase, 'index') };
     const rt = runGit(cwd, ['--git-dir', gDir, 'read-tree', ref], { env: gitEnv });
     if (rt.status !== 0) throw new Error(`shadow read-tree failed at ${ref}: ${(rt.stderr || '').trim()}`);
     const co = runGit(cwd, ['--git-dir', gDir, '--work-tree', shadowDir, 'checkout-index', '-a', '-f'], { env: gitEnv });
@@ -101,12 +76,8 @@ async function withShadowWorktree(cwd, ref, fn) {
     const dest = path.join(shadowDir, 'node_modules');
     if (!fs.existsSync(dest)) {
       for (const root of [cwd, primaryWorktree(cwd)].filter(Boolean)) {
-        const candidate = path.join(root, 'node_modules');
-        if (!fs.existsSync(candidate)) continue;
-        try {
-          fs.symlinkSync(candidate, dest, 'dir');
-          break;
-        } catch {}
+        const cand = path.join(root, 'node_modules');
+        if (fs.existsSync(cand)) { try { fs.symlinkSync(cand, dest, 'dir'); break; } catch {} }
       }
     }
     return await fn(shadowDir);
@@ -132,8 +103,7 @@ export async function runRedProof({ cwd = process.cwd(), base, head = 'HEAD', ve
   if (!changedTests.length) return skipRed('no_changed_tests');
   let selectedCmds = selectRelevantCommands(verifyCommands, changedTests, { fallbackAll: true, allowBroad: false });
   if (!selectedCmds.length) {
-    const synthesized = buildNarrowTestCommandsForFiles(cwd, changedTests)
-      .filter((c) => proveVerifyCommand(c).ok && isTestExecutionCommand(c));
+    const synthesized = buildNarrowTestCommandsForFiles(cwd, changedTests).filter((c) => isTestExecutionCommand(c));
     selectedCmds = synthesized.length ? synthesized.slice(0, 2) : selectRelevantCommands(verifyCommands, changedTests, { fallbackAll: true, allowBroad: true });
   }
   if (!selectedCmds.length) return skipRed('no_test_verify_command', true, changedTests);
@@ -142,21 +112,15 @@ export async function runRedProof({ cwd = process.cwd(), base, head = 'HEAD', ve
     for (const rel of changedTests) {
       const dest = path.join(shadowDir, rel);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
-      if (workingTree) {
-        const src = path.join(cwd, rel);
-        if (fs.existsSync(src)) fs.copyFileSync(src, dest);
-      } else {
-        const blob = runGit(cwd, ['show', `${head}:${rel}`], { encoding: null });
-        if (blob.status === 0 && blob.stdout) fs.writeFileSync(dest, blob.stdout);
-      }
+      if (workingTree) { const src = path.join(cwd, rel); if (fs.existsSync(src)) fs.copyFileSync(src, dest); }
+      else { const blob = runGit(cwd, ['show', `${head}:${rel}`], { encoding: null }); if (blob.status === 0 && blob.stdout) fs.writeFileSync(dest, blob.stdout); }
     }
     const [passedCommands, failedCommands] = [[], []];
     for (const cmd of selectedCmds) {
       const res = await runVerifyCommand(cmd, { cwd: shadowDir, timeout, streamToStdout: false, checkDirty: false });
       const combined = `${res.stderr || ''}\n${res.stdout || ''}`;
-      const hasLoadError = /(?:ERR_MODULE_NOT_FOUND|Cannot find module|does not provide an export named|SyntaxError:)/i.test(combined);
-      const hasBehavioralFailure = /(?:AssertionError|ERR_ASSERTION|\bexpected\b[\s\S]{0,60}\bactual\b|expect\s*\(|assert\.)/i.test(combined);
-      const isLoadError = !res.ok && hasLoadError && !hasBehavioralFailure;
+      const isLoadError = !res.ok && /(?:ERR_MODULE_NOT_FOUND|Cannot find module|does not provide an export named|SyntaxError:)/i.test(combined)
+        && !/(?:AssertionError|ERR_ASSERTION|\bexpected\b[\s\S]{0,60}\bactual\b|expect\s*\(|assert\.)/i.test(combined);
       (res.ok ? passedCommands : failedCommands).push(res.ok
         ? { command: cmd, durationMs: res.durationMs }
         : { command: cmd, status: res.status, durationMs: res.durationMs, failureKind: isLoadError ? 'module_load_error' : 'behavioral_assertion' });
@@ -167,16 +131,9 @@ export async function runRedProof({ cwd = process.cwd(), base, head = 'HEAD', ve
     const loadErrorOnly = !tautological && failedCommands.length > 0 && !behavioralRedProven;
     const verdict = tautological ? 'TAUTOLOGICAL_ORACLE' : (loadErrorOnly ? 'LOAD_ERROR_RED' : 'RED_PROVEN');
     const repoOrigin = primaryWorktree(cwd) || cwd;
-    recordEvent('oracle_check', {
-      verdict: tautological ? 'tautological' : (loadErrorOnly ? 'load_error_red' : 'red_proven'),
-      reasonCode: tautological ? 'tautological_oracle' : (loadErrorOnly ? 'load_error_red' : 'red_proven'),
-      count: changedTests.length, repo: repoOrigin,
-    }, { cwd: repoOrigin });
-    return {
-      ok: !tautological, skipped: false, tautological, behavioralRedProven, loadErrorOnly,
-      verdict,
-      testedFiles: changedTests, executedCommands: selectedCmds, failureKinds, passedCommands, failedCommands,
-    };
+    const code = tautological ? 'tautological' : (loadErrorOnly ? 'load_error_red' : 'red_proven');
+    recordEvent('oracle_check', { verdict: code, reasonCode: tautological ? 'tautological_oracle' : code, count: changedTests.length, repo: repoOrigin }, { cwd: repoOrigin });
+    return { ok: !tautological, skipped: false, tautological, behavioralRedProven, loadErrorOnly, verdict, testedFiles: changedTests, executedCommands: selectedCmds, failureKinds, passedCommands, failedCommands };
   });
 }
 
@@ -186,7 +143,6 @@ function collectDiffMutations(cwd, baseSha, headRef, maxMutants = 6) {
   const byFile = new Map();
   let currentFile = null;
   let newLineNum = 0;
-
   for (const line of diffRes.stdout.split(/\r?\n/)) {
     if (line.startsWith('diff --git ')) currentFile = null;
     else if (line.startsWith('+++ b/')) {
@@ -197,11 +153,11 @@ function collectDiffMutations(cwd, baseSha, headRef, maxMutants = 6) {
     else if (line.startsWith('+') && !line.startsWith('+++')) {
       const code = line.slice(1);
       if (code.trim() && !NON_BEHAVIORAL_SRC.test(code)) {
-        for (const op of MUTATION_OPS) {
-          if (!op.pattern.test(code)) continue;
-          const mutated = code.replace(op.pattern, op.replace);
+        for (const [name, pattern, replace] of MUTATION_OPS) {
+          if (!pattern.test(code)) continue;
+          const mutated = code.replace(pattern, replace);
           if (mutated !== code) {
-            (byFile.get(currentFile) ?? byFile.set(currentFile, []).get(currentFile)).push({ file: currentFile, line: newLineNum, op: op.name, original: code, mutated });
+            (byFile.get(currentFile) ?? byFile.set(currentFile, []).get(currentFile)).push({ file: currentFile, line: newLineNum, op: name, original: code, mutated });
             break;
           }
         }
@@ -209,7 +165,6 @@ function collectDiffMutations(cwd, baseSha, headRef, maxMutants = 6) {
       newLineNum += 1;
     } else if (!line.startsWith('-') && !line.startsWith('\\')) newLineNum += 1;
   }
-
   const picked = [];
   const queues = [...byFile.values()];
   while (picked.length < maxMutants && queues.some((q) => q.length > 0)) {
@@ -227,22 +182,25 @@ export async function runMicroMutation({ cwd = process.cwd(), base, head = 'HEAD
   let testCmds = selectRelevantCommands(verifyCommands, mutantFiles, { fallbackAll: true, allowBroad });
   if (!testCmds.length && !allowBroad) {
     const inc = discoverIncrementalVerifyCommands(cwd, baseSha, { files: mutantFiles });
-    const narrowFromInc = (inc.commands || []).filter((c) => !isBroadVerifyCommand(c) && proveVerifyCommand(c).ok && isTestExecutionCommand(c));
-    if (narrowFromInc.length) testCmds = narrowFromInc.slice(0, 2);
+    const narrow = (inc.commands || []).filter((c) => !isBroadVerifyCommand(c) && isTestExecutionCommand(c));
+    if (narrow.length) testCmds = narrow.slice(0, 2);
   }
   if (!testCmds.length) {
-    const hadBroadOnly = (verifyCommands || []).some((c) => isBroadVerifyCommand(c) && isTestExecutionCommand(c));
-    return skipMut(hadBroadOnly ? 'broad_suite_only' : 'no_test_verify_command');
+    return skipMut((verifyCommands || []).some((c) => isBroadVerifyCommand(c) && isTestExecutionCommand(c)) ? 'broad_suite_only' : 'no_test_verify_command');
   }
   const mutantTimeout = Math.min(timeout, 30_000);
 
   return withShadowWorktree(cwd, headSha, async (shadowDir) => {
     let killed = 0;
     const survivors = [];
+    const fileCache = new Map();
     for (const mutant of mutants) {
       const targetPath = path.join(shadowDir, mutant.file);
-      if (!fs.existsSync(targetPath)) continue;
-      const originalFile = fs.readFileSync(targetPath, 'utf8');
+      if (!fileCache.has(targetPath)) {
+        fileCache.set(targetPath, fs.existsSync(targetPath) ? fs.readFileSync(targetPath, 'utf8') : null);
+      }
+      const originalFile = fileCache.get(targetPath);
+      if (originalFile === null) continue;
       const lines = originalFile.split('\n');
       const idx = mutant.line - 1;
       if (idx < 0 || idx >= lines.length || lines[idx] !== mutant.original) continue;
@@ -251,10 +209,7 @@ export async function runMicroMutation({ cwd = process.cwd(), base, head = 'HEAD
       try {
         fs.writeFileSync(targetPath, lines.join('\n'));
         for (const cmd of testCmds) {
-          if (!(await runVerifyCommand(cmd, { cwd: shadowDir, timeout: mutantTimeout, streamToStdout: false, checkDirty: false })).ok) {
-            anyFailed = true;
-            break;
-          }
+          if (!(await runVerifyCommand(cmd, { cwd: shadowDir, timeout: mutantTimeout, streamToStdout: false, checkDirty: false })).ok) { anyFailed = true; break; }
         }
       } finally { fs.writeFileSync(targetPath, originalFile); }
       if (anyFailed) killed += 1;
@@ -275,24 +230,17 @@ export async function runMicroMutation({ cwd = process.cwd(), base, head = 'HEAD
 export function verifyInterfaceExports(cwd, task) {
   const entries = Array.isArray(task?.interface) ? task.interface : [];
   if (!entries.length) return { ok: true, checked: [], missing: [] };
-  const checked = [];
-  const missing = [];
+  const [checked, missing] = [[], []];
   for (const spec of entries) {
     const hashIdx = spec.indexOf('#');
     const fileRel = (hashIdx === -1 ? spec : spec.slice(0, hashIdx)).trim();
     const symbol = (hashIdx === -1 ? '' : spec.slice(hashIdx + 1)).trim();
     const full = path.join(cwd, fileRel);
     checked.push(spec);
-    if (!fs.existsSync(full)) {
-      missing.push({ spec, file: fileRel, symbol, reason: 'file_missing' });
-      continue;
-    }
+    if (!fs.existsSync(full)) { missing.push({ spec, file: fileRel, symbol, reason: 'file_missing' }); continue; }
     if (!symbol) continue;
     let src = '';
-    try { src = fs.readFileSync(full, 'utf8'); } catch {
-      missing.push({ spec, file: fileRel, symbol, reason: 'unreadable' });
-      continue;
-    }
+    try { src = fs.readFileSync(full, 'utf8'); } catch { missing.push({ spec, file: fileRel, symbol, reason: 'unreadable' }); continue; }
     const esc = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const patterns = [
       new RegExp(`^\\s*export\\s+(?:default\\s+)?(?:declare\\s+)?(?:async\\s+)?(?:function\\*?\\s+|class\\s+|const\\s+|let\\s+|var\\s+|type\\s+|interface\\s+|enum\\s+)${esc}\\b`, 'm'),
