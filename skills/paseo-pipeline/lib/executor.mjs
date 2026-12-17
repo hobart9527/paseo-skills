@@ -182,11 +182,11 @@ export async function finishAdversarialTester({ adv, task, taskWorktree, driver,
     result.terminal = Boolean(waited?.terminal) || ['idle', 'closed', 'error', 'permission'].includes(st);
     if (waited?.ok === false || (st && !['idle', 'closed'].includes(st))) { result.reason = `tester_status=${st || 'error'}`; return result; }
     runGit(adv.dir, ['add', '-A']);
-    const names = runGit(adv.dir, ['diff', '--cached', '--name-only', adv.baseSha]).stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+    const names = runGit(adv.dir, ['diff', '--cached', '--name-only', '--no-renames', adv.baseSha]).stdout.split('\n').map((l) => l.trim()).filter(Boolean);
     if (!names.length) { result.reason = 'empty'; return result; }
     const invalid = names.filter((n) => !isTestPath(n) || !isFileWithinScopes(n, task.scope));
     if (invalid.length) { result.reason = `non_test_or_out_of_scope: ${invalid.slice(0, 5).join(', ')}`; return result; }
-    const patch = runGit(adv.dir, ['diff', '--cached', '--binary', adv.baseSha]);
+    const patch = runGit(adv.dir, ['diff', '--cached', '--no-renames', '--binary', adv.baseSha]);
     if (patch.status !== 0 || !patch.stdout) { result.reason = 'patch_failed'; return result; }
     const applied = runGit(taskWorktree, ['apply', '--binary', '--3way', '--whitespace=nowarn', '-'], { input: patch.stdout });
     if (applied.status !== 0) { result.reason = `apply_failed: ${(applied.stderr || '').trim().slice(0, 200)}`; return result; }

@@ -266,3 +266,27 @@ test('activity waiter preserves provider fault diagnostic text from wait result'
   assert.match(res.error, /quota reached/);
   assert.equal(isProviderFaultText(res.error), true);
 });
+
+
+test('adversarial tester cannot sneak renamed production files past test-only validation', async () => {
+  const { startAdversarialTester, finishAdversarialTester } = await import('../lib/executor.mjs');
+  const repo = tmp('v2-adv-rename-');
+  git(repo, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'production.js'), 'export const p = 1;\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'base');
+  const baseSha = git(repo, 'rev-parse', 'HEAD');
+  const wt = path.join(tmp('v2-adv-rename-wt-'), 'wt');
+  git(repo, 'worktree', 'add', '-q', '-b', 'task/demo/T-01', wt, 'main');
+  const driver = {
+    ensureWorkspace: async () => ({ ok: true, workspaceId: 'ws1' }),
+    dispatchAgent: async (opts) => { fs.mkdirSync(path.join(opts.cwd, 'test'), { recursive: true }); fs.renameSync(path.join(opts.cwd, 'production.js'), path.join(opts.cwd, 'test', 'adv.test.mjs')); return { ok: true, agentId: 'adv-uuid' }; },
+    waitAgentUntilTerminal: async () => ({ ok: true, status: 'idle', terminal: true }),
+  };
+  const task = { id: 'T-01', title: 'slice', scope: ['production.js', 'test/adv.test.mjs'], scenarios: [] };
+  const adv = await startAdversarialTester({ task, change: 'demo', intChangeDir: repo, repoRoot: repo, originRoot: repo, baseSha, driver, resolvedMode: 'full' });
+  const res = await finishAdversarialTester({ adv, task, taskWorktree: wt, driver, pollTimeoutSec: 30, originRoot: repo, resolvedMode: 'full' });
+  assert.equal(res.ok, false);
+  assert.match(res.reason, /non_test_or_out_of_scope: production\.js/);
+  assert.ok(fs.existsSync(path.join(wt, 'production.js')), 'worker checkout production file untouched');
+});
