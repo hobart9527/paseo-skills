@@ -58,6 +58,7 @@ const CLAIMABLE_FILE = /\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|swift|php|sh|bash)
 const SHELL_CONSTRUCT = /\b(?:for|while|if|case|until)\b/;
 const CONTROL_LEG = /^(?:set(?:\s|$)|exit(?:\s|$)|true$|false$|do(?:\s|$)|done$|fi$|else$|then$|esac$)/;
 const USER_ENTRY = /(?:^|\s)UI(?:\s|$)|\b(?:GET|POST|PUT|PATCH|DELETE|HEAD)\s+\/\S/i;
+const HIGH_RISK_RISK = /^(?:auth|authz|permissions?|security|money|payments?|billing|ledger|concurrency|persistence|state-?machine|external-write)$/i;
 const HIGH_RISK_PATH = /(?:^|\/)(?:auth|authz|permissions?|payments?|billing|money|ledger|state-?machine|concurren\w*|locks?|migrations?)(?:\/|[-_.]|$)/i;
 const HELPER_DIR = /(?:^|\/)(?:utils?|helpers?|libs?|lib|domain|types?|constants?|models?)(?:\/|$)/i;
 const ENTRY_DIR = /(?:^|\/)(?:routes?|routers?|controllers?|handlers?|endpoints?|services?|api|pages?|views?|components?|screens?|app)(?:\/|$)/i;
@@ -412,7 +413,7 @@ export async function runFreezeCheck(args = process.argv.slice(2), { quiet = fal
     else if (r0Match.kind === 'mechanical') {
       const factsText = read(path.join(changeDir, 'baseline-facts.md')) || '';
       const openDecision = /OPEN-DECISION/.test(`${factsText}\n${tasksMarkdown}`) && !/Decided:\s*\S/.test(`${factsText}\n${tasksMarkdown}`);
-      const risky = tasks.filter((t) => t.review === 'adversarial' || t.review === 'strict' || t.scope.some((sc) => HIGH_RISK_PATH.test(sc)));
+      const risky = tasks.filter((t) => t.review === 'adversarial' || t.review === 'strict' || t.scope.some((sc) => HIGH_RISK_PATH.test(sc)) || (t.riskSurface || []).some((r) => HIGH_RISK_RISK.test(r)));
       if (!tasks.some((t) => t.kind === 'skeleton')) blocking.push('R0_MECHANICAL_INELIGIBLE: no Wave 0 `Kind: skeleton` task; run a Fast R0 (`R0: pass(<uuid>@<sha>)`) instead');
       if (openDecision) blocking.push('R0_MECHANICAL_INELIGIBLE: unresolved OPEN-DECISION; resolve it or run a Fast R0');
       if (risky.length) blocking.push(`R0_MECHANICAL_INELIGIBLE: high-risk surface (${risky.map((t) => t.id).join(', ')}: auth/money/state-machine path or strict/adversarial review); run a single-round Fast R0`);

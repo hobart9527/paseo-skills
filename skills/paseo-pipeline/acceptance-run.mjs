@@ -104,7 +104,10 @@ export async function runAcceptance(argv = process.argv.slice(2), { cwd = proces
       let sourceValid = record.sourceSha === sha && currentBranch === branch && record.matrixPath === relative && record.matrix === text;
       if (!sourceValid && /^[a-f0-9]{40,64}$/.test(record.sourceSha) && runGit(root, ['merge-base', '--is-ancestor', record.sourceSha, sha]).status === 0) {
         const hist = runGit(root, ['show', `${record.sourceSha}:${record.matrixPath}`]);
-        if (hist.status === 0 && hist.stdout === record.matrix) {
+        const histMatches = isV2Lean
+          ? (record.matrixPath === relative && record.matrix === text && runGit(root, ['cat-file', '-e', `${record.sourceSha}:${relative}`]).status === 0)
+          : (hist.status === 0 && hist.stdout === record.matrix);
+        if (histMatches) {
           if (currentBranch === branch) {
             const diffFiles = git(root, ['diff', '--name-only', record.sourceSha, sha]).split(/\r?\n/).filter(Boolean);
             const signoffRe = new RegExp(`^openspec/changes/(?:archive/\\d{4}-\\d{2}-\\d{2}-)?${changeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/(?:review\\.md|rulings\\.md|run-log\\.md|evidence/.*)$`);

@@ -21,6 +21,7 @@ SCHEMAS_ROOT="${XDG_DATA_HOME:-${HOME:-}/.local/share}/openspec/schemas"
 SCHEMA_PAIRS=(
   "paseo-pipeline:$PIPELINE_HOME/openspec-schema"
   "paseo-tier2:$PIPELINE_HOME/openspec-schema-tier2"
+  "paseo-pipeline-v2:$PIPELINE_HOME/openspec-schema-v2"
 )
 schema_current_pair() {
   local name="${1%%:*}" src="${1#*:}"

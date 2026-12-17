@@ -191,7 +191,7 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
   const parsed = parseOrFail({ repo: 'value', schema: 'value', scaffold: 'boolean', capability: 'value', hydrate: 'boolean', base: 'value', json: 'boolean' }, argv);
   if (parsed.positional.length !== 1) fail('prepare-author needs <change-dir>');
   const schema = parsed.options.schema || 'paseo-pipeline';
-  if (!['paseo-pipeline', 'paseo-tier2'].includes(schema)) fail(`prepare-author --schema must be paseo-pipeline or paseo-tier2, got "${schema}"`);
+  if (!['paseo-pipeline', 'paseo-tier2', 'paseo-pipeline-v2'].includes(schema)) fail(`prepare-author --schema must be paseo-pipeline, paseo-tier2 or paseo-pipeline-v2, got "${schema}"`);
   const [dir, change] = [path.resolve(parsed.positional[0]), path.basename(path.resolve(parsed.positional[0]))];
   const root = repoTopLevel(parsed.options.repo ? path.resolve(parsed.options.repo) : existingAncestor(dir));
   if (!root) fail('prepare-author must run inside a git repository', 3);

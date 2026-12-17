@@ -123,3 +123,11 @@ test('contract bloat advisory fires above 20KB on v2', async () => {
   const out = await run(dir, '--structural');
   assert.ok(out.advisories.some((a) => a.startsWith('ADVISORY_CONTRACT_BLOAT')));
 });
+
+
+test('R0: mechanical is rejected when a task declares a high-risk Risk-surface', async () => {
+  const tasks = lean();
+  tasks[1] = task('T-02', 2, { uses: 'T-01', scope: 'src/a/**, test/t-02.test.mjs', scen: 'SCEN-C1-01', extra: ['  - Risk-surface: money'] });
+  const out = await run(makeChange({ tasks, r0: (sha) => `R0: mechanical(@${sha})` }));
+  assert.ok(out.blocking.some((b) => b.startsWith('R0_MECHANICAL_INELIGIBLE')), out.blocking.join('\n'));
+});

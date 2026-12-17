@@ -264,7 +264,7 @@ export async function waitPaseoAgentUntilTerminalAsync(id, {
       return { ok: true, agentId: id, status: inspSt, terminal: true, message: inspected?.lastMessage || waited?.message || '', data: inspected };
     }
     if (inspSt === 'error' || inspSt === 'permission') {
-      return { ok: false, agentId: id, status: inspSt, terminal: true, error: inspected?.error || waited?.error || inspSt, data: inspected };
+      return { ok: false, agentId: id, status: inspSt, terminal: true, error: inspected?.error || waited?.error || waited?.message || inspSt, data: inspected };
     }
 
     const now = nowFn();

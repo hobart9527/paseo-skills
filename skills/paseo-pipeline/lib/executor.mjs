@@ -35,7 +35,10 @@ const HINT_BY_CODE = {
 
 export function resolveExecutionMode(changeDir, requestedMode = 'auto') {
   if (requestedMode === 'light' || requestedMode === 'full') return requestedMode;
-  try { if (/^schema:\s*paseo-tier2\s*$/m.test(fs.readFileSync(path.join(changeDir, '.openspec.yaml'), 'utf8'))) return 'light'; } catch {}
+  let meta = '';
+  try { meta = fs.readFileSync(path.join(changeDir, '.openspec.yaml'), 'utf8'); } catch {}
+  if (/^schema:\s*paseo-tier2\s*$/m.test(meta)) return 'light';
+  if (/^schema:\s*paseo-pipeline-v2\s*$/m.test(meta)) return 'full';
   return !fs.existsSync(path.join(changeDir, 'proposal.md')) && !fs.existsSync(path.join(changeDir, 'acceptance.md')) ? 'light' : 'full';
 }
 
@@ -148,10 +151,10 @@ function cleanupAdversarialWorktree(repoRoot, dir) {
 }
 
 export async function startAdversarialTester({ task, change, intChangeDir, repoRoot, originRoot, baseSha, driver, resolvedMode }) {
-  if (!baseSha || !repoRoot) return null;
+  if (!baseSha || !repoRoot) return { ok: false, reason: 'missing_base_or_repo' };
   const dir = path.join(os.tmpdir(), `paseo-adv-${change}-${task.id}-${process.pid}-${Date.now()}`);
   const add = runGit(repoRoot, ['worktree', 'add', '--detach', dir, baseSha]);
-  if (add.status !== 0) return null;
+  if (add.status !== 0) return { ok: false, reason: `worktree_add_failed: ${(add.stderr || '').trim().slice(0, 160)}` };
   let advDir = dir;
   try { advDir = fs.realpathSync(dir); hydrateWorktree(advDir); } catch {}
   const prompt = [
@@ -164,22 +167,25 @@ export async function startAdversarialTester({ task, change, intChangeDir, repoR
     'Return a brief summary: files changed, scenarios covered, commit SHA.',
   ].join('\n');
   const d = await dispatchPaseoRole({ driver, roleName: 'ceshi', title: `[Pipeline] adversarial ${task.id} ${change}`, wsTitle: `[${change}] ${task.id} adv`, change, worktree: advDir, prompt, labels: { 'pipeline.task': task.id, 'pipeline.role': 'adversarial' }, originRoot });
-  if (!d.ok || !d.agentId) { cleanupAdversarialWorktree(originRoot || repoRoot, advDir); return null; }
+  if (!d.ok || !d.agentId) { cleanupAdversarialWorktree(originRoot || repoRoot, advDir); return { ok: false, reason: `dispatch_failed: ${d.error || 'no agentId'}` }; }
   recordEvent('adversarial_dispatch', { tier: resolvedMode === 'light' ? '2' : '3', ok: true, reasonCode: task.id, repo: originRoot }, { cwd: originRoot || repoRoot });
   return { dir: advDir, agentId: d.agentId, baseSha, repoRoot: originRoot || repoRoot };
 }
 
 export async function finishAdversarialTester({ adv, task, taskWorktree, driver, pollTimeoutSec, originRoot, resolvedMode }) {
-  const result = { ok: false, files: [], reason: '' };
+  const result = { ok: false, files: [], reason: '', terminal: false };
   try {
     const waited = typeof driver.waitAgentUntilTerminal === 'function'
       ? await driver.waitAgentUntilTerminal(adv.agentId, { sliceSec: Math.min(120, pollTimeoutSec), stallSec: Math.max(120, Math.min(360, pollTimeoutSec)), maxWallSec: Math.max(pollTimeoutSec, 2400) })
       : await driver.waitAgent(adv.agentId, { timeoutSeconds: pollTimeoutSec });
     const st = String(waited?.status || '').toLowerCase();
+    result.terminal = Boolean(waited?.terminal) || ['idle', 'closed', 'error', 'permission'].includes(st);
     if (waited?.ok === false || (st && !['idle', 'closed'].includes(st))) { result.reason = `tester_status=${st || 'error'}`; return result; }
     runGit(adv.dir, ['add', '-A']);
     const names = runGit(adv.dir, ['diff', '--cached', '--name-only', adv.baseSha]).stdout.split('\n').map((l) => l.trim()).filter(Boolean);
     if (!names.length) { result.reason = 'empty'; return result; }
+    const invalid = names.filter((n) => !isTestPath(n) || !isFileWithinScopes(n, task.scope));
+    if (invalid.length) { result.reason = `non_test_or_out_of_scope: ${invalid.slice(0, 5).join(', ')}`; return result; }
     const patch = runGit(adv.dir, ['diff', '--cached', '--binary', adv.baseSha]);
     if (patch.status !== 0 || !patch.stdout) { result.reason = 'patch_failed'; return result; }
     const applied = runGit(taskWorktree, ['apply', '--binary', '--3way', '--whitespace=nowarn', '-'], { input: patch.stdout });
@@ -193,7 +199,8 @@ export async function finishAdversarialTester({ adv, task, taskWorktree, driver,
     result.ok = true; result.files = names;
     return result;
   } finally {
-    cleanupAdversarialWorktree(adv.repoRoot || originRoot, adv.dir);
+    if (result.terminal) cleanupAdversarialWorktree(adv.repoRoot || originRoot, adv.dir);
+    else result.leftWorktree = adv.dir;
     recordEvent('adversarial_result', { tier: resolvedMode === 'light' ? '2' : '3', ok: result.ok, reasonCode: result.reason || (result.files.length ? 'merged' : 'empty'), count: result.files.length, repo: originRoot }, { cwd: originRoot || adv.repoRoot });
   }
 }
@@ -265,8 +272,12 @@ async function runSingleTask({
   };
 
   let advRun = null;
+  let advStartErr = null;
   if (task.review === 'adversarial' && !customMode && !dispatchErr) {
-    try { advRun = await startAdversarialTester({ task, change, intChangeDir, repoRoot, originRoot, baseSha, driver, resolvedMode }); } catch { advRun = null; }
+    try {
+      advRun = await startAdversarialTester({ task, change, intChangeDir, repoRoot, originRoot, baseSha, driver, resolvedMode });
+      if (!advRun?.agentId) { advStartErr = advRun?.reason || 'dispatch_failed'; advRun = null; }
+    } catch (e) { advStartErr = e?.message || 'start_failed'; advRun = null; }
   }
   if (!dispatchErr) {
     const briefPrompt = await renderWorkerBrief();
@@ -279,12 +290,14 @@ async function runSingleTask({
   if (advRun) {
     adversarial = await finishAdversarialTester({ adv: advRun, task, taskWorktree, driver, pollTimeoutSec, originRoot, resolvedMode });
   }
+  const advErr = advStartErr || (advRun && !adversarial?.ok ? `adversarial tester failed: ${adversarial?.reason || 'unknown'}${adversarial?.leftWorktree ? ` (worktree kept at ${adversarial.leftWorktree})` : ''}` : null);
 
   const outcome = (ok, steered, exitCode, diagnostic, extra = {}) => ({
     taskId: task.id, role: activeRole, escalated, ...(agentId ? { agentId } : {}),
     branch: taskBranch, worktree: taskWorktree, ok, steered, healed: healedAll, exitCode, diagnostic, ...(adversarial ? { adversarial } : {}), ...extra,
   });
   if (dispatchErr) return outcome(false, 0, initExit, dispatchErr);
+  if (advErr) return outcome(false, 0, 1, advErr);
 
   const wcArgs = [intChangeDir, task.id, '--timeout', String(timeoutMs), ...(strictOracle ? ['--strict-oracle'] : [])];
   const runHealLoop = async (res) => {

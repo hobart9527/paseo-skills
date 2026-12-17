@@ -164,7 +164,7 @@ test('adversarial tester runs in a detached worktree and its tests merge as immu
   let dispatched = null;
   const driver = {
     ensureWorkspace: async () => ({ ok: true, workspaceId: 'ws1' }),
-    dispatchAgent: async (opts) => { dispatched = opts; fs.writeFileSync(path.join(opts.cwd, 'adv.test.mjs'), 'import test from "node:test";\n'); return { ok: true, agentId: 'adv-uuid' }; },
+    dispatchAgent: async (opts) => { dispatched = opts; fs.mkdirSync(path.join(opts.cwd, 'test'), { recursive: true }); fs.writeFileSync(path.join(opts.cwd, 'test', 'adv.test.mjs'), 'import test from "node:test";\n'); return { ok: true, agentId: 'adv-uuid' }; },
     waitAgentUntilTerminal: async () => ({ ok: true, status: 'idle' }),
   };
   const task = { id: 'T-01', title: 'slice', scope: ['src.js', 'test/adv.test.mjs'], scenarios: ['SCEN-C1-01'] };
@@ -183,13 +183,86 @@ test('adversarial tester runs in a detached worktree and its tests merge as immu
     }
   }
   assert.equal(res.ok, true, JSON.stringify(res));
-  assert.deepEqual(res.files, ['adv.test.mjs']);
-  assert.ok(fs.existsSync(path.join(wt, 'adv.test.mjs')));
+  assert.deepEqual(res.files, ['test/adv.test.mjs']);
+  assert.ok(fs.existsSync(path.join(wt, 'test', 'adv.test.mjs')));
   const trailer = git(wt, 'log', '-1', '--format=%B');
   assert.match(trailer, /Pipeline-Role: ceshi/);
   assert.match(trailer, /Pipeline-Author: adv-uuid/);
   const guard = readTaskGuard(gitDirOf(wt));
-  assert.ok(guard.immutablePaths.includes('adv.test.mjs'));
+  assert.ok(guard.immutablePaths.includes('test/adv.test.mjs'));
   assert.ok(guard.ceshiAuthors.includes('adv-uuid'));
   assert.equal(fs.existsSync(adv.dir), false, 'detached adversarial worktree cleaned up');
+});
+
+
+test('v2 lean contracts execute as full Tier 3, never downgraded to light/Tier 2', async () => {
+  const { resolveExecutionMode } = await import('../lib/executor.mjs');
+  const dir = tmp('v2-mode-');
+  fs.writeFileSync(path.join(dir, '.openspec.yaml'), 'schema: paseo-pipeline-v2\n');
+  assert.equal(resolveExecutionMode(dir, 'auto'), 'full');
+  fs.writeFileSync(path.join(dir, '.openspec.yaml'), 'schema: paseo-tier2\n');
+  assert.equal(resolveExecutionMode(dir, 'auto'), 'light');
+});
+
+test('adversarial tester cannot import non-test or out-of-scope files', async () => {
+  const { startAdversarialTester, finishAdversarialTester } = await import('../lib/executor.mjs');
+  const { readTaskGuard } = await import('../lib/hook-core.mjs');
+  const repo = tmp('v2-adv-bad-');
+  git(repo, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'src.js'), 'export const x = 1;\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'base');
+  const baseSha = git(repo, 'rev-parse', 'HEAD');
+  const wt = path.join(tmp('v2-adv-bad-wt-'), 'wt');
+  git(repo, 'worktree', 'add', '-q', '-b', 'task/demo/T-01', wt, 'main');
+  writeTaskGuard(gitDirOf(wt), { change: 'demo', taskId: 'T-01', role: 'gongbu', readOnly: false, scopes: ['src.js', 'test/**'], immutablePaths: [] });
+  const driver = {
+    ensureWorkspace: async () => ({ ok: true, workspaceId: 'ws1' }),
+    dispatchAgent: async (opts) => { fs.mkdirSync(path.join(opts.cwd, 'test'), { recursive: true }); fs.writeFileSync(path.join(opts.cwd, 'test', 'ok.test.mjs'), 'x\n'); fs.writeFileSync(path.join(opts.cwd, 'src.js'), 'tampered\n'); return { ok: true, agentId: 'adv-uuid' }; },
+    waitAgentUntilTerminal: async () => ({ ok: true, status: 'idle', terminal: true }),
+  };
+  const task = { id: 'T-01', title: 'slice', scope: ['src.js', 'test/ok.test.mjs'], scenarios: ['SCEN-C1-01'] };
+  const adv = await startAdversarialTester({ task, change: 'demo', intChangeDir: repo, repoRoot: repo, originRoot: repo, baseSha, driver, resolvedMode: 'full' });
+  const res = await finishAdversarialTester({ adv, task, taskWorktree: wt, driver, pollTimeoutSec: 30, originRoot: repo, resolvedMode: 'full' });
+  assert.equal(res.ok, false);
+  assert.match(res.reason, /non_test_or_out_of_scope: src\.js/);
+  assert.equal(fs.existsSync(adv.dir), false, 'terminal failure still cleans up');
+  assert.equal(git(wt, 'log', '-1', '--format=%s'), 'base');
+  assert.deepEqual(readTaskGuard(gitDirOf(wt)).immutablePaths, []);
+});
+
+test('stalled adversarial tester keeps its worktree instead of deleting a live checkout', async () => {
+  const { startAdversarialTester, finishAdversarialTester } = await import('../lib/executor.mjs');
+  const repo = tmp('v2-adv-stall-');
+  git(repo, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'src.js'), 'x\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'base');
+  const baseSha = git(repo, 'rev-parse', 'HEAD');
+  const wt = path.join(tmp('v2-adv-stall-wt-'), 'wt');
+  git(repo, 'worktree', 'add', '-q', '-b', 'task/demo/T-01', wt, 'main');
+  const driver = {
+    ensureWorkspace: async () => ({ ok: true, workspaceId: 'ws1' }),
+    dispatchAgent: async () => ({ ok: true, agentId: 'adv-uuid' }),
+    waitAgentUntilTerminal: async () => ({ ok: false, status: 'stalled', terminal: false, error: 'stalled' }),
+  };
+  const task = { id: 'T-01', title: 'slice', scope: ['src.js', 'test/a.test.mjs'], scenarios: [] };
+  const adv = await startAdversarialTester({ task, change: 'demo', intChangeDir: repo, repoRoot: repo, originRoot: repo, baseSha, driver, resolvedMode: 'full' });
+  const res = await finishAdversarialTester({ adv, task, taskWorktree: wt, driver, pollTimeoutSec: 30, originRoot: repo, resolvedMode: 'full' });
+  assert.equal(res.ok, false);
+  assert.equal(res.terminal, false);
+  assert.equal(fs.existsSync(adv.dir), true);
+  assert.equal(res.leftWorktree, adv.dir);
+  fs.rmSync(adv.dir, { recursive: true, force: true });
+  git(repo, 'worktree', 'prune');
+});
+
+test('activity waiter preserves provider fault diagnostic text from wait result', async () => {
+  const res = await waitPaseoAgentUntilTerminalAsync('a4', {
+    waitFn: async () => ({ status: 'error', error: 'Individual quota reached. Resets in 62h' }),
+    inspectFn: async () => ({ status: 'error' }),
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /quota reached/);
+  assert.equal(isProviderFaultText(res.error), true);
 });
