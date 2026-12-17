@@ -1,4 +1,5 @@
-// Cherry-pick provenance & batched writer-commit verification (1 git log spawn vs 3N).
+// Cherry-pick provenance & batched writer-commit verification (NUL/nonce-framed single git log).
+import crypto from 'node:crypto';
 import { runGit } from './git.mjs';
 import { WRITER_ROLES } from './roles.mjs';
 
@@ -31,31 +32,40 @@ export function samePatchCommits(commit, { git = runGit, cwd = undefined, limit 
   return out;
 }
 
-/** Single batched `git log --no-walk=unsorted` scan replacing 3N serial git invocations. */
+/** Single batched `git log --no-walk=unsorted` scan framed by NUL + runtime nonce (immune to filenames with \x1e/\x1f/\n). */
 export function scanWriterCommits({ cwd, commits, allowTestInfra = false, callerAgentId = '' }) {
   const authors = new Set();
   const ceshiFiles = new Set();
   const list = Array.isArray(commits) ? commits.filter(Boolean) : [];
   if (!list.length) return { ok: true, authors, ceshiFiles };
 
+  const uniqueCommits = [...new Set(list)];
+  const nonce = `PASEO_${crypto.randomBytes(12).toString('hex')}`;
   const res = runGit(cwd, [
     'log', '--no-walk=unsorted', '--no-renames', '--name-only', '-z',
-    '--format=%x1e%H%x1f%(trailers:key=Pipeline-Role,valueonly,separator=%x1d)%x1f%(trailers:key=Pipeline-Author,valueonly,separator=%x1d)%x1f',
-    ...list,
+    `--format=%x00${nonce}%x00%H%x00%(trailers:key=Pipeline-Role,valueonly,separator=%x1d)%x00%(trailers:key=Pipeline-Author,valueonly,separator=%x1d)%x00`,
+    ...uniqueCommits,
   ], { maxBuffer: 64 * 1024 * 1024 });
 
   const bySha = new Map();
   if (res.status === 0 && res.stdout) {
-    for (const rec of res.stdout.split('\x1e')) {
-      if (!rec) continue;
-      const parts = rec.split('\x1f');
-      if (parts.length < 4) continue;
-      const sha = parts[0].trim();
-      const roles = parts[1].split('\x1d').map((x) => x.trim().toLowerCase()).filter(Boolean);
-      const ids = parts[2].split('\x1d').map((x) => x.trim()).filter(Boolean);
-      const filesRaw = parts.slice(3).join('\x1f').replace(/^\0?\r?\n?/, '');
-      const files = filesRaw.split('\0').map((f) => f.replace(/^\r?\n/, '')).filter(Boolean);
+    const tokens = res.stdout.split('\0');
+    const isHdrAt = (idx) => idx + 5 < tokens.length && tokens[idx] === '' && tokens[idx + 1] === nonce && /^[0-9a-f]{40,64}$/i.test(tokens[idx + 2]) && tokens[idx + 5] === '';
+    for (let i = 0; i < tokens.length;) {
+      if (!isHdrAt(i)) { i += 1; continue; }
+      const sha = tokens[i + 2];
+      if (bySha.has(sha)) return { ok: false, kind: 'bad_commit_files', commit: sha, authors, ceshiFiles };
+      const roles = tokens[i + 3].split('\x1d').map((x) => x.trim().toLowerCase()).filter(Boolean);
+      const ids = tokens[i + 4].split('\x1d').map((x) => x.trim()).filter(Boolean);
+      const files = [];
+      let j = i + 6;
+      while (j < tokens.length && !isHdrAt(j)) {
+        const f = j === i + 6 ? tokens[j].replace(/^\n/, '') : tokens[j];
+        if (f) files.push(f);
+        j += 1;
+      }
       bySha.set(sha, { roles, ids, files });
+      i = j;
     }
   }
 

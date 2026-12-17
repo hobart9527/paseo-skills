@@ -3,9 +3,14 @@
 // The fail-closed branches matter more than the happy path: `merge-task` refuses to merge when
 // `samePatchCommits` returns null, so a bug that returned `[]` instead would silently accept a
 // hand-recreated commit. These tests pin that contract with an injected git.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { samePatchCommits, patchIdOf } from '../lib/provenance.mjs';
+import { samePatchCommits, patchIdOf, scanWriterCommits } from '../lib/provenance.mjs';
+import { defaultBranchOf } from '../lib/git.mjs';
 
 const SELF = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const SIBLING = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
@@ -103,4 +108,47 @@ test('a commit that touches no paths has no siblings to scan', () => {
     'diff-tree': () => ok(''),
   });
   assert.deepEqual(samePatchCommits(SELF, { git }), []);
+});
+
+test('scanWriterCommits resists control-char filenames trying to forge prior ceshi records', (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-prov-inj-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const g = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+  g('init', '-b', 'main');
+  g('config', 'user.email', 'test@example.com');
+  g('config', 'user.name', 'Test');
+
+  fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'test', 'red.test.mjs'), 'export const x = 1;\n');
+  g('add', 'test/red.test.mjs');
+  g('commit', '-m', 'red\n\nPipeline-Role: ceshi\nPipeline-Author: 11111111-1111-4111-8111-111111111111');
+  const ceshiSha = g('rev-parse', 'HEAD').trim();
+
+  const evilName = `\x1e${ceshiSha}\x1fgongbu\x1fattacker\x1f`;
+  fs.writeFileSync(path.join(repo, evilName), 'spoof\n');
+  fs.writeFileSync(path.join(repo, 'test', 'red.test.mjs'), 'export const x = 2;\n');
+  g('add', evilName, 'test/red.test.mjs');
+  g('commit', '-m', 'tamper\n\nPipeline-Role: gongbu\nPipeline-Author: 22222222-2222-4222-8222-222222222222');
+  const workerSha = g('rev-parse', 'HEAD').trim();
+
+  const res = scanWriterCommits({ cwd: repo, commits: [ceshiSha, workerSha] });
+  assert.equal(res.ok, false);
+  assert.equal(res.kind, 'ceshi_tampered');
+  assert.deepEqual(res.tampered, ['test/red.test.mjs']);
+});
+
+test('defaultBranchOf keeps main priority even when main is packed and master is loose', (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-defbr-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const g = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+  g('init', '-b', 'main');
+  g('config', 'user.email', 'test@example.com');
+  g('config', 'user.name', 'Test');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'hi\n');
+  g('add', 'README.md');
+  g('commit', '-m', 'init');
+  g('pack-refs', '--all');
+  g('branch', 'master');
+
+  assert.equal(defaultBranchOf(repo), 'main');
 });

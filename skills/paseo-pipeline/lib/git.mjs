@@ -86,10 +86,18 @@ export function resolveCommit(cwd, ref) {
 
 export function defaultBranchOf(cwd) {
   const info = fastWt(cwd);
-  if (info?.commonDir) {
+  if (info?.commonDir && fs.existsSync(path.join(info.commonDir, 'refs')) && !fs.existsSync(path.join(info.commonDir, 'reftable'))) {
+    let packedRefs;
+    const hasPackedHead = (name) => {
+      if (packedRefs === undefined) {
+        try { packedRefs = fs.readFileSync(path.join(info.commonDir, 'packed-refs'), 'utf8'); } catch { packedRefs = ''; }
+      }
+      return packedRefs ? new RegExp(`^[0-9a-f]+\\s+refs/heads/${name}\\r?$`, 'm').test(packedRefs) : false;
+    };
     for (const name of ['main', 'master']) {
-      if (fs.existsSync(path.join(info.commonDir, 'refs', 'heads', name))) return name;
+      if (fs.existsSync(path.join(info.commonDir, 'refs', 'heads', name)) || hasPackedHead(name)) return name;
     }
+    return undefined;
   }
   return ['main', 'master'].find((name) => runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]).status === 0);
 }
