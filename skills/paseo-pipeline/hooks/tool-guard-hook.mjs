@@ -8,6 +8,8 @@ import {
   inspectWorktreeAt,
   primaryRootFromGitDir,
   findPaseoAgentMeta,
+  isSpawnedWorkerMeta,
+  findActiveWorktreeAgents,
 } from '../lib/hook-core.mjs';
 import {
   assessBashWriteEscape,
@@ -399,14 +401,45 @@ function isReadOnlyAgentCall(input, pinnedProfile, profiles, { ROLES, profileIdO
   return READ_ONLY_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title);
 }
 
-function isSpawnedPipelineWorker(cwd, paseoHome) {
+function isSpawnedWorker(cwd, paseoHome) {
   if (typeof cwd !== 'string' || !cwd.trim()) return false;
-  const meta = findPaseoAgentMeta([cwd], { paseoHome: paseoHome() });
-  if (!meta) return false;
-  const labels = meta.labels && typeof meta.labels === 'object' ? meta.labels : {};
-  const title = typeof meta.title === 'string' ? meta.title : '';
-  const isPipelineChild = Boolean(labels['paseo.parent-agent-id']) && (Boolean(labels['pipeline.change']) || /^\[Pipeline\]/i.test(title));
-  return isPipelineChild && !/\bshangshu\b|尚书/i.test(title);
+  const wtInfo = inspectWorktreeAt(cwd);
+  const roots = [cwd, wtInfo?.wtRoot, wtInfo?.isLinked ? primaryRootFromGitDir(wtInfo.gitDir) : null].filter(Boolean);
+  const meta = findPaseoAgentMeta(roots, { paseoHome: paseoHome() });
+  return isSpawnedWorkerMeta(meta);
+}
+
+function assessWorktreeConcurrency(targetDir, { isWriter, isReviewer, paseoHomeFn }) {
+  const lockFlag = String(process.env.PIPELINE_WORKTREE_LOCK ?? '').trim().toLowerCase();
+  if (lockFlag === 'off' || lockFlag === '0' || lockFlag === 'false') return null;
+  if (!targetDir) return null;
+  const wtInfo = inspectWorktreeAt(targetDir);
+  if (!wtInfo) return null;
+  const active = findActiveWorktreeAgents(wtInfo.wtRoot, { paseoHome: paseoHomeFn() })
+    .filter((a) => !a.isOrchestrator && (wtInfo.isLinked || Boolean(a.labels?.['paseo.parent-agent-id']) || a.access === 'reviewer'));
+  if (!active.length) return null;
+  const runningReviewer = active.find((a) => a.access === 'reviewer');
+  const runningWriter = active.find((a) => a.access === 'writer');
+  const describe = (a) => `${a.id.slice(0, 8)}${a.title ? ` "${a.title.slice(0, 48)}"` : ''}`;
+  if (isWriter && runningReviewer) {
+    return {
+      reasonCode: 'worktree_review_active',
+      reason: `[tool-guard] Review agent ${describe(runningReviewer)} is currently running in ${wtInfo.wtRoot}. Do not dispatch a writer into a worktree under active review; wait for the review to complete.`,
+    };
+  }
+  if (isWriter && runningWriter) {
+    return {
+      reasonCode: 'worktree_writer_conflict',
+      reason: `[tool-guard] Writer agent ${describe(runningWriter)} is already running in ${wtInfo.wtRoot}. Single-writer invariant: wait for it to finish and commit, or isolate parallel slices in separate worktrees via \`pipeline-run.mjs dispatch-slice\`.`,
+    };
+  }
+  if (isReviewer && runningWriter) {
+    return {
+      reasonCode: 'worktree_writer_conflict',
+      reason: `[tool-guard] Writer agent ${describe(runningWriter)} is still running in ${wtInfo.wtRoot}. Wait for it to finish and commit a clean checkpoint before dispatching an independent reviewer.`,
+    };
+  }
+  return null;
 }
 
 function tier3PerTaskReviewReason(input, rawProvider, pinnedProfile, profiles, deps) {
@@ -693,8 +726,8 @@ async function main() {
       }
       const cwdCtx = typeof payload?.cwd === 'string' && payload.cwd ? repoContext(payload.cwd) : null;
       if ((cwdCtx && !cwdCtx.isPrimary && /^task\/[^/]+\/[A-Za-z][A-Za-z0-9]*-\d+(?:-a\d+)?$/.test(cwdCtx.branch || ''))
-        || isSpawnedPipelineWorker(cwdCtx?.root || payload?.cwd, paseoHome)) {
-        return deny('Tier 3 task workers must never call create_agent or spawn nested reviewers/subagents. Middle gates are mechanical (`worker-check` + `merge-task`) and `anchasi FINAL` owns integrated review; run `worker-check`, commit, and report to the orchestrator.', 'worker_nested_dispatch', logEvent);
+        || isSpawnedWorker(cwdCtx?.root || payload?.cwd, paseoHome)) {
+        return deny('Task workers must never call create_agent or spawn nested subagents/clean-slices. Commit your verified increment (or write handoff-progress.md with PARTIAL/BLOCKED) and end your turn to return control to your parent orchestrator.', 'worker_nested_dispatch', logEvent);
       }
       const perTaskReview = tier3PerTaskReviewReason(updated, input?.provider, pinnedProfile, profiles, profileDeps);
       if (perTaskReview) return deny(perTaskReview, 'tier3_per_task_review', logEvent);
@@ -741,16 +774,32 @@ async function main() {
         };
       }
       const hasWorkspaceId = typeof updated.workspaceId === 'string' && updated.workspaceId.trim().length > 0;
+      const callIsReadOnly = isReadOnlyAgentCall(updated, pinnedProfile, profiles, { ROLES, profileIdOf, ...profileDeps });
+      const callIsReviewer = isReviewerDispatch(updated, input?.provider, pinnedProfile, profiles, profileDeps);
       if (cwdCtx && !cwdCtx.isPrimary && !hasWorkspaceId) {
         const autoWsId = findLocalWorkspaceIdForDir(paseoHome, cwdCtx.root, realOrResolved);
         if (autoWsId) {
           applySanitize({ ...updated, workspaceId: autoWsId }, 'workspace_id_injected');
-        } else if (!isReadOnlyAgentCall(updated, pinnedProfile, profiles, { ROLES, profileIdOf, ...profileDeps })) {
+        } else if (!callIsReadOnly) {
           return deny([
             `You are running inside linked worktree (${cwdCtx.root}), but create_agent omitted a valid workspaceId.`,
             'Without workspaceId, Paseo spawns the child agent in the caller primary checkout instead of this worktree.',
             `Call mcp__paseo__create_workspace({ path: "${cwdCtx.root}", isolation: "local" }) (or find it via mcp__paseo__list_workspaces) first, then pass its workspaceId to create_agent.`,
           ].join(' '), 'worktree_missing_workspace_id', logEvent);
+        }
+      }
+      const targetDir = resolveTargetDirForAgent(updated, payload?.cwd, paseoHome, realOrResolved);
+      const conflict = assessWorktreeConcurrency(targetDir, {
+        isWriter: !callIsReadOnly,
+        isReviewer: callIsReviewer,
+        paseoHomeFn: paseoHome,
+      });
+      if (conflict) return deny(conflict.reason, conflict.reasonCode, logEvent);
+      if (callIsReviewer && targetDir) {
+        const { runGit } = await import('../lib/git.mjs');
+        const st = runGit(targetDir, ['status', '--porcelain']);
+        if (st.status === 0 && st.stdout.trim()) {
+          extraContext = [extraContext, '[tool-guard] Target worktree has uncommitted changes; prefer committing a clean checkpoint first so independent review anchors to an immutable SHA and tier2-verify can run.'].filter(Boolean).join('\n');
         }
       }
     }
@@ -762,7 +811,7 @@ async function main() {
     if (budget.denied) return deny(budget.denied, 'review_budget_exceeded', logEvent);
     if (budget.failoverHint) {
       logEvent('tool_guard', { action: 'advise', reasonCode: 'anchasi_failover' });
-      extraContext = budget.failoverHint;
+      extraContext = [extraContext, budget.failoverHint].filter(Boolean).join('\n');
     }
   }
   if (changed) {

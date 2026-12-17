@@ -5,31 +5,63 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { realOrResolved } from '../lib/paths.mjs';
-import { readLatestContextTokens } from '../lib/hook-core.mjs';
+import { readLatestContextTokens, readModelAutoCompactWindow } from '../lib/hook-core.mjs';
 import {
   TIER_RULES, tierGateIdleMs, readSessionMeta, writeSessionMeta,
   repoContext, takeSnapshot, skipInjection, logHookError,
 } from '../lib/tier-gate.mjs';
 
 const DEFAULT_CONTEXT_RESET_TOKENS = 130_000;
+const PRIMARY_FRESHNESS_COMPACT_LIMIT = 3;
 
-function contextResetThreshold() {
+function contextResetThreshold(transcriptPath, cwd) {
   const raw = String(process.env.PIPELINE_CONTEXT_RESET_TOKENS ?? '').trim().toLowerCase();
-  if (raw === '0' || raw === 'off' || raw === 'false') return 0;
+  if (raw === '0' || raw === 'off' || raw === 'false') return { threshold: 0, autoCompactWindow: 0, wall: 0 };
   const n = Number.parseInt(raw, 10);
-  return Number.isInteger(n) && n >= 20_000 ? n : DEFAULT_CONTEXT_RESET_TOKENS;
+  if (Number.isInteger(n) && n >= 20_000) {
+    const wall = n + 37_000;
+    return { threshold: n, autoCompactWindow: wall + 33_000, wall };
+  }
+  const autoCompactWindow = readModelAutoCompactWindow({ transcriptPath, cwd }) || 200_000;
+  const wall = autoCompactWindow > 66_000 ? autoCompactWindow - 33_000 : Math.round(autoCompactWindow * 0.835);
+  return {
+    threshold: Math.max(20_000, wall - Math.min(80_000, Math.round(wall * 0.22))),
+    autoCompactWindow,
+    wall,
+  };
 }
 
-function maybeContextWatermarkNotice(sessionId, transcriptPath) {
-  const threshold = contextResetThreshold();
-  if (!threshold || typeof sessionId !== 'string' || !sessionId || !transcriptPath) return null;
+function maybeContextWatermarkNotice(sessionId, transcriptPath, isPrimary = true, cwd = '') {
+  if (typeof sessionId !== 'string' || !sessionId) return null;
   const meta = readSessionMeta(sessionId);
-  if (meta.contextWatermarkWarnedAt) return null;
-  const tokens = readLatestContextTokens(transcriptPath);
-  if (!tokens || tokens < threshold) return null;
-  writeSessionMeta(sessionId, { contextWatermarkWarnedAt: Date.now(), contextWatermarkTokens: tokens });
-  const k = Math.round(tokens / 1000);
-  return `[context-watermark] 当前上下文已达 ~${k}K tokens（临近 ~167K 自动压缩阈值）。建议在本回合结束前将状态与剩余验证写入 \`handoff-progress.md\`，优先做 Session Reset 切干净会话或通过 \`pipeline-run.mjs dispatch-slice\` 移交切片，避免触发被动压缩失真。`;
+  const compactEpoch = Number.isInteger(meta.compactCount) ? meta.compactCount : 0;
+  const notices = [];
+
+  if (isPrimary && compactEpoch >= PRIMARY_FRESHNESS_COMPACT_LIMIT && meta.freshnessWarnedEpoch !== compactEpoch) {
+    writeSessionMeta(sessionId, { freshnessWarnedEpoch: compactEpoch });
+    notices.push(`[session-freshness] 当前主会话已累计压缩 ${compactEpoch} 次。若正在开启新需求或新一轮交付，请先将状态落盘到 \`handoff-progress.md\` 并新开干净主会话，避免长会话上下文退化。`);
+  }
+
+  const { threshold, wall } = contextResetThreshold(transcriptPath, cwd);
+  if (threshold && transcriptPath) {
+    const tokens = readLatestContextTokens(transcriptPath);
+    if (tokens) {
+      const alreadyWarnedThisEpoch = Boolean(meta.contextWatermarkWarnedAt) && (meta.contextWatermarkEpoch ?? 0) === compactEpoch;
+      if (alreadyWarnedThisEpoch && tokens < Math.floor(threshold * 0.5)) {
+        writeSessionMeta(sessionId, { contextWatermarkWarnedAt: 0, contextWatermarkEpoch: compactEpoch });
+      } else if (!alreadyWarnedThisEpoch && tokens >= threshold) {
+        writeSessionMeta(sessionId, {
+          contextWatermarkWarnedAt: Date.now(),
+          contextWatermarkTokens: tokens,
+          contextWatermarkEpoch: compactEpoch,
+        });
+        const k = Math.round(tokens / 1000);
+        const wallK = Math.round(wall / 1000);
+        notices.push(`[context-watermark] 当前上下文已达 ~${k}K tokens（临近 ~${wallK}K 自动压缩线）。建议先将已完成改动 commit 并更新 \`handoff-progress.md\`，优先切干净会话或通过 \`pipeline-run.mjs dispatch-slice\` 移交独立切片。`);
+      }
+    }
+  }
+  return notices.length ? notices.join('\n') : null;
 }
 
 export const REMINDER = [
@@ -111,7 +143,7 @@ async function main() {
   catch (err) { logHookError('tier-reminder-hook/snapshot', err); }
   const contexts = [];
   if (!isNotif) {
-    const wm = maybeContextWatermarkNotice(sessionId, payload?.transcript_path);
+    const wm = maybeContextWatermarkNotice(sessionId, payload?.transcript_path, !skipInjection(payload?.cwd, ctx), cwd);
     if (wm) contexts.push(wm);
   }
   if (shouldRemind(payload?.prompt) && !skipInjection(payload?.cwd, ctx)) {

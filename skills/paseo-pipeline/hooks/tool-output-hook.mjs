@@ -15,8 +15,8 @@ const MIN_MAX_BYTES = 2048;
 const MAX_MAX_BYTES = 65536;
 const SPILL_TTL_MS = 24 * 60 * 60 * 1000;
 const SUPPORTED_TOOLS = new Set(['Bash', 'Read', 'Grep']);
-const DEFAULT_IN_TURN_WARN_TOKENS = 100_000;
-const DEFAULT_IN_TURN_STOP_TOKENS = 130_000;
+const DEFAULT_IN_TURN_WARN_TOKENS = 0;
+const DEFAULT_IN_TURN_STOP_TOKENS = 0;
 const COMPACT_RESET_TOKENS = 70_000;
 const READ_REPEAT_WARN_COUNT = 4;
 const BASH_READ_CMD_RE = /(?:^|[;&|(\s])(?:sed|cat|rg|grep|head|tail)\b/;
@@ -66,8 +66,12 @@ export function evaluateInTurnReminders({
   if (typeof sessionId !== 'string' || !sessionId || typeof transcriptPath !== 'string' || !transcriptPath) {
     return { contexts: [] };
   }
+  const warnTokens = thresholdFromEnv('PIPELINE_IN_TURN_WARN_TOKENS', DEFAULT_IN_TURN_WARN_TOKENS);
+  const stopTokens = thresholdFromEnv('PIPELINE_IN_TURN_STOP_TOKENS', DEFAULT_IN_TURN_STOP_TOKENS);
+  const isRead = toolName === 'Read' && typeof toolInput?.file_path === 'string' && Boolean(toolInput.file_path.trim());
+  if (!warnTokens && !stopTokens && !isRead) return { contexts: [] };
   const tokens = readLatestContextTokens(transcriptPath);
-  if (!tokens) return { contexts: [] };
+  if (!tokens && !isRead) return { contexts: [] };
 
   const file = stateFileFor(sessionId);
   let loaded = loadInTurnState(file);
@@ -77,17 +81,24 @@ export function evaluateInTurnReminders({
   const prevStopped = loaded.stopEmitted === true;
   const prevReadCounts = loaded.readCounts && typeof loaded.readCounts === 'object' && !Array.isArray(loaded.readCounts) ? loaded.readCounts : {};
   const prevReadReminded = loaded.readReminded && typeof loaded.readReminded === 'object' && !Array.isArray(loaded.readReminded) ? loaded.readReminded : {};
-  const compactDrop = tokens < COMPACT_RESET_TOKENS
-    && (prevWarned || prevStopped || (prevTokens !== null && prevTokens >= COMPACT_RESET_TOKENS));
+  const compactDrop = Boolean(tokens)
+    && (prevWarned || prevStopped || (prevTokens !== null && prevTokens >= COMPACT_RESET_TOKENS))
+    && (tokens < COMPACT_RESET_TOKENS || (prevTokens !== null && prevTokens - tokens >= 60_000));
   let state;
   if (compactDrop) {
     state = { warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, lastTokens: tokens };
     changed = true;
   } else {
-    state = { warnEmitted: prevWarned, stopEmitted: prevStopped, readCounts: prevReadCounts, readReminded: prevReadReminded, lastTokens: tokens };
+    state = {
+      warnEmitted: prevWarned,
+      stopEmitted: prevStopped,
+      readCounts: prevReadCounts,
+      readReminded: prevReadReminded,
+      lastTokens: tokens || prevTokens,
+    };
     const hadStateData = prevWarned || prevStopped
       || Object.keys(prevReadCounts).length > 0 || Object.keys(prevReadReminded).length > 0;
-    if (hadStateData && prevTokens !== tokens) changed = true;
+    if (hadStateData && tokens && prevTokens !== tokens) changed = true;
   }
   const warned = state.warnEmitted;
   const stopped = state.stopEmitted;
@@ -95,22 +106,20 @@ export function evaluateInTurnReminders({
   const readReminded = state.readReminded;
 
   const contexts = [];
-  const k = Math.round(tokens / 1000);
-  const warnTokens = thresholdFromEnv('PIPELINE_IN_TURN_WARN_TOKENS', DEFAULT_IN_TURN_WARN_TOKENS);
-  const stopTokens = thresholdFromEnv('PIPELINE_IN_TURN_STOP_TOKENS', DEFAULT_IN_TURN_STOP_TOKENS);
+  const k = tokens ? Math.round(tokens / 1000) : 0;
 
-  if (stopTokens && tokens >= stopTokens && !stopped) {
+  if (tokens && stopTokens && tokens >= stopTokens && !stopped) {
     state.stopEmitted = true;
     state.warnEmitted = true;
     changed = true;
-    contexts.push(`[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens，逼近 ~160K 自动压缩线。立即停止大范围读文件/搜索，先基于已有证据向用户输出阶段性结论或方案。`);
-  } else if (warnTokens && tokens >= warnTokens && !warned) {
+    contexts.push(`[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens，逼近自动压缩线。立即停止大范围读文件/搜索，先基于已有证据收口或输出阶段性结论。`);
+  } else if (tokens && warnTokens && tokens >= warnTokens && !warned) {
     state.warnEmitted = true;
     changed = true;
     contexts.push(`[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens。若还有独立模块待查，改用并行 Agent(Explore) 隔离上下文，或现在开始收敛并输出结论。`);
   }
 
-  if (toolName === 'Read' && typeof toolInput?.file_path === 'string' && toolInput.file_path.trim()) {
+  if (isRead) {
     const fp = toolInput.file_path.trim();
     const count = (Number(readCounts[fp]) || 0) + 1;
     readCounts[fp] = count;

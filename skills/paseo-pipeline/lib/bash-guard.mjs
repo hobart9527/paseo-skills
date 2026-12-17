@@ -32,6 +32,72 @@ export function stripQuotedArgs(cmd) {
   return out;
 }
 
+export function extractRedirTargets(command) {
+  const targets = [];
+  let q = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (q) {
+      if (ch === '\\' && q === '"' && i + 1 < command.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === q) q = null;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      q = ch;
+      continue;
+    }
+    if (ch !== '>') continue;
+    const prev = i > 0 ? command[i - 1] : '';
+    if (prev === '&') continue;
+    let j = i + 1;
+    if (command[j] === '>') j += 1;
+    while (j < command.length && /\s/.test(command[j])) j += 1;
+    if (j >= command.length || command[j] === '&') {
+      i = j;
+      continue;
+    }
+    let val = '';
+    if (command[j] === '"' || command[j] === "'") {
+      const tq = command[j];
+      j += 1;
+      while (j < command.length) {
+        if (command[j] === '\\' && tq === '"' && j + 1 < command.length) {
+          val += command[j + 1];
+          j += 2;
+          continue;
+        }
+        if (command[j] === tq) {
+          j += 1;
+          break;
+        }
+        val += command[j];
+        j += 1;
+      }
+    } else {
+      while (j < command.length && !/[\s;&|()]/.test(command[j])) {
+        if (command[j] === '\\' && j + 1 < command.length) {
+          val += command[j + 1];
+          j += 2;
+          continue;
+        }
+        val += command[j];
+        j += 1;
+      }
+    }
+    const trimmed = val.trim();
+    if (trimmed && !trimmed.startsWith('-')) targets.push(trimmed);
+    i = j - 1;
+  }
+  return targets;
+}
+
 function findBashGuardState(hookCwd) {
   const info = hookCwd ? inspectWorktreeAt(hookCwd) : null;
   const guard = info?.isLinked && info.gitDir
@@ -66,8 +132,7 @@ export function assessBashWriteEscape(command, hookCwd) {
   };
 
   if (guard?.readOnly === true || roRole) {
-    const redirTargets = [...command.matchAll(/(?:^|[^0-9&])>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|()]+))/g)]
-      .map((m) => (m[1] ?? m[2] ?? m[3] ?? '').trim());
+    const redirTargets = extractRedirTargets(command);
     const hasMutCmd = mutCmdRe.test(unquoted);
     if (hasMutCmd || redirTargets.some((t) => !isEphemeralTarget(t))) {
       return {
@@ -93,12 +158,6 @@ export function assessBashWriteEscape(command, hookCwd) {
   }
 
   const writeTargets = [];
-  const collect = (re, groupOffset = 1) => {
-    for (const m of command.matchAll(re)) {
-      const val = (m[groupOffset] ?? m[groupOffset + 1] ?? m[groupOffset + 2] ?? '').trim();
-      if (val && !val.startsWith('-')) writeTargets.push(val);
-    }
-  };
   const tokenizePathArgs = (argText) => {
     const tokens = [];
     let afterDoubleDash = false;
@@ -182,7 +241,7 @@ export function assessBashWriteEscape(command, hookCwd) {
     }
     return null;
   };
-  collect(/(?:^|[^0-9&])>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|()]+))/g);
+  writeTargets.push(...extractRedirTargets(command));
   for (const seg of splitShellSegments(command)) {
     const unqSeg = stripQuotedArgs(seg);
     let segHasMutOp = false;
@@ -337,64 +396,105 @@ function tokenizeReadSegment(seg) {
   return tokens;
 }
 
+const MAX_ALLOWED_HEAD_TAIL_LINES = 120;
+const MAX_ALLOWED_HEAD_TAIL_BYTES = 8192;
+const MAX_ALLOWED_SED_LINES = 150;
+
+function isEphemeralOrLogFile(filePath) {
+  const norm = String(filePath || '').trim().replace(/\\/g, '/');
+  if (!norm) return false;
+  if (norm.startsWith('/tmp/') || norm.startsWith('/private/tmp/')) return true;
+  if (/\.log(?:\.\d+)?$/i.test(norm)) return true;
+  const tmpBase = realOr(os.tmpdir()).replace(/\\/g, '/');
+  return Boolean(tmpBase) && norm.startsWith(`${tmpBase}/`);
+}
+
+function sedScriptSpan(script) {
+  const trimmed = String(script || '').trim();
+  if (trimmed === 'p') return Number.POSITIVE_INFINITY;
+  const m = trimmed.match(/^(\d+)(?:\s*,\s*(\d+|\$))?p$/);
+  if (!m) return Number.POSITIVE_INFINITY;
+  if (!m[2]) return 1;
+  if (m[2] === '$') return Number.POSITIVE_INFINITY;
+  const start = Number.parseInt(m[1], 10);
+  const end = Number.parseInt(m[2], 10);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return Number.POSITIVE_INFINITY;
+  return Math.max(1, end - start + 1);
+}
+
 function classifyReadSegment(tokens) {
   const [cmd, ...args] = tokens;
-  if (!cmd) return { read: false, allowed: true };
-  if (cmd === 'echo') return { read: false, allowed: true };
+  if (!cmd) return { read: false, allowed: true, largeDump: false, span: 0 };
+  if (cmd === 'echo') return { read: false, allowed: true, largeDump: false, span: 0 };
   if (cmd === 'cat') {
-    let fileCount = 0;
+    const files = [];
     for (const arg of args) {
       if (arg === '--') continue;
-      if (arg === '-') return { read: false, allowed: false };
+      if (arg === '-') return { read: false, allowed: false, largeDump: false, span: 0 };
       if (arg.startsWith('-')) {
-        if (!/^-[nbsvET]+$/.test(arg)) return { read: false, allowed: false };
-        continue;
-      }
-      fileCount += 1;
-    }
-    return { read: fileCount > 0, allowed: fileCount > 0 };
-  }
-  if (cmd === 'sed') {
-    const files = [];
-    const flagArgs = args.filter((a) => a.startsWith('-'));
-    const nonFlags = args.filter((a) => !a.startsWith('-'));
-    if (flagArgs.some((a) => /i/.test(a) && a !== '--')) return { read: false, allowed: false };
-    if (!flagArgs.some((a) => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(a))) return { read: false, allowed: false };
-    if (flagArgs.some((a) => !/^-[nEr]+$/.test(a))) return { read: false, allowed: false };
-    if (nonFlags.length < 2) return { read: false, allowed: false };
-    const script = nonFlags[0].trim();
-    if (!SED_READ_SCRIPT_RE.test(script)) return { read: false, allowed: false };
-    files.push(...nonFlags.slice(1));
-    return { read: files.length > 0, allowed: files.length > 0 };
-  }
-  if (cmd === 'head' || cmd === 'tail') {
-    const files = [];
-    let expectValue = false;
-    for (const arg of args) {
-      if (expectValue) {
-        if (!/^[+-]?\d+$/.test(arg)) return { read: false, allowed: false };
-        expectValue = false;
-        continue;
-      }
-      if (arg === '--') continue;
-      if (arg === '-n' || arg === '-c') { expectValue = true; continue; }
-      if (arg.startsWith('-')) {
-        if (!/^-(?:[nc]\d+|\d+)$/.test(arg)) return { read: false, allowed: false };
+        if (!/^-[nbsvET]+$/.test(arg)) return { read: false, allowed: false, largeDump: false, span: 0 };
         continue;
       }
       files.push(arg);
     }
-    if (expectValue) return { read: false, allowed: false };
-    return { read: files.length > 0, allowed: files.length > 0 };
+    const sourceFiles = files.filter((f) => !isEphemeralOrLogFile(f));
+    return { read: files.length > 0, allowed: files.length > 0, largeDump: sourceFiles.length > 0, span: sourceFiles.length > 0 ? Number.POSITIVE_INFINITY : 0 };
   }
-  return { read: false, allowed: false };
+  if (cmd === 'sed') {
+    const flagArgs = args.filter((a) => a.startsWith('-'));
+    const nonFlags = args.filter((a) => !a.startsWith('-'));
+    if (flagArgs.some((a) => /i/.test(a) && a !== '--')) return { read: false, allowed: false, largeDump: false, span: 0 };
+    if (!flagArgs.some((a) => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(a))) return { read: false, allowed: false, largeDump: false, span: 0 };
+    if (flagArgs.some((a) => !/^-[nEr]+$/.test(a))) return { read: false, allowed: false, largeDump: false, span: 0 };
+    if (nonFlags.length < 2) return { read: false, allowed: false, largeDump: false, span: 0 };
+    const script = nonFlags[0].trim();
+    if (!SED_READ_SCRIPT_RE.test(script)) return { read: false, allowed: false, largeDump: false, span: 0 };
+    const files = nonFlags.slice(1);
+    const sourceFiles = files.filter((f) => !isEphemeralOrLogFile(f));
+    const span = sourceFiles.length > 0 ? sedScriptSpan(script) * sourceFiles.length : 0;
+    return { read: files.length > 0, allowed: files.length > 0, largeDump: span > MAX_ALLOWED_SED_LINES, span };
+  }
+  if (cmd === 'head' || cmd === 'tail') {
+    const files = [];
+    let expectKind = null;
+    let lineLimit = 10;
+    let byteLimit = 0;
+    for (const arg of args) {
+      if (expectKind) {
+        if (!/^[+-]?\d+$/.test(arg)) return { read: false, allowed: false, largeDump: false, span: 0 };
+        const val = Math.abs(Number.parseInt(arg, 10));
+        if (expectKind === 'c') byteLimit = val;
+        else lineLimit = val;
+        expectKind = null;
+        continue;
+      }
+      if (arg === '--') continue;
+      if (arg === '-n') { expectKind = 'n'; continue; }
+      if (arg === '-c') { expectKind = 'c'; continue; }
+      if (arg.startsWith('-')) {
+        const m = arg.match(/^-(?:([nc])(\d+)|(\d+))$/);
+        if (!m) return { read: false, allowed: false, largeDump: false, span: 0 };
+        if (m[1] === 'c') byteLimit = Number.parseInt(m[2], 10);
+        else lineLimit = Number.parseInt(m[2] || m[3], 10);
+        continue;
+      }
+      files.push(arg);
+    }
+    if (expectKind) return { read: false, allowed: false, largeDump: false, span: 0 };
+    const sourceFiles = files.filter((f) => !isEphemeralOrLogFile(f));
+    const totalLines = sourceFiles.length > 0 ? lineLimit * sourceFiles.length : 0;
+    const totalBytes = sourceFiles.length > 0 ? byteLimit * sourceFiles.length : 0;
+    const largeDump = sourceFiles.length > 0
+      && (totalBytes > MAX_ALLOWED_HEAD_TAIL_BYTES || (!byteLimit && totalLines > MAX_ALLOWED_HEAD_TAIL_LINES));
+    return { read: files.length > 0, allowed: files.length > 0, largeDump, span: totalLines };
+  }
+  return { read: false, allowed: false, largeDump: false, span: 0 };
 }
 
 /**
- * Pure Bash file-dump/slice read guard: detects `cat`, `sed -n '<range>p'`, `head`, `tail`
- * (plus separator `echo`) joined by `&&`/`;`. Pipelines, redirections, heredocs, mutating or
- * git commands all pass through so native Read(offset, limit) is only forced for bare dumps
- * that would be truncated at 8KB and trigger a re-read.
+ * Pure Bash large file-dump guard: denies unbounded `cat` of source files and oversized
+ * `sed -n`/`head`/`tail` dumps (>150 / >120 lines) that would truncate at 8KB and force re-reads.
+ * Allows `/tmp/*`, `*.log`, small bounded slices, pipelines, redirections, heredocs, and git/rg/grep.
  */
 export function assessBashFileRead(command) {
   if (typeof command !== 'string' || !command.trim()) return null;
@@ -405,15 +505,19 @@ export function assessBashFileRead(command) {
   const segments = splitReadSegments(command);
   if (!segments.length) return null;
   let sawRead = false;
+  let sawLargeDump = false;
+  let totalSpan = 0;
   for (const seg of segments) {
     const verdict = classifyReadSegment(tokenizeReadSegment(seg));
     if (!verdict.allowed) return null;
     if (verdict.read) sawRead = true;
+    if (verdict.largeDump) sawLargeDump = true;
+    totalSpan += verdict.span;
   }
-  if (!sawRead) return null;
+  if (!sawRead || (!sawLargeDump && totalSpan <= MAX_ALLOWED_SED_LINES)) return null;
   return {
     reasonCode: 'bash_file_read_use_native',
-    reason: '[tool-guard] Use native Read(file_path, offset, limit) instead of reading source files with Bash `cat`/`sed -n`/`head`/`tail`. Bash output is truncated at 8KB by tool-output-hook, forcing a second Read and doubling context usage.',
+    reason: '[tool-guard] Use native Read(file_path, offset, limit) instead of dumping large source files with Bash `cat`/`sed -n`/`head`/`tail`. Bash output is truncated at 8KB by tool-output-hook, forcing a second Read and doubling context usage.',
   };
 }
 

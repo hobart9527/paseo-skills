@@ -12,6 +12,7 @@ const NUM_KEYS = ['exit', 'durationMs', 'count', 'unprovableCount', 'scorePct', 
 export const SAFETY_INVARIANT_RULES = [
   'builtin_agent_review', 'worker_nested_dispatch', 'tier3_per_task_review',
   'cross_worktree_product_edit', 'orchestrator_integration_edit', 'review_budget_exceeded',
+  'worktree_writer_conflict', 'worktree_review_active',
 ];
 
 export const PRUNABLE_HEURISTIC_RULES = [

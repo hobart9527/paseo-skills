@@ -730,7 +730,8 @@ test('compactCount tracks worktree compactions, surfaces PIPELINE_HOME, and asks
   assert.equal(c2.status, 0);
   assert.match(c2.stdout, /\[worktree-compact-heavy\]/);
   assert.match(c2.stdout, /累计压缩 2 次/);
-  assert.match(c2.stdout, /create_workspace/);
+  assert.match(c2.stdout, /dispatch-slice/);
+  assert.doesNotMatch(c2.stdout, /create_workspace\(path:/);
 
   // Docs (*.md) & openspec/ remain exempt even at compact #2
   assert.equal(writeProbe(path.join(wt, 'handoff-progress.md')).stdout.trim(), '');

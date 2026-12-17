@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -849,15 +849,15 @@ test('create_agent telemetry separates clean role_late_bind from sanitize_paseo 
   assert.equal(lines[1].reasonCode, 'sanitize_paseo');
 });
 
-test('Bash file-read guard: denies pure cat/sed -n/head/tail dumps and chained slices', () => {
+test('Bash file-read guard: denies unbounded cat and oversized sed -n/head/tail dumps', () => {
   const denied = [
     'cat src/a.js',
-    "sed -n '1,80p' src/a.js",
-    'sed -n 40,90p src/a.js',
-    'head -n 120 src/a.js',
-    'tail -n 80 src/a.js',
-    'head -50 src/a.js && tail -50 src/a.js',
-    "sed -n '1,40p' src/a.js && sed -n '41,80p' src/b.js",
+    "sed -n '1,260p' src/a.js",
+    'sed -n 1,$p src/a.js',
+    'head -n 200 src/a.js',
+    'tail -n 200 src/a.js',
+    'head -100 src/a.js && tail -100 src/a.js',
+    "sed -n '1,100p' src/a.js && sed -n '1,100p' src/b.js",
     'echo "--- a.js" && sed -n 1,20p src/a.js ; cat src/b.js',
   ];
   for (const command of denied) {
@@ -867,8 +867,16 @@ test('Bash file-read guard: denies pure cat/sed -n/head/tail dumps and chained s
   }
 });
 
-test('Bash file-read guard: allows rg/grep/git, analysis pipelines, sed -i, heredoc and env off', () => {
+test('Bash file-read guard: allows logs, /tmp, small bounded slices, rg/grep/git, pipelines, sed -i, heredoc and env off', () => {
   const allowed = [
+    'tail -80 /tmp/server-final.log',
+    "sed -n '18,36p' /tmp/t2.log",
+    'cat /tmp/out.log',
+    'tail -200 var/server.log',
+    'head -n 80 src/a.js',
+    'tail -120 src/a.js',
+    "sed -n '1,80p' src/a.js",
+    "sed -n '95,130p' src/a.ts && sed -n '265,315p' src/b.ts",
     'rg foo src/',
     'rg foo src/ | head -200',
     'grep -rn "foo" src/',
@@ -886,4 +894,169 @@ test('Bash file-read guard: allows rg/grep/git, analysis pipelines, sed -i, here
     assert.deepEqual(guard({ tool_name: 'Bash', tool_input: { command }, cwd: os.tmpdir() }), {}, command);
   }
   assert.deepEqual(guard({ tool_name: 'Bash', tool_input: { command: 'cat src/a.js' } }, { PIPELINE_BASH_READ_GUARD: 'off' }), {});
+});
+
+test('Bash write-escape guard: allows git commit with Co-Authored-By angle brackets inside guarded slice worktree', (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-commit-esc-'));
+  const wt = `${repo}-slice`;
+  t.after(() => { fs.rmSync(wt, { recursive: true, force: true }); fs.rmSync(repo, { recursive: true, force: true }); });
+  execFileSync('git', ['init', '-q', repo]);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-qm', 'init']);
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'slice/s1', wt, 'HEAD']);
+  const gitDir = execFileSync('git', ['-C', wt, 'rev-parse', '--git-dir'], { encoding: 'utf8' }).trim();
+  const absGitDir = path.isAbsolute(gitDir) ? gitDir : path.resolve(wt, gitDir);
+  fs.writeFileSync(path.join(absGitDir, 'paseo-task-guard.json'), JSON.stringify({
+    taskId: 'SLICE-s1',
+    scopes: ['src/allowed.ts'],
+  }));
+
+  const okCommit = guard({
+    tool_name: 'Bash',
+    cwd: wt,
+    tool_input: {
+      command: 'git commit -m "fix: demo" -m "Pipeline-Role: gongbu" -m "Co-Authored-By: Claude Code <noreply@anthropic.com>"',
+    },
+  });
+  assert.deepEqual(okCommit, {});
+
+  const badRedir = guard({
+    tool_name: 'Bash',
+    cwd: wt,
+    tool_input: {
+      command: 'git commit -m "fix: demo" > src/forbidden.ts',
+    },
+  });
+  assert.equal(badRedir.permissionDecision, 'deny');
+  assert.match(badRedir.permissionDecisionReason, /Write scope/);
+});
+
+test('Global worker_nested_dispatch: any spawned Tier 2 / slice worker is denied create_agent, while shangshu is allowed', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-nested-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const pHome = path.join(tmp, 'paseo');
+  const wt = path.join(tmp, 'wt');
+  fs.mkdirSync(wt, { recursive: true });
+  const enc = fs.realpathSync(wt).replace(/^\/+/, '').replace(/[\\/]+/g, '-');
+  const agentDir = path.join(pHome, 'agents', enc);
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.writeFileSync(path.join(pHome, 'config.json'), JSON.stringify({
+    daemon: {
+      agentProfiles: [
+        { id: 'agent_profile_gongbu', name: '开发（工部）', provider: 'claude', model: 'flash', modeId: 'auto', thinkingOptionId: 'high' },
+      ],
+    },
+  }));
+  fs.writeFileSync(path.join(agentDir, 'worker-t2.json'), JSON.stringify({
+    id: 'worker-t2',
+    title: 'T-02 approval enforcement',
+    labels: { 'paseo.parent-agent-id': 'parent-root' },
+  }));
+  fs.writeFileSync(path.join(agentDir, 'coord-1.json'), JSON.stringify({
+    id: 'coord-1',
+    title: '尚书协调器',
+    labels: { 'paseo.parent-agent-id': 'parent-root', 'pipeline.role': 'shangshu' },
+  }));
+
+  const denied = guard({
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wt,
+    tool_input: { provider: 'gongbu', title: 'T-02 clean slice', initialPrompt: 'Continue work' },
+  }, { PASEO_HOME: pHome, PASEO_AGENT_ID: 'worker-t2', state: tmp });
+  assert.equal(denied.permissionDecision, 'deny');
+  assert.match(denied.permissionDecisionReason, /Task workers must never call create_agent/);
+
+  const allowedCoord = guard({
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: wt,
+    tool_input: { provider: 'gongbu', title: 'T-02 clean slice', initialPrompt: 'Continue work' },
+  }, { PASEO_HOME: pHome, PASEO_AGENT_ID: 'coord-1', state: tmp });
+  assert.equal(allowedCoord.permissionDecision, 'allow');
+});
+
+test('Single-writer & review-freeze lock: blocks concurrent writers and writes during active review in same worktree', (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-lock-'));
+  const wt = `${repo}-wt`;
+  const pHome = path.join(repo, 'paseo');
+  t.after(() => { fs.rmSync(wt, { recursive: true, force: true }); fs.rmSync(repo, { recursive: true, force: true }); });
+  execFileSync('git', ['init', '-q', repo]);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-qm', 'init']);
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'feat/lock-test', wt, 'HEAD']);
+  const realWt = fs.realpathSync(wt);
+  const enc = realWt.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
+  const agentDir = path.join(pHome, 'agents', enc);
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.mkdirSync(path.join(pHome, 'projects'), { recursive: true });
+  fs.writeFileSync(path.join(pHome, 'projects', 'workspaces.json'), JSON.stringify([
+    { workspaceId: 'wks_lock', worktreeRoot: realWt, cwd: realWt },
+  ]));
+  fs.writeFileSync(path.join(pHome, 'config.json'), JSON.stringify({
+    daemon: {
+      agentProfiles: [
+        { id: 'agent_profile_gongbu', name: '开发（工部）', provider: 'claude', model: 'flash', modeId: 'auto', thinkingOptionId: 'high' },
+        { id: 'agent_profile_chanpin', name: '调研（中书）', provider: 'antigravity', model: 'gemini-4-hydrogen', modeId: 'full-access', thinkingOptionId: 'high' },
+        { id: 'agent_profile_anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt', modeId: 'full-access', thinkingOptionId: 'high' },
+      ],
+    },
+  }));
+
+  // Active running writer blocks second writer AND blocks reviewer, but allows read-only chanpin
+  fs.writeFileSync(path.join(agentDir, 'w1.json'), JSON.stringify({
+    id: 'w1',
+    title: 'T-04 web UI',
+    provider: 'claude',
+    lastStatus: 'running',
+    lastActivityAt: new Date().toISOString(),
+    labels: { 'paseo.parent-agent-id': 'coord-root' },
+  }));
+  const dupWriter = guard({
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: repo,
+    tool_input: { provider: 'gongbu', workspaceId: 'wks_lock', title: 'T-05 server', initialPrompt: 'Edit server' },
+  }, { PASEO_HOME: pHome, PASEO_AGENT_ID: 'coord-root', state: repo });
+  assert.equal(dupWriter.permissionDecision, 'deny');
+  assert.match(dupWriter.permissionDecisionReason, /Single-writer invariant/);
+
+  const revWhileWrite = guard({
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: repo,
+    tool_input: { provider: 'anchasi', workspaceId: 'wks_lock', title: 'Independent review', initialPrompt: 'Review diff' },
+  }, { PASEO_HOME: pHome, PASEO_AGENT_ID: 'coord-root', state: repo });
+  assert.equal(revWhileWrite.permissionDecision, 'deny');
+  assert.match(revWhileWrite.permissionDecisionReason, /still running/);
+
+  const roAllowed = guard({
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: repo,
+    tool_input: { provider: 'chanpin', workspaceId: 'wks_lock', title: 'Recon', initialPrompt: 'Inspect' },
+  }, { PASEO_HOME: pHome, PASEO_AGENT_ID: 'coord-root', state: repo });
+  assert.equal(roAllowed.permissionDecision, 'allow');
+
+  // Switch active agent to running reviewer: blocks writer
+  fs.unlinkSync(path.join(agentDir, 'w1.json'));
+  fs.writeFileSync(path.join(agentDir, 'r1.json'), JSON.stringify({
+    id: 'r1',
+    title: 'Independent Tier 2 review',
+    provider: 'codex',
+    lastStatus: 'running',
+    lastActivityAt: new Date().toISOString(),
+    labels: { 'paseo.parent-agent-id': 'coord-root', 'pipeline.role': 'anchasi' },
+  }));
+  const writeDuringRev = guard({
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: repo,
+    tool_input: { provider: 'gongbu', workspaceId: 'wks_lock', title: 'Quick tweak', initialPrompt: 'Edit file' },
+  }, { PASEO_HOME: pHome, PASEO_AGENT_ID: 'coord-root', state: repo });
+  assert.equal(writeDuringRev.permissionDecision, 'deny');
+  assert.match(writeDuringRev.permissionDecisionReason, /under active review/);
+
+  // Reviewer cleared + dirty worktree -> reviewer allowed with uncommitted-changes advisory
+  fs.unlinkSync(path.join(agentDir, 'r1.json'));
+  fs.writeFileSync(path.join(wt, 'dirty.txt'), 'uncommitted\n');
+  const dirtyRev = guard({
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: repo,
+    tool_input: { provider: 'anchasi', workspaceId: 'wks_lock', title: 'Independent review', initialPrompt: 'Review diff' },
+  }, { PASEO_HOME: pHome, PASEO_AGENT_ID: 'coord-root', state: repo });
+  assert.equal(dirtyRev.permissionDecision, 'allow');
+  assert.match(dirtyRev.additionalContext || '', /uncommitted changes/);
 });

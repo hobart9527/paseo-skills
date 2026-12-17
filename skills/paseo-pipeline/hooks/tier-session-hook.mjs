@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TIER_RULES, skipInjection, logHookError, incrementCompactCount, worktreeCompactLimitFromEnv } from '../lib/tier-gate.mjs';
+import { findPaseoAgentMeta, isSpawnedWorkerMeta } from '../lib/hook-core.mjs';
 
 export const PIPELINE_HOME = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -12,19 +13,24 @@ export const SESSION_CONTEXT = [
   TIER_RULES,
 ].join('\n');
 
-export const WORKTREE_COMPACT_REDLINE = `[worktree-compact] 压缩恢复红线：以 git status/log 与 handoff-progress.md 为准；隔离 worktree 内禁 cd 或写操作 git -C 主 checkout（只读 git -C 允许，切回用 ExitWorktree）；写文件用 Write/Edit、提交用 git commit -m/-F（禁 heredoc <<EOF）；满 2 次压缩或接近 130K 上下文（自动压缩前）先落盘 handoff-progress.md 做 Session Reset 切干净切片；搜索读码优先并行原生 Grep/Glob/Read；收口跑 tier2-verify；已获授权不重复问，未获授权不 push/deploy；脚本目录 PIPELINE_HOME=${PIPELINE_HOME}。`;
+export const WORKTREE_COMPACT_REDLINE = `[worktree-compact] 压缩恢复红线：以 git status/log 与 handoff-progress.md 为准；隔离 worktree 切片通过验证后默认本地 git commit（仅 merge 默认分支/push/deploy 需授权）；严禁 worker 嵌套派发子 agent；满 2 次压缩收口提交并落盘 handoff-progress.md 交回父级；禁 cd 或写操作 git -C 主 checkout；写文件用 Write/Edit、提交用 git commit -m/-F；搜索读码优先并行原生 Grep/Glob/Read；收口跑 tier2-verify；脚本目录 PIPELINE_HOME=${PIPELINE_HOME}。`;
 
-function compactHeavyNotice(compactCount, limit, cwd, isPrimary) {
+function compactHeavyNotice(compactCount, limit, cwd, isPrimary, isWorker = false) {
   if (!limit || compactCount < limit) {
     return !isPrimary ? `脚本路径：\`PIPELINE_HOME=${PIPELINE_HOME}\`（不要用 find 搜索，直接 \`node "${PIPELINE_HOME}/pipeline-run.mjs" ...\`）。` : '';
   }
   if (isPrimary) {
-    return `[compact-count] 本会话已累计压缩 ${compactCount} 次；接近 130K 上下文（自动压缩前）建议先落盘 handoff-progress.md 做 Session Reset，搜索读码优先并行原生 Grep/Glob/Read；重任务先冻结契约再按切片移交 \`gongbu\`（\`PIPELINE_HOME=${PIPELINE_HOME}\`）。`;
+    return `[compact-count] 本会话已累计压缩 ${compactCount} 次；开启新需求前请先落盘 handoff-progress.md 并新开干净主会话，避免重上下文劣化（\`PIPELINE_HOME=${PIPELINE_HOME}\`）。`;
   }
-  const wtHint = typeof cwd === 'string' && cwd.trim() ? cwd.trim() : '<当前 worktree>';
+  if (isWorker) {
+    return [
+      `[worktree-compact-heavy] 本 worker 会话已累计压缩 ${compactCount} 次（≥${limit} 次硬红线），禁止原地嵌套派发子 agent 或继续无边界扩张。`,
+      '请立刻收口当前增量：1) 已通过验证的改动先做本地 `git commit`；2) 把已完成/未完成项、卡点与精确验证命令写入 `handoff-progress.md`（标明 `PARTIAL` 或 `BLOCKED`）；3) 立即结束本回合交回父编排者，由父级决定是否新开干净切片。',
+    ].join('\n');
+  }
   return [
     `[worktree-compact-heavy] 本会话已累计压缩 ${compactCount} 次（≥${limit} 次硬红线），禁止继续在当前重上下文里无契约扩张新功能或连写业务代码。`,
-    `请立即做 Session Reset 收口当前增量并切换干净切片：1) 把已完成/失败与验证命令写入 handoff-progress.md（检索代码优先并行原生 Grep/Glob/Read）；2) 跑 \`node "${PIPELINE_HOME}/pipeline-run.mjs" prepare-author openspec/changes/<change> --schema paseo-tier2 --hydrate\` + \`openspec validate <change> --strict\` 冻结契约；3) 用 \`create_workspace(path: "${wtHint}", isolation: "local")\` + \`create_agent(provider: "gongbu", workspaceId: "<id>")\` 逐片移交 \`gongbu\`。`,
+    `请先收口当前增量：1) 把已完成改动做本地 checkpoint commit，并将状态与验证命令写入 \`handoff-progress.md\`；2) 若需继续拆片，冻结契约后通过 \`node "${PIPELINE_HOME}/pipeline-run.mjs" dispatch-slice\`（独立 worktree，避免同目录并发写）或新开干净会话承接，切勿在同一脏 worktree 并发派发多个写者。`,
   ].join('\n');
 }
 
@@ -47,7 +53,8 @@ async function main() {
   else if (isCompact) contexts.push(WORKTREE_COMPACT_REDLINE);
   if (isCompact) {
     if (!inWorktree) contexts.push(`脚本路径：\`PIPELINE_HOME=${PIPELINE_HOME}\``);
-    const heavy = compactHeavyNotice(compactState.count, worktreeCompactLimitFromEnv(), payload?.cwd, !inWorktree);
+    const isWorker = inWorktree && isSpawnedWorkerMeta(findPaseoAgentMeta([payload?.cwd]));
+    const heavy = compactHeavyNotice(compactState.count, worktreeCompactLimitFromEnv(), payload?.cwd, !inWorktree, isWorker);
     if (heavy) contexts.push(heavy);
   }
   if (!contexts.length) return;

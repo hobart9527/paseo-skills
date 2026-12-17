@@ -74,7 +74,7 @@ test('Bash compaction includes native Read hint only for read-like commands', (t
   assert.doesNotMatch(noHint.updatedToolOutput.stdout, /Read\(file_path, offset, limit\)/);
 });
 
-test('in-turn watermark: warns once at 100K, stops once at 130K', (t) => {
+test('in-turn watermark: disabled by default to protect prompt cache; opt-in via env warns once and stops once', (t) => {
   const { env, transcript, writeTokens } = setup(t);
   const payload = (sid) => ({
     tool_name: 'Bash',
@@ -84,23 +84,28 @@ test('in-turn watermark: warns once at 100K, stops once at 130K', (t) => {
     transcript_path: transcript,
   });
 
+  writeTokens(135000);
+  assert.equal(runHook(payload('wm-default-off'), env), null, 'in-turn watermark must stay off by default');
+
+  const optInEnv = { ...env, PIPELINE_IN_TURN_WARN_TOKENS: '100000', PIPELINE_IN_TURN_STOP_TOKENS: '130000' };
   writeTokens(105000);
-  const warn = runHook(payload('wm-1'), env);
+  const warn = runHook(payload('wm-1'), optInEnv);
   assert.match(warn?.additionalContext || '', /context-watermark·turn/);
   assert.match(warn.additionalContext, /105K/);
   assert.match(warn.additionalContext, /Agent\(Explore\)/);
-  assert.equal(runHook(payload('wm-1'), env), null, 'warn must fire once per epoch');
+  assert.equal(runHook(payload('wm-1'), optInEnv), null, 'warn must fire once per epoch');
 
   writeTokens(135000);
-  const stop = runHook(payload('wm-1'), env);
+  const stop = runHook(payload('wm-1'), optInEnv);
   assert.match(stop?.additionalContext || '', /context-watermark·turn/);
   assert.match(stop.additionalContext, /135K/);
   assert.match(stop.additionalContext, /立即停止大范围读文件/);
-  assert.equal(runHook(payload('wm-1'), env), null, 'stop must fire once per epoch');
+  assert.equal(runHook(payload('wm-1'), optInEnv), null, 'stop must fire once per epoch');
 });
 
-test('in-turn watermark: resets after compaction drop and re-fires next epoch', (t) => {
+test('in-turn watermark: resets after compaction drop and re-fires next epoch when opted in', (t) => {
   const { env, transcript, writeTokens } = setup(t);
+  const optInEnv = { ...env, PIPELINE_IN_TURN_WARN_TOKENS: '100000', PIPELINE_IN_TURN_STOP_TOKENS: '130000' };
   const payload = {
     tool_name: 'Bash',
     tool_input: { command: 'ls' },
@@ -109,13 +114,13 @@ test('in-turn watermark: resets after compaction drop and re-fires next epoch', 
     transcript_path: transcript,
   };
   writeTokens(140000);
-  assert.match(runHook(payload, env)?.additionalContext || '', /140K/);
+  assert.match(runHook(payload, optInEnv)?.additionalContext || '', /140K/);
 
   writeTokens(40000);
-  assert.equal(runHook(payload, env), null, 'low tokens reset state without emitting');
+  assert.equal(runHook(payload, optInEnv), null, 'low tokens reset state without emitting');
 
   writeTokens(132000);
-  const again = runHook(payload, env);
+  const again = runHook(payload, optInEnv);
   assert.match(again?.additionalContext || '', /132K/);
   assert.match(again.additionalContext, /立即停止大范围读文件/);
 });
@@ -133,7 +138,7 @@ test('in-turn watermark respects env disable', (t) => {
   assert.equal(out, null);
 });
 
-test('updatedToolOutput and additionalContext merge into one hookSpecificOutput', (t) => {
+test('updatedToolOutput and additionalContext merge into one hookSpecificOutput when opted in', (t) => {
   const { env, transcript, writeTokens } = setup(t);
   writeTokens(105000);
   const big = `${'dump line\n'.repeat(4000)}`;
@@ -143,7 +148,7 @@ test('updatedToolOutput and additionalContext merge into one hookSpecificOutput'
     tool_response: { stdout: big },
     session_id: 'wm-merge',
     transcript_path: transcript,
-  }, env);
+  }, { ...env, PIPELINE_IN_TURN_WARN_TOKENS: '100000' });
   assert.ok(out?.updatedToolOutput?.stdout);
   assert.match(out.updatedToolOutput.stdout, /Read\(file_path, offset, limit\)/);
   assert.match(out?.additionalContext || '', /context-watermark·turn/);

@@ -149,6 +149,158 @@ export function detectPipelineAgentRole(roots, opts = {}) {
   return m ? m[1].toLowerCase() : null;
 }
 
+const ORCHESTRATOR_TITLE_RE = /\b(?:shangshu|orchestrator|coordinator)\b|尚书|协调/i;
+const READ_ONLY_AGENT_TITLE_RE = /(?:^|\b)(?:review|tier2-review|r0|final|recon|audit|anchasi|chanpin)(?:\b|$)|审查|评审|复审|按察司|中书|调研/i;
+const WRITE_AGENT_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch|gongbu|gaogong|jiangzuo|hanlin)(?:\b|$)|修复|实现|工部|高工|将作|翰林/i;
+
+export function isOrchestratorMeta(meta) {
+  if (!meta || typeof meta !== 'object') return false;
+  const labels = meta.labels && typeof meta.labels === 'object' ? meta.labels : {};
+  if (String(labels['pipeline.role'] || '').trim().toLowerCase() === 'shangshu') return true;
+  if (String(meta.profileId || '').trim().toLowerCase() === 'agent_profile_shangshu') return true;
+  const title = `${meta.title || ''} ${meta.name || ''}`;
+  return ORCHESTRATOR_TITLE_RE.test(title);
+}
+
+/** True for any Paseo child agent except an explicit orchestrator (shangshu). */
+export function isSpawnedWorkerMeta(meta) {
+  if (!meta || typeof meta !== 'object') return false;
+  const labels = meta.labels && typeof meta.labels === 'object' ? meta.labels : {};
+  if (!labels['paseo.parent-agent-id']) return false;
+  return !isOrchestratorMeta(meta);
+}
+
+export function classifyAgentMetaAccess(meta) {
+  if (!meta || typeof meta !== 'object') return 'writer';
+  const labels = meta.labels && typeof meta.labels === 'object' ? meta.labels : {};
+  const role = String(labels['pipeline.role'] || '').trim().toLowerCase();
+  if (role === 'anchasi') return 'reviewer';
+  if (role === 'chanpin') return 'reader';
+  if (['gongbu', 'gaogong', 'jiangzuo', 'hanlin', 'ceshi'].includes(role)) return 'writer';
+  const modeId = String(meta.lastModeId || meta.config?.modeId || '').trim().toLowerCase();
+  if (modeId === 'plan' || modeId === 'read-only') return 'reader';
+  const title = `${meta.title || ''} ${meta.name || ''}`;
+  const isReviewTitle = /(?:review|audit|tier2|r0|final|anchasi|审查|评审|复审|按察司)/i.test(title) && !WRITE_AGENT_TITLE_RE.test(title);
+  if (isReviewTitle || (meta.provider === 'codex' && /review|审查|评审/i.test(title) && !WRITE_AGENT_TITLE_RE.test(title))) {
+    return 'reviewer';
+  }
+  if (READ_ONLY_AGENT_TITLE_RE.test(title) && !WRITE_AGENT_TITLE_RE.test(title)) return 'reader';
+  return 'writer';
+}
+
+/** O(active agents in target dir) lookup of running Paseo agents sharing the same worktree/cwd. */
+export function findActiveWorktreeAgents(targetDir, {
+  paseoHome = process.env.PASEO_HOME || path.join(os.homedir(), '.paseo'),
+  excludeAgentId = String(process.env.PASEO_AGENT_ID || '').trim(),
+  staleMs = 60 * 60 * 1000,
+  now = Date.now(),
+} = {}) {
+  if (typeof targetDir !== 'string' || !targetDir.trim()) return [];
+  const dirs = [...new Set([targetDir, realOr(targetDir)])];
+  const seen = new Set();
+  const active = [];
+  for (const dir of dirs) {
+    const agentDir = path.join(paseoHome, 'agents', encodePaseoDir(dir));
+    let files;
+    try { files = fs.readdirSync(agentDir); } catch { continue; }
+    for (const name of files) {
+      if (!name.endsWith('.json')) continue;
+      const meta = readJsonObject(path.join(agentDir, name));
+      if (!meta || meta.archivedAt) continue;
+      const id = String(meta.id || name.slice(0, -5)).trim();
+      if (!id || id === excludeAgentId || seen.has(id)) continue;
+      if (String(meta.lastStatus || '').trim().toLowerCase() !== 'running') continue;
+      const tsRaw = meta.lastActivityAt || meta.updatedAt;
+      if (tsRaw && staleMs > 0) {
+        const ts = Date.parse(tsRaw);
+        if (Number.isFinite(ts) && now - ts > staleMs) continue;
+      }
+      seen.add(id);
+      active.push({
+        id,
+        title: String(meta.title || meta.name || '').trim(),
+        provider: String(meta.provider || '').trim(),
+        labels: meta.labels && typeof meta.labels === 'object' ? meta.labels : {},
+        access: classifyAgentMetaAccess(meta),
+        isOrchestrator: isOrchestratorMeta(meta),
+      });
+    }
+  }
+  return active;
+}
+
+function matchAutoCompactWindow(model, modelSettings) {
+  if (!model || !modelSettings || typeof modelSettings !== 'object') return null;
+  const lower = String(model).trim().toLowerCase();
+  if (!lower || lower === '<synthetic>') return null;
+  for (const [k, v] of Object.entries(modelSettings)) {
+    if (k.toLowerCase() === lower && Number.isInteger(v?.autoCompactWindow) && v.autoCompactWindow >= 50_000) {
+      return v.autoCompactWindow;
+    }
+  }
+  const byLen = Object.entries(modelSettings).sort((a, b) => b[0].length - a[0].length);
+  for (const [k, v] of byLen) {
+    if (lower.includes(k.toLowerCase()) && Number.isInteger(v?.autoCompactWindow) && v.autoCompactWindow >= 50_000) {
+      return v.autoCompactWindow;
+    }
+  }
+  return null;
+}
+
+/** Reads the active model's autoCompactWindow from ~/.claude/settings.json (prefers request alias over response model). */
+export function readModelAutoCompactWindow({
+  transcriptPath = '',
+  cwd = '',
+  settingsPath = process.env.CLAUDE_SETTINGS_FILE || path.join(os.homedir(), '.claude', 'settings.json'),
+} = {}) {
+  const settings = readJsonObject(settingsPath);
+  const modelSettings = settings?.modelSettings && typeof settings.modelSettings === 'object' ? settings.modelSettings : null;
+  if (!modelSettings) return null;
+  let apiModel = '';
+  let msgModel = '';
+  if (typeof transcriptPath === 'string' && transcriptPath) {
+    let fd;
+    try {
+      fd = fs.openSync(transcriptPath, 'r');
+      const size = fs.fstatSync(fd).size;
+      if (size > 0) {
+        const readFrom = Math.max(0, size - 96 * 1024);
+        const buf = Buffer.alloc(size - readFrom);
+        const bytes = fs.readSync(fd, buf, 0, buf.length, readFrom);
+        let text = buf.subarray(0, bytes).toString('utf8');
+        if (readFrom > 0) {
+          const nl = text.indexOf('\n');
+          text = nl >= 0 ? text.slice(nl + 1) : '';
+        }
+        for (const line of text.split('\n')) {
+          if (!line.includes('"model"')) continue;
+          try {
+            const entry = JSON.parse(line);
+            const pm = entry?.params?.model;
+            if (typeof pm === 'string' && pm.trim() && pm.trim() !== '<synthetic>') apiModel = pm.trim();
+            const mm = entry?.message?.model;
+            if (typeof mm === 'string' && mm.trim() && mm.trim() !== '<synthetic>') msgModel = mm.trim();
+          } catch {}
+        }
+      }
+    } catch {} finally {
+      if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+    }
+  }
+  for (const candidate of [apiModel, msgModel]) {
+    const win = matchAutoCompactWindow(candidate, modelSettings);
+    if (win) return win;
+  }
+  if (typeof cwd === 'string' && cwd.trim()) {
+    const meta = findPaseoAgentMeta([cwd]);
+    const agentModel = meta?.config?.model || meta?.persistence?.metadata?.model || '';
+    const win = matchAutoCompactWindow(agentModel, modelSettings);
+    if (win) return win;
+  }
+  const envModel = String(process.env.ANTHROPIC_MODEL || settings?.env?.ANTHROPIC_MODEL || '').trim();
+  return matchAutoCompactWindow(envModel, modelSettings);
+}
+
 /** O(1) check against ~/.paseo/finish-subscriptions.json for active async child agents awaiting callback. */
 export function hasActiveChildSubscriptions({
   agentId = String(process.env.PASEO_AGENT_ID || '').trim(),

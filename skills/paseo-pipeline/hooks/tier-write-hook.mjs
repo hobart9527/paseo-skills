@@ -15,6 +15,7 @@ import {
   primaryRootFromGitDir,
   findPaseoAgentMeta as findAgentMeta,
   detectPipelineAgentRole,
+  isSpawnedWorkerMeta,
 } from '../lib/hook-core.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
@@ -175,11 +176,17 @@ async function assessHeavyWorktreeWrite(wtInfo, sessionId) {
   } catch {}
   const { recordEvent } = await import('../lib/telemetry.mjs');
   recordEvent('tier_write', { tier: '2', action: 'ask', reasonCode: 'worktree_compact_heavy', count }, { cwd: wtInfo.wtRoot });
-  emitPreToolDecision('ask', [
+  const isWorker = isSpawnedWorkerMeta(findAgentMeta([primaryRootFromGitDir(wtInfo.gitDir), wtInfo.wtRoot]));
+  emitPreToolDecision('ask', isWorker ? [
+    `[tier-gate] 当前 worker 会话已累计压缩 ${count} 次（≥${limit} 次重上下文红线），正试图继续修改源码 \`${wtInfo.rel}\`。`,
+    '严禁 worker 原地嵌套派发子 agent：',
+    '- 先将已完成且通过验证的增量做本地 `git commit`，并把剩余项与精确验证命令写入 `handoff-progress.md`（标明 `PARTIAL` 或 `BLOCKED`），随后结束本回合交回父编排者。',
+    '- 只有在确认框明确放行时，才继续在本重上下文中写入源码（`openspec/` 与 `*.md` 随时放行）。',
+  ].join('\n') : [
     `[tier-gate] 当前 worktree 会话已累计压缩 ${count} 次（≥${limit} 次重上下文红线），正试图继续修改源码 \`${wtInfo.rel}\`。`,
     '重/已压缩会话禁止无契约硬扩或连写业务代码；请先暂停业务编码：',
-    '- 若有未收口需求/增量：先把进展写入 `handoff-progress.md`，冻结或更新 OpenSpec Tier 2 契约（`openspec/changes/<change>/specs/...` + `tasks.md`）并过 `openspec validate <change> --strict`。',
-    `- 使用 \`node "${PIPELINE_HOME}/pipeline-run.mjs" brief tier2 ...\`，配合 \`mcp__paseo__create_workspace(path: "${wtInfo.wtRoot}", isolation: "local")\` 与 \`mcp__paseo__create_agent(provider: "gongbu", workspaceId: "<id>")\` 把切片交由干净上下文的 \`gongbu\` 执行。`,
+    '- 先将已完成改动做本地 checkpoint commit，把进展与验证命令写入 `handoff-progress.md`，并冻结或更新 OpenSpec Tier 2 契约。',
+    `- 如需继续拆片，使用 \`node "${PIPELINE_HOME}/pipeline-run.mjs" dispatch-slice ...\` 在独立 worktree 派发干净切片，或在确认无并发写者后再由干净会话接力（切勿在同一脏 worktree 并发派发多个写者）。`,
     '- 只有用户在确认框明确放行时，才继续在本重上下文中写入源码（`openspec/` 与 `*.md` 交接/契约文件随时放行）。',
   ].join('\n'));
 }

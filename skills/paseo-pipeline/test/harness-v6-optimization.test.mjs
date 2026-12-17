@@ -133,12 +133,13 @@ test('3. Step 1: 130K context watermark fires once on UserPromptSubmit before 16
   assert.equal(readLatestContextTokens(transcript), 139700);
 
   const stateDir = path.join(tmp, 'state');
+  const noSettings = path.join(tmp, 'missing-settings.json');
   const first = runHook(TIER_REMINDER, {
     prompt: 'why did this happen?',
     session_id: 'wm-sess',
     cwd: tmp,
     transcript_path: transcript,
-  }, { PIPELINE_TIER_GATE_STATE: stateDir });
+  }, { PIPELINE_TIER_GATE_STATE: stateDir, CLAUDE_SETTINGS_FILE: noSettings });
   assert.match(first?.hookSpecificOutput?.additionalContext || '', /context-watermark.*140K/);
 
   const second = runHook(TIER_REMINDER, {
@@ -146,8 +147,65 @@ test('3. Step 1: 130K context watermark fires once on UserPromptSubmit before 16
     session_id: 'wm-sess',
     cwd: tmp,
     transcript_path: transcript,
+  }, { PIPELINE_TIER_GATE_STATE: stateDir, CLAUDE_SETTINGS_FILE: noSettings });
+  assert.equal(second, null, 'watermark must be one-shot per compaction epoch');
+
+  // Adaptive autoCompactWindow (500K flash -> ~467K wall -> ~387K threshold; 300K -> ~267K wall -> ~208K threshold)
+  // Also verifies params.model alias ("kimi" / "flash") takes precedence over backend response model ("k3" / "<synthetic>").
+  const settingsFile = path.join(tmp, 'settings.json');
+  fs.writeFileSync(settingsFile, JSON.stringify({
+    modelSettings: {
+      flash: { autoCompactWindow: 500000 },
+      glm: { autoCompactWindow: 400000 },
+      gemini: { autoCompactWindow: 300000 },
+      kimi: { autoCompactWindow: 200000 },
+    },
+  }));
+  const transcript500 = path.join(tmp, 'sess500.jsonl');
+  fs.writeFileSync(transcript500, [
+    JSON.stringify({ type: 'api-request', params: { model: 'flash' } }),
+    JSON.stringify({ type: 'assistant', message: { model: '<synthetic>', usage: { input_tokens: 320000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }),
+  ].join('\n') + '\n');
+  assert.equal(runHook(TIER_REMINDER, {
+    prompt: 'why?',
+    session_id: 'wm-500',
+    cwd: tmp,
+    transcript_path: transcript500,
+  }, { PIPELINE_TIER_GATE_STATE: stateDir, CLAUDE_SETTINGS_FILE: settingsFile }), null);
+  fs.appendFileSync(transcript500, `${JSON.stringify({
+    type: 'assistant',
+    message: { model: 'deepseek-v4.1-flash', usage: { input_tokens: 392000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } },
+  })}\n`);
+  const fired500 = runHook(TIER_REMINDER, {
+    prompt: 'why?',
+    session_id: 'wm-500',
+    cwd: tmp,
+    transcript_path: transcript500,
+  }, { PIPELINE_TIER_GATE_STATE: stateDir, CLAUDE_SETTINGS_FILE: settingsFile });
+  assert.match(fired500?.hookSpecificOutput?.additionalContext || '', /context-watermark.*392K.*~467K/);
+
+  // kimi alias in params.model wins over backend "k3" message.model
+  const transcriptKimi = path.join(tmp, 'sess-kimi.jsonl');
+  fs.writeFileSync(transcriptKimi, [
+    JSON.stringify({ type: 'api-request', params: { model: 'kimi' } }),
+    JSON.stringify({ type: 'assistant', message: { model: 'k3', usage: { input_tokens: 135000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }),
+  ].join('\n') + '\n');
+  const firedKimi = runHook(TIER_REMINDER, {
+    prompt: 'why?',
+    session_id: 'wm-kimi',
+    cwd: tmp,
+    transcript_path: transcriptKimi,
+  }, { PIPELINE_TIER_GATE_STATE: stateDir, CLAUDE_SETTINGS_FILE: settingsFile });
+  assert.match(firedKimi?.hookSpecificOutput?.additionalContext || '', /context-watermark.*135K.*~167K/);
+
+  // Primary session freshness advisory at compactCount >= 3
+  fs.writeFileSync(path.join(stateDir, 'wm-fresh.json'), JSON.stringify({ __meta: { compactCount: 3 } }));
+  const fresh = runHook(TIER_REMINDER, {
+    prompt: 'why?',
+    session_id: 'wm-fresh',
+    cwd: tmp,
   }, { PIPELINE_TIER_GATE_STATE: stateDir });
-  assert.equal(second, null, 'watermark must be one-shot per session');
+  assert.match(fresh?.hookSpecificOutput?.additionalContext || '', /session-freshness.*累计压缩 3 次/);
 });
 
 test('4. Step 1: verify-runner inherits node:test env/flags and discovers 1-hop reverse-import tests', (t) => {
