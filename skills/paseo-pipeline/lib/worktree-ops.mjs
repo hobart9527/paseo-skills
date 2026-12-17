@@ -245,7 +245,7 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
   }
   fs.writeFileSync(factsPath, `# Baseline Facts\n\n${stage0Block}\n\n${body}\n`);
 
-  const nextCommands = schema === 'paseo-tier2' ? [`openspec validate ${change} --strict`, `node "$PIPELINE_HOME"/pipeline-run.mjs tier2-verify ${baseCand || 'main'} --change-dir openspec/changes/${change}`, `node "$PIPELINE_HOME"/pipeline-run.mjs brief tier2 --change ${change} --repo . --task T-01`] : [];
+  const nextCommands = schema === 'paseo-tier2' ? [`openspec validate ${change} --strict`, `node "$PIPELINE_HOME/pipeline-run.mjs" tier2-verify ${baseCand || 'main'} --change-dir openspec/changes/${change}`, `node "$PIPELINE_HOME/pipeline-run.mjs" brief tier2 --change ${change} --repo . --task T-01`] : [];
   const payload = {
     change, changeDir: dir, schema, repo: root, head, branch, dirtyCount, drift, ...(hydration ? { hydration } : {}),
     preflight: { exit: preflightRes.status, ...(preflightRes.data ? { findings: preflightRes.data.findings?.length ?? 0 } : {}) },

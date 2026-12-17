@@ -8,7 +8,9 @@ import { readReviewLedger } from './review-record.mjs';
 const REVIEW_BUDGET_WINDOW_MS = 2 * 60 * 60 * 1000;
 const RAPID_FAIL_MS = 90 * 1000;
 const RAPID_FAIL_LOOKBACK_MS = 15 * 60 * 1000;
-const RAPID_CRASH_REASON_RE = /(?:error|fail|failed|crash|timeout|timed_out|aborted|killed|rate_limit|429|50[0234]|disconnected|exited)/i;
+const RAPID_CRASH_REASON_RE = /(?:error|fail|failed|crash|timeout|timed_out|aborted|cancelled|canceled|killed|rate_limit|429|50[0234]|disconnected|exited)/i;
+const ABORT_STATUS_SET = new Set(['error', 'failed', 'cancelled', 'canceled', 'aborted', 'killed', 'timeout', 'timed_out']);
+const VERDICT_OUTPUT_RE = /\b(?:PASS|BLOCKED|INCOMPLETE)\b/;
 const DOA_CRASH_MS = 5_000;
 
 export function reviewPhaseOf(input) {
@@ -55,22 +57,35 @@ function reconcileTranscriptCreateAgent(history, transcriptCalls) {
 const isReviewerMeta = (meta) => String(meta?.labels?.['pipeline.role'] || '').trim().toLowerCase() === 'anchasi'
   || REVIEW_TITLE_RE.test(String(meta?.title || '').trim());
 
-function isCorrelatedRapidReviewerFailure(meta, entry) {
+function isCorrelatedAbortedReviewerFailure(meta, entry, ledgerEntries = []) {
   const pm = `${meta?.provider || ''}/${meta?.model || meta?.config?.model || meta?.config?.modelId || ''}`.toLowerCase();
-  if (!pm || pm !== String(entry.provider || '').toLowerCase() || (entry.agentId && meta?.id && meta.id !== entry.agentId)) return false;
+  if (!pm || pm !== String(entry.provider || '').toLowerCase() || (entry.agentId && meta?.id && meta.id !== entry.agentId)) return null;
   const status = String(meta?.lastStatus || '').toLowerCase();
   const isErr = status === 'error' || status === 'failed';
-  if (!isErr && status !== 'closed') return false;
+  const isAbortStatus = ABORT_STATUS_SET.has(status);
+  if (!isErr && !isAbortStatus && status !== 'closed') return null;
   const [created, lastAct] = [Date.parse(meta?.createdAt || 0), Date.parse(meta?.lastActivityAt || 0)];
-  if (!created || lastAct < created || (lastAct - created) > RAPID_FAIL_MS || !isReviewerMeta(meta)) return false;
+  if (!created || !isReviewerMeta(meta)) return null;
   const metaTitle = String(meta?.title || '').trim();
-  if (entry.phase && reviewPhaseOf({ title: metaTitle }) !== entry.phase) return false;
-  const hasErr = isErr || Boolean(meta?.error || meta?.lastError || (typeof meta?.exitCode === 'number' && meta.exitCode !== 0)) || RAPID_CRASH_REASON_RE.test(String(meta?.attentionReason || ''));
-  const isDoa = (lastAct - created) <= DOA_CRASH_MS && String(meta?.attentionReason || '').toLowerCase() !== 'completed' && !meta?.lastResult && !meta?.summary;
-  if (!hasErr && !isDoa) return false;
-  if (entry.agentId && meta?.id === entry.agentId) return true;
-  return (created >= entry.ts - 5_000 && created <= entry.ts + 30_000)
+  if (entry.phase && reviewPhaseOf({ title: metaTitle }) !== entry.phase) return null;
+  const matchesEntry = (entry.agentId && meta?.id === entry.agentId)
+    || (created >= entry.ts - 5_000 && created <= entry.ts + 30_000)
     || (Boolean(entry.title && metaTitle === entry.title) && Math.abs(created - entry.ts) <= REVIEW_BUDGET_WINDOW_MS);
+  if (!matchesEntry) return null;
+
+  const isRapid = Number.isFinite(lastAct) && lastAct >= created && (lastAct - created) <= RAPID_FAIL_MS;
+  const hasErr = isErr || Boolean(meta?.error || meta?.lastError || (typeof meta?.exitCode === 'number' && meta.exitCode !== 0)) || RAPID_CRASH_REASON_RE.test(String(meta?.attentionReason || ''));
+  const isDoa = Number.isFinite(lastAct) && lastAct >= created && (lastAct - created) <= DOA_CRASH_MS
+    && String(meta?.attentionReason || '').toLowerCase() !== 'completed' && !meta?.lastResult && !meta?.summary;
+  if (isRapid && (hasErr || isDoa)) return 'failed_rapid';
+
+  // Failover cancellation/timeout after >90s without producing a verdict must not consume the 1+1 budget.
+  const hasCompleted = String(meta?.attentionReason || '').toLowerCase() === 'completed';
+  const outputText = `${meta?.lastResult || ''}\n${meta?.summary || ''}`;
+  const hasVerdictOutput = VERDICT_OUTPUT_RE.test(outputText)
+    || ledgerEntries.some((e) => e?.reviewer && meta?.id && e.reviewer === meta.id);
+  if (!hasCompleted && !hasVerdictOutput && (isAbortStatus || (status === 'closed' && hasErr))) return 'failed_aborted';
+  return null;
 }
 
 function loadAgentMetasAcrossDirs(candidateDirs, paseoHomeFn, cutoffMs = 0) {
@@ -116,6 +131,7 @@ export function checkAndTrackReviewBudget({
   const hash = crypto.createHash('sha1').update(`${targetDir}\0${branch || 'detached'}\0${phase}`).digest('hex').slice(0, 12);
   const statePath = path.join(cacheDirPath, `tg-rev-${hash}.json`);
   const res = withDirLock(path.join(cacheDirPath, `tg-rev-${hash}.lock`), () => {
+    const ledgerEntries = readReviewLedger(gitDirs);
     const activeWindowStart = Math.max(now - REVIEW_BUDGET_WINDOW_MS, latestPassedReviewTs(gitDirs, phase, branch));
     const parsed = readJsonObject(statePath);
     const baseAdvanced = Boolean(baseSha && parsed?.baseSha && parsed.baseSha !== baseSha);
@@ -127,11 +143,12 @@ export function checkAndTrackReviewBudget({
     const metas = history.length && candidateDirs.length ? loadAgentMetasAcrossDirs(candidateDirs, paseoHomeFn, Math.max(0, activeWindowStart - 60_000)) : [];
     const claimed = new Set(history.map((e) => e.failedAgentId).filter(Boolean));
     history = history.map((entry) => {
-      if (entry.outcome === 'failed_rapid' || entry.outcome === 'failed_dispatch') return entry;
-      const hit = metas.find(({ id, meta }) => !claimed.has(id) && isCorrelatedRapidReviewerFailure(meta, entry));
-      if (!hit) return entry;
+      if (entry.outcome === 'failed_rapid' || entry.outcome === 'failed_aborted' || entry.outcome === 'failed_dispatch') return entry;
+      let outcome = null;
+      const hit = metas.find(({ id, meta }) => !claimed.has(id) && (outcome = isCorrelatedAbortedReviewerFailure(meta, entry, ledgerEntries)));
+      if (!hit || !outcome) return entry;
       claimed.add(hit.id);
-      return { ...entry, outcome: 'failed_rapid', failedAgentId: hit.id };
+      return { ...entry, outcome, failedAgentId: hit.id };
     });
 
     const rapidRecent = history.filter((d) => d.outcome === 'failed_rapid' && String(d.provider || '').toLowerCase() === String(provider || '').toLowerCase() && (now - d.ts) <= RAPID_FAIL_LOOKBACK_MS).length;
@@ -139,7 +156,7 @@ export function checkAndTrackReviewBudget({
       ? `[tool-guard] Detected ${rapidRecent} rapid ${provider} reviewer failures (<90s) in the last 15m on this workspace. Consider heterogeneous fallback (e.g., antigravity/gemini-4-neon-high) instead of retrying the same failing backend.`
       : null;
 
-    const chargeable = history.filter((d) => d.outcome !== 'failed_rapid' && d.outcome !== 'failed_dispatch');
+    const chargeable = history.filter((d) => d.outcome !== 'failed_rapid' && d.outcome !== 'failed_aborted' && d.outcome !== 'failed_dispatch');
     if (chargeable.length >= 2) {
       try { fs.writeFileSync(statePath, JSON.stringify({ targetDir, branch, phase, ...(baseSha ? { baseSha } : {}), dispatches: history })); } catch {}
       const reusableId = [...chargeable].reverse().find((d) => typeof d.agentId === 'string' && d.agentId)?.agentId

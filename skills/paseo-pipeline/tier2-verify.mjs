@@ -298,9 +298,9 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
 
   const nextActions = verdict === 'REVIEW_REQUIRED' ? [{
     kind: 'independent_review',
-    briefCmd: `node "$PIPELINE_HOME"/pipeline-run.mjs brief tier2-review ${currentChangeName ? `--change ${currentChangeName} ` : ''}--base ${base} --repo ${ctx.root}`,
+    briefCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" brief tier2-review ${currentChangeName ? `--change ${currentChangeName} ` : ''}--base ${base} --repo ${ctx.root}`,
     dispatchHint: 'create_agent(provider: "anchasi") (async by default, omit run_in_background; reuse existing reviewer via list_agents + send_agent_prompt for delta/follow-up)',
-    recordCmd: `node "$PIPELINE_HOME"/pipeline-run.mjs record-review --mode tier2 --verdict PASS --reviewer <id> --sha ${tip.slice(0, 7)}`,
+    recordCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" record-review --mode tier2 --verdict PASS --reviewer <id> --sha ${tip.slice(0, 7)}`,
   }] : (verdict === 'PASS' && (risk.advisoryHits || []).length > 0 ? [{
     kind: 'light_self_check', classes: risk.advisoryClasses || [], files: [...new Set(risk.advisoryHits.map((h) => h.file))],
     note: 'Light domain touch (no hard risk hunk): complete self-check and report changed invariants cleanly.',

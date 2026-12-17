@@ -22,17 +22,94 @@ const READ_ONLY_GIT_SUBCMDS = new Set([
   'for-each-ref', 'describe', 'shortlog', 'blame', 'grep', 'ls-tree', 'rev-list', 'name-rev', 'symbolic-ref',
 ]);
 
+/** Replace heredoc body lines with empty lines while keeping opener lines (e.g. `cat <<EOF > target`) intact. */
+export function stripHeredocBodies(cmd) {
+  if (typeof cmd !== 'string' || !cmd.includes('<<')) return cmd;
+  const out = [];
+  const pending = [];
+  let q = null;
+  let ansiC = false;
+  let i = 0;
+  while (i < cmd.length) {
+    const ch = cmd[i];
+    if (q) {
+      out.push(ch);
+      if (ch === '\\' && (q === '"' || ansiC) && i + 1 < cmd.length) { out.push(cmd[++i]); }
+      else if (ch === q) { q = null; ansiC = false; }
+      i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < cmd.length) { out.push(ch, cmd[++i]); i += 1; continue; }
+    if (ch === "'" || ch === '"') {
+      ansiC = ch === "'" && i > 0 && cmd[i - 1] === '$';
+      q = ch;
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+    if (ch === '<' && cmd[i + 1] === '<' && cmd[i + 2] !== '<' && (i === 0 || cmd[i - 1] !== '<')) {
+      let j = i + 2;
+      const tabStrip = cmd[j] === '-';
+      if (tabStrip) j += 1;
+      while (j < cmd.length && (cmd[j] === ' ' || cmd[j] === '\t')) j += 1;
+      let delim = '';
+      if (j < cmd.length && (cmd[j] === "'" || cmd[j] === '"')) {
+        const dq = cmd[j++];
+        while (j < cmd.length && cmd[j] !== dq && cmd[j] !== '\n') {
+          if (cmd[j] === '\\' && dq === '"' && j + 1 < cmd.length) j += 1;
+          delim += cmd[j++];
+        }
+        if (cmd[j] === dq) j += 1;
+      } else {
+        while (j < cmd.length && !/[\s;&|<>()'"]/.test(cmd[j])) {
+          if (cmd[j] === '\\' && j + 1 < cmd.length) j += 1;
+          delim += cmd[j++];
+        }
+      }
+      if (delim) {
+        pending.push({ delim, tabStrip });
+        out.push(cmd.slice(i, j));
+        i = j;
+        continue;
+      }
+    }
+    out.push(ch);
+    if (ch === '\n' && pending.length > 0) {
+      i += 1;
+      while (pending.length > 0 && i < cmd.length) {
+        const nl = cmd.indexOf('\n', i);
+        const lineEnd = nl === -1 ? cmd.length : nl;
+        const line = cmd.slice(i, lineEnd);
+        const trimmed = pending[0].tabStrip ? line.replace(/^\t+/, '') : line;
+        if (trimmed === pending[0].delim) {
+          out.push(line);
+          pending.shift();
+        }
+        if (nl !== -1) out.push('\n');
+        i = nl === -1 ? cmd.length : nl + 1;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return out.join('');
+}
+
 export function stripQuotedArgs(cmd) {
   let out = '';
   let q = null;
+  let ansiC = false;
   for (let i = 0; i < cmd.length; i += 1) {
     const ch = cmd[i];
     if (q) {
-      if (ch === '\\' && q === '"' && i + 1 < cmd.length) { i += 1; continue; }
-      if (ch === q) q = null;
+      if (ch === '\\' && (q === '"' || ansiC) && i + 1 < cmd.length) { i += 1; continue; }
+      if (ch === q) { q = null; ansiC = false; }
       out += ' ';
-    } else if (ch === "'" || ch === '"') { q = ch; out += ch; }
-    else out += ch;
+    } else if (ch === "'" || ch === '"') {
+      ansiC = ch === "'" && i > 0 && cmd[i - 1] === '$';
+      q = ch;
+      out += ch;
+    } else out += ch;
   }
   return out;
 }
@@ -77,28 +154,31 @@ function tokenize(text) {
   return out;
 }
 
-function isEphemeralPath(p, wtRoot = null, { allowLogs = false } = {}) {
+function isEphemeralPath(p, wtRoot = null, { allowLogs = false, allowJsonl = false } = {}) {
   const norm = String(p || '').trim().replace(/\\/g, '/');
   if (!norm || norm.startsWith('$') || norm.startsWith('&') || norm === '/dev/null') return true;
   if (allowLogs && /\.log(?:\.\d+)?$/i.test(norm)) return true;
+  if (allowJsonl && /\.jsonl$/i.test(norm)) return true;
   if (!path.isAbsolute(norm)) return false;
   const abs = realOr(norm);
   if (wtRoot && (abs === wtRoot || abs.startsWith(`${wtRoot}${path.sep}`))) return false;
   return [...TMP_BASES].some((b) => abs === b || abs.startsWith(`${b}${path.sep}`));
 }
 
-export function extractRedirTargets(command) {
+export function extractRedirTargets(rawCommand) {
+  const command = stripHeredocBodies(rawCommand);
   const targets = [];
   let q = null;
+  let ansiC = false;
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
     if (q) {
-      if (ch === '\\' && q === '"' && i + 1 < command.length) { i += 1; continue; }
-      if (ch === q) q = null;
+      if (ch === '\\' && (q === '"' || ansiC) && i + 1 < command.length) { i += 1; continue; }
+      if (ch === q) { q = null; ansiC = false; }
       continue;
     }
     if (ch === '\\' && i + 1 < command.length) { i += 1; continue; }
-    if (ch === "'" || ch === '"') { q = ch; continue; }
+    if (ch === "'" || ch === '"') { ansiC = ch === "'" && i > 0 && command[i - 1] === '$'; q = ch; continue; }
     if (ch !== '>' || (i > 0 && command[i - 1] === '&')) continue;
     let j = i + 1;
     if (command[j] === '>') j += 1;
@@ -173,7 +253,8 @@ function collectCommandTargets(seg, unqSeg) {
   return { hasOp, targets };
 }
 
-export function assessBashWriteEscape(command, hookCwd) {
+export function assessBashWriteEscape(rawCommand, hookCwd) {
+  const command = stripHeredocBodies(rawCommand);
   const unquoted = stripQuotedArgs(command);
   const hasRedir = /(?:^|[^0-9&])>{1,2}\s*(?!\/dev\/null\b|&\d)/.test(unquoted);
   const hasMutCmd = MUT_CMD_RE.test(unquoted);
@@ -239,7 +320,7 @@ function classifyReadSegment(tokens) {
       if (a === '-' || (a.startsWith('-') && !/^-[nbsvET]+$/.test(a))) return no;
       if (!a.startsWith('-')) files.push(a);
     }
-    const src = files.filter((f) => !isEphemeralPath(f, null, { allowLogs: true }));
+    const src = files.filter((f) => !isEphemeralPath(f, null, { allowLogs: true, allowJsonl: cmd === 'tail' }));
     return { read: files.length > 0, allowed: files.length > 0, largeDump: src.length > 0, span: src.length > 0 ? Infinity : 0 };
   }
   if (cmd === 'sed') {
@@ -249,7 +330,7 @@ function classifyReadSegment(tokens) {
       || flags.some((a) => !/^-[nEr]+$/.test(a)) || pos.length < 2 || !SED_READ_RE.test(pos[0].trim())) return no;
     const m = pos[0].trim().match(/^(\d+)(?:\s*,\s*(\d+|\$))?p$/);
     const linesPerFile = !m ? Infinity : (!m[2] ? 1 : (m[2] === '$' ? Infinity : Math.max(1, Number(m[2]) - Number(m[1]) + 1)));
-    const src = pos.slice(1).filter((f) => !isEphemeralPath(f, null, { allowLogs: true }));
+    const src = pos.slice(1).filter((f) => !isEphemeralPath(f, null, { allowLogs: true, allowJsonl: cmd === 'tail' }));
     const span = src.length > 0 ? linesPerFile * src.length : 0;
     return { read: true, allowed: true, largeDump: span > 150, span };
   }
@@ -278,7 +359,7 @@ function classifyReadSegment(tokens) {
       files.push(a);
     }
     if (expect || !files.length) return no;
-    const src = files.filter((f) => !isEphemeralPath(f, null, { allowLogs: true }));
+    const src = files.filter((f) => !isEphemeralPath(f, null, { allowLogs: true, allowJsonl: cmd === 'tail' }));
     const totalLines = src.length * lines;
     const largeDump = src.length > 0 && (src.length * bytes > 8192 || (!bytes && totalLines > 120));
     return { read: true, allowed: true, largeDump, span: totalLines };

@@ -25,11 +25,11 @@ const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const PROTECTED_BRANCHES = new Set(['main', 'master']);
 
 export const TIER_RULES = [
-  `仅代码改动任务先只读探查定档（问答/排障/诊断直接按目标执行）：Tier 1 ≤${DEFAULT_LIMIT} 个源文件、单一作用域、大文件改 ≤${DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT} 行 → 主 checkout 做；Tier 2 >${DEFAULT_LIMIT} 个源文件、跨作用域或大文件改 >${DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT} 行 → 进 linked worktree（收口必跑 tier2-verify；2–4 路不相交切片可用 \`pipeline-run.mjs fanout\`）；Tier 3 ≥4 实质任务且 maxWidth≥3 且加速比≥1.6（或 maxWidth≥2 且加速比≥1.8）→ /paseo-pipeline。`,
-  '边界：仅风险操作（部署、生产写入、迁移、push）要用户原话授权与回滚方案，只读诊断默认放开；风险代码（鉴权、并发幂等、schema、资金、外部写入或改弱既有测试）须过 risk-scan + 1 个独立 reviewer（1+1 上限），不升档、不需授权。其余见 ~/.claude/CLAUDE.md。',
+  `仅代码改动任务先只读探查定档（问答/排障/诊断直接按目标执行）：Tier 1 ≤${DEFAULT_LIMIT} 个源文件、单一作用域、大文件改 ≤${DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT} 行 → 主 checkout 做；Tier 2 >${DEFAULT_LIMIT} 个源文件、跨作用域或大文件改 >${DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT} 行 → 进 linked worktree（收口必跑 tier2-verify；并行切片用 \`dispatch-slice\` → \`create_agent\` → \`land-slice\` 或 \`fanout\`）；Tier 3 ≥4 实质任务且 maxWidth≥3 且加速比≥1.6（或 maxWidth≥2 且加速比≥1.8）→ /paseo-pipeline。`,
+  '边界：仅风险操作（部署、生产写入、迁移、push、merge 默认分支）要用户原话授权与回滚方案，只读诊断默认放开；风险代码（鉴权、并发幂等、schema、资金、外部写入或改弱既有测试）用异构 `anchasi` 过 risk-scan + 1 个独立 reviewer（1+1 上限），不升档、不需授权。其余见 ~/.claude/CLAUDE.md。',
 ].join('\n');
 
-const TIER_2_DEF = `Tier 2：>${DEFAULT_LIMIT} 个源文件、跨作用域或大文件改 >${DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT} 行 → 先隔离到 linked worktree；轻会话可自改，重/已压缩/慢规划会话冻结契约后交 gongbu（brief.mjs tier2 / /tier2-handoff → /paseo-handoff），2–4 路不相交切片可用 \`pipeline-run.mjs fanout\` / \`execute --mode light\` 并行，收口必跑 tier2-verify。`;
+const TIER_2_DEF = `Tier 2：>${DEFAULT_LIMIT} 个源文件、跨作用域或大文件改 >${DEFAULT_LARGE_FILE_CUMULATIVE_LIMIT} 行 → 先隔离到 linked worktree；轻会话可自改，重/已压缩/慢规划会话冻结契约后交 gongbu（brief.mjs tier2 / /tier2-handoff → /paseo-handoff），不相交并行切片用 \`pipeline-run.mjs dispatch-slice\` → \`create_agent\` → \`land-slice\`（或预设 manifest 跑 \`fanout\` / \`execute --mode light\`），收口必跑 tier2-verify。`;
 const TIER_3_DEF = 'Tier 3（重契约并发）：高业务不确定性 + 完整 OpenSpec，≥4 实质任务且满足含固定税净加速比与波宽门禁 → /paseo-pipeline；需求已明确的技术波次或审后修复波优先用 `pipeline-run.mjs fanout`。';
 
 export function logHookError(hook, err) {
@@ -370,7 +370,7 @@ function riskStopReason({ hits = [], testMutations = [], caveatRemovals = [] }, 
   return [
     '[tier-gate] 本轮 Tier 1 改动触发风险/断言扫描哨兵：',
     ...details,
-    `风险不自动升档也无需用户授权，但收口前必须完成 \`node "${PIPELINE_HOME}"/pipeline-run.mjs risk-scan ${baseSha || 'HEAD'}\` + 1 次独立异构 reviewer（1+1 上限，可用 \`anchasi\` / \`/paseo-advisor\`）并登记结论：\`node "${PIPELINE_HOME}"/pipeline-run.mjs record-review --mode tier1 --verdict PASS|BLOCKED|HUMAN_ACCEPT --reviewer <id> --sha ${shaArg}\`${dirtyTree ? '（请先 git commit 固化 SHA 再用该 SHA 执行 record-review）' : ''}，在汇报中列出核验结论。`,
+    `风险不自动升档也无需用户授权，但收口前必须完成 \`node "${PIPELINE_HOME}"/pipeline-run.mjs risk-scan ${baseSha || 'HEAD'}\` + 1 次独立异构 reviewer（1+1 上限，用 \`anchasi\` + \`brief.mjs tier2-review\`，禁止内置 \`Agent\`）并登记结论：\`node "${PIPELINE_HOME}"/pipeline-run.mjs record-review --mode tier1 --verdict PASS|BLOCKED|HUMAN_ACCEPT --reviewer <id> --sha ${shaArg}\`${dirtyTree ? '（请先 git commit 固化 SHA 再用该 SHA 执行 record-review）' : ''}，在汇报中列出核验结论。`,
   ].join('\n');
 }
 

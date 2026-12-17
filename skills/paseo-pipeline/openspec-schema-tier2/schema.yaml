@@ -27,4 +27,4 @@ apply:
   requires: [tasks]
   tracks: tasks.md
   instruction: |
-    Implement serial tasks inside a linked worktree (`EnterWorktree` or delegated Paseo worktree). Mark completed tasks `[x]` in `tasks.md`, and pass `node "$PIPELINE_HOME"/pipeline-run.mjs tier2-verify <base> --change-dir openspec/changes/<name>` before merging via `/ship`.
+    Implement serial tasks inside a linked worktree (`EnterWorktree` or delegated Paseo worktree). Mark completed tasks `[x]` in `tasks.md`, and pass `node "$PIPELINE_HOME/pipeline-run.mjs" tier2-verify <base> --change-dir openspec/changes/<name>` before merging via `/ship`.

@@ -12,7 +12,7 @@ openspec/changes/<name>/
   tasks.md
 ```
 
-**Fast Path:** Skip Tier 3 `SKILL.md` (`proposal.md`/`acceptance.md` omitted). In a worktree, run `prepare-author <dir> --schema paseo-tier2 --scaffold --hydrate`. Emergent slices: `pipeline-run.mjs dispatch-slice` (radar + scope lock + workspace + JIT brief) → `mcp__paseo__create_agent` + `land-slice`; planned 2–4 disjoint slices: `fanout` or `execute --mode light`. Optional `.paseo/harness.json` declares domain tests, invariants & risk paths.
+**Fast Path:** Skip Tier 3 `SKILL.md` (`proposal.md`/`acceptance.md` omitted). Run `prepare-author <dir> --schema paseo-tier2 --scaffold --hydrate` in worktree. Parallel: emergent `<=5`-file disjoint slices use `dispatch-slice` (radar+guard+workspace+JIT brief; auto-bases on feature branch) -> `create_agent` -> `land-slice` (lands to feature branch); planned 2–4 disjoint slices use `fanout` or `execute --mode light`. Optional `.paseo/harness.json` configures domain verify, invariants & risk paths.
 
 ## spec.md & tasks.md
 - `spec.md`: `## Purpose` (50+ chars, new only) + `## ADDED | MODIFIED | REMOVED Requirements`; `### Requirement:` (SHALL) + `#### Scenario: SCEN-<CAP>-NN <title>` (`WHEN`/`THEN`, `path:line`).
@@ -21,6 +21,6 @@ openspec/changes/<name>/
 ## Check, Delivery & Archive
 1. `openspec validate <name> --strict` exits 0 before coding.
 2. Precheck: `tier2-verify.mjs <base> --working-tree` (`radar`); close: `tier2-ship <base> [--auto-review]` / `land-slice` (runs invariants + narrow Red-Proof, `--ff-only` merges, and auto-runs `openspec archive <name> -y`).
-3. After `/ship`, confirm auto-archive on `<default>` and start a fresh session (Session Reset around ~130K before ~167K auto-compaction).
+3. After `/ship`, confirm auto-archive on `<default>` and start a fresh session (before `autoCompactWindow - 33K` or ≥2 worktree compactions).
 
 Scales to Tier 3 (`tasks >= 4` and (`maxWidth >= 3`, `weightedSpeedup >= 1.6` or `maxWidth >= 2`, `weightedSpeedup >= 1.8`)): set `schema: paseo-pipeline` in `.openspec.yaml`, add `Depends on:` + `proposal.md`, run `acceptance sync` + `/paseo-pipeline` (`fanout` handles 2–4 bounded disjoint slices).

@@ -13,16 +13,16 @@
 在全局指令 [`~/.claude/CLAUDE.md`](file:///Users/hobart/.claude/CLAUDE.md) 及其演进实践（如 [`CLAUDE.md.bak-20261120`](file:///Users/hobart/.claude/CLAUDE.md.bak-20261120) 与配套专业技能）中，沉淀了四条对任何研发场景都直接有效的原则：
 
 1. **第一性原理与“现象 / 根因 / 真实目标”三元对齐（Root-Cause First）**：
-   - 动手修改前，必须先厘清 **`Symptom（现象）/ Root Cause（根因）/ Real Goal（真实目标）`**。如果需求把“症状”当成了“根因”，或把“某种实现手段”当成了“最终目标”，AI 必须当场指明，变更范围须经确认——绝不顺着错误前提盲目写代码。
+   - 动手修改前，必须先用一句话对齐 **`Symptom（现象）/ Root Cause（根因）/ Real Goal（真实目标）`**；日常问答/分析/排障默认为零仪式 **Tier 0**，直接以一手证据给判断，不自动切换为写码流程。如果需求把“症状”当成了“根因”，或把“某种实现手段”当成了“最终目标”，AI 必须当场指明，变更范围须经确认——绝不顺着错误前提盲目写代码。
    - **排障铁律（[`diagnosing-bugs`](file:///Users/hobart/.claude/skills/diagnosing-bugs/SKILL.md)）**：禁止“盯着静态源码空想根因”，强调 **Goal-First + 一手实证**。遇到复杂故障第一步是构建 **Tight Red-Capable Feedback Loop**（能在几秒内稳定复现精确症状的脚本或测试），没有可复现的红灯指令前，禁止提出修复假说；涉及机制或设计缺陷时，必须先画清状态的**入口、出口与恢复路径**，再动单点代码。
 2. **三方案推荐 + 最强反对意见（3 Options + Steelman Counter-Argument）**：
-   - 面对新机制引入、高风险改动或 Tier 2+ 架构设计时，先提 `≤3` 个真正会改变技术路径的关键问题，随后**给出 3 个具体可行方案 → 明确标注推荐方案 → 必须附上针对推荐方案的“最强反对意见（Strongest Counter-Argument）”**。
+   - 面对新机制引入、高风险改动或 Tier 2+ 架构设计时，先提 `≤3` 个真正会改变技术路径的关键问题，随后**给出 3 个具体可行方案 → 明确标注推荐方案 → 必须附上针对推荐方案的“最强反对意见（Strongest Counter-Argument）”**。用户一旦选定方案即等同批准按对应 Tier 执行，不再额外追问“是否确认设计文档”。
    - **为什么必须强制附带“最强反对意见”？** 大模型天生存在“讨好型/证实偏见（Sycophancy）”，不要求自我反驳时，它会把推荐方案论证得毫无破绽；只有强制它以最苛刻对手视角挑刺，才能在动笔前把隐含假设、边界代价与后期返工风险拍在桌面上。
 3. **封闭式人类停靠点（Closed Stop Points）与授权边界分离**：
    - 需要人类决策的停靠点收束为封闭清单：**技术选型（Pick an option）、不可逆高危操作（部署、生产写入、数据库迁移、`git push`、Git 历史改写、删分支、`rm -rf`）、上线前复现门禁（Deploy gate）、合入默认主干（CP-2）与范围膨胀（新机制或 Diff >30%）**。
-   - 清单之外（如非默认分支 Worktree 内本地提交、读取与本地测试）全部默认放行，避免频繁打断研发节奏。
+   - 清单之外（如非默认分支 Worktree 内本地提交、`dispatch-slice`/`land-slice` 回合特性分支、读取与本地测试）全部默认放行，避免频繁打断研发节奏。
 4. **常驻提示极简化，专项流程按需外置（Progressive Disclosure）**：
-   - 全局 `CLAUDE.md` 从早期的 40–60+ 行一路精简到如今的 **23 行**。核心理念：**常驻上下文只保留每一轮都必须遵守的刚性红线与路由索引**，把重度的需求访谈（`/brainstorming`、`/grilling`）、故障诊断（`/diagnosing-bugs`）、并发流水线（`/paseo-pipeline`）和前端交付（`/paseo-ui`）全部分离为按需加载的模块化技能，消除每天白烧固定前缀 Token 的浪费。
+   - 全局 `CLAUDE.md` 将常驻高频的**思维对齐 + 排障铁律 + 封闭停靠点 + 风险与分级索引**收束在 `~40` 行（`< 5.8KB`）内，同时把重度的需求访谈（`/brainstorming`、`/grilling`）、Tier 2 并行命令（[`tier2-contract.md`](file:///Users/hobart/Codex/paseo-skills/docs/tier2-contract.md)）和并发流水线（`/paseo-pipeline`）全部外置为按需指针，兼顾规则遵从度与低前缀 Token 税。
 
 ### 0.2 北极星架构公式与四层全景
 
@@ -32,7 +32,7 @@
 ```mermaid
 flowchart TB
   subgraph L1["Layer 1: 提示词与单一真源层"]
-    CLAUDE["全局指令 CLAUDE.md (23行刚性红线) + 按需专业 Skills"]
+    CLAUDE["全局指令 CLAUDE.md (~40行思维+红线) + 按需专业 Skills"]
     CFG["权限白名单 settings.json + 角色与模型热插拔配置"]
   end
 
@@ -163,6 +163,7 @@ flowchart LR
 | **[ADR-0010](file:///Users/hobart/Codex/paseo-skills/docs/adr/0010-deterministic-supervisor-oracle-fidelity-and-signal-calibration.md)** | 确定性调度监督与预言信号校准 | 落地事件驱动 [`executor.mjs`](file:///Users/hobart/Codex/paseo-skills/skills/paseo-pipeline/lib/executor.mjs)、[`oracle-check.mjs`](file:///Users/hobart/Codex/paseo-skills/skills/paseo-pipeline/lib/oracle-check.mjs) 预言检查与 `--light` 门禁校准。 |
 | **[ADR-0011](file:///Users/hobart/Codex/paseo-skills/docs/adr/0011-continuous-supervisor-cache-first-briefs-and-pretool-boundaries.md)** | 连续监督、缓存优先 Brief 与 PreTool 隔离 | 消灭 Wave 屏障、新增 0-Token 自愈（自动提交/水合/漂移同步）、三层缓存优先 Brief 与 `paseo-task-guard.json` PreToolUse 作用域硬锁。 |
 | **[ADR-0012](file:///Users/hobart/Codex/paseo-skills/docs/adr/0012-orthogonal-delivery-and-lightweight-concurrency.md)** | 正交严谨性、Diff 半径校准与轻量并发 | 确立大文件 Diff 半径（`≤40/80`）、默认开启快速 Red-Proof、`1+1` 台账锁、多 Worktree `radar` 碰撞检测与 Net-ROI `fanout`。 |
+| **[ADR-0013](file:///Users/hobart/Codex/paseo-skills/docs/adr/0013-fast-feedback-living-specs-and-emergent-slices.md)** | 快速反馈、Living Specs 与涌现切片交付 | 统一 `tier2-ship`/`dispatch-slice`/`land-slice` 涌现切片闭环、48KB `Read` 与动态上下文水位线、heredoc 安全提交、`1+1` 超时切换免扣额度及重压缩防护闭环。 |
 
 ### 4.2 新规则/新工具合入前的“五问准入门禁”（5-Question Fitness Gate）
 
@@ -187,7 +188,7 @@ flowchart LR
 
 | 领域 | 实证富有成效的举措 ✅（强烈推荐团队借鉴） | 无效或过度设计的举措 ❌（已删减/重构，切勿照搬） |
 | :--- | :--- | :--- |
-| **提示词与决策** | **三元对齐（现象/根因/目标）+ 三方案附最强反对意见 + Tight Red Loop 排障**；常驻 `CLAUDE.md` 保持 23 行极简。 | 把所有流程、案例、角色细节全部堆进全局 `CLAUDE.md`（每天固定白烧几千前缀 Token，且稀释核心指令注意力）。 |
+| **提示词与决策** | **三元对齐（现象/根因/目标）+ 三方案附最强反对意见 + Tight Red Loop 排障 + 封闭停靠点**；常驻 `CLAUDE.md` 收束在 `~40` 行（`<5.8KB`）。 | 把所有流程、案例、角色细节全部堆进全局 `CLAUDE.md`（每天固定白烧几千前缀 Token），或过度削减认知原则导致模型回退到“不思考直接改”。 |
 | **分级与路由** | **Recon-First + Tier 0–3 渐进分档 + `handoff`/`fanout`**；用真实文件/作用域/Net-ROI（`maxWidth ≥ 3 && weightedSpeedup ≥ 1.6` 或 `maxWidth ≥ 2 && weightedSpeedup ≥ 1.8`）路由。 | **对话文本 `TIER-PLAN` 声明解析**（受 JSONL 刷盘竞态和代码块误匹配频频误杀，ADR-0002 已废弃）& **凑文档任务进 Tier 3**（曾导致 16 行改动跑 90 分钟）。 |
 | **多 Agent 编排** | **异构认知分工**（Gemini 调研/文档 → Claude 契约 → Flash 切片施工 → Codex+GPT 独立审查）；**Frontier 无屏障并发 + 单切片闭环 + 串行 `merge-task`**。 | **独立状态机账本 `run-state.json` + 租约锁 + 逐任务前测/后审/Wave 屏障**（69 行实现耗 14 个 Agent；账本极易与 Git 分裂，已全部删除回归 Git 真源）& **Merge Train 批量合流**（实测单写者串行合流边际成本仅 10.6%–18.7%，不值得维护二分回滚）。 |
 | **SDD 契约** | **Stage 0/1/2 作者上下文物理隔离** + **`tasks.md` 独占 `Verify` 并编译 `acceptance.md`** + **Wave 0 `Kind: skeleton` 代码契约**。 | **在 Markdown 里手抄全量 TS 接口** + **在写行为 Spec 阶段强逼先编造测试命令** + **靠人工回填 `acceptance.md` 表格**。 |

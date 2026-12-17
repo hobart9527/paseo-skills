@@ -758,12 +758,18 @@ test('compactCount tracks worktree compactions, surfaces PIPELINE_HOME, and asks
   assert.equal(writeProbe(srcFile).stdout.trim(), '');
   assert.equal(writeProbe(path.join(wt, 'src', 'other.js')).stdout.trim(), '');
 
-  // Compact #3 in the SAME already-approved worktree does NOT re-nag
+  // Compact #3 in the SAME already-approved worktree does NOT re-nag, while Compact #4 (approvedAt + limit) re-arms ask
   const c3 = compact();
   assert.match(c3.stdout, /累计压缩 3 次/);
   assert.equal(writeProbe(srcFile).stdout.trim(), '');
 
-  // Switching to a second unapproved worktree without handoff-progress.md asks once, then bypasses once handoff-progress.md exists
+  const c4 = compact();
+  assert.match(c4.stdout, /累计压缩 4 次/);
+  const ask4 = JSON.parse(writeProbe(srcFile).stdout);
+  assert.equal(ask4.hookSpecificOutput.permissionDecision, 'ask');
+  assert.match(ask4.hookSpecificOutput.permissionDecisionReason, /累计压缩 4 次/);
+
+  // Writing handoff-progress.md in a second unapproved worktree is exempt, and does NOT silence worktree_compact_heavy on source writes
   const wt2 = `${root}-cmp2`;
   git(root, 'worktree', 'add', '-q', '-b', 'feat/cmp-heavy-2', wt2);
   t.after(() => fs.rmSync(wt2, { recursive: true, force: true }));
@@ -771,28 +777,10 @@ test('compactCount tracks worktree compactions, surfaces PIPELINE_HOME, and asks
   fs.mkdirSync(path.dirname(srcFile2), { recursive: true });
   fs.writeFileSync(srcFile2, 'export const c = 3;\n');
 
+  assert.equal(writeProbe(path.join(wt2, 'handoff-progress.md')).stdout.trim(), '');
   const ask3 = JSON.parse(writeProbe(srcFile2).stdout);
   assert.equal(ask3.hookSpecificOutput.permissionDecision, 'ask');
-  assert.match(ask3.hookSpecificOutput.permissionDecisionReason, /累计压缩 3 次/);
-
-  fs.writeFileSync(path.join(wt2, 'handoff-progress.md'), '# Progress\n');
-  assert.equal(writeProbe(srcFile2).stdout.trim(), '');
-
-  // Stale handoff-progress.md (mtime < compactAt) must NOT bypass worktree_compact_heavy until refreshed post-compact
-  const wt3 = `${root}-cmp3`;
-  git(root, 'worktree', 'add', '-q', '-b', 'feat/cmp-heavy-3', wt3);
-  t.after(() => fs.rmSync(wt3, { recursive: true, force: true }));
-  const staleHandoff = path.join(wt3, 'handoff-progress.md');
-  fs.writeFileSync(staleHandoff, '# Old Batch Progress\n');
-  const past = new Date(Date.now() - 120_000);
-  fs.utimesSync(staleHandoff, past, past);
-  const srcFile3 = path.join(wt3, 'src', 'app3.js');
-  fs.mkdirSync(path.dirname(srcFile3), { recursive: true });
-  fs.writeFileSync(srcFile3, 'export const d = 4;\n');
-  const staleAsk = JSON.parse(writeProbe(srcFile3).stdout);
-  assert.equal(staleAsk.hookSpecificOutput.permissionDecision, 'ask');
-  fs.writeFileSync(staleHandoff, '# Fresh Post-Compact Progress\n');
-  assert.equal(writeProbe(srcFile3).stdout.trim(), '');
+  assert.match(ask3.hookSpecificOutput.permissionDecisionReason, /累计压缩 4 次/);
 });
 
 test('tier2-verify auto-appends package test suite on persistence changes when Verify is narrow', (t) => {

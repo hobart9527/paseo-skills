@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runGit, repoTopLevel, primaryWorktree, defaultBranchOf, listWorktreesMaybe, gitDirOf, resolveCommit, detectWorktreeOverlaps } from './git.mjs';
-import { normalizeRelPath, writeTaskGuard, clearTaskGuard } from './hook-core.mjs';
+import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard } from './hook-core.mjs';
 import { IMPLEMENTER_ROLES } from './roles.mjs';
 import { discoverIncrementalVerifyCommands } from './verify-runner.mjs';
 import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, walkRepoFiles } from './code-context.mjs';
@@ -29,7 +29,7 @@ function buildSliceBrief({ slug, goal, branch, baseBranch, scopes, verifyCommand
     '- Stay strictly inside your Write scope and this linked worktree; never edit the primary checkout or probe hook/guard configs (`paseo-task-guard.json`, `~/.paseo`).',
     '- Prefer parallel native `Read`/`Grep`/`Glob` over `Bash` `grep`/`rg`/`find`/`cat`/`sed`.',
     '- Write/update narrow tests covering your behavioral changes; never weaken assertions or skip tests. If contract-compliant changes break tests outside Write scope, commit valid in-scope work (report `PARTIAL`/`BLOCKED` if Verify fails) and list the exact out-of-scope failing tests.',
-    `- Run \`node "$PIPELINE_HOME"/pipeline-run.mjs tier2-verify ${baseBranch} --working-tree --fast\` while iterating (chain separate test scripts serially, never in parallel ` + '`Bash` calls that share/clean test DBs), then commit cleanly before replying.',
+    '- Run `node "$PIPELINE_HOME/pipeline-run.mjs" tier2-verify ' + baseBranch + ' --working-tree --fast` while iterating (chain separate test scripts serially, never in parallel `Bash` calls that share/clean test DBs), then commit cleanly (`git commit -m` or `-F - <<\'EOF\'`) before replying.',
     '- Do NOT merge to main or spawn nested child agents; return concise summary + commit SHA + Verify output.',
     ...(repoMap ? ['', '## Living Repo Map', repoMap] : []),
     ...(scopeOutline ? ['', '## Scope Symbol Outline', scopeOutline] : []),
@@ -50,7 +50,10 @@ export function dispatchSlice({
   const root = repoTopLevel(path.resolve(cwd));
   if (!root) return { ok: false, code: 3, stage: 'validate', error: `not a git repository: ${cwd}` };
   const originRoot = primaryWorktree(root) || root;
-  const baseBranch = base || defaultBranchOf(originRoot) || 'main';
+  const defBranch = defaultBranchOf(originRoot) || 'main';
+  const callerBranch = root !== originRoot ? readWorktreeBranch(gitDirOf(root)) : null;
+  const defaultBase = callerBranch && !callerBranch.startsWith('slice/') && callerBranch !== defBranch ? callerBranch : defBranch;
+  const baseBranch = base || defaultBase;
   if (!resolveCommit(originRoot, baseBranch)) return { ok: false, code: 3, stage: 'validate', error: `cannot resolve base ref "${baseBranch}"` };
 
   const radar = detectWorktreeOverlaps({ cwd: originRoot, base: baseBranch, targetFiles: scopes });
@@ -119,7 +122,12 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
   const root = repoTopLevel(path.resolve(cwd));
   if (!root) return { ok: false, code: 3, stage: 'git', error: `not a git repository: ${cwd}` };
   const originRoot = primaryWorktree(root) || root;
-  const baseBranch = base || defaultBranchOf(originRoot) || 'main';
+  const defBranch = defaultBranchOf(originRoot) || 'main';
+  const callerBranch = root !== originRoot ? readWorktreeBranch(gitDirOf(root)) : null;
+  const inferredBase = callerBranch && callerBranch !== branch && !callerBranch.startsWith('slice/') && callerBranch !== defBranch
+    ? callerBranch
+    : defBranch;
+  const baseBranch = base || inferredBase;
   const wtRaw = listWorktreesMaybe(originRoot).find((w) => w.branch === branch)?.path || null;
   const wtCwd = wtRaw ? fs.realpathSync(wtRaw) : originRoot;
   const verifyList = (Array.isArray(verify) ? verify : [verify]).filter(Boolean);

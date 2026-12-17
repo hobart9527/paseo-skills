@@ -30,7 +30,7 @@ const USAGE = {
   'land-slice': 'land-slice <branch> [--base main] [--verify <cmd>]... [--auto-verify] [--auto-review] [--cleanup] [--no-archive] [--timeout ms] [--cwd <dir>] [--json]',
   brief: 'brief <recon|author|revise|r0|final|tester|worker|reviewer|tier2|tier2-review> --change <name> --repo <path> [--task <id>] [--base <sha>] [--goal <text>] [--json]',
   'worker-check': 'worker-check <change-dir> <task-id> [--timeout ms] [--allow-test-infra] [--static-check <cmd>]',
-  'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--no-red-proof] [--strict-oracle] [--mutate] [--no-mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
+  'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--strict-scope] [--no-fail-fast] [--red-proof] [--no-red-proof] [--strict-oracle] [--mutate] [--no-mutate] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
   'oracle-check': 'oracle-check <base> [--head HEAD] [--verify <cmd>]... [--mutate] [--max-mutants N] [--strict] [--cwd <dir>] [--json]',
   'repo-map': 'repo-map [--cwd <dir>] [--write] [--json]',
   'escalate-tier2': 'escalate-tier2 [<slug>] [--into <worktree>] [--branch <name>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]',

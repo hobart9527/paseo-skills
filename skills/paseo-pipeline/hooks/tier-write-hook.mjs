@@ -16,16 +16,6 @@ const isHeavyWorktreeExempt = (rel) => !rel || rel.startsWith('..') || path.isAb
   || rel === 'openspec' || rel.startsWith('openspec/') || rel === '.superpowers' || rel.startsWith('.superpowers/')
   || rel.toLowerCase().endsWith('.md');
 
-function hasHandoffProgress(wtInfo, compactAt = 0) {
-  for (const fp of [path.join(wtInfo.wtRoot, 'handoff-progress.md'), wtInfo.gitDir && path.join(wtInfo.gitDir, 'handoff-progress.md')].filter(Boolean)) {
-    try {
-      const st = fs.statSync(fp);
-      if (st.isFile() && (!(typeof compactAt === 'number' && compactAt > 0) || st.mtimeMs + 50 >= compactAt)) return true;
-    } catch {}
-  }
-  return false;
-}
-
 const emit = (permissionDecision, permissionDecisionReason) => console.log(JSON.stringify({
   hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision, permissionDecisionReason },
 }));
@@ -63,7 +53,8 @@ async function assessHeavyWorktreeWrite(wtInfo, sessionId) {
   const state = sFile ? readJsonObject(sFile) : null;
   const meta = state?.__meta && typeof state.__meta === 'object' && !Array.isArray(state.__meta) ? state.__meta : null;
   const count = Number.isInteger(meta?.compactCount) ? meta.compactCount : 0;
-  if (!meta || count < limit || hasHandoffProgress(wtInfo, meta.compactAt) || Number(meta.compactApproved?.[wtInfo.wtRoot] ?? 0) > 0) return;
+  const approvedAt = Number(meta?.compactApproved?.[wtInfo.wtRoot] ?? 0);
+  if (!meta || count < limit || (approvedAt > 0 && count < approvedAt + limit)) return;
 
   const prevAsked = meta.compactAsked?.[wtInfo.wtRoot];
   if (prevAsked && prevAsked.count <= count && typeof prevAsked.file === 'string' && fileSig(prevAsked.file) !== prevAsked.sig) {
@@ -90,7 +81,7 @@ async function assessHeavyWorktreeWrite(wtInfo, sessionId) {
     '重/已压缩会话禁止无契约硬扩或连写业务代码；请先暂停业务编码：',
     '- 先将已完成改动做本地 checkpoint commit，把进展与验证命令写入 `handoff-progress.md`，并冻结或更新 OpenSpec Tier 2 契约。',
     `- 如需继续拆片，使用 \`node "${PIPELINE_HOME}/pipeline-run.mjs" dispatch-slice ...\` 准备独立 worktree 并通过 \`mcp__paseo__create_agent\` 派发干净切片，或在确认无并发写者后再由干净会话接力（切勿在同一脏 worktree 并发派发多个写者）。`,
-    '- 只有用户在确认框明确放行时，才继续在本重上下文中写入源码（`openspec/` 与 `*.md` 交接/契约文件随时放行）。',
+    '- 只有用户在确认框明确放行时，才继续在本重上下文中写入源码（每次放行维持到再压缩 2 次为止；`openspec/` 与 `*.md` 交接/契约文件随时放行）。',
   ].join('\n'));
 }
 

@@ -291,6 +291,20 @@ test('11. dispatchSlice defaults to MCP-ready workspace + payload (notifyOnFinis
   assert.equal(dispatched, 1);
   assert.equal(cliOut.dispatchMode, 'cli');
   assert.equal(cliOut.agentId, 'agt_cli999');
+
+  // Inside a linked feature branch worktree without explicit --base, dispatchSlice defaults base to the feature branch (not main)
+  const featWt = path.join(path.dirname(repo), `${path.basename(repo)}-feat`);
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/parent-branch', featWt, 'main');
+  const featSlice = dispatchSlice({
+    slug: 'nested-base',
+    goal: 'branch off feature',
+    scope: 'src/app.mjs',
+    allowOverlap: true,
+    prepareOnly: true,
+    cwd: featWt,
+  });
+  assert.equal(featSlice.ok, true);
+  assert.equal(featSlice.base, 'feat/parent-branch');
 });
 
 test('6. Step 2: .paseo/harness.json drives domains, invariants, full suite, riskPaths, and tree-hash receipt cache', (t) => {
@@ -353,7 +367,7 @@ test('6. Step 2: .paseo/harness.json drives domains, invariants, full suite, ris
   assert.equal(data2.verifyCached, true, 'identical tree hash must reuse cached verify receipt');
 });
 
-test('7. Step 2: delivery-anchored review budget resets when merge-base advances', (t) => {
+test('7. Step 2: delivery-anchored review budget resets when merge-base advances and waives aborted hung reviewers', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-revb-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const common = {
@@ -364,6 +378,24 @@ test('7. Step 2: delivery-anchored review budget resets when merge-base advances
   assert.equal(checkAndTrackReviewBudget({ ...common, baseSha: 'aaa111', title: 'rev 2' }).denied, null);
   assert.ok(checkAndTrackReviewBudget({ ...common, baseSha: 'aaa111', title: 'rev 3' }).denied, '3rd dispatch on same delivery must be denied');
   assert.equal(checkAndTrackReviewBudget({ ...common, baseSha: 'bbb222', title: 'next slice rev 1' }).denied, null, 'advancing merge-base must reset budget cleanly');
+
+  // Cancelled/hung anchasi after >4 min without verdict must not charge the 1+1 budget
+  const enc = 'repo-wt-b';
+  const agentDir = path.join(tmp, 'agents', enc);
+  fs.mkdirSync(agentDir, { recursive: true });
+  const createdMs = 1_700_000_000_000;
+  fs.writeFileSync(path.join(agentDir, 'agt_hung.json'), JSON.stringify({
+    id: 'agt_hung', provider: 'codex', model: 'gpt', title: 'Tier 2 Review hung',
+    labels: { 'pipeline.role': 'anchasi' },
+    lastStatus: 'cancelled', attentionReason: 'cancelled',
+    createdAt: new Date(createdMs).toISOString(),
+    lastActivityAt: new Date(createdMs + 300_000).toISOString(),
+  }));
+  const wtB = { targetDir: '/repo/wt-b', branch: 'feat/failover', phase: 'tier2', paseoHomeFn: () => tmp, cacheDirPath: tmp, now: createdMs };
+  assert.equal(checkAndTrackReviewBudget({ ...wtB, baseSha: 'ccc111', provider: 'codex/gpt', title: 'Tier 2 Review hung' }).denied, null);
+  assert.equal(checkAndTrackReviewBudget({ ...wtB, baseSha: 'ccc111', provider: 'antigravity/gemini-4-neon-high', title: 'Tier 2 failover 1', now: createdMs + 310_000 }).denied, null);
+  assert.equal(checkAndTrackReviewBudget({ ...wtB, baseSha: 'ccc111', provider: 'antigravity/gemini-4-neon-high', title: 'Tier 2 delta 2', now: createdMs + 600_000 }).denied, null, 'cancelled >4m reviewer without verdict must waive slot');
+  assert.ok(checkAndTrackReviewBudget({ ...wtB, baseSha: 'ccc111', provider: 'antigravity/gemini-4-neon-high', title: 'Tier 2 round 3', now: createdMs + 900_000 }).denied, '3rd completed slot must still deny');
 });
 
 test('8. Step 3: dispatch-slice blocks overlap (exit 40), prepares warm guarded slice, and land-slice lands with cleanup', (t) => {
@@ -544,4 +576,18 @@ test('11. dispatchSlice defaults to MCP-ready workspace + payload (notifyOnFinis
   assert.equal(dispatched, 1);
   assert.equal(cliOut.dispatchMode, 'cli');
   assert.equal(cliOut.agentId, 'agt_cli999');
+
+  // Inside a linked feature branch worktree without explicit --base, dispatchSlice defaults base to the feature branch (not main)
+  const featWt = path.join(path.dirname(repo), `${path.basename(repo)}-feat`);
+  sh(repo, 'worktree', 'add', '-q', '-b', 'feat/parent-branch', featWt, 'main');
+  const featSlice = dispatchSlice({
+    slug: 'nested-base',
+    goal: 'branch off feature',
+    scope: 'src/app.mjs',
+    allowOverlap: true,
+    prepareOnly: true,
+    cwd: featWt,
+  });
+  assert.equal(featSlice.ok, true);
+  assert.equal(featSlice.base, 'feat/parent-branch');
 });

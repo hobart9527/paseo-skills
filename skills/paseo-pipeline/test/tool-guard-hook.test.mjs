@@ -891,6 +891,7 @@ test('Bash file-read guard: allows logs, /tmp, small bounded slices, rg/grep/git
     "sed -i 's/a/b/' src/a.js",
     'cat <<EOF\nhello\nEOF',
     'cat > /tmp/out.txt <<EOF\nhi\nEOF',
+    'tail -n 150 logs/harness-metrics.jsonl',
     'echo hello',
   ];
   for (const command of allowed) {
@@ -921,6 +922,34 @@ test('Bash write-escape guard: allows git commit with Co-Authored-By angle brack
     },
   });
   assert.deepEqual(okCommit, {});
+
+  const okHeredocCommit = guard({
+    tool_name: 'Bash',
+    cwd: wt,
+    tool_input: {
+      command: "git add src/allowed.ts && git commit -F - <<'EOF'\nfix(demo): strip heredoc angle brackets\n\n- Keep rm/patch mentions harmless in commit body\n\nPipeline-Role: gongbu\nCo-Authored-By: Claude Code <noreply@anthropic.com>\nEOF\ngit log --oneline -1",
+    },
+  });
+  assert.deepEqual(okHeredocCommit, {});
+
+  const okAnsiCCommit = guard({
+    tool_name: 'Bash',
+    cwd: wt,
+    tool_input: {
+      command: "git commit -m $'fix: esc quote \\'ok\\'' -m $'Co-Authored-By: Claude Code <noreply@anthropic.com>'",
+    },
+  });
+  assert.deepEqual(okAnsiCCommit, {});
+
+  const badHeredocOpenerRedir = guard({
+    tool_name: 'Bash',
+    cwd: wt,
+    tool_input: {
+      command: "cat <<'EOF' > src/forbidden.ts\nhello\nEOF",
+    },
+  });
+  assert.equal(badHeredocOpenerRedir.permissionDecision, 'deny');
+  assert.match(badHeredocOpenerRedir.permissionDecisionReason, /Write scope/);
 
   const badRedir = guard({
     tool_name: 'Bash',
