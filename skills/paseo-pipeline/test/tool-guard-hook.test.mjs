@@ -859,6 +859,8 @@ test('Bash file-read guard: denies unbounded cat and oversized sed -n/head/tail 
     'head -100 src/a.js && tail -100 src/a.js',
     "sed -n '1,100p' src/a.js && sed -n '1,100p' src/b.js",
     'echo "--- a.js" && sed -n 1,20p src/a.js ; cat src/b.js',
+    'cat src/a.js | head -n 80',
+    "sed -n '1,260p' src/a.js | head -40",
   ];
   for (const command of denied) {
     const out = guard({ tool_name: 'Bash', tool_input: { command } });
@@ -872,6 +874,7 @@ test('Bash file-read guard: allows logs, /tmp, small bounded slices, rg/grep/git
     'tail -80 /tmp/server-final.log',
     "sed -n '18,36p' /tmp/t2.log",
     'cat /tmp/out.log',
+    'cat /tmp/out.log | head -n 80',
     'tail -200 var/server.log',
     'head -n 80 src/a.js',
     'tail -120 src/a.js',

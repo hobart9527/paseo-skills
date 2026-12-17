@@ -46,7 +46,7 @@ test('reviewer leads with conformance and preserves bounded advisory framing', (
 
 test('worker prompt keeps task-local scope, ceshi immutability and worker-check', () => {
   const worker = read('templates/worker.md');
-  for (const token of ['Write scope', 'frozen Verify', 'write tests and implementation', 'environment fault, not a test result', 'Cannot find package', 'worker-check', 'ceshi', 'Pipeline-Author']) assert.ok(worker.includes(token), token);
+  for (const token of ['Write scope', 'frozen Verify', 'write tests and implementation', 'environment fault, not a test result', 'Cannot find package', 'worker-check', 'ceshi', 'Pipeline-Author', 'out-of-scope', 'tier-write-hook', 'share/clean test DBs']) assert.ok(worker.includes(token), token);
   assert.ok(worker.length < 4000, `worker.md is ${worker.length} chars`);
 });
 

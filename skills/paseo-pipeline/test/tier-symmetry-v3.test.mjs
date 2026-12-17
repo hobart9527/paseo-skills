@@ -322,8 +322,17 @@ test('P1 tier-session-hook emits worktree compact redline without main-session t
   assert.equal(compact.status, 0);
   assert.match(compact.stdout, /\[worktree-compact\]/);
   assert.match(compact.stdout, /git commit -m\/-F/);
+  assert.match(compact.stdout, /当前第 1\/2 次压缩，未达收口上限可继续完成当前切片/);
   assert.match(compact.stdout, /2 次压缩/);
   assert.doesNotMatch(compact.stdout, /分级规则·会话级/);
+
+  const compact2 = spawnSync(process.execPath, [SESSION_HOOK], {
+    input: JSON.stringify({ source: 'compact', cwd: wt, session_id: 's-t2-ag' }),
+    encoding: 'utf8',
+    env,
+  });
+  assert.equal(compact2.status, 0);
+  assert.match(compact2.stdout, /当前第 2\/2 次压缩，已达收口上限/);
 });
 
 test('P1 tier-gate blocks giant >=800-line files and >5 test blast files', (t) => {

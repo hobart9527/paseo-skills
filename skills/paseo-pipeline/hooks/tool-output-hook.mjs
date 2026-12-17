@@ -16,9 +16,16 @@ const SPILL_TTL_MS = 24 * 60 * 60 * 1000;
 const SUPPORTED_TOOLS = new Set(['Bash', 'Read', 'Grep']);
 const COMPACT_RESET_TOKENS = 70_000;
 const READ_REPEAT_WARN_COUNT = 4;
+const BASH_SEARCH_WARN_COUNT = 6;
 const BASH_READ_CMD_RE = /(?:^|[;&|(\s])(?:sed|cat|rg|grep|head|tail)\b/;
+const BASH_SEARCH_LEAD_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(?:rg|grep|find)\b/;
 const FAILURE_LINE_RE = /(?:✖|✗|FAIL\b|FAILED\b|ERROR\b|AssertionError|TypeError|ReferenceError|SyntaxError|Traceback|panic:|error TS\d+|BLOCK\b|npm ERR!|ELIFECYCLE|exit code [1-9])/i;
 const PASSING_NOISE_RE = /^\s*(?:✔|✓|PASS\b|ok \d+|--- PASS:)/;
+
+function isBashSearchCommand(command) {
+  if (typeof command !== 'string' || !command.trim()) return false;
+  return command.split(/&&|;|\n/).some((seg) => BASH_SEARCH_LEAD_RE.test(seg.trim()));
+}
 
 const defaultSpillDir = () => process.env.PIPELINE_TOOL_OUT_DIR || path.join(os.tmpdir(), 'paseo-tool-out');
 
@@ -44,9 +51,10 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
   const warnTokens = envThreshold('PIPELINE_IN_TURN_WARN_TOKENS');
   const stopTokens = envThreshold('PIPELINE_IN_TURN_STOP_TOKENS');
   const isRead = toolName === 'Read' && typeof toolInput?.file_path === 'string' && Boolean(toolInput.file_path.trim());
-  if (!warnTokens && !stopTokens && !isRead) return { contexts: [] };
+  const isBashSearch = toolName === 'Bash' && isBashSearchCommand(toolInput?.command);
+  if (!warnTokens && !stopTokens && !isRead && !isBashSearch) return { contexts: [] };
   const tokens = readLatestContextTokens(transcriptPath);
-  if (!tokens && !isRead) return { contexts: [] };
+  if (!tokens && !isRead && !isBashSearch) return { contexts: [] };
 
   const file = stateFileFor(sessionId);
   const loaded = readJsonObject(file) || {};
@@ -58,15 +66,17 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
     && (prevWarned || prevStopped || (prevTokens !== null && prevTokens >= COMPACT_RESET_TOKENS))
     && (tokens < COMPACT_RESET_TOKENS || (prevTokens !== null && prevTokens - tokens >= 60_000));
   const state = compactDrop
-    ? { warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, lastTokens: tokens }
+    ? { warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, bashSearchCount: 0, bashSearchReminded: false, lastTokens: tokens }
     : {
       warnEmitted: prevWarned,
       stopEmitted: prevStopped,
       readCounts: loaded.readCounts && typeof loaded.readCounts === 'object' && !Array.isArray(loaded.readCounts) ? loaded.readCounts : {},
       readReminded: loaded.readReminded && typeof loaded.readReminded === 'object' && !Array.isArray(loaded.readReminded) ? loaded.readReminded : {},
+      bashSearchCount: Number(loaded.bashSearchCount) || 0,
+      bashSearchReminded: loaded.bashSearchReminded === true,
       lastTokens: tokens || prevTokens,
     };
-  if (compactDrop || ((prevWarned || prevStopped || Object.keys(state.readCounts).length > 0 || Object.keys(state.readReminded).length > 0) && tokens && prevTokens !== tokens)) {
+  if (compactDrop || ((prevWarned || prevStopped || Object.keys(state.readCounts).length > 0 || Object.keys(state.readReminded).length > 0 || state.bashSearchCount > 0) && tokens && prevTokens !== tokens)) {
     changed = true;
   }
 
@@ -87,6 +97,14 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
     if (count >= READ_REPEAT_WARN_COUNT && state.readReminded[fp] !== true) {
       state.readReminded[fp] = true;
       contexts.push(`[read-guard] 同一文件已在本会话重复 Read ${count} 次：${fp}。请停止反复扫同一文件，基于已有内容收敛结论，只读必要的行段。`);
+    }
+  }
+  if (isBashSearch) {
+    state.bashSearchCount += 1;
+    changed = true;
+    if (state.bashSearchCount >= BASH_SEARCH_WARN_COUNT && !state.bashSearchReminded) {
+      state.bashSearchReminded = true;
+      contexts.push(`[bash-search-guard] 本会话已通过 Bash 执行 ${state.bashSearchCount} 次 grep/rg/find 检索。请改用原生并行 Grep / Glob 工具，避免串行 Bash 检索、输出截断与上下文膨胀。`);
     }
   }
   if (changed) {

@@ -286,11 +286,34 @@ function classifyReadSegment(tokens) {
   return no;
 }
 
+const isPipeTruncator = (tokens) => {
+  const cmd = tokens[0];
+  if (cmd === 'head' || cmd === 'tail') return tokens.slice(1).every((a) => a === '--' || a.startsWith('-') || /^[+-]?\d+$/.test(a));
+  if (cmd === 'sed') {
+    const flags = tokens.slice(1).filter((a) => a.startsWith('-'));
+    const pos = tokens.slice(1).filter((a) => !a.startsWith('-'));
+    return flags.some((a) => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(a)) && pos.length === 1 && SED_READ_RE.test(pos[0].trim());
+  }
+  return false;
+};
+
 export function assessBashFileRead(command) {
   if (typeof command !== 'string' || !command.trim()) return null;
   if (['off', '0', 'false'].includes(String(process.env.PIPELINE_BASH_READ_GUARD ?? '').trim().toLowerCase())) return null;
   const unquoted = stripQuotedArgs(command).replace(/&&/g, '  ');
-  if (/[|><`&]/.test(unquoted) || /\$\(/.test(unquoted)) return null;
+  if (/[><`&]/.test(unquoted) || /\$\(/.test(unquoted)) return null;
+  if (unquoted.includes('|')) {
+    if (/[;\n]/.test(unquoted) || /\b&&\b/.test(command)) return null;
+    const stages = splitSegments(command, { splitAll: true });
+    if (stages.length < 2) return null;
+    const first = classifyReadSegment(tokenize(stages[0]));
+    if (!first.read || !first.allowed || !first.largeDump) return null;
+    if (!stages.slice(1).every((seg) => isPipeTruncator(tokenize(seg)))) return null;
+    return {
+      reasonCode: 'bash_file_read_use_native',
+      reason: '[tool-guard] Use native Read(file_path, offset, limit) instead of piping `cat`/`sed -n`/`head`/`tail` to slice source files. Bash output is truncated at 8KB by tool-output-hook, forcing a second Read and doubled context usage.',
+    };
+  }
   let sawRead = false;
   let sawLarge = false;
   let totalSpan = 0;

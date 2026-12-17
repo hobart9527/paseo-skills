@@ -6,7 +6,21 @@ import { fileURLToPath } from 'node:url';
 import { readStdinJson, worktreeCompactLimitFromEnv, findPaseoAgentMeta, isSpawnedWorkerMeta } from '../lib/hook-core.mjs';
 
 export const PIPELINE_HOME = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const WORKTREE_COMPACT_REDLINE = `[worktree-compact] 压缩恢复红线：以 git status/log 与 handoff-progress.md 为准；隔离 worktree 切片通过验证后默认本地 git commit（仅 merge 默认分支/push/deploy 需授权）；严禁 worker 嵌套派发子 agent；满 2 次压缩收口提交并落盘 handoff-progress.md 交回父级；禁 cd 或写操作 git -C 主 checkout；写文件用 Write/Edit、提交用 git commit -m/-F；搜索读码优先并行原生 Grep/Glob/Read；收口跑 tier2-verify；脚本目录 PIPELINE_HOME=${PIPELINE_HOME}。`;
+
+/** Render worktree compact-recovery redline with explicit count vs limit so early compactions do not trigger premature wrap-up. */
+export function worktreeCompactRedline(compactCount = 1, limit = 2) {
+  const progress = limit > 0
+    ? (compactCount >= limit
+      ? `当前第 ${compactCount}/${limit} 次压缩，已达收口上限`
+      : `当前第 ${compactCount}/${limit} 次压缩，未达收口上限可继续完成当前切片`)
+    : `当前第 ${compactCount} 次压缩`;
+  const stopRule = limit > 0
+    ? `仅当累计满 ${limit} 次压缩时才强制收口提交并落盘 handoff-progress.md 交回父级`
+    : '满 2 次压缩收口提交并落盘 handoff-progress.md 交回父级';
+  return `[worktree-compact] 压缩恢复红线（${progress}）：以 git status/log 与 handoff-progress.md 为准；隔离 worktree 切片通过验证后默认本地 git commit（仅 merge 默认分支/push/deploy 需授权）；严禁 worker 嵌套派发子 agent；${stopRule}；禁 cd 或写操作 git -C 主 checkout；写文件用 Write/Edit、提交用 git commit -m/-F；搜索读码优先并行原生 Grep/Glob/Read；收口跑 tier2-verify；脚本目录 PIPELINE_HOME=${PIPELINE_HOME}。`;
+}
+
+export const WORKTREE_COMPACT_REDLINE = worktreeCompactRedline(1, 2);
 
 export const shouldSkipSource = (source) => source === 'startup' || source === 'clear';
 
@@ -33,14 +47,15 @@ async function main() {
   const { TIER_RULES, skipInjection, incrementCompactCount } = await import('../lib/tier-gate.mjs');
   const isCompact = payload?.source === 'compact';
   const compactState = isCompact ? incrementCompactCount(payload?.session_id) : null;
+  const limit = worktreeCompactLimitFromEnv();
   const contexts = [];
   const inWorktree = skipInjection(payload?.cwd);
   if (!inWorktree) contexts.push(`[分级规则·会话级] 按以下红线选择通道：\n${TIER_RULES}`);
-  else if (isCompact) contexts.push(WORKTREE_COMPACT_REDLINE);
+  else if (isCompact) contexts.push(worktreeCompactRedline(compactState.count, limit));
   if (isCompact) {
     if (!inWorktree) contexts.push(`脚本路径：\`PIPELINE_HOME=${PIPELINE_HOME}\``);
     const isWorker = inWorktree && isSpawnedWorkerMeta(findPaseoAgentMeta([payload?.cwd]));
-    const heavy = compactHeavyNotice(compactState.count, worktreeCompactLimitFromEnv(), !inWorktree, isWorker);
+    const heavy = compactHeavyNotice(compactState.count, limit, !inWorktree, isWorker);
     if (heavy) contexts.push(heavy);
   }
   if (contexts.length) fs.writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: contexts.join('\n\n') } })}\n`);

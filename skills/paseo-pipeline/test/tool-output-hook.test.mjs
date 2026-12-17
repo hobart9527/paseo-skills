@@ -173,3 +173,26 @@ test('repeated Read of same file >=4 times emits a one-shot advisory', (t) => {
   assert.match(fourth.additionalContext, /repeat\.js/);
   assert.equal(call(), null, 'repeat advisory must fire once per file per epoch');
 });
+
+test('repeated Bash grep/rg/find >=6 times emits a one-shot advisory and ignores test pipe filters', (t) => {
+  const { env, transcript, writeTokens } = setup(t);
+  writeTokens(80000);
+  const runBash = (command) => runHook({
+    tool_name: 'Bash',
+    tool_input: { command },
+    tool_response: { stdout: 'match' },
+    session_id: 'bash-search',
+    transcript_path: transcript,
+  }, env);
+
+  for (let i = 0; i < 4; i += 1) assert.equal(runBash('npm test | grep FAIL'), null);
+  for (let i = 0; i < 5; i += 1) assert.equal(runBash(`rg sym${i} src/`), null);
+  const sixth = runBash('find src -name "*.ts"');
+  assert.match(sixth?.additionalContext || '', /bash-search-guard/);
+  assert.match(sixth.additionalContext, /6 次/);
+  assert.equal(runBash('grep -rn foo src/'), null, 'search advisory must fire once per epoch');
+
+  writeTokens(15000);
+  for (let i = 0; i < 5; i += 1) assert.equal(runBash(`grep -n a${i} src/x.ts`), null);
+  assert.match(runBash('rg final src/')?.additionalContext || '', /bash-search-guard/);
+});

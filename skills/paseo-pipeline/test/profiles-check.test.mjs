@@ -354,3 +354,19 @@ test('SCEN-PJ-08 the Tools row documents profiles-check --json and its four keys
   }
   assert.ok(skill.length < 10000, `SKILL.md is ${skill.length} chars`);
 });
+
+test('isMain executes standalone CLIs cleanly when invoked through a symlinked skill directory', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'symlink-cli-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const linkDir = path.join(dir, 'linked-skill');
+  fs.symlinkSync(path.resolve(path.dirname(script)), linkDir);
+  const res = spawnSync(process.execPath, [path.join(linkDir, 'risk-scan.mjs')], { encoding: 'utf8' });
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /Usage: risk-scan\.mjs/);
+  const prof = spawnSync(process.execPath, [path.join(linkDir, 'profiles-check.mjs'), '--root', '.', '--json'], {
+    cwd: path.resolve(path.dirname(script), '..', '..'),
+    encoding: 'utf8',
+  });
+  assert.equal(prof.status, 0);
+  assert.equal(JSON.parse(prof.stdout).ok, true);
+});

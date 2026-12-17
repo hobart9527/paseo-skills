@@ -1,4 +1,5 @@
 // Shared CLI argument parsing, output formatting, and entrypoint guard.
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -44,7 +45,8 @@ export function parseOptions(args, schema) {
 }
 
 export const planOptions = { json: 'boolean', 'worker-cap': 'value', 'idle-minutes': 'value', 'other-change': 'repeat', 'allow-attempt-over': 'repeat' };
-export const isMain = (metaUrl) => Boolean(process.argv[1]) && fileURLToPath(metaUrl) === path.resolve(process.argv[1]);
+const realPath = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+export const isMain = (metaUrl) => Boolean(process.argv[1]) && realPath(fileURLToPath(metaUrl)) === realPath(process.argv[1]);
 export const emitOut = (json, payload, renderText) => (json ? console.log(JSON.stringify(payload, null, 2)) : renderText());
 export function parseTimeout(raw, fallback = '600000', max = 2147483647) {
   const s = String(raw ?? fallback);

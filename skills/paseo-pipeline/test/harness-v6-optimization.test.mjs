@@ -352,6 +352,8 @@ test('8. Step 3: dispatch-slice blocks overlap (exit 40), prepares warm guarded 
   assert.equal(prepData.branch, 'slice/beta-fix');
   assert.ok(fs.existsSync(prepData.guardPath), 'paseo-task-guard.json must be written');
   assert.match(prepData.createAgentPayload.initialPrompt, /upgrade beta/);
+  assert.match(prepData.createAgentPayload.initialPrompt, /out-of-scope/);
+  assert.match(prepData.createAgentPayload.initialPrompt, /share\/clean test DBs/);
 
   // Implement inside the slice worktree and land via land-slice --cleanup
   fs.writeFileSync(path.join(prepData.worktree, 'src/beta.mjs'), 'export const beta = () => 42;\n');
