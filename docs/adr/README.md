@@ -47,6 +47,7 @@ flowchart TB
 | [ADR-0011](0011-continuous-supervisor-cache-first-briefs-and-pretool-boundaries.md) | Continuous Supervisor, Cache-First Briefs, and PreTool Boundaries | Accepted | Landed (`executor` flow/healer/`--auto-final`, 3-layer brief, `tier2-ship`, `paseo-task-guard`, fast oracle) |
 | [ADR-0012](0012-orthogonal-delivery-and-lightweight-concurrency.md) | Orthogonal Delivery Rigor, Diff-Radius Calibration & Lightweight Concurrency | Accepted | Landed (diff-radius Tier 1, unlabeled `1+1` cap/failover, default Red-Proof, `radar`, Net-ROI `fanout`) |
 | [ADR-0013](0013-fast-feedback-living-specs-and-emergent-slices.md) | Fast Feedback Loops, Living Specs & Emergent Slice Delivery | Accepted | Landed (`lib/harness-config`, `lib/slice-dispatch`, `lib/bash-guard`, `lib/review-budget`, narrow-only oracle, auto-archive, 130K reset) |
+| [ADR-0014](0014-tier3-v2-fast-flow-architecture.md) | Tier 3 v2 Fast-Flow Architecture (Resilient Supervisor, Lean Contracts & Parallel Adversarial Verification) | Accepted | Implementing (`executor` activity wait + provider circuit breaker, single-source `worker-check`, `paseo-pipeline-v2`, parallel `adversarial`, anti-hub gate) |
 
 ## 5-Question Fitness Gate (Before Any New Rule, Hook, or Script)
 
