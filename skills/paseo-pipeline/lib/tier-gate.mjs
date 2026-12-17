@@ -140,10 +140,8 @@ const denyReason = (count, limit, files, scopes = []) => [
     ? `本任务段已跨 ${scopes.length} 个作用域（${scopes.join('、')}），超出 Tier 1 的单一作用域限制。`
     : `本任务段已在主 checkout（main）写了 ${count} 个不同源文件，达到 Tier 1 上限 ${limit}；再写会超出 Tier 1。`,
   `已写：${files.join('、')}`,
-  '先停手，按范围改走对应通道（不要继续原地写）：',
+  `一键无损迁入 worktree：在主 checkout 跑 \`node "${PIPELINE_HOME}/pipeline-run.mjs" escalate-tier2 <slug>\`（若已用 \`EnterWorktree\` 建好 clean worktree，在其内跑 \`escalate-tier2 --into .\`）；不要回滚已写改动。`,
   TIER_2_DEF, TIER_3_DEF,
-  '已写的改动保留在工作区，不要回滚；若选择交接，把它们列进交接内容的「当前状态」。',
-  '主 checkout 已写有改动时，若用 `EnterWorktree` 建好 clean worktree 可在其内跑 `pipeline-run.mjs escalate-tier2 --into .`，或直接在主 checkout 跑 `pipeline-run.mjs escalate-tier2 <slug>` 一键无损迁入并还原主分支。',
   '这是需要用户确认的越级写入：用户若在确认框放行才继续；不要改用 Bash 等方式绕过。',
 ].join('\n');
 

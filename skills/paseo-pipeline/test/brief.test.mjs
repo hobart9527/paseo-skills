@@ -237,3 +237,22 @@ test('brief: model-id guard allows Codex/ repo paths and doc extensions while bl
     assert.match(badRes.stderr, /refusing to emit a concrete model id/);
   }
 });
+
+test('brief: tier2 and tier2-review strip CALLER-ONLY blocks and emit allowlist-aligned worker-check', () => {
+  const { cwd, change } = fixture();
+  const t2 = run(['tier2', '--change', change, '--repo', cwd, '--task', 'T-02', '--base', 'HEAD', '--json']);
+  assert.equal(t2.status, 0, t2.out);
+  const t2Prompt = JSON.parse(t2.stdout).prompt;
+  assert.doesNotMatch(t2Prompt, /## Pre-dispatch check|CALLER-ONLY|create_agent/);
+  assert.match(t2Prompt, /Baseline-First -> Tight Red -> Green/);
+
+  const rev = run(['tier2-review', '--repo', cwd, '--base', 'HEAD', '--json']);
+  assert.equal(rev.status, 0, rev.out);
+  const revPrompt = JSON.parse(rev.stdout).prompt;
+  assert.doesNotMatch(revPrompt, /## Caller Dispatch Rules|CALLER-ONLY|create_agent/);
+  assert.match(revPrompt, /Fast Risk-First Audit & Adversarial Falsification/);
+
+  const worker = run(['worker', '--change', change, '--repo', cwd, '--task', 'T-02', '--base', 'HEAD', '--json']);
+  assert.equal(worker.status, 0, worker.out);
+  assert.match(JSON.parse(worker.stdout).prompt, /node "\$PIPELINE_HOME\/pipeline-run\.mjs" worker-check/);
+});

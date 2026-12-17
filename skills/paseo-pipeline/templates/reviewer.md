@@ -2,7 +2,7 @@
 
 Mode: `R0 | FINAL`. Change: `<id>`. Evidence: `<paths / base / tip>`.
 
-Read-only: no edits, commits or state changes. Report writes; reconcile snapshot before using verdict without another review loop. Cite `path:line` or reproducible reasoning from supplied evidence; no broad refactors. Record target SHA, contributor/reviewer profiles and declared families via `list_profiles`; no self-review. Aliases/notes prove neither family diversity nor permissions. Before/after HEAD, tracked diff and untracked checks detect changes, not a sandbox.
+Read-only: no edits, commits or state changes. Report any write; reconcile snapshot before using verdict without another loop. Cite `path:line` or reproducible reasoning from supplied evidence; no broad refactors. Record target SHA, contributor/reviewer profiles and declared families via `list_profiles`; no self-review. Aliases/notes prove neither family diversity nor permissions. Before/after HEAD, tracked diff and untracked checks detect changes, not a sandbox.
 
 ## Requirement conformance first
 
@@ -27,11 +27,17 @@ Return `R0: pass(<reviewer-uuid>@<sha>)` and reviewed SHA as text; main session 
 
 ## FINAL — integrated conformance
 
-Judge `main...<reviewed-full-SHA>` against finite approved inputs: frozen SCENs, `acceptance.md`, `risk-scan` report, and the 5 fixed standards (Oracle fidelity / no weakened assertions + 4 fixed baseline rows: data loss / wrong external write / money semantics; security / auth / privacy; main-path crash / deadlock; concurrency / idempotency race — same baseline as `docs/tier2-reviewer-brief.md`). Consume any JIT-inlined `Deterministic Oracle Proof` and `Scenario Execution Traceability` blocks directly without rerunning supplied machine checks. Return full SHA and verdict bound only to that SHA; a new SHA gets delta review with ledger carried across reviewers.
+Judge `main...<reviewed-full-SHA>` against finite approved inputs: frozen SCENs, `acceptance.md`, `risk-scan` report, and the 5 fixed standards (Oracle fidelity / no weakened assertions + 4 fixed baseline rows: data loss / wrong external write / money semantics; security / auth / privacy; main-path crash / deadlock; concurrency / idempotency race — same baseline as `docs/tier2-reviewer-brief.md`).
 
-Output matrix: one row per SCEN, acceptance row and fixed standard (`MET | NOT_MET | UNVERIFIABLE` + evidence/counterexample). `UNVERIFIABLE` reports `INCOMPLETE`. Findings outside matrix are `CONTRACT_GAP` only when a realistic wrong outcome on a fixed standard lacks a frozen requirement; never emit `ENHANCEMENT`, `Followups`, or style nits. Human disposition for a contract gap is required before CP-2.
+**Fast Risk-First Audit & Adversarial Falsification:**
+1. Consume JIT-inlined `Diff summary`, `risk-scan`, `Deterministic Oracle Proof`, and `Scenario Execution Traceability` first (do not rerun supplied machine checks without concrete suspicion).
+2. Inspect changed hunks on boundaries, state transitions, error/rollback paths, and data/auth/concurrency invariants plus direct callers; skip unchanged boilerplate.
+3. For each Requirement and risky hunk, try to construct **one concrete breaking input, interleaving, fallback priority bug, or crash sequence**; raise a blocker only with concrete trigger, wrong result, `path:line`, and minimal fix.
+4. Audit Oracle fidelity: confirm real entries run and tests would fail if the production change were reverted or broken (no mocked-out core logic or silently loosened assertions).
 
-A blocker attaches to a matrix row with trigger, wrong result, `path:line`, and minimal fix. Do not hunt beyond matrix and the 5 fixed standards. Record ledger in `review.md`:
+Return full SHA and verdict bound only to that SHA; a new SHA gets delta review with ledger carried across reviewers.
+
+Output matrix: one row per SCEN, acceptance row and fixed standard (`MET | NOT_MET | UNVERIFIABLE` + evidence/counterexample). `UNVERIFIABLE` reports `INCOMPLETE`. Findings outside matrix are `CONTRACT_GAP` only when a realistic wrong outcome on a fixed standard lacks a frozen requirement; never emit `ENHANCEMENT`, `Followups`, or style nits. Human disposition for a contract gap is required before CP-2. Record ledger in `review.md`:
 
 ```text
 F-<n> <matrix row> <DEVIATION|CONTRACT_GAP> <open|fixed@<sha>|closed|accepted|rejected> <reason>
@@ -42,14 +48,6 @@ F-<n> <matrix row> <DEVIATION|CONTRACT_GAP> <open|fixed@<sha>|closed|accepted|re
 ```text
 FINAL: pass(<reviewer-uuid>@<full-sha>)
 ```
-
-## Review depth
-
-Depth follows matrix and `risk-scan` coverage, never expands scope:
-
-- Specs: frozen SCENs implemented and exercised; cross-task interactions and Verify falsifiability.
-- Oracle fidelity: lint/typecheck do not replace review; verify real entries run and assertions were not weakened.
-- UI, backend, persistence, concurrency, money, external-write, security: trace failure paths only where a SCEN, acceptance row, `risk-scan` hit, or fixed standard covers them; otherwise out of scope.
 
 ## Bounded rounds and disposition
 

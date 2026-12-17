@@ -14,7 +14,7 @@ const VALID_ROLES = new Set(IMPLEMENTER_ROLES);
 const VALID_SLUG = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
 const normalizeScopes = (input) => [...new Set((Array.isArray(input) ? input : [input]).flatMap((s) => String(s || '').split(',')).map((s) => normalizeRelPath(s)).filter(Boolean))];
 
-function buildSliceBrief({ slug, goal, branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot }) {
+function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot }) {
   const repoMap = loadRepoMap(repoRoot, 2200);
   const preWalked = scopes.length ? walkRepoFiles(repoRoot, 250) : null;
   const scopeOutline = scopes.length ? summarizeScopeSymbols(repoRoot, scopes, 1400, preWalked) : '';
@@ -25,12 +25,12 @@ function buildSliceBrief({ slug, goal, branch, baseBranch, scopes, verifyCommand
     `- Write scope (enforced by PreToolUse guard): ${scopes.join(', ')}`,
     ...(verifyCommands.length ? [`- Verify commands:\n${verifyCommands.map((c) => `  - \`${c}\``).join('\n')}`] : []),
     ...(harnessCfg?.verify?.invariants?.length ? [`- Repo invariants: ${harnessCfg.verify.invariants.join(' ; ')}`] : []),
-    '', `## Rules`,
-    '- Stay strictly inside your Write scope and this linked worktree; never edit the primary checkout or probe hook/guard configs (`paseo-task-guard.json`, `~/.paseo`).',
-    '- Prefer parallel native `Read`/`Grep`/`Glob` over `Bash` `grep`/`rg`/`find`/`cat`/`sed`.',
-    '- Write/update narrow tests covering your behavioral changes; never weaken assertions or skip tests. If contract-compliant changes break tests outside Write scope, commit valid in-scope work (report `PARTIAL`/`BLOCKED` if Verify fails) and list the exact out-of-scope failing tests.',
-    '- Run `node "$PIPELINE_HOME/pipeline-run.mjs" tier2-verify ' + baseBranch + ' --working-tree --fast` while iterating (chain separate test scripts serially, never in parallel `Bash` calls that share/clean test DBs), then commit cleanly (`git commit -m` or `-F - <<\'EOF\'`) before replying.',
-    '- Do NOT merge to main or spawn nested child agents; return concise summary + commit SHA + Verify output.',
+    '', `## Execution Craft & Rules`,
+    '- **Baseline-First -> Tight Red -> Green:** Run Verify once before editing (missing deps = env fault). For bugs or new behavior, make a narrow behavioral test go Red on the exact missing/broken behavior first, apply the minimal owner-level fix (reusing existing owners & installed deps), then turn it Green.',
+    '- **Frozen Scope & Isolation:** Stay strictly inside your Write scope and this linked worktree; never edit the primary checkout or probe hook/guard configs (`paseo-task-guard.json`, `~/.paseo`).',
+    '- **Tool Hygiene:** Use parallel native `Read(file_path, offset, limit)`, `Grep`, and `Glob` for code inspection (large Bash `cat`/`sed`/`head`/`tail` file dumps are blocked by PreToolUse; reserve Bash for tests and git).',
+    '- **Verify & Out-of-Scope Failures:** Run `node "$PIPELINE_HOME/pipeline-run.mjs" tier2-verify ' + baseBranch + ' --working-tree --fast` while iterating (chain separate test scripts serially, never in parallel `Bash` calls that share/clean test DBs). Never weaken assertions or skip tests; if contract-compliant changes break out-of-scope tests, commit valid in-scope work (report `PARTIAL`/`BLOCKED` if Verify fails) and list the exact out-of-scope failing tests.',
+    `- **Pre-Commit Self-Diff & Commit:** Inspect \`git diff --stat\` and key hunks once, commit cleanly (\`git commit -m\` or \`-F - <<'EOF'\`) with trailer \`Pipeline-Role: ${role}\`, target ≤20 turns. Do NOT merge to main or spawn nested child agents; return concise summary + commit SHA + Verify output.`,
     ...(repoMap ? ['', '## Living Repo Map', repoMap] : []),
     ...(scopeOutline ? ['', '## Scope Symbol Outline', scopeOutline] : []),
     ...(importedSigs ? ['', '## 1-Hop Imported Callee Signatures', importedSigs] : []),
@@ -72,7 +72,7 @@ export function dispatchSlice({
   if (!verifyCommands.length) verifyCommands = discoverIncrementalVerifyCommands(originRoot, baseBranch, { files: scopes }).commands || [];
 
   const title = `[Slice] ${chosenRole} ${cleanSlug}`.slice(0, 60);
-  const brief = buildSliceBrief({ slug: cleanSlug, goal: cleanGoal, branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot: originRoot });
+  const brief = buildSliceBrief({ slug: cleanSlug, goal: cleanGoal, role: chosenRole, branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot: originRoot });
   const createAgentPayload = { provider: chosenRole, title, initialPrompt: brief, notifyOnFinish: true, labels: { 'pipeline.slice': cleanSlug, 'pipeline.role': chosenRole } };
   if (dryRun) return { ok: true, dryRun: true, slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: targetWt, scopes, verifyCommands, overlaps: radar.overlaps, createAgentPayload };
 

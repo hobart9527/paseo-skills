@@ -16,16 +16,16 @@ Mode: `FULL | REVISE`. Change: `<change>`. Output: `openspec/changes/<change>/`.
 - Write only in the assigned author workspace under `openspec/changes/<change>/`. Package files: proposal (with `## Baseline`), specs, tasks, acceptance, review (R0 line); `design.md` only per schema, nothing else.
 - Brief supplies workspace, baseline SHA, `PIPELINE_HOME`, structural commands, constants and confirmed decisions; each command authorizes only itself.
 - Conflicting instructions or denied required commands mean `BLOCKED`: report command, cwd, denial and next owner, then stop.
-- Skip redundant `preflight`/`namespace` when Stage 0 `baseline-facts.md` already supplies them. Cite source claims as `path:line` or mark `UNVERIFIED`.
+- Skip redundant `preflight`/`namespace` when Stage 0 `baseline-facts.md` already supplies them. Cite source claims as `path:line` or mark `[UNVERIFIED]`.
 
 ## Deliverables and decisions
 
-- Return assumptions with verification methods; mark unverified external/prod premises `[ASSUMPTION]` and surface material ones in `OPEN-DECISION`. Separate material product choices from ordinary ones: state options, consequences, and the strongest counter-argument against the recommended pick. Record unresolved choices as `OPEN-DECISION`; open hard decision: commit and return `BLOCKED (decision)` with options before specs/tasks.
-- Keep behavior requirements observable with concrete input/output and failure examples. Avoid invented behavior, ownership or dependencies. For shared cross-layer types across concurrent tasks, prefer a Wave 0 `Kind: skeleton` typed stub checked by the compiler rather than hand-copying TypeScript interfaces into Markdown.
+- Return assumptions with verification methods; mark unverified external/prod premises `[ASSUMPTION]` and surface material ones in `OPEN-DECISION`. Separate material product choices from ordinary ones: state options (weighing 2nd-order impacts), consequences, and the strongest counter-argument against the recommended pick. Record unresolved choices as `OPEN-DECISION`; open hard decision: commit and return `BLOCKED (decision)` with options before specs/tasks.
+- **Counterexample-First Scenarios:** Keep behavior requirements observable with concrete input/output examples, and pair each Requirement's happy path with at least one boundary/failure/idempotency scenario (invalid input, partial failure, duplicate/concurrent call, or rollback). Avoid invented behavior, ownership or dependencies. Prefer a Wave 0 `Kind: skeleton` typed stub for shared cross-layer types instead of copying TS interfaces into Markdown.
 
 ## Four checks before the structural check
 
-Read baseline only for rules (`rg`, narrow windows, `path:line`) absent from `baseline-facts.md`:
+Read baseline only for rules (`Grep`/`Read`, narrow windows, `path:line`) absent from `baseline-facts.md`:
 
 1. **Reach** — each SCEN names `Entry` and a `Verify with:` in `tasks.md` hitting that real entry (fresh-worktree runnable or note dep gap).
 2. **Shape** — cite real baseline field/route/enum/DB shapes (`CHECK`/migration); add a task or `OPEN-DECISION` for missing fields.
@@ -36,19 +36,16 @@ Read baseline only for rules (`rg`, narrow windows, `path:line`) absent from `ba
 
 Claim source: `tasks.md` `Scenarios:`; `acceptance sync` compiles `Tasks`, `Entry`, `Verify`, and `Required`. Reuse baseline IDs only under MODIFIED/REMOVED; resolve active conflicts honestly.
 
-List task ID, behavior goal, dependencies, Write scope, Entry and Verify for `freeze-check` (optional `Interface:` exports are verified by `merge-task` and injected downstream; `openspec/config.yaml` `auto_fix_cmd` enables 0-token lint self-heal). Keep vertical slices together (never split horizontally by layer on an unfrozen interface). Wave 0 needs shared contracts and real consumers (`Uses` a `Kind: skeleton` for shared assembly). Parallel Write scopes stay disjoint; dependencies follow consumer readiness. Workers own tests + implementation (`Review: strict` adds independent Red only when needed).
-
-## Commit and check sequence
-
-1. Commit each artifact as it lands with done/remaining summary.
-2. Check `namespace.mjs` (if not in `baseline-facts.md`), write pure-behavior specs and run `--stage specs`. Add concise `design.md` if warranted, then `tasks.md` and `acceptance sync`.
-3. Record baseline suite status in `## Baseline` from Stage 0 or one targeted baseline run once (never pre-spec).
-4. Run full structural check once the package is committed; checked SHA must match `HEAD`.
-5. Every commit ends with `Pipeline-Role: <role>` and `Pipeline-Author: $(echo $PASEO_AGENT_ID)`.
+**Tracer-Bullet Vertical Slicing:** Slice by independent observable capability or state transition (each task owns its schema/logic/entry/test together and delivers a runnable end-to-end behavior), never horizontally by layer (`db`/`service`/`ui`) unless Wave 0 `Kind: skeleton` freezes the shared contract first. Merge candidate tasks that mutate the same state machine or share an unfrozen type. List task ID, behavior goal, dependencies, Write scope, Entry and Verify for `freeze-check` (optional `Interface:` exports are verified by `merge-task`; `openspec/config.yaml` `auto_fix_cmd` enables 0-token lint self-heal). Parallel Write scopes stay disjoint; dependencies follow consumer readiness (`Uses` a `Kind: skeleton` for shared assembly). Workers own tests + implementation (`Review: strict` adds independent Red only when needed).
 
 ## Scope budget
 
-Work in bounded timed milestones (commit rule-list by minute 2; `specs/` + `--stage specs` by minute 10; with Stage 1 `baseline-facts.md` target `COMPLETE` by minute 12 / self-stop by minute 18; without Stage 1 target `COMPLETE` by minute 20 / self-stop by minute 25). Never survey unrelated files or accumulate excess thinking chasing minor details before `specs/`. If blocked, stuck, or compacted with empty `specs/`, commit current state immediately and report `INCOMPLETE` with the snapshot commit; an unfinished draft never counts as `COMPLETE`.
+1. **Artifact milestones (checkable, no wall-clock guessing):**
+   - Milestone 1 (≤3 reads): commit `proposal.md` rule-list before reading baseline code.
+   - Milestone 2 (targeted gap reads only, zero full-suite runs): check `namespace.mjs` (if absent from `baseline-facts.md`), write `specs/`, run `--stage specs`, and commit.
+   - Milestone 3: add concise `design.md` if warranted, finish `tasks.md` + `acceptance sync`, record baseline suite status in `## Baseline` from Stage 0 or one targeted run once (never pre-spec), commit, and run full structural check (checked SHA must match `HEAD`).
+2. Every commit ends with `Pipeline-Role: <role>` and `Pipeline-Author: $(echo $PASEO_AGENT_ID)`.
+3. If blocked, stuck, or compacted with empty `specs/`, commit current state immediately and report `INCOMPLETE` with the snapshot commit; an unfinished draft never counts as `COMPLETE`.
 
 ## Mode REVISE
 

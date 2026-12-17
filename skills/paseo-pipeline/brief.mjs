@@ -42,6 +42,7 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
   const templatePath = TPL_FILE[role] ? path.join(HERE, TPL_FILE[role]) : path.join(REPO_ROOT, 'docs', role === 'tier2' ? 'tier2-handoff-brief.md' : 'tier2-reviewer-brief.md');
   let template;
   try { template = fs.readFileSync(templatePath, 'utf8'); } catch { return fail(`[brief] template not found: ${templatePath}`); }
+  template = template.replace(/\n*<!-- CALLER-ONLY:START -->[\s\S]*?<!-- CALLER-ONLY:END -->\n*/g, '\n\n');
   if (role === 'r0' || role === 'final') {
     const head = template.slice(0, template.indexOf('## R0')).trimEnd();
     const body = (role === 'r0' ? template.slice(template.indexOf('## R0'), template.indexOf('## FINAL')) : template.slice(template.indexOf('## FINAL'))).trim();
@@ -247,7 +248,7 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
       '', '## Files you must not touch', ...(other.length ? other.map((f) => `- ${f}`) : ['- None outside your Write scope.']), '', '## Toolchain',
       role === 'tester'
         ? '- Linked worktree / Red handoff: install dependencies per lockfile if baseline fails with a missing package. Do NOT run `worker-check` on failing Red tests. If a linked-worktree sandbox blocks `.git/worktrees` commit writes, leave Red files cleanly `git add`-staged and report paths, Red output, and `$PASEO_AGENT_ID`.'
-        : `- Linked worktree: install dependencies per lockfile if Verify fails with a missing package. Run \`node "\${PIPELINE_HOME:-\$HOME/.claude/skills/paseo-pipeline}/pipeline-run.mjs" worker-check ${path.relative(repo, changeDir)} ${task.id}\` before reporting.`,
+        : `- Linked worktree: install dependencies per lockfile if Verify fails with a missing package. Run \`node "$PIPELINE_HOME/pipeline-run.mjs" worker-check ${path.relative(repo, changeDir)} ${task.id}\` before reporting.`,
       '- Do not spawn child agents or independent reviewers (`anchasi`); run `worker-check` and report to the orchestrator.');
     const jit = await compileTaskJitContext();
     if (jit) lines.push('', jit.trimEnd());

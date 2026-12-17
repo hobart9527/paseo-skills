@@ -431,6 +431,9 @@ test('8. Step 3: dispatch-slice blocks overlap (exit 40), prepares warm guarded 
   assert.equal(prepData.branch, 'slice/beta-fix');
   assert.ok(fs.existsSync(prepData.guardPath), 'paseo-task-guard.json must be written');
   assert.match(prepData.createAgentPayload.initialPrompt, /upgrade beta/);
+  assert.match(prepData.createAgentPayload.initialPrompt, /Baseline-First -> Tight Red -> Green/);
+  assert.match(prepData.createAgentPayload.initialPrompt, /Read\(file_path, offset, limit\)/);
+  assert.match(prepData.createAgentPayload.initialPrompt, /Pipeline-Role: gongbu/);
   assert.match(prepData.createAgentPayload.initialPrompt, /out-of-scope/);
   assert.match(prepData.createAgentPayload.initialPrompt, /share\/clean test DBs/);
 

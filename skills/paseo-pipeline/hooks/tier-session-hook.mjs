@@ -17,7 +17,13 @@ export function worktreeCompactRedline(compactCount = 1, limit = 2) {
   const stopRule = limit > 0
     ? `仅当累计满 ${limit} 次压缩时才强制收口提交并落盘 handoff-progress.md 交回父级`
     : '满 2 次压缩收口提交并落盘 handoff-progress.md 交回父级';
-  return `[worktree-compact] 压缩恢复红线（${progress}）：以 git status/log 与 handoff-progress.md 为准；隔离 worktree 切片通过验证后默认本地 git commit（仅 merge 默认分支/push/deploy 需授权）；严禁 worker 嵌套派发子 agent；${stopRule}；禁 cd 或写操作 git -C 主 checkout；写文件用 Write/Edit、提交用 git commit -m/-F；搜索读码优先并行原生 Grep/Glob/Read；收口跑 tier2-verify；脚本目录 PIPELINE_HOME=${PIPELINE_HOME}。`;
+  return [
+    `[worktree-compact] 压缩恢复红线（${progress}）：`,
+    '- 状态与提交：以 `git status`/`git log` 与 `handoff-progress.md` 为准；隔离 worktree 切片通过验证后默认本地 `git commit -m/-F`（支持 `-F - <<\'EOF\'`；仅 merge 默认分支/push/deploy 需授权）。',
+    `- 边界与防嵌套：严禁 worker 嵌套派发子 agent；${stopRule}；禁 \`cd\` 或写操作 \`git -C\` 主 checkout。`,
+    '- 工具与收口：读码用并行原生 `Read(offset,limit)`/`Grep`/`Glob`，改码用 `Write`/`Edit`；收口跑 `tier2-verify`。',
+    `- 脚本目录：\`PIPELINE_HOME=${PIPELINE_HOME}\`。`,
+  ].join('\n');
 }
 
 export const WORKTREE_COMPACT_REDLINE = worktreeCompactRedline(1, 2);
