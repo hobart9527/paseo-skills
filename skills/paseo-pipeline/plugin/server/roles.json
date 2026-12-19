@@ -39,7 +39,7 @@
     "kind": "reviewer",
     "isWriter": false,
     "isImplementer": false,
-    "fallbacks": ["antigravity/gemini-4-neon-high", "hanlin", "gaogong"]
+    "fallbacks": ["antigravity/gemini-4-hydrogen", "hanlin", "gaogong"]
   },
   "shangshu": {
     "kind": "control",

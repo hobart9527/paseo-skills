@@ -19,7 +19,7 @@ Filled by `/tier2-handoff` before `/paseo-handoff` dispatches. Rule source: `~/.
 - **Workspace:** `<absolute path>`
 - **Branch:** `<branch>`
 - **Base SHA:** `<full commit SHA>`
-- **Delegate:** `<gongbu | gaogong>`; `gongbu` by default, `gaogong` for cross-module, concurrency, state-machine or reworked slices.
+- **Delegate:** `<gongbu | gaogong | jiangzuo>`; `gongbu` by default for all micro-slices (including risky ones; risk goes to `risk-scan` + `anchasi` review, not automatic writer upgrade). Escalate to `gaogong` only after `gongbu` fails/Verify blocks/review BLOCKED due implementation difficulty, or for a genuinely unsliceable hard problem (or explicit user override). `jiangzuo` is optional for UI-specific slices.
 - **Testing:** `<owner | separate-Red slice>`; default owner writes behavioral tests and implementation in the same vertical slice (for bug fixes, reproduce with a narrow failing test before patching). If a separate Red commit is requested, supply exact test paths, real interface, and Verify; confirm Red SHA, actual command, exit code, and assertion failure before implementation continues on the same branch.
 - **Requirements:** `<R1..Rn in user's words> + files/scope`
 - **Authorization:** `<quote user's words and scope for any stop point covered (merge to default, push, deploy, migration); "none" if none>`. Commits on this non-default branch are pre-authorized.

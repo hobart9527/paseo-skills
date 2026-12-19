@@ -149,10 +149,10 @@ test('Plan A + Phase 1: unified tool-guard-hook enforces Write/Edit scope lock i
   assert.deepEqual(ok, {});
 });
 
-test('Plan A: Pareto role routing and role budgets', () => {
-  assert.equal(recommendedWorkerRole({ est: 'L', scope: ['src/core.ts'], riskSurface: [] }), 'gaogong');
-  assert.equal(recommendedWorkerRole({ est: 'M', scope: ['a.ts', 'b.ts', 'c.ts', 'd.ts'], riskSurface: ['money'] }), 'gaogong');
-  assert.equal(recommendedWorkerRole({ est: 'L', scope: ['a.tsx', 'b.tsx', 'c.tsx', 'd.tsx'], riskSurface: [] }), 'gongbu');
+test('Plan A: Pareto role routing defaults to gongbu and keeps gaogong for escalation', () => {
+  assert.equal(recommendedWorkerRole({ est: 'L', scope: ['src/core.ts'], riskSurface: [] }), 'gongbu');
+  assert.equal(recommendedWorkerRole({ est: 'M', scope: ['a.ts', 'b.ts', 'c.ts', 'd.ts'], riskSurface: ['money'] }), 'gongbu');
+  assert.equal(recommendedWorkerRole({ est: 'L', scope: ['a.tsx', 'b.tsx', 'c.tsx', 'd.tsx'], riskSurface: [] }), 'jiangzuo');
   assert.equal(recommendedWorkerRole({ est: 'M', scope: ['src/ui/Modal.tsx'], riskSurface: [] }), 'jiangzuo');
   assert.ok(workerBudgetForRole('gaogong').hardSteps < workerBudgetForRole('gongbu').hardSteps);
 });

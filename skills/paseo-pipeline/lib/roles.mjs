@@ -18,7 +18,6 @@ export function roleFallbackChain(roleName) {
 }
 
 const UI_SCOPE_RE = /\.(?:tsx|jsx|vue|svelte)$|(?:^|\/)(?:ui|components|pages|views|styles)(?:\/|$)/i;
-const HIGH_RISK_SURFACE_RE = /^(?:auth|concurrency|persistence|money|external-write)$/i;
 
 export const WORKER_BUDGETS = Object.freeze({
   gongbu: Object.freeze({ softSteps: 60, hardSteps: 100, softTurns: 20 }),
@@ -29,14 +28,11 @@ export const WORKER_BUDGETS = Object.freeze({
 
 export const workerBudgetForRole = (roleName) => WORKER_BUDGETS[String(roleName || '').trim().toLowerCase()] || WORKER_BUDGETS.gongbu;
 
-export function recommendedWorkerRole(task = {}, extra = {}) {
+// Default every slice to gongbu. Only UI-specific slices recommend jiangzuo;
+// gaogong stays an explicit escalation after gongbu fails or for a genuinely
+// unsliceable hard problem, never a static risk/estimate promotion.
+export function recommendedWorkerRole(task = {}) {
   const scope = Array.isArray(task?.scope) ? task.scope : [];
-  const rawRisks = [
-    ...(Array.isArray(task?.riskSurface) ? task.riskSurface : []),
-    ...(typeof extra['risk-surface'] === 'string' ? extra['risk-surface'].replace(/[\[\]]/g, '').split(/[,\s]+/) : (Array.isArray(extra['risk-surface']) ? extra['risk-surface'] : [])),
-  ].map((item) => String(item).trim()).filter(Boolean);
-  if (rawRisks.some((r) => HIGH_RISK_SURFACE_RE.test(r))) return 'gaogong';
-  if (scope.length > 3) return 'gongbu';
-  if (scope.some((item) => UI_SCOPE_RE.test(String(item)))) return 'jiangzuo';
-  return task?.est === 'L' ? 'gaogong' : 'gongbu';
+  if (scope.length > 0 && scope.every((item) => UI_SCOPE_RE.test(String(item)))) return 'jiangzuo';
+  return 'gongbu';
 }
