@@ -84,8 +84,8 @@ export function isPluginBypassed(): boolean {
 }
 
 export function maxConcurrentWriters(): number {
-  const n = Number(process.env.PIPELINE_MAX_CONCURRENT_WRITERS ?? 2);
-  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 2;
+  const n = Number(process.env.PIPELINE_MAX_CONCURRENT_WRITERS ?? 3);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 3;
 }
 
 export function reviewStallMs(): number {

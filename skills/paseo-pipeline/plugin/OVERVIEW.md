@@ -17,7 +17,7 @@ The plugin runs inside the Paseo daemon subprocess and coordinates with the loca
 
 - Requires Paseo 0.21.6 or later with daemon plugins enabled.
 - Dispatch and land prefer `pipeline-run.mjs` next to the registered local `plugin/` directory, then fall back to `PIPELINE_HOME`, `~/.zshenv`, or the default local `skills/paseo-pipeline` path.
-- Configurable environment variables: `PIPELINE_PLUGIN_BYPASS=1` (global kill switch), `PIPELINE_MAX_CONCURRENT_WRITERS` (default `2`), `PIPELINE_REVIEW_STALL_MS` (default `240000`), and `PIPELINE_TELEMETRY=off`.
+- Configurable environment variables: `PIPELINE_PLUGIN_BYPASS=1` (global kill switch), `PIPELINE_MAX_CONCURRENT_WRITERS` (default `3`), `PIPELINE_REVIEW_STALL_MS` (default `240000`), and `PIPELINE_TELEMETRY=off`.
 
 ## Capabilities and limits
 

@@ -62,6 +62,16 @@ test('plugin ROLE_META mirrors the shared canonical roles registry', () => {
   assert.equal(ROLES.shangshu.isWriter, false);
 });
 
+test('maxConcurrentWriters defaults to 3 when env is unset', (t) => {
+  const prev = process.env.PIPELINE_MAX_CONCURRENT_WRITERS;
+  delete process.env.PIPELINE_MAX_CONCURRENT_WRITERS;
+  t.after(() => {
+    if (prev === undefined) delete process.env.PIPELINE_MAX_CONCURRENT_WRITERS;
+    else process.env.PIPELINE_MAX_CONCURRENT_WRITERS = prev;
+  });
+  assert.equal(cfgMod.maxConcurrentWriters(), 3);
+});
+
 function makeRepoWithWorktrees(t, branches = ['slice/s1', 'slice/s2', 'slice/s3']) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'plg-wt-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
