@@ -197,7 +197,7 @@ node ~/.claude/skills/paseo-ui/capture.mjs <url> --out ./captures/<phase> \
 ## 模式 B: Full 档（标准工业级流水线）
 
 - **触发场景**：全新功能页面（0→1）、大面积业务流程重构（≥3 个交互界面）、公共组件库改造。
-- **与 paseo-pipeline 边界**：若同时含后端/接口改动，或拆出 ≥3 个有依赖的非 UI 任务，整体走 `paseo-pipeline`（OpenSpec change），本流水线作为其内部 UI 环节；纯前端 UI 需求独立运行本档。
+- **与 paseo-pipeline 边界**：若同时含后端/接口改动，或拆出 ≥3 个有依赖的非 UI 任务，整体走 `paseo-pipeline`（单一微切片主轨 + `paseo-tier2` 轻契约），本流水线作为其内部 UI 环节；纯前端 UI 需求独立运行本档。
 - **编排纪律**：Stage 1 由主会话直接编排（方向确认需人类拍板）；Stage 2–5 由总控 `shangshu` 或主会话无人值守调度。写入角色（`jiangzuo`）用 `bypassPermissions` 派发；只读评审角色保持 `list_profiles` 默认只读档。
 
 ```text

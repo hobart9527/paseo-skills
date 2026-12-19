@@ -18,12 +18,7 @@ function loadTemplate(role) {
     return '# Repair Worker Brief\n\n- Workspace: `<workspace>`\n- Branch: `<branch>` (base: `<base>`)\n- Verify: `<command>`\n';
   }
   const docFile = path.join(REPO_ROOT, 'docs', role === 'tier2' ? 'tier2-handoff-brief.md' : 'tier2-reviewer-brief.md');
-  if (fs.existsSync(docFile)) return fs.readFileSync(docFile, 'utf8');
-  if (role === 'tier2-review') {
-    const fallback = path.join(HERE, 'templates', 'reviewer.md');
-    if (fs.existsSync(fallback)) return fs.readFileSync(fallback, 'utf8');
-  }
-  return null;
+  return fs.existsSync(docFile) ? fs.readFileSync(docFile, 'utf8') : null;
 }
 
 export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd(), quiet = false } = {}) {
