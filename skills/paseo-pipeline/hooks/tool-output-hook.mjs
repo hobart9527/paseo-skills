@@ -64,7 +64,7 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
   const hardSteps = resolveStepBudget('PIPELINE_WORKER_HARD_STEPS', DEFAULT_HARD_STEP_BUDGET);
   const isRead = toolName === 'Read' && typeof toolInput?.file_path === 'string' && Boolean(toolInput.file_path.trim());
   const isBashSearch = toolName === 'Bash' && isBashSearchCommand(toolInput?.command);
-  const trackStep = SUPPORTED_TOOLS.has(toolName);
+  const trackStep = typeof toolName === 'string' && Boolean(toolName.trim());
   if (!warnTokens && !stopTokens && !isRead && !isBashSearch && !trackStep) return { contexts: [] };
   const tokens = readLatestContextTokens(transcriptPath);
   if (!tokens && !isRead && !isBashSearch && !trackStep) return { contexts: [] };
@@ -292,7 +292,7 @@ async function main() {
   const toolName = payload.tool_name;
   const command = toolName === 'Bash' && typeof payload.tool_input?.command === 'string' ? payload.tool_input.command : '';
   const { changed, output } = compactToolResponse(toolName, payload.tool_response, { command });
-  const contexts = SUPPORTED_TOOLS.has(toolName)
+  const contexts = typeof toolName === 'string' && toolName.trim()
     ? evaluateInTurnReminders({ sessionId: payload.session_id, transcriptPath: payload.transcript_path, toolName, toolInput: payload.tool_input }).contexts
     : [];
   if (!changed && !contexts.length) return;

@@ -349,6 +349,7 @@ function loadTranscriptCalls(file, targetToolName) {
         const hit = byId.get(item.tool_use_id);
         if (hit) {
           hit.result = item.is_error === true;
+          if (entryTs) hit.resultTs = entryTs;
           if (hit.name === 'mcp__paseo__create_agent') {
             hit.resultText = typeof item.content === 'string'
               ? item.content.slice(0, 1024)
@@ -363,13 +364,22 @@ function loadTranscriptCalls(file, targetToolName) {
 
 function applyProviderCircuitBreaker(updated, targetProf, {
   roleOf, paseoHomeFn, isProviderCoolingDown, resolveHealthyProfileForRole,
-  resolveProfileForRole, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls,
+  resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls,
 }) {
   const home = paseoHomeFn();
+  const now = Date.now();
+  const currentHealth = readProviderHealth({ home });
   for (const c of transcriptCalls || []) {
     if (c.name !== 'mcp__paseo__create_agent' || c.result !== true || !c.rawProvider || !isProviderFaultText(c.resultText)) continue;
+    const faultTs = c.resultTs || c.ts;
+    if (!faultTs || !Number.isFinite(faultTs)) continue;
+    const faultCooldownMs = /(?:Individual\s+quota\s+reached|quota\s+(?:reached|exceeded))/i.test(c.resultText) ? 30 * 60_000 : 5 * 60_000;
+    const targetUntil = faultTs + faultCooldownMs;
+    if (targetUntil <= now) continue;
     const failedPair = c.rawProvider.includes('/') ? c.rawProvider : profilePair(resolveProfileForRole(c.rawProvider, { home }));
-    if (failedPair) markProviderUnhealthy(failedPair, { reason: c.resultText.slice(0, 140), home });
+    if (!failedPair || (currentHealth[failedPair]?.cooldownUntil || 0) >= targetUntil) continue;
+    const entry = markProviderUnhealthy(failedPair, { reason: c.resultText.slice(0, 140), cooldownMs: targetUntil - now, home, now });
+    if (entry) currentHealth[failedPair] = entry;
   }
   const currentPair = typeof updated?.provider === 'string' && updated.provider.includes('/') ? updated.provider.trim() : '';
   if (!currentPair || !isProviderCoolingDown(currentPair, { home })) return null;
@@ -488,6 +498,7 @@ async function main() {
   let sanitizedError = false;
   let extraContext = null;
   let pendingReviewCheck = null;
+  let pendingHeavyPrimary = null;
   let transcriptCalls = null;
   const getTranscriptCalls = () => (transcriptCalls ??= loadTranscriptCalls(payload.transcript_path, name));
   const sanitizeSubCodes = [];
@@ -499,7 +510,7 @@ async function main() {
 
   if (name.startsWith('mcp__paseo__')) {
     const [
-      { paseoHome, loadProfiles, profilePair, profileMatchTokens, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, markProviderUnhealthy, isProviderFaultText },
+      { paseoHome, loadProfiles, profilePair, profileMatchTokens, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText },
       { ROLES, ROLE_NAMES, profileIdOf, recommendedWorkerRole },
       { repoContext },
     ] = await Promise.all([
@@ -565,7 +576,7 @@ async function main() {
 
       const cb = applyProviderCircuitBreaker(updated, targetProf, {
         roleOf, paseoHomeFn: paseoHome, isProviderCoolingDown, resolveHealthyProfileForRole,
-        resolveProfileForRole, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls: getTranscriptCalls(),
+        resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls: getTranscriptCalls(),
       });
       if (cb) {
         applySanitize(cb.updated, 'provider_failover');
@@ -581,12 +592,7 @@ async function main() {
       const workspaces = loadWorkspaces(paseoHome);
       const callIsReadOnly = isReadOnlyAgentCall(updated, targetProf, { ROLES, profileIdOf });
       const callIsReviewer = isReviewerDispatch(updated, input?.provider, targetProf);
-      const heavyPrimary = primaryCompactHeavyReason(payload, updated, { cwdCtx, spawnedWorker, callIsReviewer });
-      if (heavyPrimary) {
-        logEvent('tool_guard', { action: 'ask', reasonCode: 'primary_compact_heavy', count: heavyPrimary.count });
-        output({ permissionDecision: 'ask', permissionDecisionReason: heavyPrimary.reason, ...(changed ? { updatedInput: updated } : {}) });
-        return;
-      }
+      pendingHeavyPrimary = primaryCompactHeavyReason(payload, updated, { cwdCtx, spawnedWorker, callIsReviewer });
       if (cwdCtx && !cwdCtx.isPrimary && !(typeof updated.workspaceId === 'string' && updated.workspaceId.trim())) {
         const want = realOr(cwdCtx.root);
         const matchWs = workspaces
@@ -658,6 +664,16 @@ async function main() {
       logEvent('tool_guard', { action: 'advise', reasonCode: 'anchasi_failover' });
       extraContext = [extraContext, budget.failoverHint].filter(Boolean).join('\n');
     }
+  }
+  if (pendingHeavyPrimary) {
+    logEvent('tool_guard', { action: 'ask', reasonCode: 'primary_compact_heavy', count: pendingHeavyPrimary.count });
+    output({
+      permissionDecision: 'ask',
+      permissionDecisionReason: pendingHeavyPrimary.reason,
+      ...(changed ? { updatedInput: updated } : {}),
+      ...(extraContext ? { additionalContext: extraContext } : {}),
+    });
+    return;
   }
   if (changed) {
     const reasonCode = name === 'mcp__paseo__create_workspace' ? 'sanitize_workspace' : (roleLateBound && !sanitizedError ? 'role_late_bind' : 'sanitize_paseo');

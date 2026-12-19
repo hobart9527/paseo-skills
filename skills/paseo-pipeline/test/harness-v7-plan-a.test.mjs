@@ -15,6 +15,7 @@ import { runBrief } from '../brief.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOOL_GUARD = path.join(ROOT, 'hooks', 'tool-guard-hook.mjs');
+const TOOL_OUTPUT = path.join(ROOT, 'hooks', 'tool-output-hook.mjs');
 const TIER_WRITE = path.join(ROOT, 'hooks', 'tier-write-hook.mjs');
 const TIER_REMINDER = path.join(ROOT, 'hooks', 'tier-reminder-hook.mjs');
 
@@ -70,11 +71,12 @@ test('Slice 1: MCP provider circuit breaker fails over cooling-down role and rec
   assert.equal(out.updatedInput.settings?.thinkingOptionId, 'medium');
   assert.match(out.additionalContext || '', /failed over hanlin -> gongbu/);
 
-  // Passive fault capture from transcript triggers failover on next call
+  // Passive fault capture from fresh timestamped transcript entry triggers failover on next call
+  const freshTs = new Date().toISOString();
   const tr = path.join(tmp, 'tr.jsonl');
   fs.writeFileSync(tr, [
-    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu1', name: 'mcp__paseo__create_agent', input: { provider: 'jiangzuo', title: '[Slice] ui' } }] } }),
-    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', is_error: true, content: 'API Error: 503 [kimi/k3] [429] quota exceeded' }] } }),
+    JSON.stringify({ timestamp: freshTs, type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu1', name: 'mcp__paseo__create_agent', input: { provider: 'jiangzuo', title: '[Slice] ui' } }] } }),
+    JSON.stringify({ timestamp: freshTs, type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', is_error: true, content: 'API Error: 503 [kimi/k3] [429] quota exceeded' }] } }),
   ].join('\n') + '\n');
   const out2 = runHook(TOOL_GUARD, {
     tool_name: 'mcp__paseo__create_agent',
@@ -84,6 +86,23 @@ test('Slice 1: MCP provider circuit breaker fails over cooling-down role and rec
   assert.equal(out2.permissionDecision, 'allow');
   assert.equal(out2.updatedInput.provider, 'claude/flash');
   assert.match(out2.additionalContext || '', /failed over jiangzuo -> gongbu/);
+
+  // Expired historical fault (2020) MUST NOT renew expired cooldown or keep recovered provider blocked
+  const healthFile2 = path.join(paseoHome, 'provider-health-expired.json');
+  fs.writeFileSync(healthFile2, JSON.stringify({ 'claude/kimi': { cooldownUntil: Date.now() - 10_000, reason: 'old' } }));
+  const trOld = path.join(tmp, 'tr-old.jsonl');
+  fs.writeFileSync(trOld, [
+    JSON.stringify({ timestamp: '2020-01-01T00:00:00.000Z', type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu-old', name: 'mcp__paseo__create_agent', input: { provider: 'jiangzuo', title: '[Slice] old' } }] } }),
+    JSON.stringify({ timestamp: '2020-01-01T00:00:05.000Z', type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu-old', is_error: true, content: 'API Error: 503 [kimi/k3] [429] quota exceeded' }] } }),
+  ].join('\n') + '\n');
+  const outRecovered = runHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    transcript_path: trOld,
+    tool_input: { provider: 'jiangzuo', title: '[Slice] ui-recovered', labels: { 'pipeline.slice': 'ui-recovered' }, initialPrompt: 'ui work' },
+  }, { PASEO_HOME: paseoHome, PIPELINE_PROVIDER_HEALTH_FILE: healthFile2 });
+  assert.equal(outRecovered.permissionDecision, 'allow');
+  assert.equal(outRecovered.updatedInput.provider, 'claude/kimi');
+  assert.doesNotMatch(outRecovered.additionalContext || '', /failed over/);
 });
 
 test('Slice 1: tracked dispatch enforces notifyOnFinish: true when explicitly false, and primary >=3 compactions asks', (t) => {
@@ -117,6 +136,27 @@ test('Slice 1: tracked dispatch enforces notifyOnFinish: true when explicitly fa
   assert.equal(asked.permissionDecision, 'ask');
   assert.match(asked.permissionDecisionReason || '', /累计压缩 3 次/);
   assert.equal(asked.updatedInput?.provider, 'claude/flash');
+
+  // Mandatory single-writer deny MUST still precede freshness ask when target worktree has a running writer
+  const realRepo = fs.realpathSync(repo);
+  const enc = realRepo.replace(/^\/+/, '').replaceAll('/', '-');
+  const agentDir = path.join(paseoHome, 'agents', enc);
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.writeFileSync(path.join(agentDir, 'active-writer.json'), JSON.stringify({
+    id: 'active-writer-1234',
+    title: '[Slice] gongbu active',
+    lastStatus: 'running',
+    updatedAt: new Date().toISOString(),
+    labels: { 'pipeline.role': 'gongbu', 'paseo.parent-agent-id': 'parent-1' },
+  }));
+  const deniedFirst = runHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: repo,
+    session_id: 'sess-zombie',
+    tool_input: { provider: 'gongbu', title: '[Slice] s3', labels: { 'pipeline.slice': 's3' }, initialPrompt: 'do work' },
+  }, { PASEO_HOME: paseoHome, PIPELINE_TIER_GATE_STATE: stateDir });
+  assert.equal(deniedFirst.permissionDecision, 'deny');
+  assert.match(deniedFirst.permissionDecisionReason || '', /Single-writer invariant/);
 
   // Reminder warns early at compactCount === 2
   fs.writeFileSync(path.join(stateDir, 'sess-two.json'), JSON.stringify({ __meta: { compactCount: 2 } }));
@@ -175,32 +215,27 @@ test('Slice 2: bash-guard allows cat on existing small files (<=6KB & <=150 line
   assert.equal(assessBashFileRead('cat src/big.mjs', repo)?.reasonCode, 'bash_file_read_use_native');
 });
 
-test('Slice 2: tool-output-hook emits one-shot soft and hard step budget brakes', (t) => {
+test('Slice 2: tool-output-hook counts Edit and other tool calls toward one-shot soft and hard step budget brakes', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'v7-budget-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const tr = path.join(tmp, 'tr.jsonl');
   fs.writeFileSync(tr, JSON.stringify({ type: 'assistant', message: { usage: { input_tokens: 10000 } } }) + '\n');
-  const prevState = process.env.PIPELINE_TIER_GATE_STATE;
-  const prevSoft = process.env.PIPELINE_WORKER_SOFT_STEPS;
-  const prevHard = process.env.PIPELINE_WORKER_HARD_STEPS;
-  process.env.PIPELINE_TIER_GATE_STATE = tmp;
-  process.env.PIPELINE_WORKER_SOFT_STEPS = '3';
-  process.env.PIPELINE_WORKER_HARD_STEPS = '5';
-  t.after(() => {
-    if (prevState === undefined) delete process.env.PIPELINE_TIER_GATE_STATE; else process.env.PIPELINE_TIER_GATE_STATE = prevState;
-    if (prevSoft === undefined) delete process.env.PIPELINE_WORKER_SOFT_STEPS; else process.env.PIPELINE_WORKER_SOFT_STEPS = prevSoft;
-    if (prevHard === undefined) delete process.env.PIPELINE_WORKER_HARD_STEPS; else process.env.PIPELINE_WORKER_HARD_STEPS = prevHard;
-  });
+  const env = { PIPELINE_TIER_GATE_STATE: tmp, PIPELINE_WORKER_SOFT_STEPS: '3', PIPELINE_WORKER_HARD_STEPS: '5' };
+  const editStep = (i) => runHook(TOOL_OUTPUT, {
+    tool_name: 'Edit',
+    session_id: 'b-edit-sess',
+    transcript_path: tr,
+    tool_input: { file_path: `/tmp/f${i}.ts`, old_string: 'a', new_string: 'b' },
+    tool_response: 'ok',
+  }, env);
 
-  const step = () => evaluateInTurnReminders({ sessionId: 'b-sess', transcriptPath: tr, toolName: 'Bash', toolInput: { command: 'npm test' } });
-  assert.equal(step().contexts.length, 0); // 1
-  assert.equal(step().contexts.length, 0); // 2
-  const s3 = step();
-  assert.match(s3.contexts.join('\n'), /budget-guard.*预警线 3/);
-  assert.equal(step().contexts.length, 0); // 4 (one-shot)
-  const s5 = step();
-  assert.match(s5.contexts.join('\n'), /budget-guard.*强收敛预算 5/);
-  assert.equal(step().contexts.length, 0); // 6 (one-shot)
+  assert.equal(editStep(1).additionalContext, undefined); // 1
+  assert.equal(editStep(2).additionalContext, undefined); // 2
+  assert.match(editStep(3).additionalContext || '', /budget-guard.*预警线 3/);
+  assert.equal(editStep(4).additionalContext, undefined); // 4 (one-shot)
+  assert.match(editStep(5).additionalContext || '', /budget-guard.*强收敛预算 5/);
+  assert.equal(editStep(6).additionalContext, undefined); // 6 (one-shot)
+  assert.equal(evaluateInTurnReminders({ sessionId: 'b-empty', transcriptPath: tr, toolName: '', toolInput: {} }).contexts.length, 0);
 });
 
 test('Slice 3: large files emit line-indexed symbol outline and brief.mjs repair inlines cited file:line windows', async (t) => {
@@ -218,6 +253,23 @@ test('Slice 3: large files emit line-indexed symbol outline and brief.mjs repair
   const outline = summarizeScopeSymbols(repo, ['src/MonolithForm.tsx'], 2400);
   assert.match(outline, /423 lines — large file/);
   assert.match(outline, /L423: export function submitBill/);
+
+  // Dense large file (>400 lines, >2000 chars of symbols) MUST fit within realistic 1400-char slice budget instead of returning empty
+  const denseLines = Array.from({ length: 30 }, (_, i) => [
+    `export function handleLongValidationWorkflowStep${String(i).padStart(2, '0')}(inputPayload, validationContext, options) {`,
+    ...Array.from({ length: 15 }, (_, j) => `  const step_${i}_${j} = ${j};`),
+    `  return inputPayload;`,
+    `}`,
+  ]).flat();
+  fs.writeFileSync(path.join(repo, 'src', 'DenseMonolith.ts'), denseLines.join('\n') + '\n');
+  const fitted = summarizeScopeSymbols(repo, ['src/DenseMonolith.ts'], 1400);
+  assert.ok(fitted.length > 0 && fitted.length <= 1400, `expected fitted outline (0 < len <= 1400), got ${fitted.length}`);
+  assert.match(fitted, /L1: export function handleLongValidationWorkflowStep00/);
+  assert.match(fitted, /\.\.\. \[\d+ more symbols\]/);
+  // Also verify real large files in this repo (tool-guard-hook.mjs) produce non-empty outline under 1400-char slice budget
+  const realOutline = summarizeScopeSymbols(path.resolve(ROOT, '..', '..'), ['skills/paseo-pipeline/hooks/tool-guard-hook.mjs'], 1400);
+  assert.ok(realOutline.length > 0 && realOutline.length <= 1400, `tool-guard-hook outline len=${realOutline.length}`);
+  assert.match(realOutline, /large file; Read\(offset, limit\) by line index/);
 
   // Compiled repair packet from findings file
   const findingsPath = path.join(repo, 'findings.md');

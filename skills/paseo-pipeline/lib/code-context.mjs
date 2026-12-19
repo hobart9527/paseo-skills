@@ -155,10 +155,29 @@ function renderSignatureChunks(repoRoot, relFiles, maxTotalChars, sigLimit, text
       : extractExportedSignatures(text, path.extname(rel), sigLimit);
     if (!sigs) continue;
     const heading = isLarge ? `### ${rel} (${lineCount} lines — large file; Read(offset, limit) by line index)` : `### ${rel}`;
-    const chunk = `${heading}\n\`\`\`\n${sigs}\n\`\`\``;
-    if (used + chunk.length > maxTotalChars) break;
+    const sep = chunks.length ? 1 : 0;
+    const rem = maxTotalChars - used - sep;
+    let chunk = `${heading}\n\`\`\`\n${sigs}\n\`\`\``;
+    if (chunk.length > rem) {
+      const overhead = heading.length + 10; // "\n```\n\n```"
+      const sigLines = sigs.split(/\r?\n/);
+      const kept = [];
+      let bodyLen = 0;
+      for (const line of sigLines) {
+        const nextLen = bodyLen + (kept.length ? 1 : 0) + line.length;
+        const suffixLen = kept.length + 1 < sigLines.length ? 28 : 0;
+        if (overhead + nextLen + suffixLen > rem) break;
+        kept.push(line);
+        bodyLen = nextLen;
+      }
+      if (!kept.length) break;
+      const omitted = sigLines.length - kept.length;
+      if (omitted > 0) kept.push(`... [${omitted} more symbols]`);
+      chunk = `${heading}\n\`\`\`\n${kept.join('\n')}\n\`\`\``;
+      if (chunk.length > rem) break;
+    }
     chunks.push(chunk);
-    used += chunk.length;
+    used += sep + chunk.length;
   }
   return chunks.join('\n');
 }
