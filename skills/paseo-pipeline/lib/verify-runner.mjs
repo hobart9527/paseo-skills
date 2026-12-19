@@ -1,4 +1,4 @@
-// Shared deterministic command runner for worker-check, merge-task, tier2-verify, and acceptance-run.
+// Deterministic command runner & incremental test discovery for Tier 2 micro-slices.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,32 +7,28 @@ import { runGit } from './git.mjs';
 import { realOrResolved, isTestPath, FIXTURE_DIR, isEphemeralScratch, filterDirtyPorcelain, EXEMPT, walkFiles } from './paths.mjs';
 import { readJsonObject, normalizeRelPath } from './hook-core.mjs';
 import { missingDependency, dependencyMessage } from './toolchain.mjs';
-import { verifyLegs } from './tasks.mjs';
-import { proveVerifyCommand } from './verify-policy.mjs';
 import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
 
-const VAL_TOK = `(?:"[^"]+"|'[^']+'|\\S+)`;
-const CWD_OPT_RE = new RegExp(`(?:^|\\s)(?:--prefix|-C|--dir|--cwd)(?:=${VAL_TOK}|\\s+${VAL_TOK})(?=\\s|$)`, 'g');
-const NAMESPACED_TEST_LEG = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:npm|pnpm|yarn|bun)\s+(?:--\S+(?:=\S+)?\s+)*(?:run(?:-script)?\s+)?(?:--\S+(?:=\S+)?\s+)*[A-Za-z0-9._-]+:test(?=\s|$)/i;
-const NARROW_TEST_FILTER = /(?:^|\s)(?:-t|-g|-k|--grep|--test-name-pattern|--testNamePattern)(?:=|\s|$)|(?:^|\s)--\s+(?!-)\S/i;
-const RUN_ALL_LEG = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:bash|sh)\s+)?(?:\.\/)?(?:[\w.-]+\/)*run-all\.sh(?:\s|$)/i;
 const RUNNABLE_TEST_FILE_RE = /\.(?:test|spec|e2e)\.(?:[cm]?[jt]sx?)$|(?:^|\/)test_[^/]*\.py$|(?:^|\/)[^/]+_test\.py$|(?:^|\/)[^/]+_test\.go$/i;
 const FAILURE_DIGEST_RE = /(?:✖|✗|\bFAIL(?:ED)?\b|AssertionError|TypeError|ReferenceError|SyntaxError|\bError:|error TS\d+|---\s*FAIL:|Traceback|panic:)/i;
 const SKIP_TEST_WALK_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', '.next', 'fixtures']);
+const TRIVIAL_VERIFY_RE = /^(?:true|:|echo\b|printf\b|exit\s+0)\b/i;
+const BROAD_VERIFY_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\s|$)|(?:bash|sh)\s+\S*run-all\.sh(?:\s|$)|pytest(?:\s+-q)?$|go\s+test\s+\.\/\.\.\.$|cargo\s+test$|make\s+test$)/i;
 
-export function isBroadVerifyLeg(leg) {
-  if (!leg) return false;
-  if (leg.paths.some((p) => /[*?[\]{}]/.test(p)) && !NARROW_TEST_FILTER.test(leg.command)) return true;
-  if (leg.broad) return !NARROW_TEST_FILTER.test(leg.command);
-  if (RUN_ALL_LEG.test(leg.command)) return leg.command.replace(RUN_ALL_LEG, '').trim().length === 0;
-  if (leg.paths.length > 0 || NARROW_TEST_FILTER.test(leg.command)) return false;
-  const stripped = leg.command.replace(CWD_OPT_RE, ' ').trim();
-  if (!NAMESPACED_TEST_LEG.test(stripped)) return false;
-  const tail = stripped.replace(NAMESPACED_TEST_LEG, '').trim();
-  return !tail || tail.split(/\s+/).every((tok) => tok.startsWith('-'));
+export function proveVerifyCommand(raw) {
+  const command = String(raw || '').replace(/^`(.+)`$/, '$1').trim();
+  if (!command) return { ok: false, command, reason: 'empty Verify command' };
+  const segs = command.split(/\s*(?:&&|;)\s*/).map((s) => s.trim()).filter(Boolean);
+  if (!segs.length || segs.every((s) => TRIVIAL_VERIFY_RE.test(s))) {
+    return { ok: false, command, reason: 'trivial no-op Verify command (echo/true/exit 0)' };
+  }
+  if (/\|\|\s*(?:true|:|exit\s+0)\b/.test(command)) {
+    return { ok: false, command, reason: 'Verify masks failures with `|| true`' };
+  }
+  return { ok: true, command };
 }
 
-export const isBroadVerifyCommand = (command) => verifyLegs(command).some(isBroadVerifyLeg);
+export const isBroadVerifyCommand = (command) => BROAD_VERIFY_RE.test(String(command || '').trim());
 
 export function worktreeFingerprint(cwd, { ephemeralPaths = [] } = {}) {
   const res = runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']);
@@ -41,19 +37,15 @@ export function worktreeFingerprint(cwd, { ephemeralPaths = [] } = {}) {
   return filterDirtyPorcelain(res.stdout, { ephemeralPaths }).dirtyText;
 }
 
-/** O(K) streaming shell execution (integer byte counter replaces O(K^2) Buffer.byteLength). */
 export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capture = true, streamToStdout = false, maxBytes = 1024 * 1024, extraEnv = null } = {}) {
   return new Promise((resolve) => {
     const childEnv = { ...process.env, ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}) };
     delete childEnv.NODE_TEST_CONTEXT;
-    if (process.env.NODE_TEST_CONTEXT && !childEnv.PIPELINE_TELEMETRY_FILE && !childEnv.PIPELINE_TELEMETRY) childEnv.PIPELINE_TELEMETRY = 'off';
     const child = spawn('/bin/bash', ['-c', `set -o pipefail; ${command}`], {
       cwd, env: childEnv, detached: true, stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
     });
-    const outChunks = [];
-    const errChunks = [];
-    let totalBytes = 0;
-    let [timedOut, overflow, error] = [false, false, null];
+    const [outChunks, errChunks] = [[], []];
+    let [totalBytes, timedOut, overflow, error] = [0, false, false, null];
 
     const killTree = (sig = 'SIGKILL') => {
       try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch {} }
@@ -62,10 +54,9 @@ export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capt
 
     if (capture) {
       const append = (chunks, buf) => {
-        const len = buf.length;
         if (streamToStdout && totalBytes <= maxBytes) process.stdout.write(buf);
         chunks.push(buf);
-        totalBytes += len;
+        totalBytes += buf.length;
         if (totalBytes > maxBytes) { overflow = true; killTree('SIGKILL'); }
       };
       child.stdout.on('data', (chunk) => append(outChunks, chunk));
@@ -123,20 +114,7 @@ export function parseTestOutput(output) {
       total = passed + failed + skipped;
     }
   }
-  if (!framework) return null;
-
-  const scenHits = [];
-  const seen = new Set();
-  for (const line of raw.split(/\r?\n/)) {
-    const m = line.match(/^(?:\s*(?:✔|✓|ok\s+\d+\s+-|---\s+PASS:|PASSED)\s+)(.+)$/);
-    if (!m) continue;
-    const testName = m[1].replace(/\s+\(\d+(?:\.\d+)?m?s\)\s*$/, '').trim();
-    for (const sc of testName.matchAll(/\b(SCEN-[A-Z0-9-]+)\b/g)) {
-      const key = `${sc[1]}::${testName}`;
-      if (!seen.has(key)) { seen.add(key); scenHits.push({ scen: sc[1], testName }); }
-    }
-  }
-  return { framework, total, passed, failed, skipped, todo, empty: total === 0, scenHits };
+  return framework ? { framework, total, passed, failed, skipped, todo, empty: total === 0 } : null;
 }
 
 function truncateUtf8Line(line, budgetBytes) {
@@ -144,7 +122,7 @@ function truncateUtf8Line(line, budgetBytes) {
   const buf = Buffer.from(line, 'utf8');
   if (buf.length <= budgetBytes) return line;
   const suffix = budgetBytes > 12 ? '...' : '';
-  return `${buf.subarray(0, Math.max(1, budgetBytes - Buffer.byteLength(suffix, 'utf8'))).toString('utf8').replace(/\uFFFD+$/, '')}${suffix}`;
+  return `${buf.subarray(0, Math.max(1, budgetBytes - Buffer.byteLength(suffix, 'utf8'))).toString('utf8').replace(/�+$/, '')}${suffix}`;
 }
 
 export function extractFailureDigest(output, { maxLines = 15, maxBytes = 2048 } = {}) {
@@ -235,8 +213,7 @@ export function extractNodeTestPrefix(pkg) {
   if (!m) return 'node --test';
   const envPrefix = (m[1] || '').trim();
   const flags = [(m[2] || '').replace(/\s+/g, ' ').trim(), (m[3] || '').replace(/\s+/g, ' ').trim()].filter(Boolean).join(' ');
-  const candidate = [envPrefix, 'node --test', flags].filter(Boolean).join(' ');
-  return proveVerifyCommand(`${candidate} test/probe.test.mjs`).ok ? candidate : (envPrefix ? `${envPrefix} node --test` : 'node --test');
+  return [envPrefix, 'node --test', flags].filter(Boolean).join(' ');
 }
 
 function formatNarrowCommands(realRoot, { jsByPkg, pyTests, goPkgs, getPkg }) {
@@ -288,9 +265,8 @@ function findReverseImportTests(relSource, pkgDir, realRoot, testIndexCache) {
         try {
           const fd = fs.openSync(full, 'r');
           const buf = Buffer.alloc(6144);
-          const n = fs.readSync(fd, buf, 0, buf.length, 0);
+          head = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString('utf8');
           fs.closeSync(fd);
-          head = buf.subarray(0, n).toString('utf8');
         } catch {}
         entries.push({ rel, head });
       }
@@ -417,12 +393,7 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
       matchedTests, unmappedSources: uncovered, fallbackToFull: true,
     };
   }
-  const commands = [
-    ...typecheckCommands,
-    ...domainFallback,
-    ...formatNarrowCommands(realRoot, { jsByPkg, pyTests, goPkgs, getPkg }),
-    ...(harnessCfg?.verify?.invariants || []),
-  ];
+  const commands = [...typecheckCommands, ...domainFallback, ...formatNarrowCommands(realRoot, { jsByPkg, pyTests, goPkgs, getPkg }), ...(harnessCfg?.verify?.invariants || [])];
   return { commands: [...new Set(commands)], matchedTests, unmappedSources: [], fallbackToFull: false };
 }
 
@@ -435,8 +406,7 @@ export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null }
   const harnessCfg = loadHarnessConfig(realRoot);
   if (harnessCfg?.verify?.full?.length) return [...new Set(harnessCfg.verify.full)];
 
-  const pkgDirs = new Set();
-  const nearestPkgDir = new Map();
+  const [pkgDirs, nearestPkgDir] = [new Set(), new Map()];
   for (const rel of changed) {
     nearestPkgDir.set(rel, walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (d) => {
       if (!fs.existsSync(path.join(d, 'package.json'))) return false;
@@ -444,8 +414,7 @@ export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null }
       return true;
     }));
   }
-  const cmds = [];
-  const usable = new Set();
+  const [cmds, usable] = [[], new Set()];
   for (const dir of [...pkgDirs].sort()) {
     const testScript = readPkgJson(dir)?.scripts?.test;
     if (typeof testScript === 'string' && testScript.trim() && !/no test specified/i.test(testScript)) {
@@ -469,8 +438,7 @@ export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null }
 
   if (!cmds.length) {
     const readIf = (rel) => { try { return fs.readFileSync(path.join(realRoot, rel), 'utf8'); } catch { return null; } };
-    const makefile = readIf('Makefile');
-    if (makefile && /^test\s*:/m.test(makefile)) cmds.push('make test');
+    if (/^test\s*:/m.test(readIf('Makefile') || '')) cmds.push('make test');
     else if (fs.existsSync(path.join(realRoot, 'Cargo.toml'))) cmds.push('cargo test');
     else if (fs.existsSync(path.join(realRoot, 'go.mod'))) cmds.push('go test ./...');
     else if (fs.existsSync(path.join(realRoot, 'pytest.ini')) || /\[tool\.pytest|pytest/i.test(readIf('pyproject.toml') || '')) cmds.push('pytest -q');

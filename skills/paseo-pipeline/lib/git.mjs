@@ -2,8 +2,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { realOrResolved, filterDirtyPorcelain, isDocPath, unquotePorcelainPath } from './paths.mjs';
-import { isPathWithinScopes, normalizeRelPath, pathsOverlap, inspectWorktreeAt, primaryRootFromGitDir, readTaskGuard } from './hook-core.mjs';
+import { realOrResolved, existingAncestor, filterDirtyPorcelain, isDocPath, unquotePorcelainPath } from './paths.mjs';
+import { isPathWithinScopes, normalizeRelPath, pathsOverlap, inspectWorktreeAt, readWorktreeBranch, primaryRootFromGitDir, readTaskGuard } from './hook-core.mjs';
 
 const canUseFsGit = () => !process.env.GIT_DIR && !process.env.GIT_WORK_TREE;
 const fastWt = (cwd) => {
@@ -79,6 +79,16 @@ export function repoTopLevel(cwd) {
   return out ? realOrResolved(out) : null;
 }
 
+export function repoContext(target) {
+  const probe = existingAncestor(target);
+  const info = fastWt(probe);
+  if (info) return { root: info.wtRoot, gitDir: info.gitDir, commonDir: info.commonDir, isPrimary: !info.isLinked, branch: readWorktreeBranch(info.gitDir) };
+  const root = repoTopLevel(probe);
+  if (!root) return null;
+  const [gitDir, commonDir] = [gitDirOf(root), commonGitDir(root)];
+  return { root, gitDir, commonDir, isPrimary: Boolean(gitDir && commonDir && gitDir === commonDir), branch: gitMaybe(root, ['symbolic-ref', '--short', '-q', 'HEAD']) || '' };
+}
+
 export function resolveCommit(cwd, ref) {
   const raw = String(ref || '').trim();
   return raw ? gitMaybe(cwd, ['rev-parse', '--verify', '--quiet', `${raw}^{commit}`]) : null;
@@ -110,11 +120,6 @@ export function diffNamesZ(cwd, args) {
 export function commitFilesZ(cwd, commit) {
   const res = runGit(cwd, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit]);
   return res.status === 0 ? res.stdout.split('\0').filter(Boolean) : null;
-}
-
-export function commitTrailers(cwd, commit, key) {
-  return (gitMaybe(cwd, ['show', '-s', `--format=%(trailers:key=${key},valueonly)`, commit]) || '')
-    .split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 }
 
 export const porcelainRaw = (cwd) => runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout || '';
@@ -149,9 +154,8 @@ function guardedScopesForWorktree(wtPath) {
 }
 
 function dirtyPathsForWorktree(wtPath) {
-  const { realDirtyLines } = filterDirtyPorcelain(porcelainRaw(wtPath));
   const out = [];
-  for (const line of realDirtyLines) {
+  for (const line of filterDirtyPorcelain(porcelainRaw(wtPath)).realDirtyLines) {
     let raw = line.slice(3).trim();
     if (raw.includes(' -> ')) raw = raw.split(' -> ').at(-1).trim();
     raw = unquotePorcelainPath(raw);

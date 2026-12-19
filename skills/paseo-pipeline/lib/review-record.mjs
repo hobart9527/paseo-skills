@@ -1,16 +1,13 @@
-// Shared structured review verdict recorder & reader for Tier 1, Tier 2, R0, and FINAL gates (ADR-0004).
-import crypto from 'node:crypto';
+// Structured review verdict recorder & reader for Tier 1/2 independent review signoffs.
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { runGit, gitDirOf, commonGitDir, resolveCommit, diffNamesZ, repoTopLevel } from './git.mjs';
 import { withDirLock } from './hook-core.mjs';
-import { recordEvent } from './telemetry.mjs';
 
-export const REVIEW_MODES = ['r0', 'final', 'tier2', 'tier1'];
+export const REVIEW_MODES = ['tier2', 'tier1'];
 export const REVIEW_VERDICTS = ['PASS', 'BLOCKED', 'INCOMPLETE', 'HUMAN_ACCEPT'];
 
-function appendUniqueLine(filePath, line) {
+function appendLine(filePath, line) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   let prefix = '';
   try {
@@ -24,7 +21,6 @@ function appendUniqueLine(filePath, line) {
   fs.appendFileSync(filePath, `${prefix}${line}\n`, 'utf8');
 }
 
-/** Single authoritative reader for `paseo-reviews.jsonl` shared by review-record & review-budget. */
 export function readReviewLedger(gitDirs) {
   const entries = [];
   const seen = new Set();
@@ -41,13 +37,10 @@ export function readReviewLedger(gitDirs) {
       } catch {}
     }
   }
-  entries.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
-  return entries;
+  return entries.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
 }
 
-const readLedgerEntries = (root) => readReviewLedger([commonGitDir(root), gitDirOf(root)]);
-
-function countActiveBlockedInLedger(entries, mode, branch) {
+function countActiveBlocked(entries, mode, branch) {
   const target = branch || 'detached';
   let blocked = 0;
   for (const e of entries) {
@@ -59,90 +52,61 @@ function countActiveBlockedInLedger(entries, mode, branch) {
   return blocked;
 }
 
-function formatSignoffLine(mode, verdict, reviewer, fullSha, reason) {
-  const upper = mode.toUpperCase();
-  const cleanReason = reason ? String(reason).trim().replace(/\r?\n+/g, ' ') : '';
-  if (verdict === 'PASS') return `${upper}: pass(${reviewer}@${fullSha})`;
-  if (verdict === 'HUMAN_ACCEPT') return `${upper}: human-accept(@${fullSha})`;
-  return `${upper}: ${verdict.toLowerCase()}(${reviewer}@${fullSha})${cleanReason ? ` — ${cleanReason}` : ''}`;
-}
-
 export function recordReview({
-  cwd = process.cwd(), mode, verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false,
+  cwd = process.cwd(), mode = 'tier2', verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false,
 } = {}) {
   const rawMode = String(mode || '').trim().toLowerCase();
-  const normalizedVerdict = String(verdict || '').trim().toUpperCase();
+  const normVerdict = String(verdict || '').trim().toUpperCase();
   if (!REVIEW_MODES.includes(rawMode)) throw new Error(`--mode must be one of ${REVIEW_MODES.join(', ')}, got "${mode || ''}"`);
-  if (!REVIEW_VERDICTS.includes(normalizedVerdict)) throw new Error(`--verdict must be one of ${REVIEW_VERDICTS.join(', ')}, got "${verdict || ''}"`);
+  if (!REVIEW_VERDICTS.includes(normVerdict)) throw new Error(`--verdict must be one of ${REVIEW_VERDICTS.join(', ')}, got "${verdict || ''}"`);
   const cleanReviewer = String(reviewer || '').trim();
-  if (normalizedVerdict !== 'HUMAN_ACCEPT' && !cleanReviewer) throw new Error(`--reviewer is required for verdict ${normalizedVerdict}`);
+  if (normVerdict !== 'HUMAN_ACCEPT' && !cleanReviewer) throw new Error(`--reviewer is required for verdict ${normVerdict}`);
   const root = path.resolve(cwd);
   const fullSha = resolveCommit(root, sha || 'HEAD');
   if (!fullSha) throw new Error(`invalid commit reference "${sha || 'HEAD'}" in ${root}`);
   const branchRes = runGit(root, ['symbolic-ref', '--short', '-q', 'HEAD']);
   const branch = branchRes.status === 0 ? branchRes.stdout.trim() : null;
-
   const resolvedChangeDir = changeDir ? path.resolve(root, changeDir) : null;
-  const isBounded = rawMode === 'r0' || rawMode === 'final';
-  if (isBounded && !resolvedChangeDir) throw new Error(`--change-dir is required for mode ${rawMode}`);
   if (resolvedChangeDir && !fs.existsSync(resolvedChangeDir)) throw new Error(`missing change directory: ${resolvedChangeDir}`);
 
+  const ledgerDir = commonGitDir(root) || gitDirOf(root);
+  if (!ledgerDir) throw new Error(`not a git repository: ${root}`);
+  const cleanReason = reason ? String(reason).trim().replace(/\r?\n+/g, ' ') : '';
+  const upper = rawMode.toUpperCase();
+  const line = normVerdict === 'PASS'
+    ? `${upper}: pass(${cleanReviewer || 'human'}@${fullSha})`
+    : normVerdict === 'HUMAN_ACCEPT'
+      ? `${upper}: human-accept(@${fullSha})`
+      : `${upper}: ${normVerdict.toLowerCase()}(${cleanReviewer || 'human'}@${fullSha})${cleanReason ? ` — ${cleanReason}` : ''}`;
+
   const targets = [];
-  const line = formatSignoffLine(rawMode, normalizedVerdict, cleanReviewer || 'human', fullSha, reason);
   let existingBlocked = 0;
-
-  if (isBounded) {
-    const reviewFile = path.join(resolvedChangeDir, 'review.md');
-    const lockPath = path.join(commonGitDir(root) || gitDirOf(root) || os.tmpdir(), `paseo-review-${crypto.createHash('sha1').update(resolvedChangeDir).digest('hex').slice(0, 12)}.lock`);
-    const lockRes = withDirLock(lockPath, () => {
-      let existingText = '';
-      try { existingText = fs.readFileSync(reviewFile, 'utf8'); } catch {}
-      const upper = rawMode.toUpperCase();
-      existingBlocked = (existingText.match(new RegExp(`^${upper}:\\s*blocked\\(`, 'gim')) || []).length;
-      if (existingBlocked >= 2 && normalizedVerdict !== 'HUMAN_ACCEPT') {
-        throw new Error(`${upper} review 1+1 budget (max 2 rounds) is exhausted (${existingBlocked} prior BLOCKED rounds in review.md). Escalate unresolved items verbatim to the human for --verdict HUMAN_ACCEPT or Terminate (see templates/approvals.md).`);
-      }
-      appendUniqueLine(reviewFile, line);
+  const lockRes = withDirLock(path.join(ledgerDir, 'paseo-reviews.lock'), () => {
+    existingBlocked = countActiveBlocked(readReviewLedger([commonGitDir(root), gitDirOf(root)]), rawMode, branch);
+    if (existingBlocked >= 2 && normVerdict !== 'HUMAN_ACCEPT') {
+      throw new Error(`${upper} review 1+1 budget (max 2 rounds) exhausted (${existingBlocked} prior BLOCKED rounds on ${branch || 'detached'}). Escalate unresolved items verbatim to human for --verdict HUMAN_ACCEPT or fix/abort.`);
+    }
+    const ledger = path.join(ledgerDir, 'paseo-reviews.jsonl');
+    appendLine(ledger, JSON.stringify({
+      ts: Date.now(), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
+      ...(branch ? { branch } : {}), ...(cleanReason ? { reason: cleanReason.slice(0, 240) } : {}),
+    }));
+    targets.push(ledger);
+    if (resolvedChangeDir && writeReviewMd) {
+      const reviewFile = path.join(resolvedChangeDir, 'review.md');
+      appendLine(reviewFile, line);
       targets.push(reviewFile);
-      if (normalizedVerdict === 'HUMAN_ACCEPT' && reason && String(reason).trim()) {
-        const runLog = path.join(resolvedChangeDir, 'run-log.md');
-        appendUniqueLine(runLog, `Approval: ${upper} residual risk accepted for ${fullSha} — ${String(reason).trim().replace(/\r?\n+/g, ' ')}`);
-        targets.push(runLog);
-      }
-    });
-    if (!lockRes.acquired) throw new Error('Could not acquire review lock (concurrent record-review in flight); retry.');
-  } else {
-    const ledgerDir = commonGitDir(root) || gitDirOf(root);
-    if (!ledgerDir) throw new Error(`not a git repository: ${root}`);
-    const lockRes = withDirLock(path.join(ledgerDir, 'paseo-reviews.lock'), () => {
-      existingBlocked = countActiveBlockedInLedger(readLedgerEntries(root), rawMode, branch);
-      if (existingBlocked >= 2 && normalizedVerdict !== 'HUMAN_ACCEPT') {
-        throw new Error(`${rawMode.toUpperCase()} review 1+1 budget (max 2 rounds) is exhausted (${existingBlocked} prior BLOCKED rounds in paseo-reviews.jsonl on ${branch || 'detached'}). Escalate unresolved items verbatim to the human for --verdict HUMAN_ACCEPT or fix/abort.`);
-      }
-      const ledger = path.join(ledgerDir, 'paseo-reviews.jsonl');
-      appendUniqueLine(ledger, JSON.stringify({
-        ts: Date.now(), mode: rawMode, verdict: normalizedVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
-        ...(branch ? { branch } : {}), ...(reason && String(reason).trim() ? { reason: String(reason).trim().slice(0, 240) } : {}),
-      }));
-      targets.push(ledger);
-      if (resolvedChangeDir && writeReviewMd) {
-        const reviewFile = path.join(resolvedChangeDir, 'review.md');
-        appendUniqueLine(reviewFile, line);
-        targets.push(reviewFile);
-      }
-    });
-    if (!lockRes.acquired) throw new Error('Could not acquire review ledger lock (concurrent record-review in flight); retry.');
-  }
-
-  recordEvent('review_verdict', { tier: rawMode === 'tier1' ? '1' : rawMode === 'tier2' ? '2' : '3', verdict: normalizedVerdict.toLowerCase(), role: rawMode }, { cwd: root });
-  const blockedRounds = existingBlocked + (normalizedVerdict === 'BLOCKED' ? 1 : 0);
-  return { ok: true, mode: rawMode, verdict: normalizedVerdict, reviewer: cleanReviewer || 'human', sha: fullSha, ...(branch ? { branch } : {}), line, targets, blockedRounds, budgetExhausted: blockedRounds >= 2 };
+    }
+  });
+  if (!lockRes.acquired) throw new Error('Could not acquire review ledger lock; retry.');
+  const blockedRounds = existingBlocked + (normVerdict === 'BLOCKED' ? 1 : 0);
+  return { ok: true, mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha, ...(branch ? { branch } : {}), line, targets, blockedRounds, budgetExhausted: blockedRounds >= 2 };
 }
 
-function shaMatches(recordedSha, targetSha) {
-  const [a, b] = [String(recordedSha || '').trim().toLowerCase(), String(targetSha || '').trim().toLowerCase()];
-  return Boolean(a && b) && (a === b || (a.length >= 7 && b.startsWith(a)) || (b.length >= 7 && a.startsWith(b)));
-}
+const shaMatches = (a, b) => {
+  const [x, y] = [String(a || '').trim().toLowerCase(), String(b || '').trim().toLowerCase()];
+  return Boolean(x && y) && (x === y || (x.length >= 7 && y.startsWith(x)) || (y.length >= 7 && x.startsWith(y)));
+};
 
 export function isSignoffOnlyDescendant(root, recordedSha, targetFullSha, changeName = null) {
   if (!recordedSha || !targetFullSha || !/^[a-f0-9]{40,64}$/i.test(recordedSha) || !/^[a-f0-9]{40,64}$/i.test(targetFullSha)) return false;
@@ -166,8 +130,7 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
   const changeName = changeDir ? path.basename(path.resolve(root, changeDir)) : null;
 
   const pushRecord = (record, entrySha, resolvedEntrySha) => {
-    const exact = shaMatches(resolvedEntrySha || entrySha, targetSha);
-    if (exact) exactMatches.push(record);
+    if (shaMatches(resolvedEntrySha || entrySha, targetSha)) exactMatches.push(record);
     else if (resolvedTargetSha && resolvedEntrySha && isSignoffOnlyDescendant(root, resolvedEntrySha, resolvedTargetSha, changeName)) ancestorMatches.push(record);
   };
 
@@ -185,27 +148,20 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
       const re = new RegExp(`^${targetMode.toUpperCase()}:\\s*(pass|human-accept|blocked|incomplete)\\((?:([^@)]+)@)?([^)\\s]+)\\)`, 'gim');
       for (const m of raw.matchAll(re)) {
         const rawRef = m[3].trim();
-        const isFullHex = /^[a-f0-9]{40,64}$/i.test(rawRef);
-        const isHex = /^[a-f0-9]{7,40}$/i.test(rawRef);
-        const resolvedEntrySha = isFullHex ? rawRef : resolveCommit(root, rawRef);
+        const resolvedEntrySha = /^[a-f0-9]{40,64}$/i.test(rawRef) ? rawRef : resolveCommit(root, rawRef);
         const rawVerdict = m[1].toUpperCase();
         pushRecord({
-          source: 'review.md', mode: targetMode,
-          verdict: rawVerdict === 'HUMAN-ACCEPT' ? 'HUMAN_ACCEPT' : rawVerdict,
-          reviewer: (m[2] || 'human').trim(), sha: isHex ? rawRef : (resolvedEntrySha || rawRef), ts: null, reason: null,
+          source: 'review.md', mode: targetMode, verdict: rawVerdict === 'HUMAN-ACCEPT' ? 'HUMAN_ACCEPT' : rawVerdict,
+          reviewer: (m[2] || 'human').trim(), sha: /^[a-f0-9]{7,40}$/i.test(rawRef) ? rawRef : (resolvedEntrySha || rawRef), ts: null, reason: null,
         }, rawRef, resolvedEntrySha);
       }
     }
   }
 
-  for (const e of readLedgerEntries(root)) {
+  for (const e of readReviewLedger([commonGitDir(root), gitDirOf(root)])) {
     if (e.mode !== targetMode) continue;
     const isFullHex = /^[a-f0-9]{40,64}$/i.test(String(e.sha || ''));
-    pushRecord(
-      { source: 'git-ledger', mode: e.mode, verdict: e.verdict, reviewer: e.reviewer, sha: e.sha, ts: e.ts ?? null, reason: e.reason ?? null },
-      e.sha,
-      isFullHex ? e.sha : (resolveCommit(root, e.sha) || e.sha),
-    );
+    pushRecord({ source: 'git-ledger', mode: e.mode, verdict: e.verdict, reviewer: e.reviewer, sha: e.sha, ts: e.ts ?? null, reason: e.reason ?? null }, e.sha, isFullHex ? e.sha : (resolveCommit(root, e.sha) || e.sha));
   }
   return exactMatches.at(-1) ?? ancestorMatches.at(-1) ?? null;
 }

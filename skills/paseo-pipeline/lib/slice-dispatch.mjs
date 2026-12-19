@@ -1,4 +1,4 @@
-// Atomic 1-call Tier 2 slice dispatch & landing (no Node-spawning-Node waterfalls).
+// Atomic 1-call Tier 2 micro-slice dispatch & landing (single default concurrent track).
 import fs from 'node:fs';
 import path from 'node:path';
 import { runGit, repoTopLevel, primaryWorktree, defaultBranchOf, listWorktreesMaybe, gitDirOf, resolveCommit, detectWorktreeOverlaps } from './git.mjs';
@@ -9,7 +9,6 @@ import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, walkRe
 import { ensureLocalWorkspace, dispatchPaseoAgent } from './paseo.mjs';
 import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
 import { isTestPath } from './paths.mjs';
-import { recordEvent } from './telemetry.mjs';
 
 const VALID_ROLES = new Set(IMPLEMENTER_ROLES);
 const VALID_SLUG = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
@@ -49,11 +48,10 @@ function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scop
     ...(verifyCommands.length ? [`- Verify commands:\n${verifyCommands.map((c) => `  - \`${c}\``).join('\n')}`] : []),
     ...(harnessCfg?.verify?.invariants?.length ? [`- Repo invariants: ${harnessCfg.verify.invariants.join(' ; ')}`] : []),
     '', `## Execution Craft & Rules`,
-    '- **Baseline-First & Behavioral Verification:** Run Verify once before editing (missing deps = env fault). For bug fixes, reproduce the failure with a narrow Red test first; for new features, either order is allowed (tests must exercise real behavior and fail if prod change is reverted). Extend existing concept owners rather than patching symptoms.',
-    '- **Frozen Scope & Isolation:** Stay strictly inside your Write scope and this linked worktree; never edit the primary checkout or probe hook/guard configs (`paseo-task-guard.json`, `~/.paseo`).',
-    '- **Tool Hygiene:** Use parallel native `Read(file_path, offset, limit)`, `Grep`, and `Glob` for code inspection (large Bash `cat`/`sed`/`head`/`tail` file dumps are blocked by PreToolUse; reserve Bash for tests and git).',
-    '- **Verify & Out-of-Scope Failures:** Run `node "$PIPELINE_HOME/pipeline-run.mjs" tier2-verify ' + baseBranch + ' --working-tree --fast` while iterating (chain separate test scripts serially, never in parallel `Bash` calls that share/clean test DBs). Never weaken assertions or skip tests; if contract-compliant changes break out-of-scope tests, commit valid in-scope work (report `PARTIAL`/`BLOCKED` if Verify fails) and list the exact out-of-scope failing tests.',
-    `- **Pre-Commit Stat Check & Commit:** Run \`git diff --stat\` once to verify only Write-scope files changed, commit cleanly (\`git commit -m\` or \`-F - <<'EOF'\`) with trailer \`Pipeline-Role: ${role}\`, target ≤20 turns / ≤60 tool calls (hard checkpoint at 100; iterate on narrow changed tests only). Do NOT merge to main or spawn nested child agents; return concise summary + commit SHA + Verify output.`,
+    '- **Baseline-First & Behavioral Verification:** Run Verify once before editing (missing deps = env fault). For bug fixes, reproduce with a narrow Red test first; tests must exercise real behavior and fail if prod change is reverted.',
+    '- **Frozen Scope & Isolation:** Stay strictly inside your Write scope and this linked worktree; never edit primary checkout or probe guard configs.',
+    '- **Tool Hygiene:** Use parallel native `Read(file_path, offset, limit)`, `Grep`, and `Glob` for code inspection (large Bash file dumps are blocked by PreToolUse; reserve Bash for tests and git).',
+    '- **Verify & Commit:** Iterate with `node "$PIPELINE_HOME/pipeline-run.mjs" tier2-verify ' + baseBranch + ' --working-tree --fast`. Never weaken assertions or skip tests. Run `git diff --stat`, commit cleanly with trailer `Pipeline-Role: ' + role + '`, target <=20 turns / <=60 tool calls (hard stop at 100). Do NOT merge to main or spawn nested child agents.',
     ...(repoMap ? ['', '## Living Repo Map', repoMap] : []),
     ...(scopeOutline ? ['', '## Scope Symbol Outline', scopeOutline] : []),
     ...(importedSigs ? ['', '## 1-Hop Imported Callee Signatures', importedSigs] : []),
@@ -62,7 +60,7 @@ function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scop
 
 export function dispatchSlice({
   slug, goal = '', scope = [], role = 'gongbu', base = null, verify = [], worktreeRoot = null,
-  cwd = process.cwd(), allowOverlap = false, prepareOnly = false, dryRun = false, cli = false, hydrateFn = null, installHooksFn = null, driver = null,
+  cwd = process.cwd(), allowOverlap = false, prepareOnly = false, dryRun = false, cli = false, hydrateFn = null, driver = null,
 } = {}) {
   const [cleanSlug, cleanGoal, chosenRole, scopes] = [String(slug || '').trim(), String(goal || '').trim(), String(role || 'gongbu').trim().toLowerCase(), normalizeScopes(scope)];
   if (!cleanSlug || !VALID_SLUG.test(cleanSlug)) return { ok: false, code: 2, stage: 'validate', error: `invalid slice slug "${cleanSlug}" (expected [a-z0-9][a-z0-9._-]{0,47})` };
@@ -81,7 +79,6 @@ export function dispatchSlice({
 
   const radar = detectWorktreeOverlaps({ cwd: originRoot, base: baseBranch, targetFiles: scopes });
   if (radar.overlaps.length && !allowOverlap) {
-    recordEvent('worktree_overlap', { tier: '2', action: 'deny', reasonCode: 'slice_dispatch_overlap', count: radar.overlaps.length, repo: originRoot }, { cwd: originRoot });
     return { ok: false, code: 40, stage: 'radar', slug: cleanSlug, overlaps: radar.overlaps, error: `Write scope overlaps active sibling worktree(s): ${radar.overlaps.map((o) => `${o.branch} (${o.files.slice(0, 4).join(', ')})`).join('; ')}. Serialize onto the active branch or pass --allow-overlap to override.` };
   }
 
@@ -115,11 +112,9 @@ export function dispatchSlice({
     createdWorktree = true;
   } else worktreePath = fs.realpathSync(worktreePath);
 
-  if (typeof installHooksFn === 'function') installHooksFn([worktreePath], false, { quiet: true });
   const hydration = typeof hydrateFn === 'function' ? hydrateFn(worktreePath) : null;
   const guardPath = writeTaskGuard(gitDirOf(worktreePath), { taskId: `slice:${cleanSlug}`, role: chosenRole, change: cleanSlug, scopes, immutablePaths: [] });
   if (prepareOnly) {
-    recordEvent('slice_dispatch', { tier: '2', ok: true, verdict: 'prepared', count: scopes.length, repo: originRoot }, { cwd: originRoot });
     return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload };
   }
 
@@ -127,15 +122,12 @@ export function dispatchSlice({
   if (!ws?.ok) return { ok: false, code: 3, stage: 'workspace', worktree: worktreePath, branch, error: ws?.error || 'workspace setup failed' };
   const mcpPayload = { ...createAgentPayload, workspaceId: ws.workspaceId };
   if (!cli && typeof driver?.dispatchAgent !== 'function') {
-    recordEvent('slice_dispatch', { tier: '2', ok: true, verdict: 'prepared', dispatchMode: 'mcp', count: scopes.length, repo: originRoot }, { cwd: originRoot });
     return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload: mcpPayload };
   }
   const disp = (driver?.dispatchAgent || dispatchPaseoAgent)({ role: chosenRole, title, prompt: brief, workspaceId: ws.workspaceId, cwd: worktreePath, labels: createAgentPayload.labels });
   if (!disp?.ok) {
-    recordEvent('slice_dispatch', { tier: '2', ok: false, verdict: 'dispatch_failed', reasonCode: 'dispatch_failed', repo: originRoot }, { cwd: originRoot });
     return { ok: false, code: 1, stage: 'dispatch', worktree: worktreePath, branch, workspaceId: ws.workspaceId, error: disp?.error || 'dispatch failed' };
   }
-  recordEvent('slice_dispatch', { tier: '2', ok: true, verdict: 'dispatched', count: scopes.length, repo: originRoot }, { cwd: originRoot });
   const cliWarning = cli && typeof driver?.dispatchAgent !== 'function'
     ? 'CLI dispatch registers no completion callback; run `paseo wait <agentId>` if parent wakeup is needed.'
     : undefined;
@@ -143,15 +135,12 @@ export function dispatchSlice({
 }
 
 export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, noArchive = false, timeout = null, cwd = process.cwd() } = {}) {
-  const startedAt = Date.now();
   const root = repoTopLevel(path.resolve(cwd));
   if (!root) return { ok: false, code: 3, stage: 'git', error: `not a git repository: ${cwd}` };
   const originRoot = primaryWorktree(root) || root;
   const defBranch = defaultBranchOf(originRoot) || 'main';
   const callerBranch = root !== originRoot ? readWorktreeBranch(gitDirOf(root)) : null;
-  const inferredBase = callerBranch && callerBranch !== branch && !callerBranch.startsWith('slice/') && callerBranch !== defBranch
-    ? callerBranch
-    : defBranch;
+  const inferredBase = callerBranch && callerBranch !== branch && !callerBranch.startsWith('slice/') && callerBranch !== defBranch ? callerBranch : defBranch;
   const baseBranch = base || inferredBase;
   const wtRaw = listWorktreesMaybe(originRoot).find((w) => w.branch === branch)?.path || null;
   const wtCwd = wtRaw ? fs.realpathSync(wtRaw) : originRoot;
@@ -168,7 +157,6 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
   catch (err) { shipRes = { status: err.code || 1, data: { ok: false, stage: 'tier2-ship', error: err.message } }; }
 
   if (shipRes.status !== 0 || !shipRes.data?.ok) {
-    recordEvent('slice_land', { tier: '2', ok: false, verdict: shipRes.data?.verdict || 'FAIL', reasonCode: shipRes.data?.stage || 'ship_failed', durationMs: Date.now() - startedAt, repo: originRoot }, { cwd: originRoot });
     return { ok: false, code: shipRes.status || 1, stage: shipRes.data?.stage || 'tier2-ship', branch, base: baseBranch, ship: shipRes.data, error: shipRes.data?.error || 'tier2-ship failed' };
   }
 
@@ -180,6 +168,5 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
     const delBr = rmWt.status === 0 ? runGit(originRoot, ['branch', '-d', branch]) : { status: 1 };
     cleanupInfo = { removedWorktree: rmWt.status === 0, deletedBranch: delBr.status === 0 };
   }
-  recordEvent('slice_land', { tier: '2', ok: true, verdict: 'landed', durationMs: Date.now() - startedAt, repo: originRoot }, { cwd: originRoot });
   return { ok: true, branch, base: baseBranch, mergedSha: shipRes.data.merge?.mergedSha || null, archive: shipRes.data.merge?.archive || null, cleanup: cleanupInfo, ship: shipRes.data };
 }
