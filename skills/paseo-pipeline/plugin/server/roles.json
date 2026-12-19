@@ -1,0 +1,50 @@
+{
+  "gongbu": {
+    "kind": "writer",
+    "isWriter": true,
+    "isImplementer": true,
+    "fallbacks": ["gaogong", "jiangzuo"]
+  },
+  "gaogong": {
+    "kind": "writer",
+    "isWriter": true,
+    "isImplementer": true,
+    "fallbacks": ["gongbu", "jiangzuo"]
+  },
+  "jiangzuo": {
+    "kind": "writer",
+    "isWriter": true,
+    "isImplementer": true,
+    "fallbacks": ["gongbu", "gaogong"]
+  },
+  "ceshi": {
+    "kind": "tester",
+    "isWriter": true,
+    "isImplementer": false,
+    "fallbacks": ["gongbu", "jiangzuo"]
+  },
+  "hanlin": {
+    "kind": "author",
+    "isWriter": true,
+    "isImplementer": false,
+    "fallbacks": ["gongbu", "gaogong"]
+  },
+  "chanpin": {
+    "kind": "control",
+    "isWriter": false,
+    "isImplementer": false,
+    "fallbacks": ["gongbu"]
+  },
+  "anchasi": {
+    "kind": "reviewer",
+    "isWriter": false,
+    "isImplementer": false,
+    "fallbacks": ["antigravity/gemini-4-neon-high", "hanlin", "gaogong"]
+  },
+  "shangshu": {
+    "kind": "control",
+    "isWriter": false,
+    "isImplementer": false,
+    "fallbacks": []
+  }
+}

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import roleRegistry from "./roles.json";
 
 export class PolicyError extends Error {
   readonly code: string;
@@ -59,16 +60,14 @@ export const PROVIDER_FAULT_RE =
   /(?:unexpected status\s+(?:429|50[234])|503\s+Service\s+Unavailable|429\s+Too\s+Many\s+Requests|Individual\s+quota\s+reached|quota\s+(?:reached|exceeded)|rate[_\s-]?limit(?:ed)?|overloaded_error|ECONNRESET|service\s+unavailable)/i;
 export const QUOTA_FAULT_RE = /(?:Individual\s+quota\s+reached|quota\s+(?:reached|exceeded))/i;
 
-export const ROLE_META: Record<string, { profileId: string; isWriter: boolean; fallback: readonly string[] }> = {
-  gongbu: { profileId: "agent_profile_gongbu", isWriter: true, fallback: ["gaogong", "jiangzuo"] },
-  gaogong: { profileId: "agent_profile_gaogong", isWriter: true, fallback: ["gongbu", "jiangzuo"] },
-  jiangzuo: { profileId: "agent_profile_jiangzuo", isWriter: true, fallback: ["gongbu", "gaogong"] },
-  ceshi: { profileId: "agent_profile_ceshi", isWriter: true, fallback: ["gongbu"] },
-  hanlin: { profileId: "agent_profile_hanlin", isWriter: true, fallback: ["gongbu"] },
-  chanpin: { profileId: "agent_profile_chanpin", isWriter: false, fallback: ["gongbu"] },
-  anchasi: { profileId: "agent_profile_anchasi", isWriter: false, fallback: ["antigravity/gemini-4-neon-high"] },
-  shangshu: { profileId: "agent_profile_shangshu", isWriter: true, fallback: [] },
-};
+type RoleRegistryEntry = { kind?: string; isWriter?: boolean; isImplementer?: boolean; fallbacks?: readonly string[] };
+export const ROLE_META: Record<string, { profileId: string; isWriter: boolean; fallback: readonly string[] }> =
+  Object.fromEntries(
+    Object.entries(roleRegistry as Record<string, RoleRegistryEntry>).map(([role, meta]) => [
+      role,
+      { profileId: `agent_profile_${role}`, isWriter: Boolean(meta.isWriter), fallback: meta.fallbacks ?? [] },
+    ]),
+  );
 
 export function paseoHome(): string {
   return process.env.PASEO_HOME || path.join(os.homedir(), ".paseo");
@@ -250,8 +249,9 @@ export function resolveHealthyFallback(
     if (target.includes("/")) {
       const [prov, ...rest] = target.split("/");
       const model = rest.join("/");
+      const prof = loadProfiles(home).find((p) => profilePair(p) === target) || null;
       if (target !== excludePair && !isProviderCoolingDown(target, home, now)) {
-        return { provider: prov, model, pair: target, profile: null, roleUsed: target };
+        return { provider: prov, model, pair: target, profile: prof, roleUsed: target };
       }
       continue;
     }

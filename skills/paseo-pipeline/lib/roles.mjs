@@ -1,14 +1,11 @@
 // Single authoritative role registry for Paseo micro-slice and review dispatch.
-export const ROLES = {
-  chanpin: { kind: 'control', fallbacks: ['gongbu'] },
-  hanlin: { kind: 'author', fallbacks: ['gongbu', 'gaogong'] },
-  anchasi: { kind: 'reviewer', fallbacks: ['hanlin', 'gaogong'] },
-  ceshi: { kind: 'tester', isWriter: true, fallbacks: ['gongbu', 'jiangzuo'] },
-  gongbu: { kind: 'writer', isWriter: true, isImplementer: true, fallbacks: ['gaogong'] },
-  gaogong: { kind: 'writer', isWriter: true, isImplementer: true, fallbacks: ['gongbu'] },
-  jiangzuo: { kind: 'writer', isWriter: true, isImplementer: true, fallbacks: ['gongbu'] },
-  shangshu: { kind: 'control', fallbacks: ['gongbu'] },
-};
+// Canonical data lives in plugin/server/roles.json so the daemon plugin and
+// zero-dependency CLI hooks consume the exact same role table.
+import fs from 'node:fs';
+
+export const ROLES = JSON.parse(
+  fs.readFileSync(new URL('../plugin/server/roles.json', import.meta.url), 'utf8'),
+);
 
 export const ROLE_NAMES = Object.keys(ROLES);
 export const IMPLEMENTER_ROLES = ROLE_NAMES.filter((id) => ROLES[id].isImplementer);

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { ROLES } from '../lib/roles.mjs';
 
 const SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGIN_DIR = path.join(SKILL_ROOT, 'plugin');
@@ -31,6 +32,7 @@ before(() => {
   outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-plugin-build-'));
   fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
   fs.mkdirSync(path.join(outDir, 'server'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   for (const name of ['index.server', ...['config', 'state', 'guards', 'merge-train', 'watchdog', 'tools'].map(n => `server/${n}`)]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
@@ -47,6 +49,17 @@ before(() => {
 
 after(() => {
   if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+});
+
+test('plugin ROLE_META mirrors the shared canonical roles registry', () => {
+  assert.deepEqual(Object.keys(cfgMod.ROLE_META).sort(), Object.keys(ROLES).sort());
+  for (const [role, meta] of Object.entries(ROLES)) {
+    assert.equal(cfgMod.ROLE_META[role].profileId, `agent_profile_${role}`);
+    assert.equal(cfgMod.ROLE_META[role].isWriter, Boolean(meta.isWriter), role);
+    assert.deepEqual([...cfgMod.ROLE_META[role].fallback], meta.fallbacks, role);
+  }
+  assert.equal(ROLES.hanlin.isWriter, true);
+  assert.equal(ROLES.shangshu.isWriter, false);
 });
 
 function makeRepoWithWorktrees(t, branches = ['slice/s1', 'slice/s2', 'slice/s3']) {

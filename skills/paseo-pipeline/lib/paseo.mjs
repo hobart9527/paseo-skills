@@ -164,7 +164,17 @@ export function resolveHealthyProfileForRole(roleQuery, { configPath = null, hom
   const skipped = [];
   let primary = null;
   for (const candidateRole of chain) {
-    const prof = resolveProfileForRole(candidateRole, { configPath, home });
+    let prof;
+    if (candidateRole.includes('/')) {
+      const [provider, ...rest] = candidateRole.split('/');
+      const model = rest.join('/');
+      if (!provider || !model) continue;
+      const pair = `${provider}/${model}`;
+      prof = loadProfiles({ configPath, home }).find((p) => profilePair(p) === pair)
+        || { id: null, name: null, provider, model };
+    } else {
+      prof = resolveProfileForRole(candidateRole, { configPath, home });
+    }
     if (!prof) continue;
     const pair = profilePair(prof);
     if (!primary) primary = { profile: prof, roleUsed: candidateRole, pair };
