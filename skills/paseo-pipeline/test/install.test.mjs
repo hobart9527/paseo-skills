@@ -37,6 +37,16 @@ test('install.sh writes PIPELINE_HOME, links paseo-tier2 schema, and self-tests 
   const before = fs.statSync(path.join(home, '.zshenv')).mtimeMs;
   assert.equal(spawnSync('bash', [install], { env, encoding: 'utf8' }).status, 0);
   assert.equal(fs.statSync(path.join(home, '.zshenv')).mtimeMs, before);
+  const cli = path.join(home, 'paseo');
+  env.PATH = `${home}:${env.PATH}`;
+  env.PASEO_HOME = path.join(home, '.paseo');
+  delete env.PIPELINE_PLUGIN_BYPASS;
+  fs.writeFileSync(cli, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const degraded = spawnSync('bash', [install, '--check'], { env, encoding: 'utf8' });
+  assert.notEqual(degraded.status, 0);
+  assert.match(degraded.stderr, /DEGRADED/);
+  const plugin = { id: 'paseo-pipeline-control', enabled: true, status: 'running', path: path.join(path.dirname(install), 'plugin') };
+  fs.writeFileSync(cli, `#!/bin/sh\nprintf '%s' '${JSON.stringify([plugin])}'\n`);
   const check = spawnSync('bash', [install, '--check'], { env, encoding: 'utf8' });
   assert.equal(check.status, 0, check.stderr);
 

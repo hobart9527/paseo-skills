@@ -69,7 +69,19 @@ selftest() {
   tool_output_probe
 }
 
+plugin_ready() {
+  case "${PIPELINE_PLUGIN_BYPASS:-}" in 1|true|yes) return 1 ;; esac
+  [ ! -f "${PASEO_HOME:-$HOME/.paseo}/pipeline-plugin.disabled" ] || return 1
+  paseo plugin ls paseo-pipeline-control --json 2>/dev/null | node -e '
+    const fs = require("node:fs");
+    const plugins = JSON.parse(fs.readFileSync(0, "utf8"));
+    process.exit(plugins.some(p => p.id === "paseo-pipeline-control" && p.enabled && p.status === "running" &&
+      fs.realpathSync(p.path) === fs.realpathSync(process.argv[1])) ? 0 : 1);
+  ' "$PIPELINE_HOME/plugin" 2>/dev/null
+}
+
 if [ "$MODE" = check ]; then
+  plugin_ready || { echo 'DEGRADED: pipeline plugin missing, disabled, unhealthy or from another checkout; only local hooks available.' >&2; exit 1; }
   SETTINGS="${HOME:-}/.claude/settings.json"
   schema_current || exit 1
   grep -q '^# >>> paseo-pipeline >>>' "$ZSHENV" \

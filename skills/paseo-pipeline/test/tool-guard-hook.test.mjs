@@ -107,20 +107,63 @@ test('Write/Edit and Bash write-escape enforce paseo-task-guard.json scopes and 
   assert.match(roDeny.permissionDecisionReason, /Read-only role \(anchasi\)/);
 });
 
-test('worker_nested_dispatch blocks spawned workers in slice/* worktrees', (t) => {
+test('worker_nested_dispatch blocks spawned workers, and single-writer/review lock blocks concurrent conflicts', (t) => {
   const { wt } = makeWorktree(t);
   const home = makePaseoConfig(t, [
     { id: 'agent_profile_gongbu', name: '开发（工部）', provider: 'claude', model: 'flash', modeId: 'auto' },
+    { id: 'agent_profile_anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt-5', modeId: 'full-access' },
   ]);
   fs.mkdirSync(path.join(home, 'projects'), { recursive: true });
   fs.writeFileSync(path.join(home, 'projects', 'workspaces.json'), JSON.stringify([{ workspaceId: 'ws-wt', cwd: wt }]));
 
+  // Linked slice/* worktree worker cannot spawn nested create_agent
   const nested = guard({
     tool_name: 'mcp__paseo__create_agent', cwd: wt,
     tool_input: { provider: 'gongbu', workspaceId: 'ws-wt', title: 'sub', initialPrompt: 'x' },
   }, { PASEO_HOME: home });
   assert.equal(nested.permissionDecision, 'deny');
   assert.match(nested.permissionDecisionReason, /never spawn nested child agents/);
+
+  // Active reviewer in target worktree blocks writer dispatch from parent
+  const enc = wt.replace(/^\/+/, '').replaceAll('/', '-');
+  fs.mkdirSync(path.join(home, 'agents', enc), { recursive: true });
+  fs.writeFileSync(path.join(home, 'agents', enc, 'r1.json'), JSON.stringify({
+    id: 'r1', title: 'Independent Tier 2 review', lastStatus: 'running', updatedAt: new Date().toISOString(), labels: { 'pipeline.role': 'anchasi' },
+  }));
+  const revConflict = guard({
+    tool_name: 'mcp__paseo__create_agent',
+    tool_input: { provider: 'gongbu', workspaceId: 'ws-wt', title: '[Slice] write', initialPrompt: 'edit' },
+  }, { PASEO_HOME: home });
+  assert.equal(revConflict.permissionDecision, 'deny');
+  assert.match(revConflict.permissionDecisionReason, /Review agent r1/);
+});
+
+test('pre-dispatch 1+1 review budget denies 3rd anchasi dispatch after 2 BLOCKED verdicts, exempting unrecorded failures', (t) => {
+  const { repo, wt } = makeWorktree(t);
+  const home = makePaseoConfig(t, [
+    { id: 'agent_profile_anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt-5', modeId: 'full-access' },
+  ]);
+  fs.mkdirSync(path.join(home, 'projects'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'projects', 'workspaces.json'), JSON.stringify([{ workspaceId: 'ws-wt', cwd: wt }]));
+
+  // Without recorded BLOCKED verdicts (e.g., failed/cancelled runs), reviewer dispatch is allowed
+  const ok1 = guard({ tool_name: 'mcp__paseo__create_agent', tool_input: { provider: 'anchasi', workspaceId: 'ws-wt', title: '[Review] tier2 r1', initialPrompt: 'review' } }, { PASEO_HOME: home });
+  assert.equal(ok1.permissionDecision, 'allow');
+
+  // Write 2 BLOCKED verdicts to common git ledger for branch slice/s1
+  const ledger = path.join(repo, '.git', 'paseo-reviews.jsonl');
+  fs.writeFileSync(ledger, [
+    JSON.stringify({ ts: 1, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a1', sha: '0'.repeat(40), branch: 'slice/s1' }),
+    JSON.stringify({ ts: 2, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a2', sha: '1'.repeat(40), branch: 'slice/s1' }),
+  ].join('\n') + '\n');
+  const blocked3 = guard({ tool_name: 'mcp__paseo__create_agent', tool_input: { provider: 'anchasi', workspaceId: 'ws-wt', title: '[Review] tier2 r3', initialPrompt: 'review' } }, { PASEO_HOME: home });
+  assert.equal(blocked3.permissionDecision, 'deny');
+  assert.match(blocked3.permissionDecisionReason, /1\+1 budget/);
+
+  // HUMAN_ACCEPT resets active BLOCKED count
+  fs.appendFileSync(ledger, JSON.stringify({ ts: 3, mode: 'tier2', verdict: 'HUMAN_ACCEPT', reviewer: 'human', sha: '1'.repeat(40), branch: 'slice/s1' }) + '\n');
+  const resetOk = guard({ tool_name: 'mcp__paseo__create_agent', tool_input: { provider: 'anchasi', workspaceId: 'ws-wt', title: '[Review] tier2 next', initialPrompt: 'review' } }, { PASEO_HOME: home });
+  assert.equal(resetOk.permissionDecision, 'allow');
 });
 
 test('repeated identical failing MCP call is denied on 4th attempt', (t) => {

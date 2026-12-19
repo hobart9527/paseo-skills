@@ -39,7 +39,63 @@ function makeGitRepo(t) {
   return { tmp, repo };
 }
 
-test('Plan A: tracked slice dispatch enforces notifyOnFinish: true', (t) => {
+test('Plan A: MCP provider circuit breaker fails over cooling-down role and records fresh transcript faults only', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'v7-cb-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const paseoHome = path.join(tmp, 'paseo');
+  fs.mkdirSync(paseoHome, { recursive: true });
+  fs.writeFileSync(path.join(paseoHome, 'config.json'), JSON.stringify({
+    daemon: {
+      agentProfiles: [
+        { id: 'agent_profile_hanlin', name: '架构（翰林）', provider: 'antigravity', model: 'gemini-4-neon', modeId: 'full-access', thinkingOptionId: 'high' },
+        { id: 'agent_profile_jiangzuo', name: '界面（将作）', provider: 'claude', model: 'kimi', modeId: 'auto', thinkingOptionId: 'high' },
+        { id: 'agent_profile_gongbu', name: '开发（工部）', provider: 'claude', model: 'flash', modeId: 'auto', thinkingOptionId: 'medium' },
+      ],
+    },
+  }));
+  const healthFile = path.join(paseoHome, 'provider-health.json');
+  markProviderUnhealthy('antigravity/gemini-4-neon', { reason: '503 Service Unavailable', home: paseoHome });
+
+  const out = runHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent',
+    tool_input: { provider: 'hanlin', title: '[Slice] hanlin c1', initialPrompt: 'author' },
+  }, { PASEO_HOME: paseoHome, PIPELINE_PROVIDER_HEALTH_FILE: healthFile });
+  assert.equal(out.permissionDecision, 'allow');
+  assert.equal(out.updatedInput.provider, 'claude/flash');
+  assert.equal(out.updatedInput.settings?.thinkingOptionId, 'medium');
+  assert.match(out.additionalContext || '', /failed over hanlin -> gongbu/);
+
+  const freshTs = new Date().toISOString();
+  const tr = path.join(tmp, 'tr.jsonl');
+  fs.writeFileSync(tr, [
+    JSON.stringify({ timestamp: freshTs, type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu1', name: 'mcp__paseo__create_agent', input: { provider: 'jiangzuo', title: '[Slice] ui' } }] } }),
+    JSON.stringify({ timestamp: freshTs, type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', is_error: true, content: 'API Error: 503 [kimi/k3] [429] quota exceeded' }] } }),
+  ].join('\n') + '\n');
+  const out2 = runHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent', transcript_path: tr,
+    tool_input: { provider: 'jiangzuo', title: '[Slice] ui-2', labels: { 'pipeline.slice': 'ui-2' }, initialPrompt: 'ui work' },
+  }, { PASEO_HOME: paseoHome, PIPELINE_PROVIDER_HEALTH_FILE: healthFile });
+  assert.equal(out2.permissionDecision, 'allow');
+  assert.equal(out2.updatedInput.provider, 'claude/flash');
+  assert.match(out2.additionalContext || '', /failed over jiangzuo -> gongbu/);
+
+  const healthFile2 = path.join(paseoHome, 'provider-health-expired.json');
+  fs.writeFileSync(healthFile2, JSON.stringify({ 'claude/kimi': { cooldownUntil: Date.now() - 10_000, reason: 'old' } }));
+  const trOld = path.join(tmp, 'tr-old.jsonl');
+  fs.writeFileSync(trOld, [
+    JSON.stringify({ timestamp: '2020-01-01T00:00:00.000Z', type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu-old', name: 'mcp__paseo__create_agent', input: { provider: 'jiangzuo', title: '[Slice] old' } }] } }),
+    JSON.stringify({ timestamp: '2020-01-01T00:00:05.000Z', type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu-old', is_error: true, content: 'API Error: 503 [kimi/k3] [429] quota exceeded' }] } }),
+  ].join('\n') + '\n');
+  const outRecovered = runHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent', transcript_path: trOld,
+    tool_input: { provider: 'jiangzuo', title: '[Slice] ui-recovered', labels: { 'pipeline.slice': 'ui-recovered' }, initialPrompt: 'ui work' },
+  }, { PASEO_HOME: paseoHome, PIPELINE_PROVIDER_HEALTH_FILE: healthFile2 });
+  assert.equal(outRecovered.permissionDecision, 'allow');
+  assert.equal(outRecovered.updatedInput.provider, 'claude/kimi');
+  assert.doesNotMatch(outRecovered.additionalContext || '', /failed over/);
+});
+
+test('Plan A: tracked slice dispatch enforces notifyOnFinish: true and single-writer deny precedes allow', (t) => {
   const { tmp, repo } = makeGitRepo(t);
   const paseoHome = path.join(tmp, 'paseo');
   fs.mkdirSync(paseoHome, { recursive: true });
@@ -54,6 +110,20 @@ test('Plan A: tracked slice dispatch enforces notifyOnFinish: true', (t) => {
   assert.equal(enforced.permissionDecision, 'allow');
   assert.equal(enforced.updatedInput.notifyOnFinish, true);
   assert.match(enforced.additionalContext || '', /Enforced notifyOnFinish: true/);
+
+  const realRepo = fs.realpathSync(repo);
+  const agentDir = path.join(paseoHome, 'agents', realRepo.replace(/^\/+/, '').replaceAll('/', '-'));
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.writeFileSync(path.join(agentDir, 'active-writer.json'), JSON.stringify({
+    id: 'active-writer-1234', title: '[Slice] gongbu active', lastStatus: 'running',
+    updatedAt: new Date().toISOString(), labels: { 'pipeline.role': 'gongbu', 'paseo.parent-agent-id': 'parent-1' },
+  }));
+  const denied = runHook(TOOL_GUARD, {
+    tool_name: 'mcp__paseo__create_agent', cwd: repo,
+    tool_input: { provider: 'gongbu', title: '[Slice] s3', labels: { 'pipeline.slice': 's3' }, initialPrompt: 'do work' },
+  }, { PASEO_HOME: paseoHome });
+  assert.equal(denied.permissionDecision, 'deny');
+  assert.match(denied.permissionDecisionReason || '', /Single-writer invariant/);
 });
 
 test('Plan A + Phase 1: unified tool-guard-hook enforces Write/Edit scope lock in guarded slice worktree', (t) => {
