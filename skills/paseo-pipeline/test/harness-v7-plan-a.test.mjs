@@ -9,6 +9,9 @@ import { markProviderUnhealthy } from '../lib/paseo.mjs';
 import { recommendedWorkerRole, workerBudgetForRole } from '../lib/roles.mjs';
 import { assessBashFileRead } from '../lib/bash-guard.mjs';
 import { evaluateInTurnReminders } from '../hooks/tool-output-hook.mjs';
+import { extractLineIndexedSymbols, summarizeScopeSymbols } from '../lib/code-context.mjs';
+import { dispatchSlice } from '../lib/slice-dispatch.mjs';
+import { runBrief } from '../brief.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOOL_GUARD = path.join(ROOT, 'hooks', 'tool-guard-hook.mjs');
@@ -199,4 +202,73 @@ test('Slice 2: tool-output-hook emits one-shot soft and hard step budget brakes'
   assert.match(s5.contexts.join('\n'), /budget-guard.*强收敛预算 5/);
   assert.equal(step().contexts.length, 0); // 6 (one-shot)
 });
+
+test('Slice 3: large files emit line-indexed symbol outline and brief.mjs repair inlines cited file:line windows', async (t) => {
+  const { repo } = makeGitRepo(t);
+  const bigLines = [
+    'export function initForm() { return 1; }',
+    ...Array.from({ length: 420 }, (_, i) => `const pad_${i} = ${i};`),
+    'const handleSubmit = async (req) => { return req; };',
+    'export function submitBill(id) { return id; }',
+  ];
+  fs.writeFileSync(path.join(repo, 'src', 'MonolithForm.tsx'), bigLines.join('\n') + '\n');
+  const indexed = extractLineIndexedSymbols(bigLines.join('\n'), '.tsx');
+  assert.match(indexed, /L1: export function initForm/);
+  assert.match(indexed, /L422: const handleSubmit/);
+  const outline = summarizeScopeSymbols(repo, ['src/MonolithForm.tsx'], 2400);
+  assert.match(outline, /423 lines — large file/);
+  assert.match(outline, /L423: export function submitBill/);
+
+  // Compiled repair packet from findings file
+  const findingsPath = path.join(repo, 'findings.md');
+  fs.writeFileSync(findingsPath, [
+    '## FINAL Blockers',
+    '- F-1: `src/MonolithForm.tsx:422` handleSubmit skips validation guard.',
+  ].join('\n'));
+  const res = await runBrief(['repair', '--change', 'demo-fix', '--repo', repo, '--base', 'HEAD', '--findings', findingsPath, '--json'], { cwd: repo, quiet: true });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.data.missing.length, 0);
+  assert.match(res.data.prompt, /Compiled Repair Packet/);
+  assert.match(res.data.prompt, /src\/MonolithForm\.tsx:422/);
+  assert.match(res.data.prompt, /handleSubmit = async/);
+  assert.match(res.data.prompt, /do NOT create a new OpenSpec change/);
+});
+
+test('Slice 3: dispatchSlice emits micro-slice/monolith advisories and land-slice nextCommand', (t) => {
+  const { repo } = makeGitRepo(t);
+  fs.writeFileSync(path.join(repo, 'src', 'huge.ts'), Array.from({ length: 1600 }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n');
+  const out = dispatchSlice({
+    slug: 'wide-slice',
+    goal: 'refactor monolith',
+    scope: ['src/huge.ts', 'src/a.mjs', 'src/b.mjs', 'src/c.mjs', 'src/d.mjs', 'src/e.mjs'],
+    cwd: repo,
+    dryRun: true,
+  });
+  assert.equal(out.ok, true);
+  assert.match(out.nextCommand, /pipeline-run\.mjs" land-slice slice\/wide-slice --base main --cleanup --json/);
+  assert.ok(out.advisories.some((a) => a.startsWith('ADVISORY_MICRO_SLICE_WIDE:')), JSON.stringify(out.advisories));
+  assert.ok(out.advisories.some((a) => a.startsWith('ADVISORY_MONOLITH_FILE: src/huge.ts')), JSON.stringify(out.advisories));
+});
+
+test('Slice 3: freeze-check emits ADVISORY_MICRO_SLICE_WIDE when a non-skeleton task exceeds 5 source scopes', (t) => {
+  const { repo } = makeGitRepo(t);
+  const chg = path.join(repo, 'openspec', 'changes', 'wide-chg');
+  fs.mkdirSync(path.join(chg, 'specs', 'core'), { recursive: true });
+  fs.writeFileSync(path.join(chg, '.openspec.yaml'), 'schema: paseo-pipeline-v2\n');
+  fs.writeFileSync(path.join(chg, 'specs', 'core', 'spec.md'), '## Purpose\nWide slice check for micro-slice advisory enforcement.\n\n## ADDED Requirements\n### Requirement: Wide\nSystem SHALL work.\n#### Scenario: SCEN-WIDE-01 ok\n- **WHEN** called\n- **THEN** ok\n');
+  fs.writeFileSync(path.join(chg, 'tasks.md'), [
+    '## 1. Tasks',
+    '- [ ] 1.1 T-01 broad task',
+    '  - Depends on: none',
+    '  - Write scope: src/a.mjs, src/b.mjs, src/c.mjs, src/d.mjs, src/e.mjs, src/f.mjs',
+    '  - Verify with: node --test',
+    '  - Scenarios: SCEN-WIDE-01',
+  ].join('\n') + '\n');
+  const fc = spawnSync(process.execPath, [path.join(ROOT, 'freeze-check.mjs'), chg, '--structural', '--json'], { cwd: repo, encoding: 'utf8' });
+  const parsed = JSON.parse(fc.stdout || '{}');
+  assert.ok(Array.isArray(parsed.advisories), fc.stdout + fc.stderr);
+  assert.ok(parsed.advisories.some((a) => a.startsWith('ADVISORY_MICRO_SLICE_WIDE T-01:')), JSON.stringify(parsed.advisories));
+});
+
+
 

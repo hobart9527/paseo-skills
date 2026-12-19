@@ -15,6 +15,28 @@ const SIG_BY_EXT = {
   '.rs': /^pub(?:\([^)]+\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type)\s+[A-Za-z_]\w*/,
 };
 
+const LARGE_FILE_LINES = 400;
+const JS_INDEXED_SYM_RE = /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\*?\s+[A-Za-z_$][\w$]*\s*\([^)]*\)|class\s+[A-Za-z_$][\w$]*|(?:const|let)\s+(?:[A-Z][A-Za-z0-9_$]*|use[A-Z][A-Za-z0-9_$]*|handle[A-Z][A-Za-z0-9_$]*|[a-z_$][\w$]*)\s*(?::\s*[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|type\s+[A-Za-z_$][\w$]*|interface\s+[A-Za-z_$][\w$]*|enum\s+[A-Za-z_$][\w$]*)/;
+
+export function extractLineIndexedSymbols(sourceText, ext = '.js', maxLines = 30) {
+  if (typeof sourceText !== 'string' || !sourceText.trim()) return '';
+  const lowExt = String(ext || '').toLowerCase();
+  const sigRe = SIG_BY_EXT[lowExt] || JS_INDEXED_SYM_RE;
+  const lines = sourceText.split(/\r?\n/);
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    if (/^\s{5,}/.test(rawLine)) continue;
+    const trimmed = rawLine.trimEnd();
+    if (!sigRe.test(trimmed)) continue;
+    let compact = trimmed.replace(/\{\s*$/, '').trim();
+    if (compact.length > 120) compact = `${compact.slice(0, 117)}...`;
+    out.push(`L${i + 1}: ${compact}`);
+    if (out.length >= maxLines) break;
+  }
+  return out.join('\n');
+}
+
 export function extractExportedSignatures(sourceText, ext = '.js', maxLines = 24) {
   if (typeof sourceText !== 'string' || !sourceText.trim()) return '';
   const sigRe = SIG_BY_EXT[String(ext || '').toLowerCase()] || JS_SIG_RE;
@@ -126,9 +148,14 @@ function renderSignatureChunks(repoRoot, relFiles, maxTotalChars, sigLimit, text
     if (text === undefined) {
       try { text = fs.readFileSync(path.join(repoRoot, rel), 'utf8'); textCache?.set(rel, text); } catch { continue; }
     }
-    const sigs = extractExportedSignatures(text, path.extname(rel), sigLimit);
+    const lineCount = text ? text.replace(/\r?\n$/, '').split(/\r?\n/).length : 0;
+    const isLarge = lineCount > LARGE_FILE_LINES;
+    const sigs = isLarge
+      ? (extractLineIndexedSymbols(text, path.extname(rel), Math.max(sigLimit, 24)) || extractExportedSignatures(text, path.extname(rel), sigLimit))
+      : extractExportedSignatures(text, path.extname(rel), sigLimit);
     if (!sigs) continue;
-    const chunk = `### ${rel}\n\`\`\`\n${sigs}\n\`\`\``;
+    const heading = isLarge ? `### ${rel} (${lineCount} lines — large file; Read(offset, limit) by line index)` : `### ${rel}`;
+    const chunk = `${heading}\n\`\`\`\n${sigs}\n\`\`\``;
     if (used + chunk.length > maxTotalChars) break;
     chunks.push(chunk);
     used += chunk.length;

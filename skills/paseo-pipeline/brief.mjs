@@ -11,10 +11,10 @@ import { UNCOUNTED as isUncountedFile, walkFiles } from './lib/paths.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
-const ROLES = ['recon', 'author', 'revise', 'r0', 'final', 'tester', 'worker', 'reviewer', 'tier2', 'tier2-review'];
-const TPL_FILE = { recon: 'templates/recon.md', author: 'templates/author.md', revise: 'templates/author.md', r0: 'templates/reviewer.md', final: 'templates/reviewer.md', reviewer: 'templates/reviewer.md', tester: 'templates/tester.md', worker: 'templates/worker.md' };
+const ROLES = ['recon', 'author', 'revise', 'r0', 'final', 'tester', 'worker', 'reviewer', 'tier2', 'tier2-review', 'repair'];
+const TPL_FILE = { recon: 'templates/recon.md', author: 'templates/author.md', revise: 'templates/author.md', r0: 'templates/reviewer.md', final: 'templates/reviewer.md', reviewer: 'templates/reviewer.md', tester: 'templates/tester.md', worker: 'templates/worker.md', repair: 'templates/worker.md' };
 const JIT_BUDGET = 14000;
-const USAGE = `Usage: brief.mjs <${ROLES.join('|')}> --change <name> --repo <path> [--task <id>] [--base <sha>] [--goal <text>] [--inherit-facts <file>] [--json]`;
+const USAGE = `Usage: brief.mjs <${ROLES.join('|')}> --change <name> --repo <path> [--task <id>] [--base <sha>] [--goal <text>] [--inherit-facts <file>] [--findings <file>] [--json]`;
 const MODEL_ID_RE = /(?<![/.\w-])(?:claude|gpt|codex|anthropic|openai|gemini|opus|sonnet|haiku)[-/](?![\w.-]*\.(?:md|mjs|cjs|js|ts|tsx|jsx|json|ya?ml|sh|txt)\b)[\w.-]+/i;
 const RUNTIME_RE = /^(?:your-|agent-id$|reviewer-id$|reviewed-HEAD-sha(?:-7-chars)?$|reviewed-commit-sha$|tip$|new[-_]tip$|old[-_]tip$|child-full-uuid$|this file$|capability$|seconds$)/;
 
@@ -33,9 +33,9 @@ function appendBounded(sections, budget = JIT_BUDGET) {
 export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd(), quiet = false } = {}) {
   const fail = (msg, code = 2) => { if (!quiet) console.error(msg); return { status: code, data: null, stderr: msg }; };
   const json = args.includes('--json');
-  const role = positionalArgs(args, ['change', 'repo', 'task', 'base', 'goal', 'inherit-facts'])[0];
-  const [change, repoArg, taskId, baseArg, goalArg, inheritFactsArg] = ['change', 'repo', 'task', 'base', 'goal', 'inherit-facts'].map((k) => argValue(args, k));
-  if (!role || !repoArg || (!change && !['recon', 'tier2', 'tier2-review'].includes(role))) return fail(USAGE);
+  const role = positionalArgs(args, ['change', 'repo', 'task', 'base', 'goal', 'inherit-facts', 'findings'])[0];
+  const [change, repoArg, taskId, baseArg, goalArg, inheritFactsArg, findingsArg] = ['change', 'repo', 'task', 'base', 'goal', 'inherit-facts', 'findings'].map((k) => argValue(args, k));
+  if (!role || !repoArg || (!change && !['recon', 'tier2', 'tier2-review', 'repair'].includes(role))) return fail(USAGE);
   if (!ROLES.includes(role)) return fail(`[brief] unknown role "${role}"; expected one of ${ROLES.join(', ')}`);
 
   const repo = path.resolve(cwd, repoArg);
@@ -89,17 +89,18 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
   const specTaskPaths = fs.existsSync(changeDir)
     ? walkFiles(changeDir).map((rel) => path.relative(repo, path.join(changeDir, rel))).sort().filter((f) => /(?:tasks|spec)\.md$/.test(f)).join(', ') : '';
 
+  const isRepair = role === 'repair';
   const values = {
-    change: effectiveChange, 'question / change-id': goalArg || effectiveChange, ...(taskId ? { task: taskId, 'T-id': taskId } : {}),
+    change: effectiveChange, 'question / change-id': goalArg || effectiveChange, ...(taskId ? { task: taskId, 'T-id': taskId } : (isRepair ? { task: 'REPAIR', 'T-id': 'REPAIR' } : {})),
     id: taskId || effectiveChange, base: base || '', sha: base || '', 'change-dir': path.relative(repo, changeDir),
     'integration-worktree': integrationWorktree || repo, workspace: taskWorktree || integrationWorktree || repo, 'absolute path': taskWorktree || repo,
     'integration-branch': integrationBranch, branch: taskBranch || currentBranch || integrationBranch, 'full commit SHA': base || '',
-    'exact frozen scope': scopeList.join(', '), 'explicit test file paths within frozen Write scope': testPaths.join(', '),
+    'exact frozen scope': scopeList.join(', ') || (isRepair ? 'cited finding files only' : ''), 'explicit test file paths within frozen Write scope': testPaths.join(', '),
     ...(realEntrySummary ? { 'path:symbol and baseline evidence': realEntrySummary } : {}),
-    'tasks.md + spec paths': specTaskPaths, 'spec/tasks paths': specTaskPaths, 'task + spec sections': specTaskPaths,
-    ...(task?.verify ? { command: task.verify } : {}),
+    'tasks.md + spec paths': specTaskPaths || (isRepair ? path.relative(repo, path.join(changeDir, 'review.md')) : ''), 'spec/tasks paths': specTaskPaths, 'task + spec sections': specTaskPaths,
+    ...(task?.verify ? { command: task.verify } : (isRepair ? { command: 'narrow reproducing test + repo Verify' } : {})),
     'provided role': 'the Pipeline-Role value you were dispatched with (gongbu, gaogong or jiangzuo)',
-    scenarios: task ? (task.scenarios.join(', ') || 'none') : '', SCENs: task ? (task.scenarios.join(', ') || 'none') : '',
+    scenarios: task ? (task.scenarios.join(', ') || 'none') : (isRepair ? 'cited review findings' : ''), SCENs: task ? (task.scenarios.join(', ') || 'none') : (isRepair ? 'cited review findings' : ''),
     'paths / base / tip': `contract: ${path.relative(repo, changeDir)}; base: ${base || '(resolved by the main session)'}; tip: the dispatch-time branch tip`,
   };
 
@@ -331,6 +332,57 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
       .map((p) => { try { const st = fs.statSync(p); return st.isFile() && st.size > 0 ? { p, m: st.mtimeMs } : null; } catch { return null; } }).filter(Boolean)
       .sort((a, b) => b.m - a.m).map(({ p }) => { try { const t = fs.readFileSync(p, 'utf8').trim(); return t ? (Buffer.byteLength(t, 'utf8') > 4096 ? `${t.slice(0, 3800).trimEnd()}\n... [truncated at 4KB]` : t) : null; } catch { return null; } }).find(Boolean);
     if (progress) appendSection(['## Prior Progress (handoff-progress.md)', progress]);
+  }
+
+  if (role === 'repair') {
+    const findingsPath = findingsArg
+      ? path.resolve(cwd, findingsArg)
+      : [path.join(changeDir, 'review.md'), primaryRoot ? path.join(primaryRoot, 'openspec', 'changes', effectiveChange, 'review.md') : null].find((p) => p && fs.existsSync(p));
+    if (findingsArg && !fs.existsSync(findingsPath)) return fail(`[brief] --findings file not found: ${findingsPath}`);
+    const findingsRaw = findingsPath ? fs.readFileSync(findingsPath, 'utf8').trim() : (goalArg || '');
+    const findingsText = Buffer.byteLength(findingsRaw, 'utf8') > 6000 ? `${findingsRaw.slice(0, 5950)}\n... [truncated]` : findingsRaw;
+    const refs = [];
+    const seenRef = new Set();
+    for (const m of findingsRaw.matchAll(/(?:^|[\s(`'"])([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|json|ya?ml)):(\d+)(?:[-,:](\d+))?/g)) {
+      const rel = m[1].replace(/^\.\//, '');
+      const lineNo = Number.parseInt(m[2], 10);
+      if (!Number.isInteger(lineNo) || lineNo < 1) continue;
+      const key = `${rel}:${lineNo}`;
+      if (seenRef.has(key)) continue;
+      const abs = path.resolve(repo, rel);
+      if (!abs.startsWith(`${repo}${path.sep}`) || !fs.existsSync(abs)) continue;
+      seenRef.add(key);
+      refs.push({ rel, abs, lineNo });
+      if (refs.length >= 12) break;
+    }
+    const snippets = [];
+    let snipBudget = 6000;
+    for (const { rel, abs, lineNo } of refs) {
+      let lines;
+      try { lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/); } catch { continue; }
+      const from = Math.max(1, lineNo - 15);
+      const to = Math.min(lines.length, lineNo + 15);
+      const body = lines.slice(from - 1, to).map((l, idx) => `${String(from + idx).padStart(4)} | ${l}`).join('\n');
+      const chunk = `### ${rel}:${lineNo} (lines ${from}-${to})\n\`\`\`\n${body}\n\`\`\``;
+      if (chunk.length > snipBudget) break;
+      snippets.push(chunk);
+      snipBudget -= chunk.length + 2;
+    }
+    const citedFiles = [...new Set(refs.map((r) => r.rel))];
+    const { summarizeScopeSymbols } = await import('./lib/code-context.mjs');
+    const symMap = citedFiles.length ? summarizeScopeSymbols(repo, citedFiles, 2200) : '';
+    const diffStat = isGit && base ? (git(['diff', '--stat', `${base}...HEAD`]) ?? git(['diff', '--stat', base])) : '';
+    const repairLines = [
+      '## Compiled Repair Packet (fix ONLY cited findings on current branch)',
+      '- Stay strictly on this branch — do NOT create a new OpenSpec change or refactor unrelated code.',
+      '- Start directly from the cited `file:line` windows below; iterate on the narrowest reproducing test first; target ≤40 tool calls.',
+      ...(citedFiles.length ? [`- Cited files: ${citedFiles.join(', ')}`] : []),
+      ...(findingsText ? ['', '### Review Findings', findingsText] : []),
+      ...(snippets.length ? ['', '### Cited Code Windows (±15 lines)', ...snippets] : []),
+      ...(symMap ? ['', '### Cited File Symbol Index', symMap] : []),
+      ...(diffStat ? ['', `### Branch Diff Stat (${base.slice(0, 7)})`, diffStat.split(/\r?\n/).slice(0, 25).join('\n')] : []),
+    ];
+    appendSection(repairLines);
   }
 
   if (MODEL_ID_RE.test(prompt)) return fail('[brief] refusing to emit a concrete model id; resolve profiles with list_profiles', 1);

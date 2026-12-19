@@ -8,11 +8,34 @@ import { discoverIncrementalVerifyCommands } from './verify-runner.mjs';
 import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, walkRepoFiles } from './code-context.mjs';
 import { ensureLocalWorkspace, dispatchPaseoAgent } from './paseo.mjs';
 import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
+import { isTestPath } from './paths.mjs';
 import { recordEvent } from './telemetry.mjs';
 
 const VALID_ROLES = new Set(IMPLEMENTER_ROLES);
 const VALID_SLUG = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
+const MICRO_SLICE_MAX_SRC_FILES = 5;
+const MONOLITH_FILE_LINES = 1500;
 const normalizeScopes = (input) => [...new Set((Array.isArray(input) ? input : [input]).flatMap((s) => String(s || '').split(',')).map((s) => normalizeRelPath(s)).filter(Boolean))];
+
+function computeSliceAdvisories(repoRoot, scopes) {
+  const advisories = [];
+  const srcScopes = scopes.filter((s) => !isTestPath(s) && !s.toLowerCase().endsWith('.md'));
+  if (srcScopes.length > MICRO_SLICE_MAX_SRC_FILES) {
+    advisories.push(`ADVISORY_MICRO_SLICE_WIDE: ${srcScopes.length} source scopes (target <=${MICRO_SLICE_MAX_SRC_FILES} files / <=500 LOC) — consider splitting to reduce review rework`);
+  }
+  for (const rel of srcScopes.slice(0, 12)) {
+    const abs = path.join(repoRoot, rel);
+    try {
+      const st = fs.statSync(abs);
+      if (!st.isFile() || st.size < 20_000) continue;
+      const lines = fs.readFileSync(abs, 'utf8').replace(/\r?\n$/, '').split(/\r?\n/).length;
+      if (lines > MONOLITH_FILE_LINES) {
+        advisories.push(`ADVISORY_MONOLITH_FILE: ${rel} has ${lines} lines (>${MONOLITH_FILE_LINES}) — prefer a preparatory split slice before piling feature logic`);
+      }
+    } catch {}
+  }
+  return advisories;
+}
 
 function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot }) {
   const repoMap = loadRepoMap(repoRoot, 2200);
@@ -30,7 +53,7 @@ function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scop
     '- **Frozen Scope & Isolation:** Stay strictly inside your Write scope and this linked worktree; never edit the primary checkout or probe hook/guard configs (`paseo-task-guard.json`, `~/.paseo`).',
     '- **Tool Hygiene:** Use parallel native `Read(file_path, offset, limit)`, `Grep`, and `Glob` for code inspection (large Bash `cat`/`sed`/`head`/`tail` file dumps are blocked by PreToolUse; reserve Bash for tests and git).',
     '- **Verify & Out-of-Scope Failures:** Run `node "$PIPELINE_HOME/pipeline-run.mjs" tier2-verify ' + baseBranch + ' --working-tree --fast` while iterating (chain separate test scripts serially, never in parallel `Bash` calls that share/clean test DBs). Never weaken assertions or skip tests; if contract-compliant changes break out-of-scope tests, commit valid in-scope work (report `PARTIAL`/`BLOCKED` if Verify fails) and list the exact out-of-scope failing tests.',
-    `- **Pre-Commit Stat Check & Commit:** Run \`git diff --stat\` once to verify only Write-scope files changed, commit cleanly (\`git commit -m\` or \`-F - <<'EOF'\`) with trailer \`Pipeline-Role: ${role}\`, target ≤20 turns. Do NOT merge to main or spawn nested child agents; return concise summary + commit SHA + Verify output.`,
+    `- **Pre-Commit Stat Check & Commit:** Run \`git diff --stat\` once to verify only Write-scope files changed, commit cleanly (\`git commit -m\` or \`-F - <<'EOF'\`) with trailer \`Pipeline-Role: ${role}\`, target ≤20 turns / ≤60 tool calls (hard checkpoint at 100; iterate on narrow changed tests only). Do NOT merge to main or spawn nested child agents; return concise summary + commit SHA + Verify output.`,
     ...(repoMap ? ['', '## Living Repo Map', repoMap] : []),
     ...(scopeOutline ? ['', '## Scope Symbol Outline', scopeOutline] : []),
     ...(importedSigs ? ['', '## 1-Hop Imported Callee Signatures', importedSigs] : []),
@@ -72,9 +95,11 @@ export function dispatchSlice({
   if (!verifyCommands.length) verifyCommands = discoverIncrementalVerifyCommands(originRoot, baseBranch, { files: scopes }).commands || [];
 
   const title = `[Slice] ${chosenRole} ${cleanSlug}`.slice(0, 60);
+  const advisories = computeSliceAdvisories(originRoot, scopes);
+  const nextCommand = `node "$PIPELINE_HOME/pipeline-run.mjs" land-slice ${branch} --base ${baseBranch} --cleanup --json`;
   const brief = buildSliceBrief({ slug: cleanSlug, goal: cleanGoal, role: chosenRole, branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot: originRoot });
   const createAgentPayload = { provider: chosenRole, title, initialPrompt: brief, notifyOnFinish: true, labels: { 'pipeline.slice': cleanSlug, 'pipeline.role': chosenRole } };
-  if (dryRun) return { ok: true, dryRun: true, slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: targetWt, scopes, verifyCommands, overlaps: radar.overlaps, createAgentPayload };
+  if (dryRun) return { ok: true, dryRun: true, slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: targetWt, scopes, verifyCommands, overlaps: radar.overlaps, advisories, nextCommand, createAgentPayload };
 
   const createdBranch = !resolveCommit(originRoot, `refs/heads/${branch}`);
   if (createdBranch) {
@@ -95,7 +120,7 @@ export function dispatchSlice({
   const guardPath = writeTaskGuard(gitDirOf(worktreePath), { taskId: `slice:${cleanSlug}`, role: chosenRole, change: cleanSlug, scopes, immutablePaths: [] });
   if (prepareOnly) {
     recordEvent('slice_dispatch', { tier: '2', ok: true, verdict: 'prepared', count: scopes.length, repo: originRoot }, { cwd: originRoot });
-    return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, createAgentPayload };
+    return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload };
   }
 
   const ws = (driver?.ensureWorkspace || ensureLocalWorkspace)(worktreePath, { title: `[slice] ${cleanSlug}` });
@@ -103,7 +128,7 @@ export function dispatchSlice({
   const mcpPayload = { ...createAgentPayload, workspaceId: ws.workspaceId };
   if (!cli && typeof driver?.dispatchAgent !== 'function') {
     recordEvent('slice_dispatch', { tier: '2', ok: true, verdict: 'prepared', dispatchMode: 'mcp', count: scopes.length, repo: originRoot }, { cwd: originRoot });
-    return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, createAgentPayload: mcpPayload };
+    return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload: mcpPayload };
   }
   const disp = (driver?.dispatchAgent || dispatchPaseoAgent)({ role: chosenRole, title, prompt: brief, workspaceId: ws.workspaceId, cwd: worktreePath, labels: createAgentPayload.labels });
   if (!disp?.ok) {
@@ -114,7 +139,7 @@ export function dispatchSlice({
   const cliWarning = cli && typeof driver?.dispatchAgent !== 'function'
     ? 'CLI dispatch registers no completion callback; run `paseo wait <agentId>` if parent wakeup is needed.'
     : undefined;
-  return { ok: true, dispatchMode: 'cli', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, agentId: disp.agentId, scopes, verifyCommands, guardPath, hydration, createAgentPayload: mcpPayload, ...(cliWarning ? { cliWarning } : {}) };
+  return { ok: true, dispatchMode: 'cli', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, agentId: disp.agentId, scopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload: mcpPayload, ...(cliWarning ? { cliWarning } : {}) };
 }
 
 export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, noArchive = false, timeout = null, cwd = process.cwd() } = {}) {

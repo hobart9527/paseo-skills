@@ -523,6 +523,7 @@ export async function runFreezeCheck(args = process.argv.slice(2), { quiet = fal
   for (const t of tasks) {
     const srcCount = t.scope.filter((s) => !isTestPath(s) && !NON_SUBSTANTIVE_SCOPE.test(String(s).trim())).length;
     if (t.scenarios.length > 10 || srcCount > 10) advisories.push(`ADVISORY_OVERSIZED_TASK ${t.id}: ${t.scenarios.length} scenarios / ${srcCount} source scopes (>10); split slice or use Review: strict (ceshi Red) on risky surfaces`);
+    else if (t.kind !== 'skeleton' && srcCount > 5) advisories.push(`ADVISORY_MICRO_SLICE_WIDE ${t.id}: ${srcCount} source scopes (>5 micro-slice target); split into <=5-file slices (<=500 LOC) to curb FINAL rework`);
   }
 
   const fanOut = new Map(tasks.map((t) => [t.id, tasks.filter((o) => o.id !== t.id && dispatchDeps(o, tasks).includes(t.id)).length]));
