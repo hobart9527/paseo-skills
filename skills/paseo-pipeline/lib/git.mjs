@@ -153,6 +153,13 @@ function guardedScopesForWorktree(wtPath) {
   return [...new Set(guard.scopes.map(normalizeRelPath).filter(isOverlapTrackable))];
 }
 
+function guardedReadScopesForWorktree(wtPath) {
+  const info = inspectWorktreeAt(wtPath);
+  const guard = readTaskGuard(info?.gitDir);
+  if (!guard || guard.readOnly === true || !Array.isArray(guard.readScopes)) return [];
+  return [...new Set(guard.readScopes.map(normalizeRelPath).filter(isOverlapTrackable))];
+}
+
 function dirtyPathsForWorktree(wtPath) {
   const out = [];
   for (const line of filterDirtyPorcelain(porcelainRaw(wtPath)).realDirtyLines) {
@@ -164,9 +171,9 @@ function dirtyPathsForWorktree(wtPath) {
   return out;
 }
 
-export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targetFiles = null } = {}) {
+export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targetFiles = null, targetReadFiles = null } = {}) {
   const currentRoot = repoTopLevel(cwd);
-  if (!currentRoot) return { base: base || null, currentWorktree: null, checkedWorktrees: 0, overlaps: [] };
+  if (!currentRoot) return { base: base || null, currentWorktree: null, checkedWorktrees: 0, overlaps: [], rwDependencies: [] };
   const trees = listWorktreesMaybe(currentRoot).filter((wt) => !wt.prunable && wt.path && fs.existsSync(wt.path));
   const baseRef = base || defaultBranchOf(currentRoot) || 'HEAD';
   const primaryRoot = trees[0]?.path ? realOrResolved(trees[0].path) : null;
@@ -177,11 +184,14 @@ export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targe
     ? targetFiles
     : [...(curTree?.branch === baseRef ? [] : diffNamesZ(currentRoot, [`${baseRef}...HEAD`])), ...dirtyPathsForWorktree(currentRoot), ...(!currentIsPrimary ? guardedScopesForWorktree(currentRoot) : [])];
   const mine = new Set(mineRaw.map(normalizeRelPath).filter(isOverlapTrackable));
-  if (!mine.size) return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: 0, overlaps: [] };
+  const mineReadRaw = Array.isArray(targetReadFiles) ? targetReadFiles : (!currentIsPrimary ? guardedReadScopesForWorktree(currentRoot) : []);
+  const mineRead = [...new Set(mineReadRaw.map(normalizeRelPath).filter(isOverlapTrackable))];
+  if (!mine.size && !mineRead.length) return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: 0, overlaps: [], rwDependencies: [] };
   const mineArr = [...mine];
 
   let checked = 0;
   const overlaps = [];
+  const rwDependencies = [];
   for (const wt of trees) {
     const wtRoot = realOrResolved(wt.path);
     if (wtRoot === currentRoot) continue;
@@ -193,13 +203,24 @@ export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targe
     }
     for (const f of dirtyPathsForWorktree(wtRoot)) otherFiles.add(normalizeRelPath(f));
     const reservedScopes = !isPrimary ? guardedScopesForWorktree(wtRoot) : [];
+    const otherReadScopes = !isPrimary ? guardedReadScopesForWorktree(wtRoot) : [];
+    const otherWritePool = [...new Set([...otherFiles, ...reservedScopes])].filter(isOverlapTrackable);
 
     const matchedFiles = [...otherFiles].filter((f) => isOverlapTrackable(f) && (mine.has(f) || isPathWithinScopes(f, mineArr) || mineArr.some((m) => pathsOverlap(f, m))));
     const matchedReserved = reservedScopes.filter((s) => mineArr.some((m) => pathsOverlap(s, m))).sort();
     const shared = [...new Set([...matchedFiles, ...matchedReserved])].sort();
+    const branchName = wt.branch || (isPrimary ? 'primary' : 'detached');
     if (shared.length) {
-      overlaps.push({ worktree: wtRoot, branch: wt.branch || (isPrimary ? 'primary' : 'detached'), files: shared, ...(matchedReserved.length ? { reserved: matchedReserved } : {}) });
+      overlaps.push({ worktree: wtRoot, branch: branchName, files: shared, ...(matchedReserved.length ? { reserved: matchedReserved } : {}) });
+    }
+    const readsActiveWrites = mineRead.filter((r) => otherWritePool.some((w) => pathsOverlap(r, w))).sort();
+    if (readsActiveWrites.length) {
+      rwDependencies.push({ worktree: wtRoot, branch: branchName, direction: 'reads-active-writes', files: readsActiveWrites });
+    }
+    const writesActiveReads = otherReadScopes.filter((r) => mineArr.some((m) => pathsOverlap(r, m))).sort();
+    if (writesActiveReads.length) {
+      rwDependencies.push({ worktree: wtRoot, branch: branchName, direction: 'writes-active-reads', files: writesActiveReads });
     }
   }
-  return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: checked, overlaps };
+  return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: checked, overlaps, rwDependencies };
 }

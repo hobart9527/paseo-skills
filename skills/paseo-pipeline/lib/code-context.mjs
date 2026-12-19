@@ -135,18 +135,25 @@ export function summarizeScopeSymbols(repoRoot, scopePaths = [], maxTotalChars =
   return renderSignatureChunks(repoRoot, matchedScopeCodeFiles(repoRoot, scopePaths, preWalked).matched, maxTotalChars, 12, textCache);
 }
 
-export function summarizeImportedSignatures(repoRoot, scopePaths = [], maxTotalChars = 1400, preWalked = null, textCache = null) {
+export function extractScopeReadDependencies(repoRoot, scopePaths = [], preWalked = null, textCache = null) {
   const { matched, rawSet } = matchedScopeCodeFiles(repoRoot, scopePaths, preWalked);
-  if (!matched.length) return '';
+  if (!matched.length) return [];
   const owned = new Set(matched);
-  const callees = [];
-  for (const rel of matched.slice(0, 6)) {
+  const deps = new Set();
+  for (const rel of matched.slice(0, 12)) {
     let text = textCache?.get(rel);
     if (text === undefined) {
       try { text = fs.readFileSync(path.join(repoRoot, rel), 'utf8'); textCache?.set(rel, text); } catch { continue; }
     }
-    for (const t of extractImportTargets(text, rel, repoRoot, rawSet)) if (!owned.has(t) && !callees.includes(t)) callees.push(t);
+    for (const target of extractImportTargets(text, rel, repoRoot, rawSet)) {
+      if (!owned.has(target)) deps.add(target);
+    }
   }
+  return [...deps].sort();
+}
+
+export function summarizeImportedSignatures(repoRoot, scopePaths = [], maxTotalChars = 1400, preWalked = null, textCache = null) {
+  const callees = extractScopeReadDependencies(repoRoot, scopePaths, preWalked, textCache);
   return callees.length ? renderSignatureChunks(repoRoot, callees, maxTotalChars, 10, textCache) : '';
 }
 

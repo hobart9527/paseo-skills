@@ -1,11 +1,11 @@
 // Atomic 1-call Tier 2 micro-slice dispatch & landing (single default concurrent track).
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGit, repoTopLevel, primaryWorktree, defaultBranchOf, listWorktreesMaybe, gitDirOf, resolveCommit, detectWorktreeOverlaps } from './git.mjs';
-import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard, emitTelemetry } from './hook-core.mjs';
+import { runGit, repoTopLevel, primaryWorktree, defaultBranchOf, listWorktreesMaybe, gitDirOf, resolveCommit, detectWorktreeOverlaps, diffNamesZ } from './git.mjs';
+import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard, readTaskGuard, isPathWithinScopes, emitTelemetry } from './hook-core.mjs';
 import { IMPLEMENTER_ROLES } from './roles.mjs';
 import { discoverIncrementalVerifyCommands } from './verify-runner.mjs';
-import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, walkRepoFiles } from './code-context.mjs';
+import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, extractScopeReadDependencies, walkRepoFiles } from './code-context.mjs';
 import { ensureLocalWorkspace, dispatchPaseoAgent } from './paseo.mjs';
 import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
 import { isTestPath } from './paths.mjs';
@@ -77,10 +77,19 @@ export function dispatchSlice({
   const baseBranch = base || defaultBase;
   if (!resolveCommit(originRoot, baseBranch)) return { ok: false, code: 3, stage: 'validate', error: `cannot resolve base ref "${baseBranch}"` };
 
-  const radar = detectWorktreeOverlaps({ cwd: originRoot, base: baseBranch, targetFiles: scopes });
+  const preWalked = scopes.length ? walkRepoFiles(originRoot, 250) : null;
+  const readScopes = extractScopeReadDependencies(originRoot, scopes, preWalked);
+  const radar = detectWorktreeOverlaps({ cwd: originRoot, base: baseBranch, targetFiles: scopes, targetReadFiles: readScopes });
   if (radar.overlaps.length && !allowOverlap) {
     if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'overlap_blocked', tier: '2', ok: false, stage: 'radar', cwd: originRoot });
     return { ok: false, code: 40, stage: 'radar', slug: cleanSlug, overlaps: radar.overlaps, error: `Write scope overlaps active sibling worktree(s): ${radar.overlaps.map((o) => `${o.branch} (${o.files.slice(0, 4).join(', ')})`).join('; ')}. Serialize onto the active branch or pass --allow-overlap to override.` };
+  }
+  if (radar.rwDependencies?.length && !allowOverlap) {
+    if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'rw_blocked', tier: '2', ok: false, stage: 'rw-radar', cwd: originRoot });
+    return {
+      ok: false, code: 41, stage: 'rw-radar', slug: cleanSlug, rwDependencies: radar.rwDependencies, readScopes,
+      error: `RW-Scope coupling with active sibling worktree(s): ${radar.rwDependencies.map((d) => `${d.branch} [${d.direction}] (${d.files.slice(0, 4).join(', ')})`).join('; ')}. Land the contract/interface slice first (Wave 0) or pass --allow-overlap to override.`,
+    };
   }
 
   const branch = `slice/${cleanSlug}`;
@@ -97,7 +106,7 @@ export function dispatchSlice({
   const nextCommand = `node "$PIPELINE_HOME/pipeline-run.mjs" land-slice ${branch} --base ${baseBranch} --cleanup --json`;
   const brief = buildSliceBrief({ slug: cleanSlug, goal: cleanGoal, role: chosenRole, branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot: originRoot });
   const createAgentPayload = { provider: chosenRole, title, initialPrompt: brief, notifyOnFinish: true, labels: { 'pipeline.slice': cleanSlug, 'pipeline.role': chosenRole } };
-  if (dryRun) return { ok: true, dryRun: true, slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: targetWt, scopes, verifyCommands, overlaps: radar.overlaps, advisories, nextCommand, createAgentPayload };
+  if (dryRun) return { ok: true, dryRun: true, slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: targetWt, scopes, readScopes, verifyCommands, overlaps: radar.overlaps, rwDependencies: radar.rwDependencies || [], advisories, nextCommand, createAgentPayload };
 
   const createdBranch = !resolveCommit(originRoot, `refs/heads/${branch}`);
   if (createdBranch) {
@@ -114,10 +123,10 @@ export function dispatchSlice({
   } else worktreePath = fs.realpathSync(worktreePath);
 
   const hydration = typeof hydrateFn === 'function' ? hydrateFn(worktreePath) : null;
-  const guardPath = writeTaskGuard(gitDirOf(worktreePath), { taskId: `slice:${cleanSlug}`, role: chosenRole, change: cleanSlug, scopes, immutablePaths: [] });
+  const guardPath = writeTaskGuard(gitDirOf(worktreePath), { taskId: `slice:${cleanSlug}`, role: chosenRole, change: cleanSlug, scopes, readScopes, immutablePaths: [] });
   if (prepareOnly) {
     emitTelemetry({ event: 'slice_dispatch', verdict: 'prepared', tier: '2', ok: true, cwd: originRoot });
-    return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload };
+    return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, createdBranch, createdWorktree, scopes, readScopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload };
   }
 
   const ws = (driver?.ensureWorkspace || ensureLocalWorkspace)(worktreePath, { title: `[slice] ${cleanSlug}` });
@@ -125,7 +134,7 @@ export function dispatchSlice({
   const mcpPayload = { ...createAgentPayload, workspaceId: ws.workspaceId };
   if (!cli && typeof driver?.dispatchAgent !== 'function') {
     emitTelemetry({ event: 'slice_dispatch', verdict: 'prepared', tier: '2', ok: true, cwd: originRoot });
-    return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload: mcpPayload };
+    return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, createdBranch, createdWorktree, scopes, readScopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload: mcpPayload };
   }
   const disp = (driver?.dispatchAgent || dispatchPaseoAgent)({ role: chosenRole, title, prompt: brief, workspaceId: ws.workspaceId, cwd: worktreePath, labels: createAgentPayload.labels });
   if (!disp?.ok) {
@@ -135,10 +144,10 @@ export function dispatchSlice({
     ? 'CLI dispatch registers no completion callback; run `paseo wait <agentId>` if parent wakeup is needed.'
     : undefined;
   emitTelemetry({ event: 'slice_dispatch', verdict: 'dispatched', tier: '2', ok: true, cwd: originRoot });
-  return { ok: true, dispatchMode: 'cli', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, agentId: disp.agentId, scopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload: mcpPayload, ...(cliWarning ? { cliWarning } : {}) };
+  return { ok: true, dispatchMode: 'cli', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, agentId: disp.agentId, scopes, readScopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload: mcpPayload, ...(cliWarning ? { cliWarning } : {}) };
 }
 
-export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, noArchive = false, timeout = null, cwd = process.cwd() } = {}) {
+export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, noArchive = false, skipScopeAudit = false, timeout = null, cwd = process.cwd() } = {}) {
   const root = repoTopLevel(path.resolve(cwd));
   if (!root) return { ok: false, code: 3, stage: 'git', error: `not a git repository: ${cwd}` };
   const originRoot = primaryWorktree(root) || root;
@@ -148,6 +157,21 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
   const baseBranch = base || inferredBase;
   const wtRaw = listWorktreesMaybe(originRoot).find((w) => w.branch === branch)?.path || null;
   const wtCwd = wtRaw ? fs.realpathSync(wtRaw) : originRoot;
+  const gDir = wtRaw ? gitDirOf(wtCwd) : null;
+  if (!skipScopeAudit && gDir) {
+    const guard = readTaskGuard(gDir);
+    if (guard && Array.isArray(guard.scopes) && guard.scopes.length > 0) {
+      const changed = diffNamesZ(wtCwd, [`${baseBranch}...${branch}`]).map(normalizeRelPath).filter((f) => f && f !== 'handoff-progress.md');
+      const escapedFiles = changed.filter((f) => !isPathWithinScopes(f, guard.scopes));
+      if (escapedFiles.length > 0) {
+        emitTelemetry({ event: 'slice_land', verdict: 'scope_audit_failed', tier: '2', ok: false, stage: 'scope-audit', cwd: originRoot });
+        return {
+          ok: false, code: 42, stage: 'scope-audit', branch, base: baseBranch, escapedFiles, allowedScopes: guard.scopes,
+          error: `Cross-provider diff scope audit failed: ${escapedFiles.join(', ')} outside frozen Write scope (${guard.scopes.join(', ')}). Revert out-of-scope edits or pass --skip-scope-audit if explicitly approved.`,
+        };
+      }
+    }
+  }
   const verifyList = (Array.isArray(verify) ? verify : [verify]).filter(Boolean);
   const shipArgs = [
     baseBranch, '--branch', branch, ...verifyList.flatMap((v) => ['--verify', v]),
@@ -166,7 +190,6 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
   }
 
   let cleanupInfo = null;
-  const gDir = wtRaw ? gitDirOf(wtCwd) : null;
   if (gDir) clearTaskGuard(gDir);
   if (cleanup && wtRaw && wtCwd !== originRoot) {
     const rmWt = runGit(originRoot, ['worktree', 'remove', wtCwd]);
