@@ -10,17 +10,17 @@ Single default delivery track for isolated worktree changes and disjoint paralle
 
 ## Core Loop
 
-1. **Isolate & Dispatch (1-Hop via Plugin or CLI):** Call native plugin tool `slice_dispatch` (attached by `plugin/` `paseo-pipeline-control`) or run `pipeline-run.mjs dispatch-slice <slug> --goal "<text>" --scope "<p1,p2>" [--role gongbu|gaogong|jiangzuo]`. Runs WW-overlap + RW-Scope 1-hop import dependency radar (`code 40` / `code 41`), creates linked worktree + `paseo-task-guard.json` write/read lock, enforces per-repo writer concurrency cap (`maxConcurrentWriters=2`), and launches the Paseo worker.
+1. **Isolate & Dispatch (1-Hop via Plugin or CLI):** Call native plugin tool `slice_dispatch` (attached by `plugin/` `paseo-pipeline-control`) or run `pipeline-run.mjs dispatch-slice <slug> --goal "<text>" --scope "<p1,p2>" [--role gongbu|gaogong|jiangzuo]`. Runs WW-overlap + RW-Scope 1-hop import dependency radar (`code 40` / `code 41`), creates linked worktree + `paseo-task-guard.json` write/read lock, and prepares the brief. The plugin enforces the slice writer cap (default 2) and launches the worker; default CLI mode returns `createAgentPayload` for `mcp__paseo__create_agent`.
 2. **Verify & Risk Gate:** Iterate with `pipeline-run.mjs tier2-verify <base> --working-tree --fast`; close committed changes with `pipeline-run.mjs tier2-verify <base> --auto-verify` (runs incremental/full Verify, `risk-scan`, overlap `radar`, and verifies independent review receipt when `reviewRequired=true`).
 3. **Independent Review & Compiled Repair:** When `risk-scan` flags high-risk code or test-oracle weakening, compile brief via `brief.mjs tier2-review --base <base> --repo <wt>`, dispatch external heterogeneous `anchasi`, record verdict via `record-review --mode tier2`. On `BLOCKED`, fix on the same branch via `brief.mjs repair --findings <file>` (never start a new change).
-4. **Land (Serialized Merge Train):** Call `slice_land` (sync or `async: true`, or `autoLand: true` on dispatch) or run `pipeline-run.mjs land-slice <branch> --base <target> --cleanup`. Enforces cross-provider diff-scope audit (`code 42`), runs `tier2-ship`, fast-forward merges after drift verification, and cleans worktree/branch.
+4. **Land (Serialized Merge Train):** Call `slice_land` (sync or `async: true`, or `autoLand: true` on dispatch) for owned slices targeting a linked feature branch only. Runs diff-scope audit (`42`), `tier2-ship` and drift verification. No automatic branch deletion or scope waiver. For default merge (`43`), cleanup, or overrides, stop for human approval before using the manual CLI.
 
 ## Tools (`$PIPELINE_HOME/pipeline-run.mjs` & Native Plugin)
 
 | Subcommand / Tool | Purpose |
 |---|---|
 | `slice_dispatch` / `dispatch-slice <slug> --goal ... --scope ...` | WW + RW-Scope radar, linked worktree, `paseo-task-guard.json`, JIT brief, 1-hop dispatch |
-| `slice_land` / `land-slice <branch> [--base ...] [--cleanup]` | Cross-provider diff-scope audit, serialized Merge Train, drift-safe `--ff-only` merge & cleanup |
+| `slice_land` / `land-slice <branch> [--base ...] [--cleanup]` | Cross-provider diff-scope audit, serialized Merge Train, drift-safe `--ff-only` merge (cleanup: manual CLI only) |
 | `wave_status` | Live tracked slices, per-repo writer slots, merge train queue depth, cooling-down providers |
 | `tier2-verify <base> [--auto-verify\|--fast\|--working-tree]` | Worktree cleanliness, Verify + cache, `risk-scan`, review signoff check |
 | `tier2-ship` / `tier2-merge` / `escalate-tier2` | Verified `--ff-only` ship/merge or primary-to-worktree migration |
@@ -32,5 +32,5 @@ Single default delivery track for isolated worktree changes and disjoint paralle
 ## Control Plane & Local Edge Hooks
 
 - **Paseo Daemon Plugin (`plugin/`, id `paseo-pipeline-control`):** Cross-provider (`claude`/`codex`/`antigravity`) control plane — 1-hop `slice_dispatch`/`slice_land`/`wave_status` tools, same-worktree concurrency lock, per-repo writer cap (`PIPELINE_MAX_CONCURRENT_WRITERS=2`), pre-dispatch 1+1 review budget, provider 429/503 circuit-breaker failover, async Merge Train, and stalled reviewer watchdog (`PIPELINE_REVIEW_STALL_MS=240000`). Global kill switch: `PIPELINE_PLUGIN_BYPASS=1` or `~/.paseo/pipeline-plugin.disabled`.
-- **`hooks/tool-guard-hook.mjs` (`PreToolUse`, `Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|mcp__.*`):** Claude local edge guard — Write/Bash scope lock (`paseo-task-guard.json`), read-only role block (`anchasi`/`chanpin`), built-in `Agent` review block, worker nested-spawn pre-check, and MCP schema/role-alias edge sanitization.
+- **`hooks/tool-guard-hook.mjs` (`PreToolUse`, `Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|mcp__.*`):** Claude local edge guard — Write/Bash scope lock (`paseo-task-guard.json`), read-only role block (`anchasi`/`chanpin`), built-in `Agent` review block, worker nested-spawn pre-check, MCP schema/role sanitization, concurrency, review budget and provider fallback even without the plugin. `install.sh --check` reports DEGRADED without a matching live plugin. Run `npm ci --prefix skills/paseo-pipeline/plugin` before testing a new checkout.
 - **`hooks/tool-output-hook.mjs` (`PostToolUse`, `Bash|Read|Write|Edit|Grep|Glob`):** >8KB Bash / >48KB Read O(1) output compaction to spill log (preserving diagnostics), model-aware context watermark (`auto` via `modelSettings`), and full-tool worker step-budget brake (60 soft / 100 hard).
