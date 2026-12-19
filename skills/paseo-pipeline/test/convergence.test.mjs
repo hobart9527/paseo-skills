@@ -23,7 +23,10 @@ test('proveVerifyCommand rejects arbitrary/no-op/masked commands and accepts rea
   assert.equal(proveVerifyCommand('true && :').ok, false);
   assert.equal(proveVerifyCommand('node --test || true').ok, false);
   assert.equal(proveVerifyCommand('node --test test/a.test.mjs; pwd').ok, false);
-  assert.equal(proveVerifyCommand('node --test test/a.test.mjs').ok, true);
+  assert.equal(proveVerifyCommand('node --test test/a.test.mjs\npwd').ok, false);
+  assert.equal(proveVerifyCommand('node --test test/a.test.mjs &').ok, false);
+  assert.equal(proveVerifyCommand('node --test test/a.test.mjs 2>&1').ok, true);
+  assert.equal(proveVerifyCommand('npm run typecheck && node --test test/a.test.mjs').ok, true);
   assert.equal(proveVerifyCommand('npm test').ok, true);
   assert.equal(proveVerifyCommand('bash skills/paseo-pipeline/install.sh --dry-run').ok, true);
 });

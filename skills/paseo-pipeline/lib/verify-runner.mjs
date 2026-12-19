@@ -12,18 +12,16 @@ import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
 const RUNNABLE_TEST_RE = /\.(?:test|spec|e2e)\.(?:[cm]?[jt]sx?)$|(?:^|\/)test_[^/]*\.py$|(?:^|\/)[^/]+_test\.py$|(?:^|\/)[^/]+_test\.go$/i;
 const FAILURE_DIGEST_RE = /(?:✖|✗|\bFAIL(?:ED)?\b|AssertionError|TypeError|ReferenceError|SyntaxError|\bError:|error TS\d+|---\s*FAIL:|Traceback|panic:)/i;
 const VERIFY_ENTRY_RE = /^(?:(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*)(?:(?:npx|pnpx|bunx)\s+(?:--\S+(?:=\S+)?\s+)*)?(?:(?:npm|pnpm|yarn|bun)\s+(?:--\S+(?:=\S+)?\s+)*(?:test|run(?:-script)?\s+\S*(?:test|check|verify|lint|typecheck|build|spec|e2e)\S*|exec\s+\S*(?:vitest|jest|mocha|tsc|eslint|playwright|cypress)\S*)|node\s+(?:[^\n;&|]*?(?:--test\b|--check\b)|[^\n;&|]*?(?:test|spec|check|verify|audit|lint|pipeline-run|tier2-verify)\S*\.m?js\b)|(?:vitest|jest|mocha|ava|tap|uvu|playwright|cypress|tsc|eslint|biome|oxlint|ruff|mypy|flake8|pytest|unittest|go\s+(?:test|vet|build)|cargo\s+(?:test|check|clippy)|make\s+(?:test|check|verify|lint)|python3?\s+-m\s+(?:pytest|unittest|mypy|ruff|py_compile)|(?:bash|sh)\s+\S*(?:run-all|test|verify|check|install)\S*\.sh|(?:\.\/|\S+\/)\S*(?:test|spec|verify|check)\S*))\b/i;
-const MASK_FAIL_RE = /\|\|\s*(?:true\b|:(?:\s|$)|exit\s+0\b|echo\b|printf\b)/i;
+const UNSAFE_CHAIN_RE = /[\r\n;]|\|\||(?<![&>])&(?![&>])/;
 const BROAD_VERIFY_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\s|$)|(?:bash|sh)\s+\S*run-all\.sh(?:\s|$)|pytest(?:\s+-q)?$|go\s+test\s+\.\/\.\.\.$|cargo\s+test$|make\s+test$)/i;
 
 export function proveVerifyCommand(raw) {
   const command = String(raw || '').replace(/^`(.+)`$/, '$1').trim();
   if (!command) return { ok: false, command, reason: 'empty Verify command' };
-  if (MASK_FAIL_RE.test(command)) return { ok: false, command, reason: 'Verify masks failures with `|| true/echo/exit 0`' };
-  const semiParts = command.split(/\s*;\s*/).map((s) => s.trim()).filter(Boolean);
-  if (!semiParts.length) return { ok: false, command, reason: 'empty Verify command' };
-  const lastSegs = semiParts.at(-1).split(/\s*&&\s*/).map((s) => s.trim()).filter(Boolean);
-  if (!lastSegs.some((s) => VERIFY_ENTRY_RE.test(s))) {
-    return { ok: false, command, reason: 'no recognized test/lint/typecheck/build verification entry point in final status-producing chain' };
+  if (UNSAFE_CHAIN_RE.test(command)) return { ok: false, command, reason: 'Verify must not use newlines, `;`, `||`, or background `&` that can mask failure status' };
+  const segs = command.split(/\s*&&\s*/).map((s) => s.trim()).filter(Boolean);
+  if (!segs.length || !segs.some((s) => VERIFY_ENTRY_RE.test(s))) {
+    return { ok: false, command, reason: 'no recognized test/lint/typecheck/build verification entry point' };
   }
   return { ok: true, command };
 }
