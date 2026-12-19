@@ -17,6 +17,8 @@ const SUPPORTED_TOOLS = new Set(['Bash', 'Read', 'Grep']);
 const COMPACT_RESET_TOKENS = 70_000;
 const READ_REPEAT_WARN_COUNT = 4;
 const BASH_SEARCH_WARN_COUNT = 6;
+const DEFAULT_SOFT_STEP_BUDGET = 60;
+const DEFAULT_HARD_STEP_BUDGET = 100;
 const BASH_READ_CMD_RE = /(?:^|[;&|(\s])(?:sed|cat|rg|grep|head|tail)\b/;
 const BASH_SEARCH_LEAD_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(?:rg|grep|find)\b/;
 const FAILURE_LINE_RE = /(?:✖|✗|FAIL\b|FAILED\b|ERROR\b|AssertionError|TypeError|ReferenceError|SyntaxError|Traceback|panic:|error TS\d+|BLOCK\b|npm ERR!|ELIFECYCLE|exit code [1-9])/i;
@@ -46,15 +48,26 @@ function bashReadHint(command) {
     : '';
 }
 
+function resolveStepBudget(name, fallback) {
+  const raw = String(process.env[name] ?? '').trim().toLowerCase();
+  if (!raw) return fallback;
+  if (raw === '0' || raw === 'off' || raw === 'false') return 0;
+  const n = Number.parseInt(raw, 10);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
 export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, toolInput } = {}) {
   if (typeof sessionId !== 'string' || !sessionId || typeof transcriptPath !== 'string' || !transcriptPath) return { contexts: [] };
   const warnTokens = envThreshold('PIPELINE_IN_TURN_WARN_TOKENS');
   const stopTokens = envThreshold('PIPELINE_IN_TURN_STOP_TOKENS');
+  const softSteps = resolveStepBudget('PIPELINE_WORKER_SOFT_STEPS', DEFAULT_SOFT_STEP_BUDGET);
+  const hardSteps = resolveStepBudget('PIPELINE_WORKER_HARD_STEPS', DEFAULT_HARD_STEP_BUDGET);
   const isRead = toolName === 'Read' && typeof toolInput?.file_path === 'string' && Boolean(toolInput.file_path.trim());
   const isBashSearch = toolName === 'Bash' && isBashSearchCommand(toolInput?.command);
-  if (!warnTokens && !stopTokens && !isRead && !isBashSearch) return { contexts: [] };
+  const trackStep = SUPPORTED_TOOLS.has(toolName);
+  if (!warnTokens && !stopTokens && !isRead && !isBashSearch && !trackStep) return { contexts: [] };
   const tokens = readLatestContextTokens(transcriptPath);
-  if (!tokens && !isRead && !isBashSearch) return { contexts: [] };
+  if (!tokens && !isRead && !isBashSearch && !trackStep) return { contexts: [] };
 
   const file = stateFileFor(sessionId);
   const loaded = readJsonObject(file) || {};
@@ -66,7 +79,7 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
     && (prevWarned || prevStopped || (prevTokens !== null && prevTokens >= COMPACT_RESET_TOKENS))
     && (tokens < COMPACT_RESET_TOKENS || (prevTokens !== null && prevTokens - tokens >= 60_000));
   const state = compactDrop
-    ? { warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, bashSearchCount: 0, bashSearchReminded: false, lastTokens: tokens }
+    ? { warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, bashSearchCount: 0, bashSearchReminded: false, toolCallCount: 0, budgetSoftReminded: false, budgetHardReminded: false, lastTokens: tokens }
     : {
       warnEmitted: prevWarned,
       stopEmitted: prevStopped,
@@ -74,9 +87,12 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
       readReminded: loaded.readReminded && typeof loaded.readReminded === 'object' && !Array.isArray(loaded.readReminded) ? loaded.readReminded : {},
       bashSearchCount: Number(loaded.bashSearchCount) || 0,
       bashSearchReminded: loaded.bashSearchReminded === true,
+      toolCallCount: Number(loaded.toolCallCount) || 0,
+      budgetSoftReminded: loaded.budgetSoftReminded === true,
+      budgetHardReminded: loaded.budgetHardReminded === true,
       lastTokens: tokens || prevTokens,
     };
-  if (compactDrop || ((prevWarned || prevStopped || Object.keys(state.readCounts).length > 0 || Object.keys(state.readReminded).length > 0 || state.bashSearchCount > 0) && tokens && prevTokens !== tokens)) {
+  if (compactDrop || ((prevWarned || prevStopped || Object.keys(state.readCounts).length > 0 || Object.keys(state.readReminded).length > 0 || state.bashSearchCount > 0 || state.toolCallCount > 0) && tokens && prevTokens !== tokens)) {
     changed = true;
   }
 
@@ -88,6 +104,17 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
   } else if (tokens && warnTokens && tokens >= warnTokens && !state.warnEmitted) {
     state.warnEmitted = changed = true;
     contexts.push(`[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens。若还有独立模块待查，改用并行 Agent(Explore) 隔离上下文，或现在开始收敛并输出结论。`);
+  }
+  if (trackStep) {
+    state.toolCallCount += 1;
+    changed = true;
+    if (hardSteps > 0 && state.toolCallCount >= hardSteps && !state.budgetHardReminded) {
+      state.budgetHardReminded = state.budgetSoftReminded = true;
+      contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（触及强收敛预算 ${hardSteps}）：禁止继续宽泛探索或反复跑全量单测；立即将当前已通过验证的增量做本地 checkpoint commit，把剩余项与精确测试命令写入报告并交回父编排者。`);
+    } else if (softSteps > 0 && state.toolCallCount >= softSteps && !state.budgetSoftReminded) {
+      state.budgetSoftReminded = true;
+      contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（预警线 ${softSteps}）：切回仅跑变更直接影响的窄测试，收敛实现，避免陷入大面积搜索与测试死循环。`);
+    }
   }
   if (isRead) {
     const fp = toolInput.file_path.trim();

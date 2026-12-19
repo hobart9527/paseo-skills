@@ -453,7 +453,7 @@ async function main() {
     }
     const bashEscape = assessBashWriteEscape(command, hookCwd);
     if (bashEscape) return denyBash(bashEscape.reason, bashEscape.reasonCode);
-    const bashRead = assessBashFileRead(command);
+    const bashRead = assessBashFileRead(command, hookCwd);
     if (bashRead) return denyBash(bashRead.reason, bashRead.reasonCode);
 
     const needsPaseoWait = (

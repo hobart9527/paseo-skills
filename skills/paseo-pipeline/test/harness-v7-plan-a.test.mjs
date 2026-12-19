@@ -6,6 +6,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { markProviderUnhealthy } from '../lib/paseo.mjs';
+import { recommendedWorkerRole, workerBudgetForRole } from '../lib/roles.mjs';
+import { assessBashFileRead } from '../lib/bash-guard.mjs';
+import { evaluateInTurnReminders } from '../hooks/tool-output-hook.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOOL_GUARD = path.join(ROOT, 'hooks', 'tool-guard-hook.mjs');
@@ -143,3 +146,57 @@ test('Slice 1: tier-write-hook tags Tier 2 slice task_scope_violation with tier:
   assert.equal(ev.tier, '2');
   assert.equal(ev.reasonCode, 'task_scope_violation');
 });
+
+test('Slice 2: Pareto role routing reserves gaogong for high-risk or narrow L tasks; broad non-risk assembly routes to gongbu', () => {
+  // Narrow high-risk / narrow L stay gaogong
+  assert.equal(recommendedWorkerRole({ est: 'L', scope: ['src/core.ts'], riskSurface: [] }), 'gaogong');
+  assert.equal(recommendedWorkerRole({ est: 'M', scope: ['a.ts', 'b.ts', 'c.ts', 'd.ts'], riskSurface: ['money'] }), 'gaogong');
+  // Broad multi-file assembly (>3 files) without high-risk surface routes to gongbu (even Est: L or UI)
+  assert.equal(recommendedWorkerRole({ est: 'L', scope: ['a.tsx', 'b.tsx', 'c.tsx', 'd.tsx'], riskSurface: [] }), 'gongbu');
+  assert.equal(recommendedWorkerRole({ est: 'L', scope: ['a.ts', 'b.ts', 'c.ts', 'd.ts'], riskSurface: ['error-handling'] }), 'gongbu');
+  // Narrow UI stays jiangzuo
+  assert.equal(recommendedWorkerRole({ est: 'M', scope: ['src/ui/Modal.tsx'], riskSurface: [] }), 'jiangzuo');
+  // Budgets give gaogong a tighter brake than gongbu
+  assert.ok(workerBudgetForRole('gaogong').hardSteps < workerBudgetForRole('gongbu').hardSteps);
+});
+
+test('Slice 2: bash-guard allows cat on existing small files (<=6KB & <=150 lines) while still denying large or missing files', (t) => {
+  const { repo } = makeGitRepo(t);
+  // Small existing package.json passes
+  assert.equal(assessBashFileRead('cat package.json', repo), null);
+  assert.equal(assessBashFileRead('cat src/a.mjs src/b.mjs', repo), null);
+  // Missing / unresolved path still denied
+  assert.equal(assessBashFileRead('cat src/nonexistent.js', repo)?.reasonCode, 'bash_file_read_use_native');
+  // Large file (>150 lines) still denied
+  fs.writeFileSync(path.join(repo, 'src', 'big.mjs'), Array.from({ length: 180 }, (_, i) => `export const x${i} = ${i};`).join('\n') + '\n');
+  assert.equal(assessBashFileRead('cat src/big.mjs', repo)?.reasonCode, 'bash_file_read_use_native');
+});
+
+test('Slice 2: tool-output-hook emits one-shot soft and hard step budget brakes', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'v7-budget-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const tr = path.join(tmp, 'tr.jsonl');
+  fs.writeFileSync(tr, JSON.stringify({ type: 'assistant', message: { usage: { input_tokens: 10000 } } }) + '\n');
+  const prevState = process.env.PIPELINE_TIER_GATE_STATE;
+  const prevSoft = process.env.PIPELINE_WORKER_SOFT_STEPS;
+  const prevHard = process.env.PIPELINE_WORKER_HARD_STEPS;
+  process.env.PIPELINE_TIER_GATE_STATE = tmp;
+  process.env.PIPELINE_WORKER_SOFT_STEPS = '3';
+  process.env.PIPELINE_WORKER_HARD_STEPS = '5';
+  t.after(() => {
+    if (prevState === undefined) delete process.env.PIPELINE_TIER_GATE_STATE; else process.env.PIPELINE_TIER_GATE_STATE = prevState;
+    if (prevSoft === undefined) delete process.env.PIPELINE_WORKER_SOFT_STEPS; else process.env.PIPELINE_WORKER_SOFT_STEPS = prevSoft;
+    if (prevHard === undefined) delete process.env.PIPELINE_WORKER_HARD_STEPS; else process.env.PIPELINE_WORKER_HARD_STEPS = prevHard;
+  });
+
+  const step = () => evaluateInTurnReminders({ sessionId: 'b-sess', transcriptPath: tr, toolName: 'Bash', toolInput: { command: 'npm test' } });
+  assert.equal(step().contexts.length, 0); // 1
+  assert.equal(step().contexts.length, 0); // 2
+  const s3 = step();
+  assert.match(s3.contexts.join('\n'), /budget-guard.*预警线 3/);
+  assert.equal(step().contexts.length, 0); // 4 (one-shot)
+  const s5 = step();
+  assert.match(s5.contexts.join('\n'), /budget-guard.*强收敛预算 5/);
+  assert.equal(step().contexts.length, 0); // 6 (one-shot)
+});
+

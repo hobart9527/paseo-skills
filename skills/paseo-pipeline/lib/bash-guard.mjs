@@ -325,7 +325,30 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
   return null;
 }
 
-function classifyReadSegment(tokens) {
+const SMALL_CAT_MAX_BYTES = 6144;
+const SMALL_CAT_MAX_LINES = 150;
+
+function measureSmallCatFiles(files, hookCwd) {
+  if (!hookCwd || !files.length) return null;
+  let totalBytes = 0;
+  let totalLines = 0;
+  for (const f of files) {
+    const abs = path.isAbsolute(f) ? f : path.resolve(hookCwd, f);
+    let st;
+    try { st = fs.statSync(abs); } catch { return null; }
+    if (!st.isFile() || st.size > SMALL_CAT_MAX_BYTES) return null;
+    totalBytes += st.size;
+    if (totalBytes > SMALL_CAT_MAX_BYTES) return null;
+    try {
+      const content = fs.readFileSync(abs, 'utf8');
+      totalLines += content ? content.split(/\r?\n/).length : 0;
+      if (totalLines > SMALL_CAT_MAX_LINES) return null;
+    } catch { return null; }
+  }
+  return { totalBytes, totalLines };
+}
+
+function classifyReadSegment(tokens, hookCwd = null) {
   const [cmd, ...args] = tokens;
   const no = { read: false, allowed: false, largeDump: false, span: 0 };
   if (!cmd || cmd === 'echo') return { read: false, allowed: true, largeDump: false, span: 0 };
@@ -337,6 +360,10 @@ function classifyReadSegment(tokens) {
       if (!a.startsWith('-')) files.push(a);
     }
     const src = files.filter((f) => !isEphemeralPath(f, null, { allowLogs: true, allowJsonl: cmd === 'tail' }));
+    if (src.length > 0 && hookCwd) {
+      const small = measureSmallCatFiles(src, hookCwd);
+      if (small) return { read: true, allowed: true, largeDump: false, span: small.totalLines };
+    }
     return { read: files.length > 0, allowed: files.length > 0, largeDump: src.length > 0, span: src.length > 0 ? Infinity : 0 };
   }
   if (cmd === 'sed') {
@@ -394,7 +421,7 @@ const isPipeTruncator = (tokens) => {
   return false;
 };
 
-export function assessBashFileRead(command) {
+export function assessBashFileRead(command, hookCwd = null) {
   if (typeof command !== 'string' || !command.trim()) return null;
   if (['off', '0', 'false'].includes(String(process.env.PIPELINE_BASH_READ_GUARD ?? '').trim().toLowerCase())) return null;
   const unquoted = stripQuotedArgs(command).replace(/&&/g, '  ');
@@ -403,7 +430,7 @@ export function assessBashFileRead(command) {
     if (/[;\n]/.test(unquoted) || /\b&&\b/.test(command)) return null;
     const stages = splitSegments(command, { splitAll: true });
     if (stages.length < 2) return null;
-    const first = classifyReadSegment(tokenize(stages[0]));
+    const first = classifyReadSegment(tokenize(stages[0]), hookCwd);
     if (!first.read || !first.allowed || !first.largeDump) return null;
     if (!stages.slice(1).every((seg) => isPipeTruncator(tokenize(seg)))) return null;
     return {
@@ -415,7 +442,7 @@ export function assessBashFileRead(command) {
   let sawLarge = false;
   let totalSpan = 0;
   for (const seg of splitSegments(command, { splitAll: false })) {
-    const v = classifyReadSegment(tokenize(seg));
+    const v = classifyReadSegment(tokenize(seg), hookCwd);
     if (!v.allowed) return null;
     if (v.read) sawRead = true;
     if (v.largeDump) sawLarge = true;

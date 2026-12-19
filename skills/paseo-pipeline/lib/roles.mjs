@@ -29,6 +29,19 @@ export function roleFallbackChain(roleName) {
 
 const UI_SCOPE_RE = /\.(?:tsx|jsx|vue|svelte)$|(?:^|\/)(?:ui|components|pages|views|styles)(?:\/|$)/i;
 const HIGH_RISK_SURFACE_RE = /^(?:auth|concurrency|persistence|money|external-write)$/i;
+const BROAD_SCOPE_THRESHOLD = 3;
+
+export const WORKER_BUDGETS = Object.freeze({
+  gongbu: Object.freeze({ softSteps: 60, hardSteps: 100, softTurns: 20 }),
+  gaogong: Object.freeze({ softSteps: 50, hardSteps: 80, softTurns: 18 }),
+  jiangzuo: Object.freeze({ softSteps: 50, hardSteps: 85, softTurns: 18 }),
+  ceshi: Object.freeze({ softSteps: 45, hardSteps: 75, softTurns: 15 }),
+});
+
+export function workerBudgetForRole(roleName) {
+  const key = String(roleName || '').trim().toLowerCase();
+  return WORKER_BUDGETS[key] || WORKER_BUDGETS.gongbu;
+}
 
 export function recommendedWorkerRole(task, extra = {}) {
   const scope = Array.isArray(task?.scope) ? task.scope : [];
@@ -39,6 +52,9 @@ export function recommendedWorkerRole(task, extra = {}) {
       : (Array.isArray(extra['risk-surface']) ? extra['risk-surface'] : [])),
   ].map((item) => String(item).trim()).filter(Boolean);
   const hasHighRisk = rawRisks.some((r) => HIGH_RISK_SURFACE_RE.test(r));
-  if (scope.some((item) => UI_SCOPE_RE.test(String(item))) && !hasHighRisk) return 'jiangzuo';
-  return (task?.est === 'L' || hasHighRisk) ? 'gaogong' : 'gongbu';
+  const isBroadScope = scope.length > BROAD_SCOPE_THRESHOLD;
+  if (hasHighRisk) return 'gaogong';
+  if (isBroadScope) return 'gongbu';
+  if (scope.some((item) => UI_SCOPE_RE.test(String(item)))) return 'jiangzuo';
+  return task?.est === 'L' ? 'gaogong' : 'gongbu';
 }
