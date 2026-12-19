@@ -16,10 +16,14 @@ function tempDir(t, prefix) {
 }
 
 function runHook(payload, env = {}) {
+  const baseEnv = { ...process.env };
+  delete baseEnv.PIPELINE_IN_TURN_WARN_TOKENS;
+  delete baseEnv.PIPELINE_IN_TURN_STOP_TOKENS;
+  delete baseEnv.PIPELINE_CLAUDE_SETTINGS;
   const result = spawnSync('node', [HOOK], {
     input: JSON.stringify(payload),
     encoding: 'utf8',
-    env: { ...process.env, ...env },
+    env: { ...baseEnv, ...env },
   });
   assert.equal(result.status, 0, result.stderr);
   if (!result.stdout.trim()) return null;
