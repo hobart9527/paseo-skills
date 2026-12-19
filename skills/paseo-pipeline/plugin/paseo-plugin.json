@@ -1,0 +1,9 @@
+{
+  "id": "paseo-pipeline-control",
+  "name": "Pipeline Control",
+  "description": "Cross-provider micro-slice control plane: 1-hop slice dispatch/land tools, RW-Scope concurrency lock, 1+1 review budget, provider circuit breaker, and async merge train.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.21.6"
+  }
+}

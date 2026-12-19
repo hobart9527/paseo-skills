@@ -94,6 +94,7 @@ if ! grep -q '^# >>> paseo-pipeline >>>' "$ZSHENV"; then
   [ "$MODE" = dry ] || printf '%b\n' "$BLOCK" >> "$ZSHENV"
 fi
 echo "PIPELINE_HOME=$PIPELINE_HOME"
+echo "Paseo Control Plugin: $PIPELINE_HOME/plugin (install via: paseo plugin install \"$PIPELINE_HOME/plugin\")"
 echo "PreToolUse hook (matcher Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|mcp__.*): node $PIPELINE_HOME/hooks/tool-guard-hook.mjs"
 echo "PostToolUse hook (matcher Bash|Read|Write|Edit|Grep|Glob): node $PIPELINE_HOME/hooks/tool-output-hook.mjs"
 if selftest; then echo "Hook self-test: ok"; else echo "Hook self-test: FAILED" >&2; exit 1; fi

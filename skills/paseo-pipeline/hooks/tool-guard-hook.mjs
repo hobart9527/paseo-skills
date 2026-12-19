@@ -1,15 +1,16 @@
 #!/usr/bin/env node
-// Unified PreToolUse hard-safety guard:
+// Unified PreToolUse local edge guard (Claude Code):
 // 1) Write/Edit scope & read-only role lock
 // 2) Bash write-escape, busy-wait, and large file dump block
 // 3) Agent built-in independent review block
-// 4) Paseo MCP single-writer lock, worker nested-spawn block, role binding & 429/503 failover
+// 4) Paseo MCP edge sanitization, role late-binding, nested-worker pre-check & retry loop guard
+// Cross-provider concurrency, 1+1 review budget & circuit-breaker failover live in plugin `paseo-pipeline-control`.
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   realOr, readStdinJson, readTranscriptTail, inspectWorktreeAt, readWorktreeBranch,
-  primaryRootFromGitDir, findPaseoAgentMeta, isSpawnedWorkerMeta, findActiveWorktreeAgents,
-  evaluateWriteBoundary, emitTelemetry, TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
+  primaryRootFromGitDir, findPaseoAgentMeta, isSpawnedWorkerMeta,
+  evaluateWriteBoundary, emitTelemetry, TASK_BRANCH_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
 } from '../lib/hook-core.mjs';
 import { assessBashWriteEscape, assessBashFileRead, isBusyWaitPolling } from '../lib/bash-guard.mjs';
 
@@ -124,27 +125,6 @@ function isReadOnlyAgentCall(input, prof, { ROLES, profileIdOf }) {
   return READ_ONLY_AGENT_TITLE_RE.test(title) && !WRITE_AGENT_TITLE_RE.test(title);
 }
 
-function isReviewerDispatch(input, rawProvider, prof) {
-  const rawKey = typeof rawProvider === 'string' ? rawProvider.trim() : '';
-  return prof?.id === 'agent_profile_anchasi' || /^(?:anchasi|agent_profile_anchasi|按察司|审查)$/i.test(rawKey)
-    || (String(input?.provider || '').trim().toLowerCase() === 'codex/gpt' && REVIEW_TITLE_RE.test(String(input?.title || '')));
-}
-
-function assessWorktreeConcurrency(targetDir, { isWriter, isReviewer, paseoHomeFn }) {
-  if (['off', '0', 'false'].includes(String(process.env.PIPELINE_WORKTREE_LOCK ?? '').trim().toLowerCase()) || !targetDir) return null;
-  const wtInfo = inspectWorktreeAt(targetDir);
-  if (!wtInfo) return null;
-  const active = findActiveWorktreeAgents(wtInfo.wtRoot, { paseoHome: paseoHomeFn() })
-    .filter((a) => !a.isOrchestrator && (wtInfo.isLinked || Boolean(a.labels?.['paseo.parent-agent-id']) || a.access === 'reviewer'));
-  if (!active.length) return null;
-  const [runningReviewer, runningWriter] = [active.find((a) => a.access === 'reviewer'), active.find((a) => a.access === 'writer')];
-  const desc = (a) => `${a.id.slice(0, 8)}${a.title ? ` "${a.title.slice(0, 48)}"` : ''}`;
-  if (isWriter && runningReviewer) return `[tool-guard] Review agent ${desc(runningReviewer)} is running in ${wtInfo.wtRoot}. Wait for review completion before dispatching a writer.`;
-  if (isWriter && runningWriter) return `[tool-guard] Writer agent ${desc(runningWriter)} is already running in ${wtInfo.wtRoot}. Single-writer invariant: wait for commit or isolate parallel slices via \`pipeline-run.mjs dispatch-slice\`.`;
-  if (isReviewer && runningWriter) return `[tool-guard] Writer agent ${desc(runningWriter)} is still running in ${wtInfo.wtRoot}. Wait for a clean commit before dispatching an independent reviewer.`;
-  return null;
-}
-
 function loadTranscriptCalls(file, targetToolName) {
   const text = readTranscriptTail(file, 64 * 1024);
   if (!text) return [];
@@ -153,54 +133,18 @@ function loadTranscriptCalls(file, targetToolName) {
     if (!line.includes('"tool_use"') && !line.includes('"tool_result"')) continue;
     let entry;
     try { entry = JSON.parse(line); } catch { continue; }
-    const entryTs = Date.parse(entry?.timestamp || 0) || null;
     for (const item of Array.isArray(entry?.message?.content) ? entry.message.content : []) {
       if (item.type === 'tool_use') {
-        const rec = { id: item.id || null, name: item.name, input: item.name === targetToolName ? canonical(item.input) : '', rawProvider: item.name === 'mcp__paseo__create_agent' && typeof item.input?.provider === 'string' ? item.input.provider.trim() : '', ts: entryTs, result: undefined, resultText: '' };
+        const rec = { id: item.id || null, name: item.name, input: item.name === targetToolName ? canonical(item.input) : '', result: undefined };
         calls.push(rec);
         if (rec.id) byId.set(rec.id, rec);
       } else if (item.type === 'tool_result' && item.tool_use_id) {
         const hit = byId.get(item.tool_use_id);
-        if (hit) {
-          hit.result = item.is_error === true;
-          if (entryTs) hit.resultTs = entryTs;
-          if (hit.name === 'mcp__paseo__create_agent') hit.resultText = typeof item.content === 'string' ? item.content.slice(0, 1024) : (Array.isArray(item.content) ? item.content.map((p) => (typeof p?.text === 'string' ? p.text : '')).filter(Boolean).join('\n').slice(0, 1024) : '');
-        }
+        if (hit) hit.result = item.is_error === true;
       }
     }
   }
   return calls.slice(-32);
-}
-
-function applyProviderCircuitBreaker(updated, targetProf, deps) {
-  const { roleOf, paseoHomeFn, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls } = deps;
-  const [home, now] = [paseoHomeFn(), Date.now()];
-  const currentHealth = readProviderHealth({ home });
-  for (const c of transcriptCalls || []) {
-    if (c.name !== 'mcp__paseo__create_agent' || c.result !== true || !c.rawProvider || !isProviderFaultText(c.resultText)) continue;
-    const faultTs = c.resultTs || c.ts;
-    if (!faultTs || !Number.isFinite(faultTs)) continue;
-    const targetUntil = faultTs + (/(?:Individual\s+quota\s+reached|quota\s+(?:reached|exceeded))/i.test(c.resultText) ? 30 * 60_000 : 5 * 60_000);
-    if (targetUntil <= now) continue;
-    const failedPair = c.rawProvider.includes('/') ? c.rawProvider : profilePair(resolveProfileForRole(c.rawProvider, { home }));
-    if (!failedPair || (currentHealth[failedPair]?.cooldownUntil || 0) >= targetUntil) continue;
-    const entry = markProviderUnhealthy(failedPair, { reason: c.resultText.slice(0, 140), cooldownMs: targetUntil - now, home, now });
-    if (entry) currentHealth[failedPair] = entry;
-  }
-  const currentPair = typeof updated?.provider === 'string' && updated.provider.includes('/') ? updated.provider.trim() : '';
-  if (!currentPair || !isProviderCoolingDown(currentPair, { home })) return null;
-  const roleName = (targetProf ? roleOf(targetProf) : null) || String(updated?.labels?.['pipeline.role'] || '').trim().toLowerCase();
-  if (!roleName) return null;
-  const healthy = resolveHealthyProfileForRole(roleName, { home, excludePairs: [currentPair] });
-  if (!healthy?.profile || !healthy.failedOver || healthy.allCoolingDown || !healthy.pair) return null;
-  const { next, nextSettings } = foldSettings(updated, isPlainObject(updated.settings) ? updated.settings : null);
-  next.provider = healthy.pair;
-  if (typeof healthy.profile.modeId === 'string' && healthy.profile.modeId) nextSettings.modeId = healthy.profile.modeId;
-  if (typeof healthy.profile.thinkingOptionId === 'string' && healthy.profile.thinkingOptionId) nextSettings.thinkingOptionId = healthy.profile.thinkingOptionId;
-  else delete nextSettings.thinkingOptionId;
-  const hf = profileFeaturesOf(healthy.profile);
-  if (hf) nextSettings.features = hf; else delete nextSettings.features;
-  return { updated: finalizeSettings(next, nextSettings), fromRole: roleName, toRole: healthy.roleUsed, fromPair: currentPair, toPair: healthy.pair };
 }
 
 function builtinAgentReviewReason(input) {
@@ -244,8 +188,8 @@ async function main() {
 
   if (name.startsWith('mcp__paseo__')) {
     const [paseoMod, rolesMod] = await Promise.all([import('../lib/paseo.mjs'), import('../lib/roles.mjs')]);
-    const { paseoHome, loadProfiles, profilePair, profileMatchTokens, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText } = paseoMod;
-    const { ROLES, ROLE_NAMES, profileIdOf } = rolesMod;
+    const { paseoHome, loadProfiles, profilePair, profileMatchTokens } = paseoMod;
+    const { ROLES, profileIdOf } = rolesMod;
     if (isPlainObject(updated)) {
       if (isPlaceholderServerId(updated.serverId)) { const n = { ...updated }; delete n.serverId; apply(n, 'placeholder_server_id'); }
       if (name === 'mcp__paseo__create_workspace' && (typeof updated.mode !== 'string' || updated.mode.trim().toLowerCase() === 'branch-off') && BRANCH_OFF_EXTRAS.some((f) => f in updated)) {
@@ -257,7 +201,6 @@ async function main() {
       const badParams = ['subagent_type', 'isolation'].filter((k) => k in updated);
       if (badParams.length) return deny(`mcp__paseo__create_agent does not accept Agent-tool parameter(s): ${badParams.join(', ')}.`, 'agent_only_create_param', hookCwd);
       const profiles = loadProfiles();
-      const roleOf = (p) => ROLE_NAMES.find((r) => profileIdOf(r).toLowerCase() === String(p?.id ?? '').trim().toLowerCase());
       let pinnedProfile = null;
       const roleMatch = resolvedRoleProvider(updated, profiles, { profileIdOf, profilePair, profileMatchTokens });
       if (roleMatch) { updated = roleMatch.updated; pinnedProfile = roleMatch.matchedProfile; changed = true; rewriteCode ??= 'role_late_bind'; }
@@ -277,8 +220,6 @@ async function main() {
       }
 
       const targetProf = pinnedProfile || profiles.find((p) => profilePair(p) === updated.provider) || null;
-      const cb = applyProviderCircuitBreaker(updated, targetProf, { roleOf, paseoHomeFn: paseoHome, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls: getTranscriptCalls() });
-      if (cb) { apply(cb.updated, 'provider_failover'); extraContext = `[tool-guard] Provider ${cb.fromPair} is in cooldown; failed over ${cb.fromRole} -> ${cb.toRole} (${cb.toPair}).`; }
       if ((/^\[(?:Pipeline|Slice)\]/i.test(String(updated.title || '').trim()) || updated.labels?.['pipeline.slice']) && updated.notifyOnFinish === false) {
         apply({ ...updated, notifyOnFinish: true }, 'notify_enforced');
         extraContext = [extraContext, '[tool-guard] Enforced notifyOnFinish: true for tracked Slice dispatch.'].filter(Boolean).join('\n');
@@ -286,29 +227,12 @@ async function main() {
 
       const workspaces = loadWorkspaces(paseoHome);
       const callIsReadOnly = isReadOnlyAgentCall(updated, targetProf, { ROLES, profileIdOf });
-      const callIsReviewer = isReviewerDispatch(updated, input?.provider, targetProf);
       if (cwdWtInfo?.isLinked && !(typeof updated.workspaceId === 'string' && updated.workspaceId.trim())) {
         const want = realOr(cwdWtInfo.wtRoot);
         const matchWs = workspaces.filter((ws) => ws && !ws.archivedAt && typeof ws.workspaceId === 'string' && ws.workspaceId.trim() && [ws.cwd, ws.worktreeRoot].some((p) => typeof p === 'string' && p && realOr(p) === want))
           .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))[0];
         if (matchWs) apply({ ...updated, workspaceId: matchWs.workspaceId.trim() }, 'workspace_id_injected');
         else if (!callIsReadOnly) return deny(`Running inside linked worktree (${cwdWtInfo.wtRoot}), but create_agent omitted workspaceId. Call create_workspace({ path: "${cwdWtInfo.wtRoot}", isolation: "local" }) first.`, 'worktree_missing_workspace_id', hookCwd);
-      }
-      const wsId = typeof updated.workspaceId === 'string' ? updated.workspaceId.trim() : '';
-      const wsHit = wsId ? workspaces.find((w) => w?.workspaceId === wsId) : null;
-      const targetDir = wsHit && (wsHit.worktreeRoot || wsHit.cwd) ? realOr(wsHit.worktreeRoot || wsHit.cwd) : (hookCwd ? realOr(hookCwd) : null);
-      const conflict = assessWorktreeConcurrency(targetDir, { isWriter: !callIsReadOnly, isReviewer: callIsReviewer, paseoHomeFn: paseoHome });
-      if (conflict) return deny(conflict, 'worktree_concurrency_conflict', hookCwd);
-      if (callIsReviewer && targetDir) {
-        const revWt = inspectWorktreeAt(targetDir);
-        if (revWt) {
-          const { countActiveBlockedReviews } = await import('../lib/review-record.mjs');
-          const revBranch = readWorktreeBranch(revWt.gitDir);
-          const blockedRounds = countActiveBlockedReviews({ cwd: revWt.wtRoot, mode: 'tier2', branch: revBranch, gitDirs: [revWt.commonDir, revWt.gitDir] });
-          if (blockedRounds >= 2) {
-            return deny(`[tool-guard] Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on ${revBranch || 'detached'} (${blockedRounds} recorded BLOCKED verdicts). Escalate unresolved blockers verbatim to the user for HUMAN_ACCEPT or fix/abort instead of dispatching a 3rd reviewer.`, 'review_budget_exceeded', hookCwd);
-          }
-        }
       }
     }
   }

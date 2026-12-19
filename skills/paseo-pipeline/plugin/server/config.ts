@@ -1,0 +1,339 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export class PolicyError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "PolicyError";
+    this.code = code;
+  }
+}
+
+export interface ProfileEntry {
+  id?: string;
+  name?: string;
+  provider?: string;
+  model?: string;
+  modeId?: string;
+  thinkingOptionId?: string;
+  featureValues?: Record<string, unknown>;
+  features?: Record<string, unknown>;
+  providerOptions?: Record<string, unknown>;
+}
+
+export interface ProviderHealthEntry {
+  cooldownUntil: number;
+  reason?: string;
+  updatedAt?: number;
+}
+
+export interface TaskGuardData {
+  taskId?: string;
+  role?: string;
+  change?: string;
+  readOnly?: boolean;
+  scopes?: string[];
+  readScopes?: string[];
+  immutablePaths?: string[];
+}
+
+export interface WorktreeInspection {
+  wtRoot: string;
+  gitDir: string;
+  commonDir: string;
+  isLinked: boolean;
+  primaryRoot: string;
+  branch: string | null;
+}
+
+export const TASK_BRANCH_RE = /^(?:slice|task)\//i;
+export const REVIEW_TITLE_RE = /\b(?:review(?:er)?|audit|verify|anchasi)\b|审查|评审|复核|按察司/i;
+export const READ_ONLY_TITLE_RE = /\b(?:recon|read-?only|explore|research|chanpin|investigat|diagnos)\b|只读|调研|勘探|排查|产品/i;
+export const WRITE_TITLE_RE = /\b(?:fix|implement|refactor|edit|write|patch|build|migrate|repair|slice|gongbu|gaogong|jiangzuo|ceshi)\b|修复|实现|重构|开发|切片|工部|高工|将作|测试/i;
+export const ORCHESTRATOR_TITLE_RE = /\b(?:shangshu|orchestrator)\b|尚书|编排/i;
+
+export const PROVIDER_FAULT_RE =
+  /(?:unexpected status\s+(?:429|50[234])|503\s+Service\s+Unavailable|429\s+Too\s+Many\s+Requests|Individual\s+quota\s+reached|quota\s+(?:reached|exceeded)|rate[_\s-]?limit(?:ed)?|overloaded_error|ECONNRESET|service\s+unavailable)/i;
+export const QUOTA_FAULT_RE = /(?:Individual\s+quota\s+reached|quota\s+(?:reached|exceeded))/i;
+
+export const ROLE_META: Record<string, { profileId: string; isWriter: boolean; fallback: readonly string[] }> = {
+  gongbu: { profileId: "agent_profile_gongbu", isWriter: true, fallback: ["gaogong", "jiangzuo"] },
+  gaogong: { profileId: "agent_profile_gaogong", isWriter: true, fallback: ["gongbu", "jiangzuo"] },
+  jiangzuo: { profileId: "agent_profile_jiangzuo", isWriter: true, fallback: ["gongbu", "gaogong"] },
+  ceshi: { profileId: "agent_profile_ceshi", isWriter: true, fallback: ["gongbu"] },
+  hanlin: { profileId: "agent_profile_hanlin", isWriter: true, fallback: ["gongbu"] },
+  chanpin: { profileId: "agent_profile_chanpin", isWriter: false, fallback: ["gongbu"] },
+  anchasi: { profileId: "agent_profile_anchasi", isWriter: false, fallback: ["antigravity/gemini-4-neon-high"] },
+  shangshu: { profileId: "agent_profile_shangshu", isWriter: true, fallback: [] },
+};
+
+export function paseoHome(): string {
+  return process.env.PASEO_HOME || path.join(os.homedir(), ".paseo");
+}
+
+export function isPluginBypassed(): boolean {
+  const envVal = String(process.env.PIPELINE_PLUGIN_BYPASS ?? "").trim().toLowerCase();
+  if (envVal === "1" || envVal === "true" || envVal === "yes") return true;
+  try {
+    return fs.existsSync(path.join(paseoHome(), "pipeline-plugin.disabled"));
+  } catch {
+    return false;
+  }
+}
+
+export function maxConcurrentWriters(): number {
+  const n = Number(process.env.PIPELINE_MAX_CONCURRENT_WRITERS ?? 2);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 2;
+}
+
+export function reviewStallMs(): number {
+  const n = Number(process.env.PIPELINE_REVIEW_STALL_MS ?? 4 * 60_000);
+  return Number.isFinite(n) && n >= 10_000 ? Math.floor(n) : 4 * 60_000;
+}
+
+let cachedPipelineHome: string | null = null;
+export function resolvePipelineHome(): string {
+  if (process.env.PIPELINE_HOME && fs.existsSync(path.join(process.env.PIPELINE_HOME, "pipeline-run.mjs"))) {
+    return process.env.PIPELINE_HOME;
+  }
+  if (cachedPipelineHome && fs.existsSync(path.join(cachedPipelineHome, "pipeline-run.mjs"))) {
+    return cachedPipelineHome;
+  }
+  const candidates: string[] = [];
+  try {
+    const zshenv = fs.readFileSync(path.join(os.homedir(), ".zshenv"), "utf8");
+    const m = zshenv.match(/export\s+PIPELINE_HOME=["']?([^"'\n]+)["']?/);
+    if (m?.[1]) candidates.push(m[1].trim());
+  } catch {}
+  candidates.push(path.join(os.homedir(), "Codex", "paseo-skills", "skills", "paseo-pipeline"));
+  for (const c of candidates) {
+    if (c && fs.existsSync(path.join(c, "pipeline-run.mjs"))) {
+      cachedPipelineHome = c;
+      return c;
+    }
+  }
+  return candidates[0] || path.join(os.homedir(), "Codex", "paseo-skills", "skills", "paseo-pipeline");
+}
+
+export function realOr(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+export function readJsonObject<T = Record<string, unknown>>(file: string): T | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function emitTelemetry(record: Record<string, unknown>): void {
+  try {
+    const flag = String(process.env.PIPELINE_TELEMETRY ?? "").trim().toLowerCase();
+    if (flag === "0" || flag === "off" || flag === "false") return;
+    const file = process.env.PIPELINE_TELEMETRY_FILE || path.join(paseoHome(), "harness-metrics.jsonl");
+    const { cwd, ...rest } = record;
+    let repo = typeof rest.repo === "string" ? rest.repo : "";
+    if (!repo && typeof cwd === "string" && cwd) {
+      const wt = inspectWorktreeFast(cwd);
+      repo = path.basename(wt ? wt.primaryRoot : cwd);
+    }
+    const payload = { ts: Date.now(), source: "paseo-plugin", ...rest, ...(repo ? { repo } : {}) };
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify(payload)}\n`, "utf8");
+  } catch {}
+}
+
+let profileCache: { file: string; mtimeMs: number; profiles: ProfileEntry[] } | null = null;
+export function loadProfiles(home = paseoHome()): ProfileEntry[] {
+  const file = path.join(home, "config.json");
+  try {
+    const mtimeMs = fs.statSync(file).mtimeMs;
+    if (profileCache && profileCache.file === file && profileCache.mtimeMs === mtimeMs) {
+      return profileCache.profiles;
+    }
+    const raw = readJsonObject<{ daemon?: { agentProfiles?: unknown } }>(file);
+    const list = Array.isArray(raw?.daemon?.agentProfiles) ? (raw.daemon.agentProfiles as ProfileEntry[]) : [];
+    profileCache = { file, mtimeMs, profiles: list };
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+export function profilePair(p: ProfileEntry | null | undefined): string | null {
+  return p?.provider && p?.model ? `${p.provider}/${p.model}` : null;
+}
+
+export function resolveProfileForRole(roleQuery: string, home = paseoHome()): ProfileEntry | null {
+  const key = String(roleQuery || "").trim().toLowerCase();
+  if (!key) return null;
+  const mappedId = (ROLE_META[key]?.profileId || `agent_profile_${key}`).toLowerCase();
+  return (
+    loadProfiles(home).find((p) => {
+      const pid = String(p.id || "").trim().toLowerCase();
+      const pname = String(p.name || "").trim().toLowerCase();
+      return Boolean(profilePair(p)) && (pid === mappedId || pid === `agent_profile_${key}` || pname.startsWith(key));
+    }) || null
+  );
+}
+
+export function roleForProfile(p: ProfileEntry | null | undefined): string | null {
+  if (!p) return null;
+  const pid = String(p.id || "").trim().toLowerCase();
+  for (const [role, meta] of Object.entries(ROLE_META)) {
+    if (meta.profileId === pid) return role;
+  }
+  return pid.startsWith("agent_profile_") ? pid.slice(14) : null;
+}
+
+export function providerHealthPath(home = paseoHome()): string {
+  return process.env.PIPELINE_PROVIDER_HEALTH_FILE || path.join(home, "provider-health.json");
+}
+
+export function readProviderHealth(home = paseoHome()): Record<string, ProviderHealthEntry> {
+  return readJsonObject<Record<string, ProviderHealthEntry>>(providerHealthPath(home)) || {};
+}
+
+export function isProviderCoolingDown(pair: string | null | undefined, home = paseoHome(), now = Date.now()): boolean {
+  if (!pair) return false;
+  const rec = readProviderHealth(home)[pair];
+  return Boolean(rec && typeof rec.cooldownUntil === "number" && rec.cooldownUntil > now);
+}
+
+export function markProviderUnhealthy(
+  pair: string,
+  { reason = "", cooldownMs, home = paseoHome(), now = Date.now() }: { reason?: string; cooldownMs?: number; home?: string; now?: number } = {},
+): ProviderHealthEntry | null {
+  if (!pair) return null;
+  const ms = cooldownMs ?? (QUOTA_FAULT_RE.test(reason) ? 30 * 60_000 : 5 * 60_000);
+  const file = providerHealthPath(home);
+  const current = readProviderHealth(home);
+  const nextEntry: ProviderHealthEntry = {
+    cooldownUntil: Math.max(current[pair]?.cooldownUntil ?? 0, now + ms),
+    reason: reason.slice(0, 160),
+    updatedAt: now,
+  };
+  current[pair] = nextEntry;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(current, null, 2)}\n`, "utf8");
+    fs.renameSync(tmp, file);
+  } catch {}
+  return nextEntry;
+}
+
+export function resolveHealthyFallback(
+  roleName: string,
+  excludePair: string,
+  home = paseoHome(),
+  now = Date.now(),
+): { provider: string; model: string; pair: string; profile: ProfileEntry | null; roleUsed: string } | null {
+  const chain = ROLE_META[roleName]?.fallback ?? [];
+  for (const target of chain) {
+    if (target.includes("/")) {
+      const [prov, ...rest] = target.split("/");
+      const model = rest.join("/");
+      if (target !== excludePair && !isProviderCoolingDown(target, home, now)) {
+        return { provider: prov, model, pair: target, profile: null, roleUsed: target };
+      }
+      continue;
+    }
+    const prof = resolveProfileForRole(target, home);
+    const pair = profilePair(prof);
+    if (prof && pair && pair !== excludePair && !isProviderCoolingDown(pair, home, now)) {
+      return { provider: prof.provider!, model: prof.model!, pair, profile: prof, roleUsed: target };
+    }
+  }
+  return null;
+}
+
+export function inspectWorktreeFast(targetPath: string): WorktreeInspection | null {
+  if (!targetPath) return null;
+  let dir = realOr(targetPath);
+  try {
+    if (fs.existsSync(dir) && fs.statSync(dir).isFile()) dir = path.dirname(dir);
+  } catch {}
+  for (;;) {
+    const dotGit = path.join(dir, ".git");
+    if (fs.existsSync(dotGit)) {
+      try {
+        const st = fs.statSync(dotGit);
+        let gitDir = dotGit;
+        let isLinked = false;
+        if (st.isFile()) {
+          const line = fs.readFileSync(dotGit, "utf8").trim();
+          const m = line.match(/^gitdir:\s*(.+)$/i);
+          if (!m) return null;
+          gitDir = path.isAbsolute(m[1].trim()) ? m[1].trim() : path.resolve(dir, m[1].trim());
+          isLinked = true;
+        }
+        let commonDir = gitDir;
+        if (isLinked) {
+          const cdFile = path.join(gitDir, "commondir");
+          if (fs.existsSync(cdFile)) {
+            const relCd = fs.readFileSync(cdFile, "utf8").trim();
+            commonDir = path.isAbsolute(relCd) ? relCd : path.resolve(gitDir, relCd);
+          } else {
+            commonDir = path.dirname(path.dirname(gitDir));
+          }
+        }
+        const primaryRoot = path.basename(commonDir) === ".git" ? path.dirname(commonDir) : dir;
+        let branch: string | null = null;
+        try {
+          const head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
+          const bm = head.match(/^ref:\s*refs\/heads\/(.+)$/);
+          if (bm) branch = bm[1].trim();
+        } catch {}
+        return { wtRoot: realOr(dir), gitDir: realOr(gitDir), commonDir: realOr(commonDir), isLinked, primaryRoot: realOr(primaryRoot), branch };
+      } catch {
+        return null;
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+export function readTaskGuard(gitDir: string | null | undefined): TaskGuardData | null {
+  if (!gitDir) return null;
+  return readJsonObject<TaskGuardData>(path.join(gitDir, "paseo-task-guard.json"));
+}
+
+export function countActiveBlockedReviews(wt: WorktreeInspection, mode = "tier2"): number {
+  const dirs = [...new Set([wt.commonDir, wt.gitDir].filter(Boolean))];
+  const seen = new Set<string>();
+  const rows: Array<{ ts: number; verdict: string }> = [];
+  for (const d of dirs) {
+    const file = path.join(d, "paseo-reviews.jsonl");
+    if (!fs.existsSync(file)) continue;
+    try {
+      for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+        if (!line.trim()) continue;
+        const rec = JSON.parse(line) as { mode?: string; branch?: string; verdict?: string; sha?: string; reviewer?: string; ts?: number };
+        if (rec.mode !== mode) continue;
+        if (wt.branch && rec.branch && rec.branch !== wt.branch) continue;
+        const key = `${rec.ts || 0}:${rec.verdict}:${rec.sha || ""}:${rec.reviewer || ""}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push({ ts: Number(rec.ts) || 0, verdict: String(rec.verdict || "").toUpperCase() });
+      }
+    } catch {}
+  }
+  rows.sort((a, b) => a.ts - b.ts);
+  let blocked = 0;
+  for (const r of rows) {
+    if (r.verdict === "PASS" || r.verdict === "HUMAN_ACCEPT") blocked = 0;
+    else if (r.verdict === "BLOCKED") blocked += 1;
+  }
+  return blocked;
+}
