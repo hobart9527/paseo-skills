@@ -82,6 +82,20 @@ test('a stays exported', () => assert.match(readFileSync('src/a.ts', 'utf8'), /e
   return { tmp, repo: fs.realpathSync(repo), home, worktrees };
 }
 
+test('installed local plugin uses sibling CLI even when shell points to another checkout', t => {
+  const { home, tmp } = makeRepoWithWorktrees(t, []);
+  fs.writeFileSync(path.join(tmp, 'pipeline-run.mjs'), 'throw Error("wrong checkout");');
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
+    plugins: { 'paseo-pipeline-control': { path: PLUGIN_DIR, enabled: true } },
+  }));
+  for (const [key, value] of Object.entries({ PASEO_HOME: home, PIPELINE_HOME: tmp })) {
+    const old = process.env[key];
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+    process.env[key] = value;
+  }
+  assert.equal(cfgMod.resolvePipelineHome(), SKILL_ROOT);
+});
+
 function runtime(t) {
   const { repo, home, worktrees } = makeRepoWithWorktrees(t, ['feature', 'slice/s1', 'slice/s2']);
   const env = { ...process.env };
@@ -178,9 +192,11 @@ test('registered dispatch and land tools run real CLI, refuse overrides and defa
   const input = { slug: 'real', goal: 'update a', scope: ['src/a.ts'] };
   assert.equal(land.input.safeParse({ branch: 'slice/real', skipScopeAudit: true }).success, false);
   assert.equal(dispatch.input.safeParse({ ...input, cleanup: true }).success, false);
-  ctx.paseo.workspaces = { open: async () => ({ id: 'ws' }) };
   let worker;
-  ctx.paseo.agents.create = async req => (worker = { ...req, id: 'worker' });
+  ctx.paseo.workspaces = { open: async directory => ({ id: 'ws', directory, agents: {
+    create: async req => (worker = { ...req, cwd: directory, id: 'worker' }),
+  } }) };
+  ctx.paseo.agents.create = async () => assert.fail('unbound create can inherit parent workspace');
   const result = await call(dispatch, input);
   assert.equal(result.structuredContent.ok, true, result.text);
   assert.equal(worker.cwd, result.structuredContent.worktree);

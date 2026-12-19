@@ -96,6 +96,13 @@ export function reviewStallMs(): number {
 
 let cachedPipelineHome: string | null = null;
 export function resolvePipelineHome(): string {
+  // A linked checkout can be newer than the CLI exported by the login shell.
+  const config = readJsonObject<{ plugins?: Record<string, { path?: string }> }>(path.join(paseoHome(), "config.json"));
+  const installed = config?.plugins?.["paseo-pipeline-control"]?.path;
+  if (typeof installed === "string" && path.isAbsolute(installed) && path.basename(installed) === "plugin") {
+    const sibling = path.dirname(realOr(installed));
+    if (fs.existsSync(path.join(sibling, "pipeline-run.mjs"))) return sibling;
+  }
   if (process.env.PIPELINE_HOME && fs.existsSync(path.join(process.env.PIPELINE_HOME, "pipeline-run.mjs"))) {
     return process.env.PIPELINE_HOME;
   }

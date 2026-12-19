@@ -88,19 +88,25 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       }
 
       let workspaceId: string | null = null;
+      let ws;
       try {
-        const ws = await paseo.workspaces.open(worktreePath);
+        ws = await paseo.workspaces.open(worktreePath);
         workspaceId = ws.id;
-      } catch {}
+      } catch (err) {
+        return {
+          isError: true,
+          text: `Failed to open Paseo workspace for ${worktreePath}: ${err instanceof Error ? err.message : String(err)}`,
+          structuredContent: { ok: false, stage: "workspace-open" },
+        };
+      }
 
       const sliceKey = store.sliceKey(wt.primaryRoot, branch);
-      const created = await paseo.agents.create({
+      const created = await ws.agents.create({
         config: {
           provider: pair,
           ...(modeId ? { modeId } : {}),
           ...(thinkingOptionId ? { thinkingOptionId } : {}),
         },
-        cwd: worktreePath,
         parent: agent.id,
         title: payload.title || `[Slice] ${role} ${input.slug}`,
         prompt: payload.initialPrompt || input.goal,
