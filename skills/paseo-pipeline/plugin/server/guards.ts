@@ -88,7 +88,15 @@ export function checkAdmission(
   cwd: string, intent: Pick<ClassifiedAgentIntent, "access" | "isOrchestrator">, store: ControlStateStore, self?: string,
 ): void {
   const wt = inspectWorktreeFast(cwd);
-  if (wt && !intent.isOrchestrator) {
+  const guard = wt?.isLinked ? readTaskGuard(wt.gitDir) : null;
+  if (wt && guard?.readOnly && guard.taskId?.startsWith("review:")) {
+    if (intent.access !== "reviewer" || wt.branch || !guard.reviewBranch) {
+      throw new PolicyError("worktree_concurrency_conflict", "Detached review snapshot is reviewer-only");
+    }
+    // Budget belongs to the source branch, never to detached HEAD.
+    wt.branch = guard.reviewBranch;
+  }
+  if (wt && (!intent.isOrchestrator || guard?.reviewBranch)) {
     const activeInWt = store.findActiveInWorktree(wt.wtRoot).filter(a => a.agentId !== self);
     const runningReviewer = activeInWt.find((a) => a.access === "reviewer");
     const runningWriter = activeInWt.find((a) => a.access === "writer");
@@ -231,6 +239,7 @@ export function evaluateAgentOpenBefore(
   if (isPluginBypassed()) return undefined;
   try {
     if (request.purpose !== "interactive") return undefined;
+    if (readTaskGuard(inspectWorktreeFast(request.cwd)?.gitDir)?.readOnly) return undefined;
     const { isWorker, scopes } = isSliceWorkerOpen(request);
 
     if (isWorker) {

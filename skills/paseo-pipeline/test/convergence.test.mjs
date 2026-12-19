@@ -43,6 +43,83 @@ test('discoverPackageVerifyCommands resolves package.json test scripts', (t) => 
   assert.deepEqual(discoverPackageVerifyCommands(root, 'main', { files: ['src/a.mjs'] }), ['npm test']);
 });
 
+function reviewRepo(t) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'review-isolation-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, 'repo'), wt = path.join(tmp, 'writer');
+  fs.mkdirSync(path.join(repo, 'src/auth'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'auth.test.mjs'), `import test from 'node:test'; import assert from 'node:assert/strict'; import {token} from './src/auth/token.mjs'; test('token', () => assert.ok(token));`);
+  fs.writeFileSync(path.join(repo, 'src/auth/token.mjs'), 'export const token = 1;');
+  git(repo, 'init', '-q', '-b', 'main'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'init');
+  git(repo, 'worktree', 'add', '-qb', 'feature', wt, 'main');
+  fs.writeFileSync(path.join(wt, 'src/auth/token.mjs'), 'export const token = 2;');
+  git(wt, 'commit', '-qam', 'fix auth');
+  return { tmp, repo, wt, tip: git(wt, 'rev-parse', 'HEAD') };
+}
+
+test('auto review uses a detached guarded snapshot and rejects a moving writer tip', t => {
+  const { tmp, repo, wt, tip } = reviewRepo(t);
+  const probe = path.join(tmp, 'review.sh');
+  fs.writeFileSync(probe, `set -eu
+pwd -P > "$PROBE"
+test "$PIPELINE_REVIEW_CWD" = "$PWD"
+test "$(git rev-parse HEAD)" = "$PIPELINE_REVIEW_SHA"
+if git symbolic-ref -q HEAD; then exit 2; fi
+git -C "$WRITER" commit --allow-empty -qm advance
+printf 'PASS\\n'`);
+  const out = spawnSync('node', [PIPELINE_RUN, 'tier2-verify', 'main', '--verify', 'node --test', '--auto-review', '--json'], {
+    cwd: wt, encoding: 'utf8', env: { ...env, WRITER: wt, PROBE: path.join(tmp, 'probe'), PIPELINE_AUTO_REVIEW_CMD: `sh "${probe}"` },
+  });
+  const snapshot = fs.readFileSync(path.join(tmp, 'probe'), 'utf8').trim();
+  assert.notEqual(snapshot, wt);
+  assert.notEqual(git(wt, 'rev-parse', 'HEAD'), tip);
+  const result = JSON.parse(out.stdout);
+  assert.notEqual(result.verdict, 'PASS');
+  assert.match(result.autoReview.error, /changed|stale/i);
+  assert.equal(fs.existsSync(path.join(repo, '.git/paseo-reviews.jsonl')), false);
+  assert.equal(fs.existsSync(snapshot), false);
+});
+
+test('auto review records the exact detached commit and removes only its temporary checkout', t => {
+  const { wt, tip } = reviewRepo(t);
+  const before = git(wt, 'worktree', 'list', '--porcelain');
+  const out = spawnSync('node', [PIPELINE_RUN, 'tier2-verify', 'main', '--verify', 'node --test', '--auto-review', '--json'], {
+    cwd: wt, encoding: 'utf8', env: { ...env, PIPELINE_AUTO_REVIEW_CMD: `test -z "$(git branch --show-current)" && printf 'PASS\\n'` },
+  });
+  assert.equal(out.status, 0, out.stderr);
+  const result = JSON.parse(out.stdout);
+  assert.equal(result.verdict, 'PASS', JSON.stringify(result.autoReview));
+  assert.equal(result.reviewSignoff.sha, tip);
+  assert.equal(git(wt, 'worktree', 'list', '--porcelain'), before);
+});
+
+test('manual snapshot binds source budget and exact SHA; drift invalidates reviewer PASS', t => {
+  const { wt, repo, tip } = reviewRepo(t);
+  const prep = runCli(wt, 'brief', 'tier2-review', '--repo', wt, '--base', 'main', '--snapshot', '--sha', tip, '--json');
+  assert.equal(prep.status, 0, prep.stderr);
+  const { reviewWorktree, prompt } = JSON.parse(prep.stdout);
+  assert.ok(reviewWorktree && reviewWorktree !== wt);
+  assert.equal(git(reviewWorktree, 'branch', '--show-current'), '');
+  assert.ok(prompt.includes(tip) && prompt.includes(reviewWorktree));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(git(reviewWorktree, 'rev-parse', '--git-dir'), 'paseo-task-guard.json'))).readOnly, true);
+  const record = () => runCli(wt, 'record-review', '--cwd', reviewWorktree, '--verdict', 'PASS', '--reviewer', 'fixture', '--sha', tip, '--json');
+  fs.writeFileSync(path.join(reviewWorktree, 'unexpected'), 'dirty');
+  assert.notEqual(record().status, 0);
+  fs.unlinkSync(path.join(reviewWorktree, 'unexpected'));
+  const pass = record();
+  assert.equal(pass.status, 0, pass.stderr);
+  assert.equal(JSON.parse(pass.stdout).branch, 'feature');
+  assert.equal(fs.existsSync(reviewWorktree), false);
+  const verify = runCli(wt, 'tier2-verify', 'main', '--verify', 'node --test', '--json');
+  assert.equal(JSON.parse(verify.stdout).verdict, 'PASS');
+  fs.writeFileSync(path.join(repo, 'readme'), 'new'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'advance base');
+  const base = git(repo, 'rev-parse', 'HEAD');
+  const merge = runCli(wt, 'tier2-merge', 'feature', '--base', 'main');
+  assert.notEqual(merge.status, 0);
+  assert.match(merge.stderr, /review/i);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), base);
+});
+
 test('end-to-end: risky diff requires review signoff, enforces 1+1 budget, and drift-safe tier2-merge lands cleanly', (t) => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'conv-e2e-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));

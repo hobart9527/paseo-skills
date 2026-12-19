@@ -30,6 +30,27 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
   if (!ROLES.includes(role)) return fail(`[brief] unknown role "${role}"; expected one of ${ROLES.join(', ')}`);
 
   const repo = path.resolve(cwd, repoArg);
+  if (role === 'tier2-review' && args.includes('--snapshot')) {
+    const { prepareReviewSnapshot, releaseReviewSnapshot } = await import('./lib/review-record.mjs');
+    const { resolveCommit } = await import('./lib/git.mjs');
+    const tip = resolveCommit(repo, argValue(args, 'sha') || 'HEAD');
+    const base = baseArg && resolveCommit(repo, baseArg);
+    if (!tip || !base) return fail('Snapshot requires resolvable --base and tip');
+    let reviewWorktree;
+    try {
+      reviewWorktree = prepareReviewSnapshot(repo, tip);
+      const result = await runBrief(['tier2-review', '--repo', reviewWorktree, '--base', base,
+        ...(change ? ['--change', change] : [])], { quiet: true });
+      if (result.status !== 0) throw new Error(result.stderr);
+      const prompt = `Read-only detached snapshot: ${reviewWorktree}\nReview only ${base}...${tip}. Confirm HEAD and report full SHA. Do not switch refs or edit files.\n\n${result.data.prompt}`;
+      const data = { ...result.data, prompt, reviewWorktree, tip, base };
+      if (!quiet) console.log(json ? JSON.stringify(data, null, 2) : prompt);
+      return { status: 0, data, stderr: '' };
+    } catch (err) {
+      if (reviewWorktree) releaseReviewSnapshot(reviewWorktree);
+      return fail(err.message, 1);
+    }
+  }
   let template = loadTemplate(role);
   if (!template) return fail(`[brief] template not found for role "${role}"`);
   template = template.replace(/\n*<!-- CALLER-ONLY:START -->[\s\S]*?<!-- CALLER-ONLY:END -->\n*/g, '\n\n');

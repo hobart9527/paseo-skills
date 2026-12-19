@@ -26,7 +26,7 @@ function resolveDriftSignoff({ signoffCwd, root, relChangeDir, tipSha, tipRef, d
   const lookup = (sha, ref) => findReviewSignoff({ cwd: signoffCwd, changeDir: relChangeDir, sha, ref, mode }) || (branchWt && branchWt !== root ? findReviewSignoff({ cwd: root, changeDir: relChangeDir, sha, ref: ref || branch, mode }) : null);
   const tipSignoff = lookup(tipSha, tipRef);
   let validSha = ['PASS', 'HUMAN_ACCEPT'].includes(tipSignoff?.verdict) ? tipSha : null;
-  if (!validSha && driftMarker?.signedPreSyncSha && runGit(root, ['merge-base', '--is-ancestor', driftMarker.signedPreSyncSha, tipSha]).status === 0 && ['PASS', 'HUMAN_ACCEPT'].includes(lookup(driftMarker.signedPreSyncSha, driftMarker.signedPreSyncSha)?.verdict)) validSha = driftMarker.signedPreSyncSha;
+  if (!validSha && driftMarker?.signedPreSyncSha && runGit(root, ['merge-base', '--is-ancestor', driftMarker.signedPreSyncSha, tipSha]).status === 0 && lookup(driftMarker.signedPreSyncSha, driftMarker.signedPreSyncSha)?.verdict === 'HUMAN_ACCEPT') validSha = driftMarker.signedPreSyncSha;
   return { tipSignoff, validSha };
 }
 
@@ -64,7 +64,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   if (absChange && !relChangeDir) fail(`change directory ${absChange} is outside repository ${checkCwd}`, 3);
   const changeName = absChange ? path.basename(absChange) : null;
 
-  const [{ findReviewSignoff, isSignoffOnlyDescendant }, { scanRepo }, { proveVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands }] = await Promise.all([import('./review-record.mjs'), import('./risk-scan.mjs'), import('./verify-runner.mjs')]);
+  const [{ findReviewSignoff, isSignoffOnlyDescendant, countActiveBlockedReviews }, { scanRepo }, { proveVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands }] = await Promise.all([import('./review-record.mjs'), import('./risk-scan.mjs'), import('./verify-runner.mjs')]);
   const gitCommon = commonGitDir(root);
   const pendingDriftMarker = gitCommon ? path.join(gitCommon, `paseo-tier2-pending-${branch.replace(/[^A-Za-z0-9._-]/g, '_')}`) : null;
   const driftMarker = readDriftMarker(pendingDriftMarker);
@@ -80,13 +80,18 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   const { tipSignoff, validSha: validReviewSha } = resolveDriftSignoff({ signoffCwd: checkCwd, root, relChangeDir, tipSha: branchTip, tipRef: branchWt ? null : branch, driftMarker, mode: 'tier2', findReviewSignoff, branchWt, branch });
   if (tipSignoff?.verdict === 'BLOCKED') fail(`Tier 2 review is BLOCKED on ${branch} (${branchTip.slice(0, 7)})`, 3);
   const risk = precomputedRisk || scanRepo({ cwd: checkCwd, base: baseBranch, head: branchTip });
-  if (risk.reviewRequired && !validReviewSha) fail(`refusing tier2-merge: missing valid Tier 2 review signoff (PASS or HUMAN_ACCEPT) for risky diff on ${branch} @ ${branchTip.slice(0, 7)}`, 3);
+  if (!validReviewSha && (risk.reviewRequired || countActiveBlockedReviews({ cwd: checkCwd, branch }) > 0)) fail(`refusing tier2-merge: missing valid Tier 2 review signoff (PASS or HUMAN_ACCEPT) for risky diff on ${branch} @ ${branchTip.slice(0, 7)}`, 3);
 
+  let mergeTip = branchTip;
   let [driftedSynced, driftVerified, driftVerifyResults] = [Boolean(driftMarker), false, []];
-  if (runGit(targetBaseWt, ['merge-base', '--is-ancestor', baseShaBefore, branch]).status !== 0) {
+  if (runGit(targetBaseWt, ['merge-base', '--is-ancestor', baseShaBefore, branchTip]).status !== 0) {
     if (!branchWt) fail(`${baseBranch} advanced past ${branch} base and ${branch} has no checked-out worktree to sync`, 3);
     if (filterDirtyPorcelain(porcelainRaw(branchWt)).realDirtyLines.length > 0) fail(`branch worktree ${branchWt} is dirty`, 3);
-    if (runGit(branchWt, ['merge', '--no-ff', '--no-edit', baseBranch]).status !== 0) { runGit(branchWt, ['merge', '--abort']); fail(`${baseBranch} drifted and conflicts with ${branch}; resolve manually in ${branchWt} and re-run tier2-verify`, 10); }
+    if (shaOf(branchWt, 'HEAD') !== branchTip) fail('Source changed before drift sync; verify again', 3);
+    if (runGit(branchWt, ['merge', '--no-ff', '--no-edit', baseShaBefore]).status !== 0) { runGit(branchWt, ['merge', '--abort']); fail(`${baseBranch} drifted and conflicts with ${branch}; resolve manually in ${branchWt} and re-run tier2-verify`, 10); }
+    mergeTip = shaOf(branchWt, 'HEAD');
+    if (runGit(branchWt, ['rev-list', '--parents', '-1', mergeTip]).stdout.trim() !== `${mergeTip} ${branchTip} ${baseShaBefore}`) fail('Unexpected drift commit; verify and review again', 3);
+    if (tipSignoff?.verdict === 'PASS') fail('Drift changed reviewed SHA; verify and review the synchronized commit before merging', 3);
     driftedSynced = true;
     if (pendingDriftMarker) fs.writeFileSync(pendingDriftMarker, `${JSON.stringify({ baseSha: baseShaBefore, verifiedPreSyncSha: driftMarker?.verifiedPreSyncSha || verifiedPreSyncSha || branchTip, signedPreSyncSha: driftMarker?.signedPreSyncSha || validReviewSha || branchTip, verifyCommands: receipt?.commands || [] })}\n`);
   }
@@ -106,12 +111,15 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
         driftVerifyResults.push({ command: cmd, ok: res.ok, status: res.status, durationMs: res.durationMs });
         if (!res.ok) fail(`synced ${baseBranch} drift into ${branch}, but post-sync Verify failed (command=${cmd}, status=${res.status}); ${baseBranch} was NOT updated`, 20);
       }
-      if (rFile && receipt) try { fs.writeFileSync(rFile, JSON.stringify({ ...receipt, tip: shaOf(branchWt, 'HEAD'), at: Date.now() })); } catch {}
+      if (rFile && receipt) try { fs.writeFileSync(rFile, JSON.stringify({ ...receipt, tip: mergeTip, at: Date.now() })); } catch {}
       if (pendingDriftMarker && fs.existsSync(pendingDriftMarker)) fs.unlinkSync(pendingDriftMarker);
       driftVerified = true;
     }
   }
-  const ff = runGit(targetBaseWt, ['merge', '--ff-only', branch]);
+  if (shaOf(root, `refs/heads/${branch}`) !== mergeTip || shaOf(targetBaseWt, 'HEAD') !== baseShaBefore || headBranchOf(targetBaseWt) !== baseBranch) {
+    fail('Source or target changed during merge; verify and review again', 3);
+  }
+  const ff = runGit(targetBaseWt, ['merge', '--ff-only', mergeTip]);
   if (ff.status !== 0) fail(`fast-forward merge into ${baseBranch} failed: ${ff.stderr}`, 1);
   const mergedSha = shaOf(targetBaseWt, 'HEAD');
   const archiveTarget = changeName || (() => { const names = new Set(); for (const rel of diffNamesZ(targetBaseWt, [`${baseShaBefore}..${mergedSha}`])) { const m = rel.replace(/\\/g, '/').match(/^openspec\/changes\/([^/]+)\//); if (m && m[1] !== 'archive') names.add(m[1]); } return names.size === 1 ? [...names][0] : null; })();

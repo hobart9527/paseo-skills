@@ -129,6 +129,23 @@ test('registered hooks recheck writer resume against review and cap; failed stop
   await open(writer);
 });
 
+test('registered review snapshot rejects writers, hides tools and charges only the source branch budget', async t => {
+  const { create, repo, open, worktrees } = runtime(t);
+  const { prepareReviewSnapshot, releaseReviewSnapshot } = await import('../lib/review-record.mjs');
+  const tip = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  const dir = prepareReviewSnapshot(worktrees.feature, tip);
+  try {
+    await assert.rejects(create('writer', 'gongbu', dir), /reviewer-only/);
+    const ledger = path.join(repo, '.git', 'paseo-reviews.jsonl');
+    const exhaust = branch => fs.appendFileSync(ledger, [1, 2].map(ts => JSON.stringify({ ts, branch, mode: 'tier2', verdict: 'BLOCKED', sha: tip })).join('\n') + '\n');
+    exhaust('unrelated');
+    const reviewer = await create('review', 'anchasi', dir);
+    assert.equal(await open(reviewer), undefined);
+    exhaust('feature');
+    await assert.rejects(open(reviewer), { code: 'review_budget_exceeded' });
+  } finally { assert.ok(releaseReviewSnapshot(dir)); }
+});
+
 test('watchdog uses real timeline activity and keeps lock on failed stop', async t => {
   const { create, worktrees, stops, state, ctx, home } = runtime(t);
   await create('review-test', 'anchasi', worktrees.feature);

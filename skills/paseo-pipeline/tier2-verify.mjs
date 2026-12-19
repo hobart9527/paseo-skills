@@ -10,7 +10,7 @@ import { filterDirtyPorcelain, walkFiles } from './lib/paths.mjs';
 import { proveVerifyCommand, isBroadVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest } from './lib/verify-runner.mjs';
 import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
-import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews } from './lib/review-record.mjs';
+import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews, releaseReviewSnapshot } from './lib/review-record.mjs';
 import { emitTelemetry } from './lib/hook-core.mjs';
 
 const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
@@ -160,7 +160,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const evalReview = () => {
     const signoff = findReviewSignoff({ cwd, changeDir, sha: tip, mode: 'tier2' });
     const blocked = signoff?.verdict === 'BLOCKED';
-    const satisfied = !risk.reviewRequired || ['PASS', 'HUMAN_ACCEPT'].includes(signoff?.verdict);
+    const satisfied = ['PASS', 'HUMAN_ACCEPT'].includes(signoff?.verdict) || (!risk.reviewRequired && countActiveBlockedReviews({ cwd: ctx.root, branch: ctx.branch }) === 0);
     const overallOk = prechecksOk && allVerifyPassed && !blocked;
     return { reviewSignoff: signoff, reviewBlocked: blocked, reviewSatisfied: satisfied, ok: overallOk, verdict: !overallOk ? 'FAIL' : (satisfied ? 'PASS' : 'REVIEW_REQUIRED') };
   };
@@ -173,41 +173,58 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
       autoReview = { ok: false, reviewer: 'anchasi-auto', verdict: null, error: `TIER2 review 1+1 budget (max 2 BLOCKED rounds) exhausted (${priorBlocked} prior BLOCKED verdicts); escalate to human for HUMAN_ACCEPT or abort` };
     } else {
       const [{ ensureLocalWorkspace, dispatchPaseoAgent, waitPaseoAgent, getPaseoAgentLogs, parseAutoReviewOutput }, { runBrief }] = await Promise.all([import('./lib/paseo.mjs'), import('./brief.mjs')]);
-      const briefRes = await runBrief(['tier2-review', ...(currentChangeName ? ['--change', currentChangeName] : []), '--base', base, '--repo', ctx.root, '--json'], { cwd: ctx.root, quiet: true });
-      const briefPrompt = briefRes.data?.prompt || `Review ${ctx.branch || tip} against ${base} at ${ctx.root} and return PASS or BLOCKED.`;
-      let [rawText, reviewerId, dispatchErr] = ['', 'anchasi-auto', null];
-      if (process.env.PIPELINE_AUTO_REVIEW_CMD) {
-        const r = spawnSync('sh', ['-c', process.env.PIPELINE_AUTO_REVIEW_CMD], { cwd: ctx.root, encoding: 'utf8', input: briefPrompt, env: { ...process.env, PIPELINE_REVIEW_SHA: tip, PIPELINE_REVIEW_BASE: base, PIPELINE_REVIEW_CWD: ctx.root } });
-        if (r.status !== 0) dispatchErr = (r.stderr || `exit ${r.status}`).trim();
-        rawText = (r.stdout || '').trim();
-        if (process.env.PIPELINE_AUTO_REVIEW_ID) reviewerId = process.env.PIPELINE_AUTO_REVIEW_ID;
-      } else {
-        const ws = ensureLocalWorkspace(ctx.root, { title: `tier2-review ${ctx.branch || tip.slice(0, 7)}` });
-        const disp = ws.ok ? dispatchPaseoAgent({ role: 'anchasi', title: `[Review] tier2 ${ctx.branch || tip.slice(0, 7)}`, prompt: briefPrompt, workspaceId: ws.workspaceId, cwd: ctx.root, labels: { 'pipeline.role': 'anchasi' } }) : null;
-        if (!ws.ok) dispatchErr = ws.error;
-        else if (!disp.ok) dispatchErr = disp.error;
-        else {
-          reviewerId = disp.agentId;
-          const waited = waitPaseoAgent(disp.agentId, { timeoutSeconds: Math.min(600, Math.max(60, Math.round(timeout / 1000))) });
-          if (!waited.ok) dispatchErr = waited.error || waited.message;
-          rawText = getPaseoAgentLogs(disp.agentId, { tail: 20, filter: 'text' }).lastText || waited.message || '';
+      const briefRes = await runBrief(['tier2-review', '--snapshot', '--sha', tip, ...(currentChangeName ? ['--change', currentChangeName] : []), '--base', risk.base, '--repo', ctx.root, '--json'], { cwd: ctx.root, quiet: true });
+      const { reviewWorktree, prompt: briefPrompt } = briefRes.data || {};
+      let release = true;
+      try {
+        if (!reviewWorktree || !briefPrompt) throw new Error(briefRes.stderr || 'Missing review snapshot');
+        let [rawText, reviewerId, dispatchErr] = ['', 'anchasi-auto', null];
+        if (process.env.PIPELINE_AUTO_REVIEW_CMD) {
+          const r = spawnSync('sh', ['-c', process.env.PIPELINE_AUTO_REVIEW_CMD], { cwd: reviewWorktree, encoding: 'utf8', input: briefPrompt, env: { ...process.env, PIPELINE_REVIEW_SHA: tip, PIPELINE_REVIEW_BASE: risk.base, PIPELINE_REVIEW_CWD: reviewWorktree } });
+          if (r.status !== 0) dispatchErr = (r.stderr || `exit ${r.status}`).trim();
+          rawText = (r.stdout || '').trim();
+          if (process.env.PIPELINE_AUTO_REVIEW_ID) reviewerId = process.env.PIPELINE_AUTO_REVIEW_ID;
+        } else {
+          const ws = ensureLocalWorkspace(reviewWorktree, { title: `tier2-review ${ctx.branch || tip.slice(0, 7)}` });
+          const disp = ws.ok ? dispatchPaseoAgent({ role: 'anchasi', title: `[Review] tier2 ${ctx.branch || tip.slice(0, 7)}`, prompt: briefPrompt, workspaceId: ws.workspaceId, cwd: reviewWorktree, labels: { 'pipeline.role': 'anchasi' } }) : null;
+          if (!ws.ok) dispatchErr = ws.error;
+          else if (!disp.ok) dispatchErr = disp.error;
+          else {
+            reviewerId = disp.agentId;
+            release = false;
+            const waited = waitPaseoAgent(disp.agentId, { timeoutSeconds: Math.min(600, Math.max(60, Math.round(timeout / 1000))) });
+            release = waited.ok;
+            if (!waited.ok) dispatchErr = waited.error || waited.message;
+            rawText = getPaseoAgentLogs(disp.agentId, { tail: 20, filter: 'text' }).lastText || waited.message || '';
+          }
+        }
+        const parsedRev = parseAutoReviewOutput(rawText, reviewerId);
+        reviewerId = parsedRev.reviewerId;
+        if (!dispatchErr && ['PASS', 'BLOCKED', 'INCOMPLETE'].includes(parsedRev.verdict)) {
+          recordReview({ cwd: reviewWorktree, mode: 'tier2', verdict: parsedRev.verdict, reviewer: reviewerId, sha: tip, changeDir: changeDir || undefined, reason: parsedRev.reason || undefined, writeReviewMd: false });
+          autoReview = { ok: true, reviewer: reviewerId, verdict: parsedRev.verdict, reason: parsedRev.reason || '' };
+          ({ reviewSignoff, reviewBlocked, reviewSatisfied, ok, verdict } = evalReview());
+        } else autoReview = { ok: false, reviewer: reviewerId, verdict: parsedRev.verdict, error: dispatchErr || `unparseable reviewer verdict: ${rawText.slice(0, 120)}` };
+      } catch (error) {
+        autoReview = { ok: false, verdict: null, error: error.message };
+      } finally {
+        if (reviewWorktree && fs.existsSync(reviewWorktree) && (!release || !releaseReviewSnapshot(reviewWorktree))) {
+          advisories.push(`Review snapshot retained: ${reviewWorktree}`);
         }
       }
-      const parsedRev = parseAutoReviewOutput(rawText, reviewerId);
-      reviewerId = parsedRev.reviewerId;
-      if (!dispatchErr && ['PASS', 'BLOCKED', 'INCOMPLETE'].includes(parsedRev.verdict)) {
-        recordReview({ cwd: ctx.root, mode: 'tier2', verdict: parsedRev.verdict, reviewer: reviewerId, sha: tip, changeDir: changeDir || undefined, reason: parsedRev.reason || undefined, writeReviewMd: Boolean(changeDir) });
-        autoReview = { ok: true, reviewer: reviewerId, verdict: parsedRev.verdict, reason: parsedRev.reason || '' };
-        ({ reviewSignoff, reviewBlocked, reviewSatisfied, ok, verdict } = evalReview());
-      } else autoReview = { ok: false, reviewer: reviewerId, verdict: parsedRev.verdict, error: dispatchErr || `unparseable reviewer verdict: ${rawText.slice(0, 120)}` };
     }
   }
 
-  const nextActions = verdict === 'REVIEW_REQUIRED' ? [{
+  if (!workingTreeMode && resolveCommit(cwd, 'HEAD') !== tip) {
+    verdict = 'FAIL'; ok = false;
+    advisories.push('Source HEAD changed during verification or review; verify the new commit.');
+  }
+  const exhausted = verdict === 'REVIEW_REQUIRED' && countActiveBlockedReviews({ cwd: ctx.root, branch: ctx.branch }) >= 2;
+  const nextActions = exhausted ? [{ kind: 'human_decision', reason: '1+1 budget exhausted; do not dispatch another reviewer.' }] : verdict === 'REVIEW_REQUIRED' ? [{
     kind: 'independent_review',
-    briefCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" brief tier2-review ${currentChangeName ? `--change ${currentChangeName} ` : ''}--base ${base} --repo ${ctx.root}`,
-    dispatchHint: 'create_agent(provider: "anchasi")',
-    recordCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" record-review --mode tier2 --verdict PASS --reviewer <id> --sha ${tip.slice(0, 7)}`,
+    briefCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" brief tier2-review ${currentChangeName ? `--change ${currentChangeName} ` : ''}--base ${risk.base} --repo ${JSON.stringify(ctx.root)} --snapshot --sha ${tip} --json`,
+    dispatchHint: 'create_agent(provider: "anchasi", workspaceId: local workspace for reviewWorktree)',
+    recordCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" record-review --mode tier2 --cwd "<reviewWorktree>" --verdict <actual-verdict> --reviewer <id> --sha ${tip}`,
   }] : [];
 
   const report = {
@@ -229,7 +246,8 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
       if (reviewBlocked) console.error(`FAIL: Tier 2 review BLOCKED (${reviewSignoff.reviewer}@${tip.slice(0, 7)}${reviewSignoff.reason ? `: ${reviewSignoff.reason}` : ''})`);
       if (verdict === 'REVIEW_REQUIRED') {
         const a = nextActions[0];
-        console.log(`REVIEW_REQUIRED: classes=[${risk.classes.join(', ')}] testMutations=${risk.testMutations.length}\nNEXT: 1) ${a.briefCmd}\nNEXT: 2) ${a.recordCmd}`);
+        if (exhausted) console.log(`REVIEW_REQUIRED: ${a.reason}`);
+        else console.log(`REVIEW_REQUIRED: classes=[${risk.classes.join(', ')}] testMutations=${risk.testMutations.length}\nNEXT: 1) ${a.briefCmd}\nNEXT: 2) ${a.recordCmd}`);
       }
       console.log(`RESULT tier2-verify: ${verdict}`);
     });

@@ -1,8 +1,9 @@
 // Structured review verdict recorder & reader for Tier 1/2 independent review signoffs.
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { runGit, gitDirOf, commonGitDir, resolveCommit, diffNamesZ, repoTopLevel } from './git.mjs';
-import { withDirLock, emitTelemetry } from './hook-core.mjs';
+import { withDirLock, emitTelemetry, readTaskGuard, writeTaskGuard } from './hook-core.mjs';
 
 export const REVIEW_MODES = ['tier2', 'tier1'];
 export const REVIEW_VERDICTS = ['PASS', 'BLOCKED', 'INCOMPLETE', 'HUMAN_ACCEPT'];
@@ -59,6 +60,44 @@ export function countActiveBlockedReviews({ cwd = process.cwd(), mode = 'tier2',
   return countActiveBlocked(readReviewLedger(dirs), String(mode || 'tier2').trim().toLowerCase(), activeBranch);
 }
 
+function checkReviewTree(dir, sha, branch) {
+  const status = runGit(dir, ['status', '--porcelain=v1', '--untracked-files=all']);
+  const ref = runGit(dir, ['symbolic-ref', '-q', 'HEAD']);
+  if (status.status !== 0 || status.stdout || resolveCommit(dir, 'HEAD') !== sha ||
+      (branch ? ref.stdout.trim() !== `refs/heads/${branch}` : ref.status !== 1)) {
+    throw new Error(`Review target changed or dirty: ${dir}; expected ${sha}`);
+  }
+}
+
+export function prepareReviewSnapshot(source, sha) {
+  const branch = runGit(source, ['branch', '--show-current']).stdout.trim();
+  if (!branch || !sha) throw new Error('Review snapshot requires a committed source branch');
+  checkReviewTree(source, sha, branch);
+  if (countActiveBlockedReviews({ cwd: source, branch }) >= 2) throw new Error('Tier 2 review 1+1 budget exhausted');
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'paseo-review-'));
+  const add = runGit(source, ['worktree', 'add', '--quiet', '--detach', dir, sha]);
+  if (add.status !== 0) {
+    try { fs.rmdirSync(dir); } catch {}
+    throw new Error(`Cannot prepare review snapshot: ${add.stderr}`);
+  }
+  try {
+    writeTaskGuard(gitDirOf(dir), { taskId: `review:${sha}`, role: 'anchasi', readOnly: true,
+      reviewBranch: branch, reviewSource: source, reviewSha: sha, scopes: [] });
+    checkReviewTree(dir, sha, null);
+    return dir;
+  } catch (error) {
+    runGit(source, ['worktree', 'remove', dir]);
+    throw error;
+  }
+}
+
+export function releaseReviewSnapshot(dir) {
+  const guard = readTaskGuard(gitDirOf(dir));
+  if (!guard?.reviewSource || !guard.readOnly || guard.taskId !== `review:${guard.reviewSha}`) return false;
+  try { checkReviewTree(dir, guard.reviewSha, null); } catch { return false; }
+  return runGit(guard.reviewSource, ['worktree', 'remove', dir]).status === 0;
+}
+
 export function recordReview({
   cwd = process.cwd(), mode = 'tier2', verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false,
 } = {}) {
@@ -68,7 +107,17 @@ export function recordReview({
   if (!REVIEW_VERDICTS.includes(normVerdict)) throw new Error(`--verdict must be one of ${REVIEW_VERDICTS.join(', ')}, got "${verdict || ''}"`);
   const cleanReviewer = String(reviewer || '').trim();
   if (normVerdict !== 'HUMAN_ACCEPT' && !cleanReviewer) throw new Error(`--reviewer is required for verdict ${normVerdict}`);
-  const root = path.resolve(cwd);
+  const snapshot = path.resolve(cwd);
+  const guard = readTaskGuard(gitDirOf(snapshot));
+  const pinned = rawMode === 'tier2' && guard?.taskId?.startsWith('review:');
+  if (rawMode === 'tier2' && !pinned && runGit(snapshot, ['symbolic-ref', '-q', 'HEAD']).status === 1) {
+    throw new Error('Detached review requires an intact snapshot guard');
+  }
+  const root = pinned ? guard.reviewSource : snapshot;
+  if (pinned && (!guard.readOnly || !guard.reviewBranch || !guard.reviewSha ||
+      guard.reviewSha !== sha || commonGitDir(snapshot) !== commonGitDir(root))) {
+    throw new Error('Snapshot signoff requires the original full --sha and source repository');
+  }
   const fullSha = resolveCommit(root, sha || 'HEAD');
   if (!fullSha) throw new Error(`invalid commit reference "${sha || 'HEAD'}" in ${root}`);
   const branchRes = runGit(root, ['symbolic-ref', '--short', '-q', 'HEAD']);
@@ -93,6 +142,11 @@ export function recordReview({
     if (existingBlocked >= 2 && normVerdict !== 'HUMAN_ACCEPT') {
       throw new Error(`${upper} review 1+1 budget (max 2 rounds) exhausted (${existingBlocked} prior BLOCKED rounds on ${branch || 'detached'}). Escalate unresolved items verbatim to human for --verdict HUMAN_ACCEPT or fix/abort.`);
     }
+    if (pinned) {
+      checkReviewTree(snapshot, fullSha, null);
+      checkReviewTree(root, fullSha, guard.reviewBranch);
+      if (branch !== guard.reviewBranch) throw new Error('Review branch changed');
+    }
     const ledger = path.join(ledgerDir, 'paseo-reviews.jsonl');
     appendLine(ledger, JSON.stringify({
       ts: Date.now(), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
@@ -106,9 +160,10 @@ export function recordReview({
     }
   });
   if (!lockRes.acquired) throw new Error('Could not acquire review ledger lock; retry.');
+  const snapshotReleased = pinned && releaseReviewSnapshot(snapshot);
   const blockedRounds = existingBlocked + (normVerdict === 'BLOCKED' ? 1 : 0);
   emitTelemetry({ event: 'review_verdict', tier: rawMode === 'tier1' ? '1' : '2', verdict: normVerdict.toLowerCase(), blockedRounds, cwd: root });
-  return { ok: true, mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha, ...(branch ? { branch } : {}), line, targets, blockedRounds, budgetExhausted: blockedRounds >= 2 };
+  return { ok: true, ...(pinned ? { snapshotReleased } : {}), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha, ...(branch ? { branch } : {}), line, targets, blockedRounds, budgetExhausted: blockedRounds >= 2 };
 }
 
 const shaMatches = (a, b) => {
@@ -139,7 +194,7 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
 
   const pushRecord = (record, entrySha, resolvedEntrySha) => {
     if (shaMatches(resolvedEntrySha || entrySha, targetSha)) exactMatches.push(record);
-    else if (resolvedTargetSha && resolvedEntrySha && isSignoffOnlyDescendant(root, resolvedEntrySha, resolvedTargetSha, changeName)) ancestorMatches.push(record);
+    else if (!(targetMode === 'tier2' && record.verdict === 'PASS') && resolvedTargetSha && resolvedEntrySha && isSignoffOnlyDescendant(root, resolvedEntrySha, resolvedTargetSha, changeName)) ancestorMatches.push(record);
   };
 
   if (changeDir) {
