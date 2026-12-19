@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runGit, gitDirOf, commonGitDir, resolveCommit, diffNamesZ, repoTopLevel } from './git.mjs';
-import { withDirLock } from './hook-core.mjs';
+import { withDirLock, emitTelemetry } from './hook-core.mjs';
 
 export const REVIEW_MODES = ['tier2', 'tier1'];
 export const REVIEW_VERDICTS = ['PASS', 'BLOCKED', 'INCOMPLETE', 'HUMAN_ACCEPT'];
@@ -107,6 +107,7 @@ export function recordReview({
   });
   if (!lockRes.acquired) throw new Error('Could not acquire review ledger lock; retry.');
   const blockedRounds = existingBlocked + (normVerdict === 'BLOCKED' ? 1 : 0);
+  emitTelemetry({ event: 'review_verdict', tier: rawMode === 'tier1' ? '1' : '2', verdict: normVerdict.toLowerCase(), blockedRounds, cwd: root });
   return { ok: true, mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha, ...(branch ? { branch } : {}), line, targets, blockedRounds, budgetExhausted: blockedRounds >= 2 };
 }
 

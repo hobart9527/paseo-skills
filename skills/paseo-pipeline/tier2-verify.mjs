@@ -11,6 +11,7 @@ import { proveVerifyCommand, isBroadVerifyCommand, runVerifyCommand, discoverPac
 import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews } from './lib/review-record.mjs';
+import { emitTelemetry } from './lib/hook-core.mjs';
 
 const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 const SCHEMA = {
@@ -30,6 +31,7 @@ function computeContractDigest(dir) {
 }
 
 export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaultCwd = process.cwd(), quiet = false } = {}) {
+  const startedAt = Date.now();
   const failUsage = (msg) => { if (!quiet) console.error(msg); return { status: 2, data: null, stderr: msg }; };
   let parsed;
   try { parsed = parseOptions(argv, SCHEMA); } catch (e) { return failUsage(`[tier2-verify] ${e.message}\n${USAGE}`); }
@@ -232,6 +234,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
       console.log(`RESULT tier2-verify: ${verdict}`);
     });
   }
+  emitTelemetry({ event: 'tier2_verify', verdict, tier: '2', ...(workingTreeMode ? { reasonCode: 'working_tree' } : {}), verifyLayer, durationMs: Date.now() - startedAt, ok, riskClasses: risk.classes, cwd: ctx.root });
   return { status: ok ? 0 : 1, data: report, stderr: '' };
 }
 

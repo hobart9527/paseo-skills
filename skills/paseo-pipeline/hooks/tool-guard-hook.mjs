@@ -9,7 +9,7 @@ import path from 'node:path';
 import {
   realOr, readStdinJson, readTranscriptTail, inspectWorktreeAt, readWorktreeBranch,
   primaryRootFromGitDir, findPaseoAgentMeta, isSpawnedWorkerMeta, findActiveWorktreeAgents,
-  evaluateWriteBoundary, TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
+  evaluateWriteBoundary, emitTelemetry, TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
 } from '../lib/hook-core.mjs';
 import { assessBashWriteEscape, assessBashFileRead, isBusyWaitPolling } from '../lib/bash-guard.mjs';
 
@@ -29,7 +29,10 @@ const isUnset = (f, v) => v === undefined || v === null || (f === 'features' && 
 const profileFeaturesOf = (p) => (!isUnset('features', p?.featureValues) ? p.featureValues : (!isUnset('features', p?.features) ? p.features : undefined));
 const isPlaceholderServerId = (v) => typeof v === 'string' && (v.trim() === '' || !/^srv_[A-Za-z0-9]+$/.test(v.trim()) || PLACEHOLDER_SERVER_ID.test(v.trim()));
 const output = (fields) => console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...fields } }));
-const deny = (reason) => output({ permissionDecision: 'deny', permissionDecisionReason: reason });
+const deny = (reason, reasonCode = 'denied', cwd = null) => {
+  emitTelemetry({ event: 'tool_guard', action: 'deny', reasonCode, ...(cwd ? { cwd } : {}) });
+  output({ permissionDecision: 'deny', permissionDecisionReason: reason });
+};
 
 function foldSettings(input, nested, stripTop = true) {
   const [nextSettings, next] = [nested ? { ...nested } : {}, { ...input }];
@@ -221,63 +224,63 @@ async function main() {
     const wt = inspectWorktreeAt(path.isAbsolute(rawTarget) ? rawTarget : path.resolve(hookCwd || process.cwd(), rawTarget));
     if (!wt) return;
     const violation = evaluateWriteBoundary({ root: wt.wtRoot, rel: wt.rel, gitDir: wt.isLinked ? wt.gitDir : null, callerCwd: hookCwd || '' });
-    if (violation) deny(violation.reason);
+    if (violation) deny(violation.reason, violation.reasonCode, hookCwd);
     return;
   }
-  if (name === 'Agent') { const r = builtinAgentReviewReason(input); if (r) deny(r); return; }
+  if (name === 'Agent') { const r = builtinAgentReviewReason(input); if (r) deny(r, 'builtin_agent_review', hookCwd); return; }
   if (name === 'Bash' && typeof input?.command === 'string') {
-    if (isBusyWaitPolling(input.command)) return deny('Do not busy-wait with shell sleep/pgrep loops: Paseo delivers child completion callbacks when you end your turn.');
+    if (isBusyWaitPolling(input.command)) return deny('Do not busy-wait with shell sleep/pgrep loops: Paseo delivers child completion callbacks when you end your turn.', 'busy_wait_polling', hookCwd);
     const bashEscape = assessBashWriteEscape(input.command, hookCwd);
-    if (bashEscape) return deny(bashEscape.reason);
+    if (bashEscape) return deny(bashEscape.reason, bashEscape.reasonCode, hookCwd);
     const bashRead = assessBashFileRead(input.command, hookCwd);
-    if (bashRead) return deny(bashRead.reason);
+    if (bashRead) return deny(bashRead.reason, bashRead.reasonCode, hookCwd);
     return;
   }
   if (typeof name !== 'string' || !name.startsWith('mcp__')) return;
 
-  let [updated, changed, extraContext, transcriptCalls] = [input, false, null, null];
+  let [updated, changed, rewriteCode, extraContext, transcriptCalls] = [input, false, null, null, null];
   const getTranscriptCalls = () => (transcriptCalls ??= loadTranscriptCalls(payload.transcript_path, name));
-  const apply = (next) => { if (next) { updated = next; changed = true; } };
+  const apply = (next, code = null) => { if (next) { updated = next; changed = true; if (code && !rewriteCode) rewriteCode = code; } };
 
   if (name.startsWith('mcp__paseo__')) {
     const [paseoMod, rolesMod] = await Promise.all([import('../lib/paseo.mjs'), import('../lib/roles.mjs')]);
     const { paseoHome, loadProfiles, profilePair, profileMatchTokens, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText } = paseoMod;
     const { ROLES, ROLE_NAMES, profileIdOf } = rolesMod;
     if (isPlainObject(updated)) {
-      if (isPlaceholderServerId(updated.serverId)) { const n = { ...updated }; delete n.serverId; apply(n); }
+      if (isPlaceholderServerId(updated.serverId)) { const n = { ...updated }; delete n.serverId; apply(n, 'placeholder_server_id'); }
       if (name === 'mcp__paseo__create_workspace' && (typeof updated.mode !== 'string' || updated.mode.trim().toLowerCase() === 'branch-off') && BRANCH_OFF_EXTRAS.some((f) => f in updated)) {
-        const n = { ...updated }; for (const f of BRANCH_OFF_EXTRAS) delete n[f]; apply(n);
+        const n = { ...updated }; for (const f of BRANCH_OFF_EXTRAS) delete n[f]; apply(n, 'sanitize_paseo');
       }
     }
     if (isPlainObject(updated) && name === 'mcp__paseo__create_agent') {
-      if (updated.run_in_background === false) return deny('mcp__paseo__create_agent has no synchronous mode (`run_in_background: false`). Omit it; Paseo agents always run asynchronously.');
+      if (updated.run_in_background === false) return deny('mcp__paseo__create_agent has no synchronous mode (`run_in_background: false`). Omit it; Paseo agents always run asynchronously.', 'agent_only_create_param', hookCwd);
       const badParams = ['subagent_type', 'isolation'].filter((k) => k in updated);
-      if (badParams.length) return deny(`mcp__paseo__create_agent does not accept Agent-tool parameter(s): ${badParams.join(', ')}.`);
+      if (badParams.length) return deny(`mcp__paseo__create_agent does not accept Agent-tool parameter(s): ${badParams.join(', ')}.`, 'agent_only_create_param', hookCwd);
       const profiles = loadProfiles();
       const roleOf = (p) => ROLE_NAMES.find((r) => profileIdOf(r).toLowerCase() === String(p?.id ?? '').trim().toLowerCase());
       let pinnedProfile = null;
       const roleMatch = resolvedRoleProvider(updated, profiles, { profileIdOf, profilePair, profileMatchTokens });
-      if (roleMatch) { updated = roleMatch.updated; pinnedProfile = roleMatch.matchedProfile; changed = true; }
-      apply(resolvedBareProvider(updated, profiles, { profilePair }));
+      if (roleMatch) { updated = roleMatch.updated; pinnedProfile = roleMatch.matchedProfile; changed = true; rewriteCode ??= 'role_late_bind'; }
+      apply(resolvedBareProvider(updated, profiles, { profilePair }), 'bare_provider_resolved');
       if (typeof updated.provider === 'string' && updated.provider.trim() && !updated.provider.includes('/')) {
-        return deny(`create_agent provider must be a role name or "<provider>/<model>", not "${updated.provider}".`);
+        return deny(`create_agent provider must be a role name or "<provider>/<model>", not "${updated.provider}".`, 'bare_provider', hookCwd);
       }
-      apply(reconcileProfileMode(updated, profiles, pinnedProfile, { profilePair }));
-      apply(sanitizedCreateAgent(updated));
+      apply(reconcileProfileMode(updated, profiles, pinnedProfile, { profilePair }), 'settings_reconciled');
+      apply(sanitizedCreateAgent(updated), 'sanitize_paseo');
 
       const cwdWtInfo = hookCwd ? inspectWorktreeAt(hookCwd) : null;
       const cwdBranch = cwdWtInfo ? readWorktreeBranch(cwdWtInfo.gitDir) : null;
       const spawnedWorker = Boolean(cwdWtInfo && isSpawnedWorkerMeta(findPaseoAgentMeta([hookCwd, cwdWtInfo.wtRoot, cwdWtInfo.isLinked ? primaryRootFromGitDir(cwdWtInfo.gitDir) : null], { paseoHome: paseoHome() })))
         || Boolean(hookCwd && !cwdWtInfo && isSpawnedWorkerMeta(findPaseoAgentMeta([hookCwd], { paseoHome: paseoHome() })));
       if ((cwdWtInfo?.isLinked && TASK_BRANCH_RE.test(cwdBranch || '')) || spawnedWorker) {
-        return deny('Slice/task workers must never spawn nested child agents. Commit verified work and end turn to return control to parent.');
+        return deny('Slice/task workers must never spawn nested child agents. Commit verified work and end turn to return control to parent.', 'worker_nested_dispatch', hookCwd);
       }
 
       const targetProf = pinnedProfile || profiles.find((p) => profilePair(p) === updated.provider) || null;
       const cb = applyProviderCircuitBreaker(updated, targetProf, { roleOf, paseoHomeFn: paseoHome, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls: getTranscriptCalls() });
-      if (cb) { apply(cb.updated); extraContext = `[tool-guard] Provider ${cb.fromPair} is in cooldown; failed over ${cb.fromRole} -> ${cb.toRole} (${cb.toPair}).`; }
+      if (cb) { apply(cb.updated, 'provider_failover'); extraContext = `[tool-guard] Provider ${cb.fromPair} is in cooldown; failed over ${cb.fromRole} -> ${cb.toRole} (${cb.toPair}).`; }
       if ((/^\[(?:Pipeline|Slice)\]/i.test(String(updated.title || '').trim()) || updated.labels?.['pipeline.slice']) && updated.notifyOnFinish === false) {
-        apply({ ...updated, notifyOnFinish: true });
+        apply({ ...updated, notifyOnFinish: true }, 'notify_enforced');
         extraContext = [extraContext, '[tool-guard] Enforced notifyOnFinish: true for tracked Slice dispatch.'].filter(Boolean).join('\n');
       }
 
@@ -288,14 +291,14 @@ async function main() {
         const want = realOr(cwdWtInfo.wtRoot);
         const matchWs = workspaces.filter((ws) => ws && !ws.archivedAt && typeof ws.workspaceId === 'string' && ws.workspaceId.trim() && [ws.cwd, ws.worktreeRoot].some((p) => typeof p === 'string' && p && realOr(p) === want))
           .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))[0];
-        if (matchWs) apply({ ...updated, workspaceId: matchWs.workspaceId.trim() });
-        else if (!callIsReadOnly) return deny(`Running inside linked worktree (${cwdWtInfo.wtRoot}), but create_agent omitted workspaceId. Call create_workspace({ path: "${cwdWtInfo.wtRoot}", isolation: "local" }) first.`);
+        if (matchWs) apply({ ...updated, workspaceId: matchWs.workspaceId.trim() }, 'workspace_id_injected');
+        else if (!callIsReadOnly) return deny(`Running inside linked worktree (${cwdWtInfo.wtRoot}), but create_agent omitted workspaceId. Call create_workspace({ path: "${cwdWtInfo.wtRoot}", isolation: "local" }) first.`, 'worktree_missing_workspace_id', hookCwd);
       }
       const wsId = typeof updated.workspaceId === 'string' ? updated.workspaceId.trim() : '';
       const wsHit = wsId ? workspaces.find((w) => w?.workspaceId === wsId) : null;
       const targetDir = wsHit && (wsHit.worktreeRoot || wsHit.cwd) ? realOr(wsHit.worktreeRoot || wsHit.cwd) : (hookCwd ? realOr(hookCwd) : null);
       const conflict = assessWorktreeConcurrency(targetDir, { isWriter: !callIsReadOnly, isReviewer: callIsReviewer, paseoHomeFn: paseoHome });
-      if (conflict) return deny(conflict);
+      if (conflict) return deny(conflict, 'worktree_concurrency_conflict', hookCwd);
       if (callIsReviewer && targetDir) {
         const revWt = inspectWorktreeAt(targetDir);
         if (revWt) {
@@ -303,7 +306,7 @@ async function main() {
           const revBranch = readWorktreeBranch(revWt.gitDir);
           const blockedRounds = countActiveBlockedReviews({ cwd: revWt.wtRoot, mode: 'tier2', branch: revBranch, gitDirs: [revWt.commonDir, revWt.gitDir] });
           if (blockedRounds >= 2) {
-            return deny(`[tool-guard] Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on ${revBranch || 'detached'} (${blockedRounds} recorded BLOCKED verdicts). Escalate unresolved blockers verbatim to the user for HUMAN_ACCEPT or fix/abort instead of dispatching a 3rd reviewer.`);
+            return deny(`[tool-guard] Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on ${revBranch || 'detached'} (${blockedRounds} recorded BLOCKED verdicts). Escalate unresolved blockers verbatim to the user for HUMAN_ACCEPT or fix/abort instead of dispatching a 3rd reviewer.`, 'review_budget_exceeded', hookCwd);
           }
         }
       }
@@ -313,10 +316,12 @@ async function main() {
   const calls = getTranscriptCalls();
   const candidates = new Set([canonical(input), ...(changed ? [canonical(updated)] : [])]);
   if (calls.length >= 3 && calls.slice(-3).every((c) => c.name === name && candidates.has(c.input) && c.result === true)) {
-    return deny('This exact tool call failed 3 times. Read the error text and change the failing field before retrying.');
+    return deny('This exact tool call failed 3 times. Read the error text and change the failing field before retrying.', 'repeated_mcp_error', hookCwd);
   }
-  if (changed) output({ permissionDecision: 'allow', updatedInput: updated, ...(extraContext ? { additionalContext: extraContext } : {}) });
-  else if (extraContext) output({ additionalContext: extraContext });
+  if (changed) {
+    emitTelemetry({ event: 'tool_guard', action: 'rewrite', reasonCode: rewriteCode || 'sanitize_paseo', ...(hookCwd ? { cwd: hookCwd } : {}) });
+    output({ permissionDecision: 'allow', updatedInput: updated, ...(extraContext ? { additionalContext: extraContext } : {}) });
+  } else if (extraContext) output({ additionalContext: extraContext });
 }
 
 try { await main(); } catch {}

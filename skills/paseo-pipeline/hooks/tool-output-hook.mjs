@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readLatestContextTokens, readStdinJson, readJsonObject, tierGateStateDir } from '../lib/hook-core.mjs';
+import { readLatestContextUsage, readStdinJson, readJsonObject, tierGateStateDir } from '../lib/hook-core.mjs';
 
 const [DEFAULT_MAX_BYTES, READ_DEFAULT_MAX_BYTES, MIN_MAX_BYTES, MAX_MAX_BYTES] = [8192, 49152, 2048, 65536];
 const [SPILL_TTL_MS, COMPACT_RESET_TOKENS, READ_REPEAT_WARN_COUNT, BASH_SEARCH_WARN_COUNT] = [86400_000, 70_000, 4, 6];
@@ -28,15 +28,26 @@ function parseEnvInt(name, fallback) {
   return Number.isInteger(n) && n > 0 ? n : fallback;
 }
 
+function resolveWatermark(name, model, ratio) {
+  const raw = String(process.env[name] ?? '').trim().toLowerCase();
+  if (!raw || raw === '0' || raw === 'off' || raw === 'false') return 0;
+  if (raw !== 'auto') { const n = Number.parseInt(raw, 10); return Number.isInteger(n) && n > 0 ? n : 0; }
+  const cfg = readJsonObject(process.env.PIPELINE_CLAUDE_SETTINGS || path.join(os.homedir(), '.claude', 'settings.json'));
+  const ms = cfg?.modelSettings && typeof cfg.modelSettings === 'object' ? cfg.modelSettings : {};
+  const key = typeof model === 'string' && model.trim() ? model.trim() : '';
+  const win = Number(ms[key]?.autoCompactWindow ?? ms[key.toLowerCase()]?.autoCompactWindow) || 200_000;
+  return Math.round(Math.max(80_000, win - 33_000) * ratio);
+}
+
 export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, toolInput } = {}) {
   if (typeof sessionId !== 'string' || !sessionId || typeof transcriptPath !== 'string' || !transcriptPath) return { contexts: [] };
-  const [warnTokens, stopTokens] = [parseEnvInt('PIPELINE_IN_TURN_WARN_TOKENS', 0), parseEnvInt('PIPELINE_IN_TURN_STOP_TOKENS', 0)];
   const [softSteps, hardSteps] = [parseEnvInt('PIPELINE_WORKER_SOFT_STEPS', DEFAULT_SOFT_STEP_BUDGET), parseEnvInt('PIPELINE_WORKER_HARD_STEPS', DEFAULT_HARD_STEP_BUDGET)];
   const isRead = toolName === 'Read' && typeof toolInput?.file_path === 'string' && Boolean(toolInput.file_path.trim());
   const isBashSearch = toolName === 'Bash' && typeof toolInput?.command === 'string' && toolInput.command.split(/&&|;|\n/).some((s) => BASH_SEARCH_LEAD_RE.test(s.trim()));
   const trackStep = typeof toolName === 'string' && Boolean(toolName.trim());
+  const { tokens, model } = readLatestContextUsage(transcriptPath);
+  const [warnTokens, stopTokens] = [resolveWatermark('PIPELINE_IN_TURN_WARN_TOKENS', model, 0.72), resolveWatermark('PIPELINE_IN_TURN_STOP_TOKENS', model, 0.88)];
   if (!warnTokens && !stopTokens && !isRead && !isBashSearch && !trackStep) return { contexts: [] };
-  const tokens = readLatestContextTokens(transcriptPath);
   if (!tokens && !isRead && !isBashSearch && !trackStep) return { contexts: [] };
 
   const file = stateFileFor(sessionId);

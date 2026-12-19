@@ -23,7 +23,7 @@ Read-only: leave files, commits, and workspace state untouched (report any exter
 **Strict 1+1 budget per delivery:** 1 initial verdict + at most 1 delta recheck (earlier blockers and fix-diff regressions only).
 
 **Fast Risk-First Audit & Adversarial Falsification:**
-1. Start from JIT-inlined `Diff summary`, `risk-scan`, `Deterministic Oracle Proof`, and `Scenario Execution Traceability` — skip rerunning supplied machine checks absent concrete suspicion.
+1. Start from JIT-inlined `Diff summary` and `Deterministic risk-scan summary` — skip rerunning supplied machine checks absent concrete suspicion.
 2. Read only changed hunks on boundaries, state transitions, error/rollback paths, and risky invariants plus direct callers; skip unchanged boilerplate.
 3. Test changed boundaries, state transitions, and risky hunks against **realistic caller inputs, races, or fallback paths**. Report only blockers with a concrete realistic trigger + wrong outcome at `path:line` on a Requirement or the 5 fixed standards (never speculative edge-case hunting).
 4. Audit **Oracle fidelity**: verify tests exercise the real entry (not source-text regex or mocked-out core logic) and fail if the production fix is reverted, with zero silent assertion weakening.
@@ -34,7 +34,7 @@ First line: `PASS` | `BLOCKED` | `INCOMPLETE`.
 Second line exactly: `Advisory evidence for the human's merge decision, not an autonomous loop; an unresolved BLOCKED verdict requires explicit human acceptance or fix before merge.`
 Requirement matrix (primary): one row per R: `MET` | `NOT_MET` | `UNVERIFIABLE` + `path:line` evidence.
 Oracle fidelity: confirm real entry exercised and no silent assertion weakening (`OK` | `NOT_MET` + `path:line`).
-Baseline (fixed 4 rows — with Oracle fidelity above, forms the same 5 fixed standards as `templates/reviewer.md`):
+Baseline (fixed 4 rows — with Oracle fidelity above, forms the 5 fixed review standards):
 1. Data loss / wrong external write / money semantics error
 2. Security / auth / privacy bypass
 3. Main-path crash or dead end without recovery

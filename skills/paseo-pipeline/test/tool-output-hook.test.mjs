@@ -196,3 +196,67 @@ test('repeated Bash grep/rg/find >=6 times emits a one-shot advisory and ignores
   for (let i = 0; i < 5; i += 1) assert.equal(runBash(`grep -n a${i} src/x.ts`), null);
   assert.match(runBash('rg final src/')?.additionalContext || '', /bash-search-guard/);
 });
+
+test('auto watermark resolves per-model autoCompactWindow and counts Write/Edit toward step budget', (t) => {
+  const { root, env, transcript } = setup(t);
+  const settingsPath = path.join(root, 'settings.json');
+  fs.writeFileSync(settingsPath, JSON.stringify({
+    modelSettings: { flash: { autoCompactWindow: 500000 }, kimi: { autoCompactWindow: 200000 } },
+  }));
+  const writeModelTokens = (model, tokens) => {
+    fs.writeFileSync(transcript, `${JSON.stringify({
+      type: 'assistant',
+      message: { model, usage: { input_tokens: tokens, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } },
+    })}\n`);
+  };
+  const autoEnv = {
+    ...env,
+    PIPELINE_CLAUDE_SETTINGS: settingsPath,
+    PIPELINE_IN_TURN_WARN_TOKENS: 'auto',
+    PIPELINE_IN_TURN_STOP_TOKENS: 'auto',
+    PIPELINE_WORKER_SOFT_STEPS: '3',
+    PIPELINE_WORKER_HARD_STEPS: '5',
+  };
+
+  // flash compactLine = 467K -> warn ~336K; 200K must NOT fire warn
+  writeModelTokens('flash', 200000);
+  assert.equal(runHook({ tool_name: 'Write', tool_input: { file_path: '/repo/a.js' }, tool_response: 'ok', session_id: 'auto-flash', transcript_path: transcript }, autoEnv), null);
+  assert.equal(runHook({ tool_name: 'Edit', tool_input: { file_path: '/repo/a.js' }, tool_response: 'ok', session_id: 'auto-flash', transcript_path: transcript }, autoEnv), null);
+  // 3rd call (Grep) triggers soft step budget (3)
+  const step3 = runHook({ tool_name: 'Grep', tool_input: { pattern: 'foo' }, tool_response: 'ok', session_id: 'auto-flash', transcript_path: transcript }, autoEnv);
+  assert.match(step3?.additionalContext || '', /budget-guard.*3 次/);
+
+  // 340K on flash crosses auto warn (~336K)
+  writeModelTokens('flash', 340000);
+  const warnFlash = runHook({ tool_name: 'Read', tool_input: { file_path: '/repo/a.js' }, tool_response: 'ok', session_id: 'auto-flash', transcript_path: transcript }, autoEnv);
+  assert.match(warnFlash?.additionalContext || '', /context-watermark·turn.*340K/);
+
+  // kimi compactLine = 167K -> stop ~147K; 150K fires stop immediately
+  writeModelTokens('kimi', 150000);
+  const stopKimi = runHook({ tool_name: 'Edit', tool_input: { file_path: '/repo/b.js' }, tool_response: 'ok', session_id: 'auto-kimi', transcript_path: transcript }, autoEnv);
+  assert.match(stopKimi?.additionalContext || '', /立即停止大范围读文件/);
+});
+
+test('emitTelemetry writes compact JSONL records and respects PIPELINE_TELEMETRY=off', async (t) => {
+  const { root } = setup(t);
+  const { emitTelemetry } = await import('../lib/hook-core.mjs');
+  const telFile = path.join(root, 'metrics.jsonl');
+  const prevFile = process.env.PIPELINE_TELEMETRY_FILE;
+  const prevOff = process.env.PIPELINE_TELEMETRY;
+  t.after(() => {
+    if (prevFile === undefined) delete process.env.PIPELINE_TELEMETRY_FILE; else process.env.PIPELINE_TELEMETRY_FILE = prevFile;
+    if (prevOff === undefined) delete process.env.PIPELINE_TELEMETRY; else process.env.PIPELINE_TELEMETRY = prevOff;
+  });
+  process.env.PIPELINE_TELEMETRY_FILE = telFile;
+  delete process.env.PIPELINE_TELEMETRY;
+  emitTelemetry({ event: 'slice_dispatch', verdict: 'prepared', tier: '2', ok: true, cwd: root });
+  process.env.PIPELINE_TELEMETRY = 'off';
+  emitTelemetry({ event: 'slice_dispatch', verdict: 'ignored', tier: '2', ok: true, cwd: root });
+
+  const lines = fs.readFileSync(telFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].event, 'slice_dispatch');
+  assert.equal(lines[0].verdict, 'prepared');
+  assert.equal(typeof lines[0].ts, 'number');
+  assert.ok(lines[0].repo);
+});

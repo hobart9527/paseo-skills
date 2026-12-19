@@ -1,11 +1,11 @@
 # Harness Architecture Decision Records (ADRs)
 
-> **Authority boundary:** Live execution rules live exclusively in `~/.claude/CLAUDE.md` (global rules, Stop points, Tiers, Review scope/budget) and `skills/paseo-pipeline/SKILL.md` (Tier 3 orchestration). ADRs in this directory record **why** the harness is shaped this way, what alternatives were rejected, and how future iterations evolve. ADRs are **never** injected into runtime prompts (zero context-token tax).
+> **Authority boundary:** Live execution rules live exclusively in `~/.claude/CLAUDE.md` (global rules, Stop points, Tiers, Review scope/budget) and `skills/paseo-pipeline/SKILL.md` (Single Micro-Slice Track). ADRs in this directory record **why** the harness is shaped this way, what alternatives were rejected, and how future iterations evolve. ADRs are **never** injected into runtime prompts (zero context-token tax).
 
 ## North-Star Architecture
 
 **Enabling Harness Formula:**
-`Single Source of Truth` + `Shared Execution Core` + `Progressive Unified Contract` + `Warm Environment & JIT Context` + `Self-Healing ACI & Self-Pruning Telemetry`.
+`Single Source of Truth` + `Shared Execution Core` + `Lean Single Contract (paseo-tier2)` + `Warm Worktree & JIT Context` + `Self-Healing ACI & Lean Telemetry`.
 
 ```mermaid
 flowchart TB
@@ -14,17 +14,17 @@ flowchart TB
     ROLES["lib/roles.mjs + ~/.paseo/config.json (roles & profiles)"]
   end
 
-  subgraph L2["Layer 2: Shared Execution Core"]
-    CORE["lib/paths | lib/git | lib/paseo | lib/tasks | lib/spec-scan | lib/acceptance | lib/hook-core | lib/verify-policy | lib/verify-runner | lib/risk-scan"]
+  subgraph L2["Layer 2: Shared Execution Core (<=4,000 LOC)"]
+    CORE["lib/paths | lib/git | lib/paseo | lib/hook-core | lib/bash-guard | lib/code-context | lib/verify-runner | lib/risk-scan | lib/review-record | lib/slice-dispatch | lib/merge-ops"]
   end
 
-  subgraph L3["Layer 3: Unified Facade & Enabling Hooks"]
-    CLI["pipeline-run.mjs (single entry CLI + warm prepare-task + JIT brief)"]
-    HOOKS["Lightweight hooks (O(1) tool-guard, Tier 1/2 risk & churn guardrails)"]
+  subgraph L3["Layer 3: Unified Facade & 2 Hard Safety Hooks"]
+    CLI["pipeline-run.mjs (dispatch-slice / land-slice / tier2-verify / brief repair)"]
+    HOOKS["tool-guard-hook (PreToolUse) + tool-output-hook (PostToolUse)"]
   end
 
-  subgraph L4["Layer 4: Progressive Delivery (Tier 1 → 2 → 3)"]
-    TIERS["Tier 1 (primary) ↔ Tier 2 (worktree + tier2-verify) ↔ Tier 3 (DAG + R0/FINAL)"]
+  subgraph L4["Layer 4: Progressive Delivery (Tier 0 → 1 → 2 Micro-Slice)"]
+    TIERS["Tier 0 (read-only) ↔ Tier 1 (primary <=3 files) ↔ Tier 2 (worktree + disjoint <=5-file micro-slices)"]
   end
 
   L1 --> L2 --> L3 --> L4
@@ -34,30 +34,31 @@ flowchart TB
 
 | ID | Title | Status | Target / Baseline |
 |---|---|---|---|
-| [ADR-0001](0001-single-source-and-shared-core.md) | Single Source of Truth, Shared Execution Core & Unified CLI Facade | Accepted | Landed (`lib/paths`, `lib/paseo`, `lib/git`, `lib/verify-policy`, `pipeline-run.mjs`) |
-| [ADR-0002](0002-progressive-contract-and-recon-routing.md) | Recon-First Tier Routing & Progressive Unified OpenSpec Contract | Accepted | Landed (`aba7238` / `e373d11`; retired `TIER-PLAN` transcript parsing) |
-| [ADR-0003](0003-bounded-sdd-review-and-oracle-fidelity.md) | Bounded SDD Review (1+1 Budget), Oracle Fidelity & Caveat Guard | Accepted | Landed (plus Tier 1 Stop risk sentinel & Tier 2/3 matrix sync) |
-| [ADR-0004](0004-enabling-harness-environment-and-context.md) | Enabling Harness: Warm Worktrees, JIT Context & Self-Healing ACI | Accepted | Landed (worktree `--hydrate`/`--workspace-dir`, JIT `brief.mjs`, O(1) `tool-guard`) |
-| [ADR-0005](0005-harness-telemetry-and-self-pruning.md) | Lightweight Local Telemetry & 30-Day Self-Pruning Governance | Accepted | Landed (`lib/telemetry.mjs`, `pipeline-run.mjs report`) |
-| [ADR-0006](0006-contract-authoring-isolation-and-single-source.md) | Contract Authoring Isolation, Single-Source Verification & Unified Review | Accepted | Landed (`prepare-author`, `baseline-facts.md`, `tasks.md` `Verify/Entry`, unified `anchasi`) |
-| [ADR-0007](0007-change-entropy-tier3-roi-and-anti-thrashing.md) | Change Entropy Budget, Tier 3 ROI Routing & Anti-Thrashing Controls | Accepted | Landed (partially superseded by [ADR-0008](0008-tier0-cache-hygiene-and-role-late-binding.md)) |
-| [ADR-0008](0008-tier0-cache-hygiene-and-role-late-binding.md) | Tier 0 Zero-Friction Isolation, Cache Hygiene & Role Late Binding | Accepted | Landed (`tool-guard` role late binding, slim `profiles-check`, `tier-reminder` Tier 0 skip) |
-| [ADR-0009](0009-tier3-boundary-hardening-and-roi-fidelity.md) | Tier 3 Boundary Hardening, ROI Fidelity & Acceptance Deduplication | Accepted | Landed (`tool-guard`, `tier-write`, `merge-task`, `freeze-check`, `acceptance-run`, `pipeline-run`) |
-| [ADR-0010](0010-deterministic-supervisor-oracle-fidelity-and-signal-calibration.md) | Deterministic Execution Supervisor, Oracle Fidelity & Signal Calibration | Accepted | Landed (`lib/executor`, `lib/oracle-check`, `lib/code-context`, `freeze-check --light`, calibrated gates) |
-| [ADR-0011](0011-continuous-supervisor-cache-first-briefs-and-pretool-boundaries.md) | Continuous Supervisor, Cache-First Briefs, and PreTool Boundaries | Accepted | Landed (`executor` flow/healer/`--auto-final`, 3-layer brief, `tier2-ship`, `paseo-task-guard`, fast oracle) |
-| [ADR-0012](0012-orthogonal-delivery-and-lightweight-concurrency.md) | Orthogonal Delivery Rigor, Diff-Radius Calibration & Lightweight Concurrency | Accepted | Landed (diff-radius Tier 1, unlabeled `1+1` cap/failover, default Red-Proof, `radar`, Net-ROI `fanout`) |
-| [ADR-0013](0013-fast-feedback-living-specs-and-emergent-slices.md) | Fast Feedback Loops, Living Specs & Emergent Slice Delivery | Accepted | Landed (`lib/harness-config`, `lib/slice-dispatch`, `lib/bash-guard`, `lib/review-budget`, narrow-only oracle, auto-archive, 130K reset) |
-| [ADR-0014](0014-tier3-v2-fast-flow-architecture.md) | Tier 3 v2 Fast-Flow Architecture (Resilient Supervisor, Lean Contracts & Parallel Adversarial Verification) | Accepted | Implementing (`executor` activity wait + provider circuit breaker, single-source `worker-check`, `paseo-pipeline-v2`, parallel `adversarial`, anti-hub gate) |
+| [ADR-0001](0001-single-source-and-shared-core.md) | Single Source of Truth, Shared Execution Core & Unified CLI Facade | Amended by ADR-0015 | Core SSOT kept; legacy compatibility & CLI-only host ban amended by [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md) |
+| [ADR-0002](0002-progressive-contract-and-recon-routing.md) | Recon-First Tier Routing & Progressive Unified OpenSpec Contract | Partially Superseded | Recon-first & risk-as-checkpoint kept; Tier 3 routing retired by [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md) |
+| [ADR-0003](0003-bounded-sdd-review-and-oracle-fidelity.md) | Bounded SDD Review (1+1 Budget), Oracle Fidelity & Caveat Guard | Partially Superseded | 1+1 review & `risk-scan` kept; Tier 1 Stop sentinel & `acceptance-run` retired by [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md) |
+| [ADR-0004](0004-enabling-harness-environment-and-context.md) | Enabling Harness: Warm Worktrees, JIT Context & Self-Healing ACI | Accepted | Active (`hydrate`, JIT `brief.mjs`, O(1) `tool-guard`) |
+| [ADR-0005](0005-harness-telemetry-and-self-pruning.md) | Lightweight Local Telemetry & 30-Day Self-Pruning Governance | Amended by ADR-0015 | Lean JSONL writer in `lib/hook-core.mjs`; heavy `report` CLI retired |
+| [ADR-0006](0006-contract-authoring-isolation-and-single-source.md) | Contract Authoring Isolation, Single-Source Verification & Unified Review | Partially Superseded | `prepare-author`, `baseline-facts.md`, unified `anchasi` kept; Tier 3 `acceptance` retired |
+| [ADR-0007](0007-change-entropy-tier3-roi-and-anti-thrashing.md) | Change Entropy Budget, Tier 3 ROI Routing & Anti-Thrashing Controls | Superseded by ADR-0008/0015 | Historical (Tier 3 routing & `author-guard` retired) |
+| [ADR-0008](0008-tier0-cache-hygiene-and-role-late-binding.md) | Tier 0 Zero-Friction Isolation, Cache Hygiene & Role Late Binding | Accepted | Active (zero-tax Tier 0, role late binding, cache hygiene) |
+| [ADR-0009](0009-tier3-boundary-hardening-and-roi-fidelity.md) | Tier 3 Boundary Hardening, ROI Fidelity & Acceptance Deduplication | Partially Superseded | Worker nested-spawn, busy-wait, 1+1 budget kept; Tier 3 gates retired |
+| [ADR-0010](0010-deterministic-supervisor-oracle-fidelity-and-signal-calibration.md) | Deterministic Execution Supervisor, Oracle Fidelity & Signal Calibration | Partially Superseded | `code-context`, scratch tolerance, calibrated `risk-scan` kept; `executor`/`oracle-check` retired |
+| [ADR-0011](0011-continuous-supervisor-cache-first-briefs-and-pretool-boundaries.md) | Continuous Supervisor, Cache-First Briefs, and PreTool Boundaries | Partially Superseded | `paseo-task-guard`, `tier2-ship`, 1-hop context kept; `executor` retired |
+| [ADR-0012](0012-orthogonal-delivery-and-lightweight-concurrency.md) | Orthogonal Delivery Rigor, Diff-Radius Calibration & Lightweight Concurrency | Partially Superseded | `radar` & calibrated `risk-scan` kept; `fanout` & default mutation retired |
+| [ADR-0013](0013-fast-feedback-living-specs-and-emergent-slices.md) | Fast Feedback Loops, Living Specs & Emergent Slice Delivery | Accepted | Active (`harness-config`, `slice-dispatch`, `bash-guard`, incremental verify, auto-archive) |
+| [ADR-0014](0014-tier3-v2-fast-flow-architecture.md) | Tier 3 v2 Fast-Flow Architecture | Partially Superseded | Provider circuit breaker & ephemeral scratch kept; `v2` schema/`adversarial`/`executor` retired |
+| [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md) | Single Micro-Slice Track, Pruning Discipline & Host Plugin Direction | Accepted | Active baseline (`<=4,000` LOC, 2 hard hooks, lean telemetry, Phase 2-Lite plugin target) |
 
 ## 5-Question Fitness Gate (Before Any New Rule, Hook, or Script)
 
 Every change to prompts, hooks, or pipeline scripts must answer:
 
-1. **Single Source:** Does it introduce a second rule copy, path matcher, role list, or parser instead of reusing a shared module?
-2. **Enable Before Deny:** Can the harness auto-heal or pre-warm this deterministically instead of denying the agent and burning turns?
-3. **Cross-Tier Symmetry:** Does the invariant hold consistently across Tier 1, Tier 2, and Tier 3 (no Tier 1/2 escape hatch)?
-4. **Measurable & Prunable:** What real failure mode does it prevent, and how will we detect if it becomes dead weight (0 hits in 30 days or >20% false positives)?
-5. **Runtime, Cache & Attention Cost:** Does it add permanent prompt tokens, synchronous large-file I/O, Tier 0 cognitive tax, or mid-turn `additionalContext` that invalidates Prompt Cache prefixes?
+1. **Single Source & One-In, One-Out:** Does it reuse shared modules without duplicating matchers/parsers, AND retire any superseded track/schema/rule in the same change?
+2. **Enable Before Deny & Recur-Before-Hook:** Can the harness auto-heal or pre-warm deterministically? If adding a new deny hook, has the failure recurred `>=2` times in real sessions (first incident -> docs/craft only)?
+3. **Safety Symmetry, Ceremony Asymmetry:** Do hard safety invariants (scope lock, no self-review, high-risk review) hold across tiers without leaking heavy ceremony onto Tier 0/1/light slices?
+4. **30-Day Kill Criterion:** What real failure mode does it prevent, and will it be deleted if 30-day telemetry shows `<5%` adoption, `0` true positives, or `>20%` override rate?
+5. **Runtime, Cache & Host Boundary:** Does it avoid permanent prompt tokens, synchronous large-file I/O, mid-turn cache invalidation, and single-CLI lock-in (cross-provider primitives belong in a thin Paseo Plugin, not duplicated CLI hooks)?
 
 ## Conventions
 

@@ -262,20 +262,44 @@ export function readTranscriptTail(transcriptPath, maxTailBytes = 96 * 1024) {
   } catch { return ''; } finally { try { fs.closeSync(fd); } catch {} }
 }
 
-export function readLatestContextTokens(transcriptPath, maxTailBytes = 48 * 1024) {
+export function readLatestContextUsage(transcriptPath, maxTailBytes = 48 * 1024) {
   const text = readTranscriptTail(transcriptPath, maxTailBytes);
-  let tokens = null;
+  let [tokens, model] = [null, null];
   for (const line of text.split('\n')) {
     if (!line.includes('"usage"')) continue;
     try {
-      const u = JSON.parse(line)?.message?.usage;
+      const msg = JSON.parse(line)?.message;
+      const u = msg?.usage;
       if (u && typeof u === 'object') {
         const total = (Number(u.input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0);
-        if (total > 0) tokens = total;
+        if (total > 0) {
+          tokens = total;
+          if (typeof msg.model === 'string' && msg.model.trim()) model = msg.model.trim();
+        }
       }
     } catch {}
   }
-  return tokens;
+  return { tokens, model };
+}
+
+export const readLatestContextTokens = (transcriptPath, maxTailBytes = 48 * 1024) => readLatestContextUsage(transcriptPath, maxTailBytes).tokens;
+
+export function emitTelemetry(record) {
+  try {
+    if (['0', 'off', 'false'].includes(String(process.env.PIPELINE_TELEMETRY ?? '').trim().toLowerCase())) return;
+    if (!record || typeof record !== 'object') return;
+    const file = process.env.PIPELINE_TELEMETRY_FILE || path.join(process.env.PASEO_HOME || path.join(os.homedir(), '.paseo'), 'harness-metrics.jsonl');
+    const { cwd, ...rest } = record;
+    let repo = rest.repo;
+    if (!repo && typeof cwd === 'string' && cwd) {
+      const wt = inspectWorktreeAt(cwd);
+      const baseDir = wt ? (wt.isLinked ? (primaryRootFromGitDir(wt.gitDir) || wt.wtRoot) : wt.wtRoot) : cwd;
+      repo = path.basename(baseDir);
+    }
+    const line = JSON.stringify({ ts: Date.now(), ...rest, ...(repo ? { repo } : {}) });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${line}\n`, 'utf8');
+  } catch {}
 }
 
 const SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;

@@ -31,4 +31,4 @@ Single default delivery track for isolated worktree changes and disjoint paralle
 ## Hard Safety Hooks (2 Total)
 
 - **`hooks/tool-guard-hook.mjs` (`PreToolUse`, `Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|mcp__.*`):** Write/Bash scope lock (`paseo-task-guard.json`), read-only role block (`anchasi`/`chanpin`), worktree single-writer & active-review lock, worker nested-spawn block, built-in `Agent` review block, and 429/503 provider circuit-breaker failover.
-- **`hooks/tool-output-hook.mjs` (`PostToolUse`, `Bash|Read`):** >8KB Bash / >48KB Read O(1) output compaction to spill log (preserving diagnostics) + worker step-budget brake (60 soft / 100 hard).
+- **`hooks/tool-output-hook.mjs` (`PostToolUse`, `Bash|Read|Write|Edit|Grep|Glob`):** >8KB Bash / >48KB Read O(1) output compaction to spill log (preserving diagnostics), model-aware context watermark (`auto` via `modelSettings`), and full-tool worker step-budget brake (60 soft / 100 hard).

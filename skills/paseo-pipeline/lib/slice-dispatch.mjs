@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runGit, repoTopLevel, primaryWorktree, defaultBranchOf, listWorktreesMaybe, gitDirOf, resolveCommit, detectWorktreeOverlaps } from './git.mjs';
-import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard } from './hook-core.mjs';
+import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard, emitTelemetry } from './hook-core.mjs';
 import { IMPLEMENTER_ROLES } from './roles.mjs';
 import { discoverIncrementalVerifyCommands } from './verify-runner.mjs';
 import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, walkRepoFiles } from './code-context.mjs';
@@ -79,6 +79,7 @@ export function dispatchSlice({
 
   const radar = detectWorktreeOverlaps({ cwd: originRoot, base: baseBranch, targetFiles: scopes });
   if (radar.overlaps.length && !allowOverlap) {
+    if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'overlap_blocked', tier: '2', ok: false, stage: 'radar', cwd: originRoot });
     return { ok: false, code: 40, stage: 'radar', slug: cleanSlug, overlaps: radar.overlaps, error: `Write scope overlaps active sibling worktree(s): ${radar.overlaps.map((o) => `${o.branch} (${o.files.slice(0, 4).join(', ')})`).join('; ')}. Serialize onto the active branch or pass --allow-overlap to override.` };
   }
 
@@ -115,6 +116,7 @@ export function dispatchSlice({
   const hydration = typeof hydrateFn === 'function' ? hydrateFn(worktreePath) : null;
   const guardPath = writeTaskGuard(gitDirOf(worktreePath), { taskId: `slice:${cleanSlug}`, role: chosenRole, change: cleanSlug, scopes, immutablePaths: [] });
   if (prepareOnly) {
+    emitTelemetry({ event: 'slice_dispatch', verdict: 'prepared', tier: '2', ok: true, cwd: originRoot });
     return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload };
   }
 
@@ -122,6 +124,7 @@ export function dispatchSlice({
   if (!ws?.ok) return { ok: false, code: 3, stage: 'workspace', worktree: worktreePath, branch, error: ws?.error || 'workspace setup failed' };
   const mcpPayload = { ...createAgentPayload, workspaceId: ws.workspaceId };
   if (!cli && typeof driver?.dispatchAgent !== 'function') {
+    emitTelemetry({ event: 'slice_dispatch', verdict: 'prepared', tier: '2', ok: true, cwd: originRoot });
     return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, createdBranch, createdWorktree, scopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload: mcpPayload };
   }
   const disp = (driver?.dispatchAgent || dispatchPaseoAgent)({ role: chosenRole, title, prompt: brief, workspaceId: ws.workspaceId, cwd: worktreePath, labels: createAgentPayload.labels });
@@ -131,6 +134,7 @@ export function dispatchSlice({
   const cliWarning = cli && typeof driver?.dispatchAgent !== 'function'
     ? 'CLI dispatch registers no completion callback; run `paseo wait <agentId>` if parent wakeup is needed.'
     : undefined;
+  emitTelemetry({ event: 'slice_dispatch', verdict: 'dispatched', tier: '2', ok: true, cwd: originRoot });
   return { ok: true, dispatchMode: 'cli', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, agentId: disp.agentId, scopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload: mcpPayload, ...(cliWarning ? { cliWarning } : {}) };
 }
 
@@ -157,6 +161,7 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
   catch (err) { shipRes = { status: err.code || 1, data: { ok: false, stage: 'tier2-ship', error: err.message } }; }
 
   if (shipRes.status !== 0 || !shipRes.data?.ok) {
+    emitTelemetry({ event: 'slice_land', verdict: 'failed', tier: '2', ok: false, stage: shipRes.data?.stage || 'tier2-ship', cwd: originRoot });
     return { ok: false, code: shipRes.status || 1, stage: shipRes.data?.stage || 'tier2-ship', branch, base: baseBranch, ship: shipRes.data, error: shipRes.data?.error || 'tier2-ship failed' };
   }
 
@@ -169,5 +174,6 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
     const delBr = isMergedIntoBase ? runGit(originRoot, ['branch', '-D', branch]) : { status: 1 };
     cleanupInfo = { removedWorktree: rmWt.status === 0, deletedBranch: delBr.status === 0 };
   }
+  emitTelemetry({ event: 'slice_land', verdict: 'landed', tier: '2', ok: true, cwd: originRoot });
   return { ok: true, branch, base: baseBranch, mergedSha: shipRes.data.merge?.mergedSha || null, archive: shipRes.data.merge?.archive || null, cleanup: cleanupInfo, ship: shipRes.data };
 }
