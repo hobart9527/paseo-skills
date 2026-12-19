@@ -41,8 +41,8 @@ All under `$PIPELINE_HOME` (`--help` for usage).
 
 | Script | When |
 |---|---|
-| `profiles-check.mjs [--root <repo>] [--json]` | Profile lint (`roles`, `findings`, `advisories`, `ok`). |
-| `preflight.mjs` / `namespace.mjs` | Repo capability probe and SCEN prefix check. |
+| `profiles-check.mjs [--root <repo>] [--json]` | Read-only profile lint (`roles`, `findings`, `advisories`, `ok`). |
+| `preflight.mjs` / `namespace.mjs` | Read-only repo capability probe and SCEN prefix check. |
 | `pipeline-run.mjs prepare-author <change-dir>` | Stage 0 preflight, `--hydrate`, `namespace`, `repo-map`, `baseline-facts.md`. |
 | `brief.mjs <role> --change <name> --repo <path>` | Cache-first brief (`--inherit-facts <file>`; `repair --findings <file>`). |
 | `freeze-check.mjs <change-dir> [--structural]` | Structural gate + ROI route, or R0 sign-off check. |
