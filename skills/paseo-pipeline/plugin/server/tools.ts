@@ -24,6 +24,8 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       goal: z.string().min(1).describe("Concrete objective for the worker"),
       scope: z.array(z.string().min(1)).min(1).describe("Frozen Write scope paths (relative to repo root)"),
       role: z.enum(["gongbu", "gaogong", "jiangzuo"]).optional().describe("Implementer role (default: gongbu)"),
+      change: z.string().optional().describe("OpenSpec change name to bind and strictly validate; defaults to the unique active/branch change"),
+      task: z.string().optional().describe("Task ID (e.g. T-01) inside the bound OpenSpec change to inline into the worker brief"),
       base: z.string().optional().describe("Base branch (default: current feature branch or default branch)"),
       verify: z.array(z.string().min(1)).optional().describe("Explicit verify command(s)"),
       autoLand: z.boolean().optional().describe("Automatically enqueue onto the repo Merge Train when worker finishes with clean commits"),
@@ -52,6 +54,8 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       const args = ["dispatch-slice", input.slug, "--goal", input.goal, "--role", role, "--prepare-only", "--cwd", targetCwd, "--json"];
       for (const s of input.scope) args.push("--scope", s);
       if (input.base) args.push("--base", input.base);
+      if (input.change) args.push("--change", input.change);
+      if (input.task) args.push("--task", input.task);
       if (input.autoLand) args.push("--feature-only");
       for (const v of input.verify ?? []) args.push("--verify", v);
 
@@ -155,6 +159,9 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       const result = {
         ok: true,
         slug: input.slug,
+        change: prep.change ?? null,
+        task: prep.task ?? null,
+        scenarios: prep.scenarios ?? [],
         branch,
         base: baseBranch,
         worktree: worktreePath,

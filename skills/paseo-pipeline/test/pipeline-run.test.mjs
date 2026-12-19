@@ -117,3 +117,31 @@ test('role-spec resolves role profile from config and repo-map/radar run cleanly
   assert.equal(rad.status, 0, rad.stderr);
   assert.deepEqual(JSON.parse(rad.stdout).overlaps, []);
 });
+
+function writeSmokeChange(repo, name, { valid = true } = {}) {
+  write(repo, `openspec/changes/${name}/.openspec.yaml`, `schema: paseo-tier2\ncreated: 2026-12-19\n`);
+  write(repo, `openspec/changes/${name}/specs/core/spec.md`, valid
+    ? '## Purpose\n\nEnsure deterministic OpenSpec contract binding for slice dispatch.\n\n## ADDED Requirements\n\n### Requirement: Slice Demo\n\nThe system SHALL produce deterministic behavior.\n\n#### Scenario: SCEN-DEMO-01 works\n- **WHEN** the slice runs\n- **THEN** it succeeds\n'
+    : '## ADDED Requirements\n\n### Requirement: Broken\nNo scenario.\n');
+  write(repo, `openspec/changes/${name}/tasks.md`, `# Tier 2 Tasks\n\n- [ ] 1.1 T-01 Implement demo\n  - Depends on: none\n  - Write scope: src/a.mjs\n  - Entry: node src/a.mjs\n  - Verify with: node --test\n  - Scenarios: SCEN-DEMO-01\n`);
+}
+
+test('dispatch-slice binds OpenSpec change/task, validates strict, and injects spec context', (t) => {
+  const { tmp, repo } = makeRepo(t);
+  writeSmokeChange(repo, 'demo-contract', { valid: true });
+  const res = run(repo, ['dispatch-slice', 'os-s1', '--goal', 'implement demo', '--scope', 'src/a.mjs', '--change', 'demo-contract', '--task', 'T-01', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  const data = JSON.parse(res.stdout);
+  assert.equal(data.change, 'demo-contract');
+  assert.equal(data.task, 'T-01');
+  assert.deepEqual(data.scenarios, ['SCEN-DEMO-01']);
+  assert.match(data.createAgentPayload.initialPrompt, /## OpenSpec Change Contract/);
+  assert.match(data.createAgentPayload.initialPrompt, /SCEN-DEMO-01/);
+  assert.match(data.createAgentPayload.initialPrompt, /Assigned Task/);
+  assert.equal(JSON.parse(fs.readFileSync(data.guardPath, 'utf8')).change, 'demo-contract');
+
+  writeSmokeChange(repo, 'bad-contract', { valid: false });
+  const bad = run(repo, ['dispatch-slice', 'os-s2', '--goal', 'implement bad', '--scope', 'src/b.mjs', '--change', 'bad-contract', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
+  assert.equal(bad.status, 44, bad.stderr + bad.stdout);
+  assert.equal(JSON.parse(bad.stdout).stage, 'openspec');
+});

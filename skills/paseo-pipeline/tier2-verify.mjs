@@ -12,6 +12,7 @@ import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews, releaseReviewSnapshot } from './lib/review-record.mjs';
 import { emitTelemetry } from './lib/hook-core.mjs';
+import { findOpenSpecChange, validateOpenSpecChange } from './lib/openspec.mjs';
 
 const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 const SCHEMA = {
@@ -70,14 +71,20 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
 
   const verifyCommands = [...(parsed.options.verify ?? [])];
   const [autoDiscoveredVerify, advisories] = [[], dirtyState.scratchUntracked.length ? [`ADVISORY_EPHEMERAL_SCRATCH: ignoring untracked scratch file(s): ${dirtyState.scratchUntracked.join(', ')}`] : []];
-  const changeDir = parsed.options['change-dir'] ? path.resolve(cwd, parsed.options['change-dir']) : null;
+  let changeDir = parsed.options['change-dir'] ? path.resolve(cwd, parsed.options['change-dir']) : null;
+  let openSpecChangeSource = changeDir ? 'explicit' : null;
+  if (!changeDir) {
+    const found = findOpenSpecChange({ cwd, root: ctx.root, base });
+    if (found?.error) return failUsage(`[tier2-verify] ${found.error}`);
+    if (found) { changeDir = found.dir; openSpecChangeSource = found.source; }
+  }
   let [currentChangeName, openSpecStrictExit, openSpecStrictError] = [null, null, null];
   if (changeDir) {
     if (!fs.existsSync(changeDir)) return failUsage(`[tier2-verify] missing change directory: ${changeDir}`);
     currentChangeName = path.basename(changeDir);
-    const osCheck = spawnSync('openspec', ['validate', currentChangeName, '--strict'], { cwd: ctx.root, encoding: 'utf8' });
-    if (osCheck.error) openSpecStrictError = osCheck.error.message;
-    else { openSpecStrictExit = osCheck.status; if (osCheck.status !== 0 && osCheck.stderr) openSpecStrictError = osCheck.stderr.trim(); }
+    const osCheck = validateOpenSpecChange({ cwd, name: currentChangeName });
+    openSpecStrictExit = osCheck.status;
+    openSpecStrictError = osCheck.error || null;
   }
 
   if (!verifyCommands.length && (parsed.options['auto-verify'] || incrementalMode)) {
@@ -229,7 +236,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
 
   const report = {
     verdict, verifyLayer, mode: workingTreeMode ? 'working_tree' : 'committed', repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base: risk.base, tip,
-    contractChecked: Boolean(changeDir), verifyCached, openSpecStrictExit, openSpecStrictError, advisories, autoDiscoveredVerify, unprovableVerify, verifyResults,
+    contractChecked: Boolean(changeDir), openSpecChange: currentChangeName, openSpecChangeSource, verifyCached, openSpecStrictExit, openSpecStrictError, advisories, autoDiscoveredVerify, unprovableVerify, verifyResults,
     autoReview, worktreeOverlaps: worktreeRadar.overlaps, reviewSignoff, risk, nextActions,
   };
   if (!quiet) {

@@ -6,6 +6,7 @@ import { parseTimeout, emitOut } from './cli.mjs';
 import { runGit, worktreeForBranch, primaryWorktree, gitDirOf, commonGitDir, repoTopLevel, repoContext, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw } from './git.mjs';
 import { realOrResolved, filterDirtyPorcelain } from './paths.mjs';
 import { CliFail, fail, parseOrFail, relInside, shaOf, headBranchOf, hydrateWorktree } from './worktree-ops.mjs';
+import { findOpenSpecChange, validateOpenSpecChange } from './openspec.mjs';
 
 function resolveTargetBaseWt({ root, baseBranch, commandName }) {
   const raw = worktreeForBranch(root, baseBranch) || (runGit(root, ['symbolic-ref', '--short', 'HEAD']).stdout.trim() === baseBranch ? root : null);
@@ -81,6 +82,14 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   if (tipSignoff?.verdict === 'BLOCKED') fail(`Tier 2 review is BLOCKED on ${branch} (${branchTip.slice(0, 7)})`, 3);
   const risk = precomputedRisk || scanRepo({ cwd: checkCwd, base: baseBranch, head: branchTip });
   if (!validReviewSha && (risk.reviewRequired || countActiveBlockedReviews({ cwd: checkCwd, branch }) > 0)) fail(`refusing tier2-merge: missing valid Tier 2 review signoff (PASS or HUMAN_ACCEPT) for risky diff on ${branch} @ ${branchTip.slice(0, 7)}`, 3);
+  const activeChange = changeName
+    ? { name: changeName, dir: absChange, source: 'explicit' }
+    : findOpenSpecChange({ cwd: checkCwd, root, base: baseBranch });
+  if (activeChange?.error) fail(`refusing tier2-merge: ${activeChange.error}`, 3);
+  if (activeChange?.name) {
+    const validated = validateOpenSpecChange({ cwd: checkCwd, name: activeChange.name });
+    if (!validated.ok) fail(`refusing tier2-merge: OpenSpec strict validation failed for ${activeChange.name}: ${validated.error}`, 3);
+  }
 
   let mergeTip = branchTip;
   let [driftedSynced, driftVerified, driftVerifyResults] = [Boolean(driftMarker), false, []];
@@ -122,7 +131,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   const ff = runGit(targetBaseWt, ['merge', '--ff-only', mergeTip]);
   if (ff.status !== 0) fail(`fast-forward merge into ${baseBranch} failed: ${ff.stderr}`, 1);
   const mergedSha = shaOf(targetBaseWt, 'HEAD');
-  const archiveTarget = changeName || (() => { const names = new Set(); for (const rel of diffNamesZ(targetBaseWt, [`${baseShaBefore}..${mergedSha}`])) { const m = rel.replace(/\\/g, '/').match(/^openspec\/changes\/([^/]+)\//); if (m && m[1] !== 'archive') names.add(m[1]); } return names.size === 1 ? [...names][0] : null; })();
+  const archiveTarget = activeChange?.name || changeName || (() => { const names = new Set(); for (const rel of diffNamesZ(targetBaseWt, [`${baseShaBefore}..${mergedSha}`])) { const m = rel.replace(/\\/g, '/').match(/^openspec\/changes\/([^/]+)\//); if (m && m[1] !== 'archive') names.add(m[1]); } return names.size === 1 ? [...names][0] : null; })();
   const archive = tryArchiveOpenSpecChange(targetBaseWt, archiveTarget, { skipArchive: Boolean(parsed.options['no-archive']) });
   const payload = { ok: true, branch, base: baseBranch, rollbackSha: baseShaBefore, mergedSha, driftedSynced, driftVerified, driftVerifyResults, archive };
   if (!quiet) emitOut(parsed.options.json, payload, () => console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${driftedSynced ? `, synced drift & verified (${driftVerifyResults.length} cmd)` : ''}${archive.attempted ? `, archive=${archive.ok ? 'ok' : 'warn'}` : ''})`));

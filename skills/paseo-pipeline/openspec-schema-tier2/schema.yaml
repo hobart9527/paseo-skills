@@ -1,6 +1,6 @@
 name: paseo-tier2
 version: 1
-description: Tier 2 progressive OpenSpec contract - pure SCEN specs + serial tasks (zero-rewrite scalable to paseo-pipeline)
+description: Tier 2 single micro-slice contract - pure SCEN specs + serial tasks
 artifacts:
   - id: specs
     generates: "specs/**/*.md"
@@ -18,8 +18,7 @@ artifacts:
     description: Serial implementation checklist and single source of truth for Entry and Verify with
     template: tasks.md
     instruction: |
-      Follow `lib/tasks.mjs` syntax exactly (`- [ ] 1.1 T-01 <goal>`, `Write scope:`, `Entry:`, `Verify with:`, `Scenarios: SCEN-...`). Declare real dependencies in `Depends on:` (never artificially chain unrelated tasks); serial by default, or use `pipeline-run.mjs fanout` / parallel worktrees for bounded disjoint tracks; escalate to `/paseo-pipeline` once real parallelism reaches >=3 tracks with weightedSpeedup >=1.6 (or >=2 with speedup >=1.8).
-      Claim every declared SCEN at least once and never claim undeclared SCEN ids. Each `Verify with:` command must be provable and actually exercise the claimed behavior.
+      Follow this task syntax exactly (`- [ ] 1.1 T-01 <goal>`, `Write scope:`, `Entry:`, `Verify with:`, `Scenarios: SCEN-...`). Declare real dependencies in `Depends on:` when a task truly blocks another, and keep each task bounded to one vertical micro-slice. Claim every declared SCEN at least once and never claim undeclared SCEN ids. Each `Verify with:` command must be provable and actually exercise the claimed behavior. Keep the contract frozen during implementation; update specs/tasks before starting implementation if scope changes.
     requires:
       - specs
 
@@ -27,4 +26,4 @@ apply:
   requires: [tasks]
   tracks: tasks.md
   instruction: |
-    Implement serial tasks inside a linked worktree (`EnterWorktree` or delegated Paseo worktree). Mark completed tasks `[x]` in `tasks.md`, and pass `node "$PIPELINE_HOME/pipeline-run.mjs" tier2-verify <base> --change-dir openspec/changes/<name>` before merging via `/ship`.
+    Dispatch or execute tasks inside a linked worktree (`pipeline-run.mjs dispatch-slice --change <name> --task <T-id>` or plugin `slice_dispatch`). Mark completed tasks `[x]` in `tasks.md`, and pass `node "$PIPELINE_HOME/pipeline-run.mjs" tier2-verify <base> --change-dir openspec/changes/<name>` before landing via `land-slice` or `tier2-ship`.

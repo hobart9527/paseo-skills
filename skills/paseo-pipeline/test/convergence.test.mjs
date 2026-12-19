@@ -93,6 +93,29 @@ test('auto review records the exact detached commit and removes only its tempora
   assert.equal(git(wt, 'worktree', 'list', '--porcelain'), before);
 });
 
+test('tier2-verify auto-detects and rejects an invalid OpenSpec change without --change-dir', (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'os-autodetect-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, 'repo'), wt = path.join(tmp, 'writer');
+  fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'src/a.mjs'), 'export const a = 1;\n');
+  fs.writeFileSync(path.join(repo, 'a.test.mjs'), "import test from 'node:test'; import assert from 'node:assert/strict'; import { a } from './src/a.mjs'; test('a', () => assert.equal(a, 1));\n");
+  git(repo, 'init', '-q', '-b', 'main'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'init');
+  git(repo, 'worktree', 'add', '-qb', 'feature', wt, 'main');
+  fs.mkdirSync(path.join(wt, 'openspec/changes/bad/specs/core'), { recursive: true });
+  fs.writeFileSync(path.join(wt, 'openspec/changes/bad/.openspec.yaml'), 'schema: paseo-tier2\ncreated: 2026-12-19\n');
+  fs.writeFileSync(path.join(wt, 'openspec/changes/bad/specs/core/spec.md'), '## ADDED Requirements\n\n### Requirement: Bad\nNo scenario.\n');
+  fs.writeFileSync(path.join(wt, 'openspec/changes/bad/tasks.md'), '# Tier 2 Tasks\n\n- [ ] 1.1 T-01 Bad task\n  - Write scope: src/a.mjs\n  - Entry: node src/a.mjs\n  - Verify with: node --test\n  - Scenarios: SCEN-BAD-01\n');
+  git(wt, 'add', 'openspec'); git(wt, 'commit', '-qm', 'add invalid contract');
+  const out = spawnSync('node', [PIPELINE_RUN, 'tier2-verify', 'main', '--verify', 'node --test', '--json'], { cwd: wt, encoding: 'utf8', env });
+  assert.notEqual(out.status, 0);
+  const result = JSON.parse(out.stdout);
+  assert.equal(result.verdict, 'FAIL');
+  assert.equal(result.contractChecked, true);
+  assert.equal(result.openSpecChange, 'bad');
+  assert.equal(result.openSpecChangeSource, 'diff');
+});
+
 test('manual snapshot binds source budget and exact SHA; drift invalidates reviewer PASS', t => {
   const { wt, repo, tip } = reviewRepo(t);
   const prep = runCli(wt, 'brief', 'tier2-review', '--repo', wt, '--base', 'main', '--snapshot', '--sha', tip, '--json');

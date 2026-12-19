@@ -80,8 +80,19 @@ plugin_ready() {
   ' "$PIPELINE_HOME/plugin" 2>/dev/null
 }
 
+openspec_ready() {
+  command -v openspec >/dev/null 2>&1 || return 1
+  node -e '
+    const { execFileSync } = require("node:child_process");
+    const v = execFileSync("openspec", ["--version"], { encoding: "utf8" }).trim().replace(/^v/, "");
+    const [a, b, c] = v.split(".").map(Number);
+    process.exit(a > 2 || (a === 2 && (b > 4 || (b === 4 && c >= 1))) ? 0 : 1);
+  ' 2>/dev/null
+}
+
 if [ "$MODE" = check ]; then
   plugin_ready || { echo 'DEGRADED: pipeline plugin missing, disabled, unhealthy or from another checkout; only local hooks available.' >&2; exit 1; }
+  openspec_ready || { echo 'OpenSpec CLI >= 2.4.1 is required (npm install -g @fission-ai/openspec@2.4.1).' >&2; exit 1; }
   SETTINGS="${HOME:-}/.claude/settings.json"
   schema_current || exit 1
   grep -q '^# >>> paseo-pipeline >>>' "$ZSHENV" \
@@ -109,4 +120,6 @@ echo "PIPELINE_HOME=$PIPELINE_HOME"
 echo "Paseo Control Plugin: $PIPELINE_HOME/plugin (install via: paseo plugin install \"$PIPELINE_HOME/plugin\")"
 echo "PreToolUse hook (matcher Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|mcp__.*): node $PIPELINE_HOME/hooks/tool-guard-hook.mjs"
 echo "PostToolUse hook (matcher Bash|Read|Write|Edit|Grep|Glob): node $PIPELINE_HOME/hooks/tool-output-hook.mjs"
+echo "OpenSpec CLI: >= 2.4.1 required (npm install -g @fission-ai/openspec@2.4.1)"
+openspec_ready || { echo 'OpenSpec CLI >= 2.4.1 is required (npm install -g @fission-ai/openspec@2.4.1).' >&2; exit 1; }
 if selftest; then echo "Hook self-test: ok"; else echo "Hook self-test: FAILED" >&2; exit 1; fi
