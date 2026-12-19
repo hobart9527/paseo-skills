@@ -232,8 +232,9 @@ export function evaluateWriteBoundary({
   }
   const guard = readTaskGuard(gitDir);
   if (!guard) return null;
+  const guardTier = /^slice:/i.test(String(guard.taskId || '')) ? '2' : '3';
   if (guard.readOnly === true) {
-    return { reasonCode: 'readonly_role_write', reason: `${prefix} Read-only guarded workspace (${guard.role || 'observer'}) cannot edit files: ${rel}` };
+    return { tier: guardTier, reasonCode: 'readonly_role_write', reason: `${prefix} Read-only guarded workspace (${guard.role || 'observer'}) cannot edit files: ${rel}` };
   }
   if (checkCallerInWt && typeof callerCwd === 'string' && callerCwd && !isInside(root, realOr(callerCwd))) return null;
   if (Array.isArray(guard.immutablePaths) && guard.immutablePaths.includes(rel)) {
@@ -241,6 +242,7 @@ export function evaluateWriteBoundary({
     const isOriginalCeshi = Boolean(callerId && Array.isArray(guard.ceshiAuthors) && guard.ceshiAuthors.includes(callerId));
     if (!isOriginalCeshi) {
       return {
+        tier: guardTier,
         reasonCode: 'ceshi_red_immutable',
         reason: isShell
           ? `${prefix} Shell write blocked on immutable ceshi Red test path: ${rel}`
@@ -250,6 +252,7 @@ export function evaluateWriteBoundary({
   }
   if (guard.change && (rel === `openspec/changes/${guard.change}` || rel.startsWith(`openspec/changes/${guard.change}/`))) {
     return {
+      tier: guardTier,
       reasonCode: 'frozen_contract_edit',
       reason: isShell
         ? `${prefix} Shell write blocked on frozen OpenSpec contract: ${rel}`
@@ -258,10 +261,11 @@ export function evaluateWriteBoundary({
   }
   if (rel !== 'handoff-progress.md' && Array.isArray(guard.scopes) && guard.scopes.length > 0 && !isPathWithinScopes(rel, guard.scopes)) {
     return {
+      tier: guardTier,
       reasonCode: scopeCode,
       reason: isShell
-        ? `${prefix} Shell write to ${rel} escapes ${guard.taskId || 'task'} frozen Write scope (${guard.scopes.join(', ')})`
-        : `${prefix} ${rel} is outside ${guard.taskId || 'task'} frozen Write scope (${guard.scopes.join(', ')})`,
+        ? `${prefix} Shell write to ${rel} escapes ${guard.taskId || 'task'} frozen Write scope (${guard.scopes.join(', ')}). Do not retry out-of-scope writes; commit valid in-scope work and report "blocked: scope expansion needed for ${rel}" to parent.`
+        : `${prefix} ${rel} is outside ${guard.taskId || 'task'} frozen Write scope (${guard.scopes.join(', ')}). Do not retry out-of-scope edits; commit valid in-scope work and report "blocked: scope expansion needed for ${rel}" to parent.`,
     };
   }
   return null;

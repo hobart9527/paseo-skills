@@ -20,9 +20,9 @@ const emit = (permissionDecision, permissionDecisionReason) => console.log(JSON.
   hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision, permissionDecisionReason },
 }));
 
-async function denyTier3(wtRoot, reasonCode, msg) {
+async function denyGuarded(wtRoot, reasonCode, msg, tier = '3') {
   const { recordEvent } = await import('../lib/telemetry.mjs');
-  recordEvent('tier_write', { tier: '3', action: 'deny', reasonCode }, { cwd: wtRoot });
+  recordEvent('tier_write', { tier, action: 'deny', reasonCode }, { cwd: wtRoot });
   emit('deny', msg);
   return true;
 }
@@ -35,12 +35,12 @@ async function assessTier3WorktreeBoundary(wtInfo, payload) {
   const isInt = INTEGRATION_BRANCH_RE.test(wtBranch);
   if (!isTask && !isInt) return false;
   if (typeof payload?.cwd === 'string' && payload.cwd && !isInside(wtInfo.wtRoot, realOr(payload.cwd))) {
-    return denyTier3(wtInfo.wtRoot, 'cross_worktree_product_edit', `[tier-gate] Cross-worktree product/test edit blocked: your session cwd (${payload.cwd}) is outside Tier 3 worktree ${wtInfo.wtRoot} (${wtBranch}). Dispatch or message the worktree's worker via send_agent_prompt / create_agent instead of editing code directly.`);
+    return denyGuarded(wtInfo.wtRoot, 'cross_worktree_product_edit', `[tier-gate] Cross-worktree product/test edit blocked: your session cwd (${payload.cwd}) is outside Tier 3 worktree ${wtInfo.wtRoot} (${wtBranch}). Dispatch or message the worktree's worker via send_agent_prompt / create_agent instead of editing code directly.`, '3');
   }
   if (isInt) {
     const meta = findPaseoAgentMeta([primaryRootFromGitDir(wtInfo.gitDir), wtInfo.wtRoot]);
     if (meta && !meta.labels?.['paseo.parent-agent-id']) {
-      return denyTier3(wtInfo.wtRoot, 'orchestrator_integration_edit', `[tier-gate] Top-level orchestrator must not directly edit product/test files on ${wtBranch}. Dispatch a dedicated worker (e.g., gaogong/gongbu) rooted in ${wtInfo.wtRoot} instead.`);
+      return denyGuarded(wtInfo.wtRoot, 'orchestrator_integration_edit', `[tier-gate] Top-level orchestrator must not directly edit product/test files on ${wtBranch}. Dispatch a dedicated worker (e.g., gaogong/gongbu) rooted in ${wtInfo.wtRoot} instead.`, '3');
     }
   }
   return false;
@@ -110,13 +110,13 @@ async function main() {
   if (wtInfo?.isLinked) {
     if (await assessTier3WorktreeBoundary(wtInfo, payload)) return;
     const violation = evaluateWriteBoundary({ root: wtInfo.wtRoot, rel: wtInfo.rel, gitDir: wtInfo.gitDir, callerCwd: payload?.cwd, extraRoots: [path.dirname(target)] });
-    if (violation) { await denyTier3(wtInfo.wtRoot, violation.reasonCode, violation.reason); return; }
+    if (violation) { await denyGuarded(wtInfo.wtRoot, violation.reasonCode, violation.reason, violation.tier || '3'); return; }
     await assessHeavyWorktreeWrite(wtInfo, payload.session_id);
     return;
   }
   if (process.env.PASEO_AGENT_ID && wtInfo) {
     const violation = evaluateWriteBoundary({ root: wtInfo.wtRoot, rel: wtInfo.rel, gitDir: null, callerCwd: payload?.cwd, extraRoots: [path.dirname(target)] });
-    if (violation) { await denyTier3(wtInfo.wtRoot, violation.reasonCode, violation.reason); return; }
+    if (violation) { await denyGuarded(wtInfo.wtRoot, violation.reasonCode, violation.reason, violation.tier || '3'); return; }
   }
 
   const { editLines, isFullWrite } = measureEditSpan(payload?.tool_name, payload?.tool_input);

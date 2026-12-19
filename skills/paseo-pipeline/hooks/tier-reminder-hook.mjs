@@ -9,7 +9,8 @@ import {
   repoContext, takeSnapshot, skipInjection, logHookError,
 } from '../lib/tier-gate.mjs';
 
-const PRIMARY_FRESHNESS_COMPACT_LIMIT = 3;
+const PRIMARY_FRESHNESS_COMPACT_LIMIT = 2;
+const PRIMARY_FRESHNESS_HARD_LIMIT = 3;
 export const REMINDER = `[分级提醒·仅代码改动适用]\n${TIER_RULES}`;
 
 const WRITE_OR_ACTION_RE = /(?:修改|改动|改写|改一下|改掉|重构|实现|修复|修一下|写代码|写测试|补测试|加上|删掉|删了|删除|移除|执行|动手|按方案|按上面|开始做|去改|去修|建一个|写一个|\b(?:fix|edit|write|implement|refactor|patch|create|update|add|remove|delete|go ahead|ok go|proceed)\b)/i;
@@ -80,7 +81,10 @@ async function main() {
     const compactEpoch = Number.isInteger(meta.compactCount) ? meta.compactCount : 0;
     if (isPrimary && compactEpoch >= PRIMARY_FRESHNESS_COMPACT_LIMIT && meta.freshnessWarnedEpoch !== compactEpoch) {
       metaPatch.freshnessWarnedEpoch = compactEpoch;
-      contexts.push(`[session-freshness] 当前主会话已累计压缩 ${compactEpoch} 次。若正在开启新需求或新一轮交付，请先将状态落盘到 \`handoff-progress.md\` 并新开干净主会话，避免长会话上下文退化。`);
+      const severe = compactEpoch >= PRIMARY_FRESHNESS_HARD_LIMIT
+        ? '已超 3 次强新鲜度红线（再派发新 `[Pipeline]`/`[Slice]` 将触发人工确认）：请立即将当前进度落盘到 `handoff-progress.md` 并新开干净主会话接力，切勿在超重会话里手搓多波编排。'
+        : '若正在开启新需求或新一轮交付，请先将状态落盘到 `handoff-progress.md` 并新开干净主会话，避免长会话上下文退化。';
+      contexts.push(`[session-freshness] 当前主会话已累计压缩 ${compactEpoch} 次。${severe}`);
     }
     if (payload.transcript_path) {
       const snap = readTranscriptSnapshot({ transcriptPath: payload.transcript_path, cwd });

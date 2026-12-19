@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   realOr, readStdinJson, readTranscriptTail, tierGateStateDir, inspectWorktreeAt,
   primaryRootFromGitDir, findPaseoAgentMeta, isSpawnedWorkerMeta, findActiveWorktreeAgents,
+  readJsonObject, sessionStateFile,
   TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
 } from '../lib/hook-core.mjs';
 import {
@@ -339,6 +340,7 @@ function loadTranscriptCalls(file, targetToolName) {
           id: item.id || null, name: item.name,
           input: item.name === targetToolName ? canonical(item.input) : '',
           rawTitle: item.name === 'mcp__paseo__create_agent' && typeof item.input?.title === 'string' ? item.input.title.trim() : '',
+          rawProvider: item.name === 'mcp__paseo__create_agent' && typeof item.input?.provider === 'string' ? item.input.provider.trim() : '',
           ts: entryTs, result: undefined, resultText: '',
         };
         calls.push(rec);
@@ -357,6 +359,54 @@ function loadTranscriptCalls(file, targetToolName) {
     }
   }
   return calls.slice(-32);
+}
+
+function applyProviderCircuitBreaker(updated, targetProf, {
+  roleOf, paseoHomeFn, isProviderCoolingDown, resolveHealthyProfileForRole,
+  resolveProfileForRole, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls,
+}) {
+  const home = paseoHomeFn();
+  for (const c of transcriptCalls || []) {
+    if (c.name !== 'mcp__paseo__create_agent' || c.result !== true || !c.rawProvider || !isProviderFaultText(c.resultText)) continue;
+    const failedPair = c.rawProvider.includes('/') ? c.rawProvider : profilePair(resolveProfileForRole(c.rawProvider, { home }));
+    if (failedPair) markProviderUnhealthy(failedPair, { reason: c.resultText.slice(0, 140), home });
+  }
+  const currentPair = typeof updated?.provider === 'string' && updated.provider.includes('/') ? updated.provider.trim() : '';
+  if (!currentPair || !isProviderCoolingDown(currentPair, { home })) return null;
+  const labelRole = typeof updated?.labels?.['pipeline.role'] === 'string' ? updated.labels['pipeline.role'].trim().toLowerCase() : '';
+  const roleName = (targetProf ? roleOf(targetProf) : null) || labelRole;
+  if (!roleName) return null;
+  const healthy = resolveHealthyProfileForRole(roleName, { home, excludePairs: [currentPair] });
+  if (!healthy?.profile || !healthy.failedOver || healthy.allCoolingDown || !healthy.pair) return null;
+  const { next, nextSettings } = foldSettings(updated, isPlainObject(updated.settings) ? updated.settings : null);
+  next.provider = healthy.pair;
+  if (typeof healthy.profile.modeId === 'string' && healthy.profile.modeId) nextSettings.modeId = healthy.profile.modeId;
+  if (typeof healthy.profile.thinkingOptionId === 'string' && healthy.profile.thinkingOptionId) nextSettings.thinkingOptionId = healthy.profile.thinkingOptionId;
+  else delete nextSettings.thinkingOptionId;
+  const hf = profileFeaturesOf(healthy.profile);
+  if (hf) nextSettings.features = hf;
+  else delete nextSettings.features;
+  return {
+    updated: finalizeSettings(next, nextSettings),
+    fromRole: roleName,
+    toRole: healthy.roleUsed,
+    fromPair: currentPair,
+    toPair: healthy.pair,
+  };
+}
+
+function primaryCompactHeavyReason(payload, updated, { cwdCtx, spawnedWorker, callIsReviewer }) {
+  if (!cwdCtx?.isPrimary || spawnedWorker || callIsReviewer || !payload?.session_id) return null;
+  const title = typeof updated?.title === 'string' ? updated.title.trim() : '';
+  const isOrchestratedDispatch = /^\[(?:Pipeline|Slice)\]/i.test(title) || hasChangeLabel(updated) || Boolean(updated?.labels?.['pipeline.slice']);
+  if (!isOrchestratedDispatch) return null;
+  const state = readJsonObject(sessionStateFile(payload.session_id));
+  const count = Number.isInteger(state?.__meta?.compactCount) ? state.__meta.compactCount : 0;
+  if (count < 3) return null;
+  return {
+    count,
+    reason: `[tool-guard] 当前主会话已累计压缩 ${count} 次（≥3 次强新鲜度红线），仍在派发新的编排任务 "${title || 'agent'}"。建议先将状态写入 \`handoff-progress.md\` 并新开干净主会话接力（避免长会话退化与多波人肉轮询），或明确批准本次继续派发。`,
+  };
 }
 
 const output = (fields) => console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...fields } }));
@@ -448,7 +498,11 @@ async function main() {
   };
 
   if (name.startsWith('mcp__paseo__')) {
-    const [{ paseoHome, loadProfiles, profilePair, profileMatchTokens }, { ROLES, ROLE_NAMES, profileIdOf, recommendedWorkerRole }, { repoContext }] = await Promise.all([
+    const [
+      { paseoHome, loadProfiles, profilePair, profileMatchTokens, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, markProviderUnhealthy, isProviderFaultText },
+      { ROLES, ROLE_NAMES, profileIdOf, recommendedWorkerRole },
+      { repoContext },
+    ] = await Promise.all([
       import('../lib/paseo.mjs'), import('../lib/roles.mjs'), import('../lib/tier-gate.mjs'),
     ]);
     if (isPlainObject(updated)) {
@@ -509,9 +563,30 @@ async function main() {
       const perTaskReview = tier3PerTaskReviewReason(updated, input?.provider, targetProf);
       if (perTaskReview) return deny(perTaskReview, 'tier3_per_task_review', logEvent);
 
+      const cb = applyProviderCircuitBreaker(updated, targetProf, {
+        roleOf, paseoHomeFn: paseoHome, isProviderCoolingDown, resolveHealthyProfileForRole,
+        resolveProfileForRole, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls: getTranscriptCalls(),
+      });
+      if (cb) {
+        applySanitize(cb.updated, 'provider_failover');
+        extraContext = [extraContext, `[tool-guard] Provider ${cb.fromPair} is in cooldown; failed over ${cb.fromRole} -> ${cb.toRole} (${cb.toPair}).`].filter(Boolean).join('\n');
+      }
+
+      const isTrackedDispatch = /^\[(?:Pipeline|Slice)\]/i.test(String(updated.title || '').trim()) || hasChangeLabel(updated) || Boolean(updated.labels?.['pipeline.slice']);
+      if (isTrackedDispatch && updated.notifyOnFinish === false) {
+        applySanitize({ ...updated, notifyOnFinish: true }, 'notify_on_finish_enforced');
+        extraContext = [extraContext, '[tool-guard] Enforced notifyOnFinish: true for tracked Pipeline/Slice dispatch so completion callbacks wake the parent without Monitor polling.'].filter(Boolean).join('\n');
+      }
+
       const workspaces = loadWorkspaces(paseoHome);
       const callIsReadOnly = isReadOnlyAgentCall(updated, targetProf, { ROLES, profileIdOf });
       const callIsReviewer = isReviewerDispatch(updated, input?.provider, targetProf);
+      const heavyPrimary = primaryCompactHeavyReason(payload, updated, { cwdCtx, spawnedWorker, callIsReviewer });
+      if (heavyPrimary) {
+        logEvent('tool_guard', { action: 'ask', reasonCode: 'primary_compact_heavy', count: heavyPrimary.count });
+        output({ permissionDecision: 'ask', permissionDecisionReason: heavyPrimary.reason, ...(changed ? { updatedInput: updated } : {}) });
+        return;
+      }
       if (cwdCtx && !cwdCtx.isPrimary && !(typeof updated.workspaceId === 'string' && updated.workspaceId.trim())) {
         const want = realOr(cwdCtx.root);
         const matchWs = workspaces
