@@ -11,7 +11,7 @@ import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
 
 const RUNNABLE_TEST_RE = /\.(?:test|spec|e2e)\.(?:[cm]?[jt]sx?)$|(?:^|\/)test_[^/]*\.py$|(?:^|\/)[^/]+_test\.py$|(?:^|\/)[^/]+_test\.go$/i;
 const FAILURE_DIGEST_RE = /(?:✖|✗|\bFAIL(?:ED)?\b|AssertionError|TypeError|ReferenceError|SyntaxError|\bError:|error TS\d+|---\s*FAIL:|Traceback|panic:)/i;
-const TRIVIAL_VERIFY_RE = /^(?:true|:|echo\b|printf\b|exit\s+0)\b/i;
+const TRIVIAL_VERIFY_RE = /^(?:true\b|:(?:\s|$)|echo\b|printf\b|exit\s+0\b)/i;
 const BROAD_VERIFY_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\s|$)|(?:bash|sh)\s+\S*run-all\.sh(?:\s|$)|pytest(?:\s+-q)?$|go\s+test\s+\.\/\.\.\.$|cargo\s+test$|make\s+test$)/i;
 
 export function proveVerifyCommand(raw) {
@@ -19,7 +19,7 @@ export function proveVerifyCommand(raw) {
   if (!command) return { ok: false, command, reason: 'empty Verify command' };
   const segs = command.split(/\s*(?:&&|;)\s*/).map((s) => s.trim()).filter(Boolean);
   if (!segs.length || segs.every((s) => TRIVIAL_VERIFY_RE.test(s))) return { ok: false, command, reason: 'trivial no-op Verify command (echo/true/exit 0)' };
-  if (/\|\|\s*(?:true|:|exit\s+0)\b/.test(command)) return { ok: false, command, reason: 'Verify masks failures with `|| true`' };
+  if (/\|\|\s*(?:true\b|:(?:\s|$)|exit\s+0\b)/.test(command)) return { ok: false, command, reason: 'Verify masks failures with `|| true`' };
   return { ok: true, command };
 }
 
@@ -96,8 +96,17 @@ export function extractFailureDigest(output, { maxLines = 15, maxBytes = 2048 } 
   const tryPush = (line) => {
     const cleaned = line.trimEnd();
     if (!cleaned.trim() || seen.has(cleaned) || kept.length >= maxLines) return !cleaned.trim() || seen.has(cleaned);
-    const cost = Buffer.byteLength(cleaned, 'utf8') + (kept.length ? 1 : 0);
-    if (usedBytes + cost > maxBytes) return false;
+    const sep = kept.length ? 1 : 0;
+    const cost = Buffer.byteLength(cleaned, 'utf8') + sep;
+    if (usedBytes + cost > maxBytes) {
+      const rem = maxBytes - usedBytes - sep;
+      if (rem > 0 && (kept.length === 0 || rem >= 64)) {
+        const suffix = rem > 12 ? '...' : '';
+        const clipped = `${Buffer.from(cleaned, 'utf8').subarray(0, Math.max(1, rem - suffix.length)).toString('utf8').replace(/�+$/, '')}${suffix}`;
+        if (clipped && !seen.has(clipped)) { seen.add(clipped); kept.push(clipped); usedBytes += Buffer.byteLength(clipped, 'utf8') + sep; }
+      }
+      return false;
+    }
     seen.add(cleaned); kept.push(cleaned); usedBytes += cost;
     return true;
   };

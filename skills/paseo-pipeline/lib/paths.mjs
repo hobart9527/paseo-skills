@@ -4,10 +4,20 @@ import path from 'node:path';
 import { realOr, isInside, normalizeRelPath, pathsOverlap, isPathWithinScopes } from './hook-core.mjs';
 
 export { realOr as realOrResolved, isInside as isInsideDir, normalizeRelPath, pathsOverlap, isPathWithinScopes };
+export const DEFAULT_LIMIT = 3;
 export const FIXTURE_DIR = /(?:^|\/)(?:fixtures?|testdata|__snapshots__)(?:\/|$)/i;
 
+const WORKSPACE_ROOTS = new Set(['packages', 'apps', 'services', 'crates', 'skills']);
+const SOURCE_TEST_ROOTS = new Set(['src', 'test', 'tests', '__tests__', 'spec', 'e2e']);
 const normSlash = (v) => String(v || '').replace(/\\/g, '/');
 const hasPrefix = (rel, prefixes) => prefixes.some((p) => rel === p || rel.startsWith(`${p}/`));
+
+export function scopeKey(rel) {
+  const parts = normSlash(rel).split('/');
+  if (parts.length > 2 && WORKSPACE_ROOTS.has(parts[0])) return `${parts[0]}/${parts[1]}`;
+  if (parts.length > 1 && SOURCE_TEST_ROOTS.has(parts[0])) return '(src/test)';
+  return parts.length > 1 ? parts[0] : '.';
+}
 
 export function isTestPath(file) {
   const value = normSlash(file);

@@ -62,7 +62,7 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
     contexts.push(`[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens，逼近自动压缩线。立即停止大范围读文件/搜索，先收口输出结论。`);
   } else if (tokens && warnTokens && tokens >= warnTokens && !state.warnEmitted) {
     state.warnEmitted = changed = true;
-    contexts.push(`[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens，开始收敛并输出结论。`);
+    contexts.push(`[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens。若还有独立模块待查，改用并行 Agent(Explore) 隔离上下文，或现在开始收敛并输出结论。`);
   }
   if (trackStep) {
     state.toolCallCount += 1;

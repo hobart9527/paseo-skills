@@ -53,10 +53,12 @@ function resolvedRoleProvider(input, profiles, { profileIdOf, profilePair, profi
   const { next, nextSettings } = foldSettings(input, isPlainObject(input.settings) ? input.settings : null);
   next.provider = profilePair(hit);
   delete next.model; delete nextSettings.model;
-  if (typeof hit.modeId === 'string' && hit.modeId && isUnset('modeId', nextSettings.modeId)) nextSettings.modeId = hit.modeId;
-  if (typeof hit.thinkingOptionId === 'string' && hit.thinkingOptionId && nextSettings.thinkingOptionId === undefined) nextSettings.thinkingOptionId = hit.thinkingOptionId;
+  if (typeof hit.modeId === 'string' && hit.modeId) nextSettings.modeId = hit.modeId;
+  if (typeof hit.thinkingOptionId === 'string' && hit.thinkingOptionId) nextSettings.thinkingOptionId = hit.thinkingOptionId;
+  else delete nextSettings.thinkingOptionId;
   const hf = profileFeaturesOf(hit);
-  if (hf && nextSettings.features === undefined) nextSettings.features = hf;
+  if (hf) nextSettings.features = hf;
+  else delete nextSettings.features;
   return { updated: finalizeSettings(next, nextSettings), matchedProfile: hit };
 }
 
@@ -276,6 +278,7 @@ async function main() {
       if (cb) { apply(cb.updated); extraContext = `[tool-guard] Provider ${cb.fromPair} is in cooldown; failed over ${cb.fromRole} -> ${cb.toRole} (${cb.toPair}).`; }
       if ((/^\[(?:Pipeline|Slice)\]/i.test(String(updated.title || '').trim()) || updated.labels?.['pipeline.slice']) && updated.notifyOnFinish === false) {
         apply({ ...updated, notifyOnFinish: true });
+        extraContext = [extraContext, '[tool-guard] Enforced notifyOnFinish: true for tracked Slice dispatch.'].filter(Boolean).join('\n');
       }
 
       const workspaces = loadWorkspaces(paseoHome);

@@ -165,7 +165,8 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
   if (gDir) clearTaskGuard(gDir);
   if (cleanup && wtRaw && wtCwd !== originRoot) {
     const rmWt = runGit(originRoot, ['worktree', 'remove', wtCwd]);
-    const delBr = rmWt.status === 0 ? runGit(originRoot, ['branch', '-d', branch]) : { status: 1 };
+    const isMergedIntoBase = rmWt.status === 0 && runGit(originRoot, ['merge-base', '--is-ancestor', branch, baseBranch]).status === 0;
+    const delBr = isMergedIntoBase ? runGit(originRoot, ['branch', '-D', branch]) : { status: 1 };
     cleanupInfo = { removedWorktree: rmWt.status === 0, deletedBranch: delBr.status === 0 };
   }
   return { ok: true, branch, base: baseBranch, mergedSha: shipRes.data.merge?.mergedSha || null, archive: shipRes.data.merge?.archive || null, cleanup: cleanupInfo, ship: shipRes.data };
