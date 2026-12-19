@@ -1,5 +1,7 @@
 # SDD convergence design — contract checks vs. semantic review (2026-11-08)
 
+> **Status: Historical — superseded by [ADR-0015](../adr/0015-single-micro-slice-track-and-pruning-discipline.md).** Retired design note; current rules: `~/.claude/CLAUDE.md` + `skills/paseo-pipeline/SKILL.md`.
+
 Status: approved by the human on 2026-11-08 (bounded patch; no extra design round).
 Scope: `skills/paseo-pipeline` contract gate only. Non-normative for workflow; the workflow
 authority remains `skills/paseo-pipeline/SKILL.md`.

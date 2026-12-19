@@ -1,6 +1,6 @@
 # ADR-0006: Contract Authoring Isolation, Single-Source Verification & Unified Review
 
-- **Status:** Accepted (extends [ADR-0001](0001-single-source-and-shared-core.md), [ADR-0002](0002-progressive-contract-and-recon-routing.md), [ADR-0004](0004-enabling-harness-environment-and-context.md))
+- **Status:** Accepted (extends [ADR-0001](0001-single-source-and-shared-core.md), [ADR-0002](0002-progressive-contract-and-recon-routing.md), [ADR-0004](0004-enabling-harness-environment-and-context.md)); Tier 3 acceptance path partially superseded by [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md)
 - **Date:** 2026-11-21
 - **Scope:** `skills/paseo-pipeline/{SKILL.md,pipeline-run.mjs,brief.mjs,acceptance-sync.mjs,freeze-check.mjs,tier2-verify.mjs,lib/tasks.mjs,lib/roles.mjs,profiles-check.mjs,templates/*,openspec-schema/*}`, `docs/tier2-contract.md`
 

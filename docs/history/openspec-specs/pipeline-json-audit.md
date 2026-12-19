@@ -1,5 +1,7 @@
 # pipeline-json-audit Specification
 
+> **Status: Historical — retired by ADR-0015.** Archived from `openspec/specs/pipeline-json-audit/spec.md`; `profiles-check.mjs` and related tools are removed. Current rules: `~/.claude/CLAUDE.md` + `skills/paseo-pipeline/SKILL.md`.
+
 ## Purpose
 Give pipeline callers machine-readable results: `profiles-check.mjs --json` returns one JSON object a script can parse, and `pipeline-run.mjs install-hook` names every hook object its install displaces or replaces, so a human approving `--replace-hooks` sees what is lost.
 ## Requirements

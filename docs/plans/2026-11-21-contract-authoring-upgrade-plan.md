@@ -1,5 +1,7 @@
 # Paseo Pipeline Contract Authoring V2 Upgrade Plan
 
+> **Status: Historical — superseded by [ADR-0015](../adr/0015-single-micro-slice-track-and-pruning-discipline.md).** Retired plan kept for history; current rules: `~/.claude/CLAUDE.md` + `skills/paseo-pipeline/SKILL.md`.
+
 - **Date:** 2026-11-21
 - **Trigger:** Forensic root-cause analysis of `approval-hub` change `unified-approval-picker` (`2538b320` → `hanlin` `73c29f91`: `>2h`, `97+` turns, `93.8%` thinking tokens, `169k` auto-compaction wipeout, zero `specs/` persisted).
 - **Decisions Locked (Q1–Q12):** [ADR-0006](file:///Users/hobart/Codex/paseo-skills/docs/adr/0006-contract-authoring-isolation-and-single-source.md) and [ADR-0007](file:///Users/hobart/Codex/paseo-skills/docs/adr/0007-change-entropy-tier3-roi-and-anti-thrashing.md).

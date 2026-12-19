@@ -10,7 +10,7 @@ Production-grade agent skills for autonomous engineering delivery, multi-agent p
 
 | Skill | Directory | Description | Trigger |
 | :--- | :--- | :--- | :--- |
-| **Paseo Pipeline** | [`skills/paseo-pipeline`](skills/paseo-pipeline) | Industrial multi-agent engineering delivery pipeline. Integrates OpenSpec lifecycle, declarative contract gates, and automated merge verification. | `/paseo-pipeline`, 流水线交付 |
+| **Paseo Pipeline** | [`skills/paseo-pipeline`](skills/paseo-pipeline) | Single micro-slice delivery track: linked worktrees, 1-hop dispatch/land, `paseo-tier2` contract, risk gate + `1+1` review, 2 hard safety hooks, and the native `paseo-pipeline-control` daemon plugin. | `/paseo-pipeline`, 流水线交付 |
 | **Paseo UI (2.0)** | [`skills/paseo-ui`](skills/paseo-ui) | AI-Native frontend and UI/UX industrial delivery pipeline. Features dual-mode execution (7 Lite fast-paths + 6-stage Full pipeline), upstream vendor isolation, and strict baseline craft arbitration. | `/paseo-ui`, UI设计, 界面优化 |
 | **Ship** | [`skills/ship`](skills/ship) | One-command merge & push delivery skill: preflight, tiered verify, local/PR merge + rollback, and post-merge cleanup. | `/ship`, 合并到 main 并 push, merge and push |
 | **Tier 2 Handoff** | [`skills/tier2-handoff`](skills/tier2-handoff) | Delegation wrapper that fills the Tier 2 handoff brief, enforces the pre-dispatch check, and dispatches through `/paseo-handoff`. | `/tier2-handoff` |
@@ -60,11 +60,11 @@ npm install -g @accesslint/cli @accesslint/chrome playwright @playwright/cli
 ## 🛠️ Skill Highlights
 
 ### 1. `paseo-pipeline`
-- **Contract Freeze & Cache-First Briefs (`freeze-check.mjs`, `brief.mjs`, `repo-map`)**: Parses task DAGs (`paseo-pipeline` / `paseo-tier2`), enforces scenario mapping and scope isolation, and compiles 3-layer cache-first worker/reviewer briefs (`repo-map.md`, `baseline-facts.md`, 1-hop signatures).
-- **Continuous-Flow Supervisor (`pipeline-run.mjs execute`)**: Runs `auto | light | full` execution without wave barriers, performs 0-token pre-steer self-healing (dirty worktree auto-commit, dep hydration, `main` drift sync, `auto_fix_cmd`), and automates retry escalation & `--auto-final` verification.
-- **PreToolUse Sandbox & Location-Independent CLI**: Enforces per-task `Write scope`, immutable `ceshi` Red paths, read-only role locks (`chanpin`/`anchasi`), and Bash write-escape blocking via `paseo-task-guard.json`, while resolving repo state from any worktree via `git-common-dir` (plus local `workspaceId` auto-injection).
-- **Deterministic Gates (`merge-task`, `worker-check`, `tier2-ship`)**: Verifies provenance trailers, declared `Interface:` exports, fast Red-Proof (optional `--strict-oracle`), zero-test (`EMPTY_TEST_RUN`) & `SCEN-*` traceability, regression replay, and atomic Tier 2 `--ff-only` closure.
-- **Architecture Decisions**: See [`docs/adr/README.md`](docs/adr/README.md) (through ADR-0012) for the Enabling Harness architecture principles, decision history, and 5-question fitness gate.
+- **Single Micro-Slice Track**: `dispatch-slice` → `mcp__paseo__create_agent` → `tier2-verify` → `land-slice` (`--ff-only` onto the linked feature branch), or the same 1-hop flow through native plugin tools `slice_dispatch` / `slice_land` / `wave_status`. Disjoint slices are `<=5` source files in isolated linked worktrees with `paseo-task-guard.json` scope locks and RW-Scope dependency radar.
+- **Lean Contract & Review**: `paseo-tier2` OpenSpec schema (`specs/` + `tasks.md`), JIT `brief.mjs` handoff/reviewer/repair packets, `risk-scan.mjs` high-risk + test-oracle/caveat detection, independent heterogeneous `anchasi` review snapshots, and a bounded `1+1` review budget.
+- **Two Hard Safety Hooks**: `tool-guard-hook.mjs` (`PreToolUse`: write scope, read-only roles, built-in `Agent` review block, worker nested-spawn block, MCP/role alignment) and `tool-output-hook.mjs` (`PostToolUse`: output compaction, step budget, model-aware context watermark).
+- **Native Paseo Control Plugin**: `skills/paseo-pipeline/plugin` (`paseo-pipeline-control`) enforces cross-provider workspaces, concurrency caps, provider circuit-breaker failover, async merge train, and stalled-reviewer watchdog; run `npm ci --prefix skills/paseo-pipeline/plugin` before tests.
+- **Architecture Decisions**: Current entry point [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); decision record index [`docs/adr/README.md`](docs/adr/README.md) through ADR-0015; retired snapshots archived under [`docs/history/`](docs/history/).
 
 ### 2. `paseo-ui` (Paseo UI 2.0)
 - **Dual-Mode Execution**:

@@ -1,5 +1,7 @@
 # pipeline-delivery Specification
 
+> **Status: Historical — retired by ADR-0015.** Archived from `openspec/specs/pipeline-delivery/spec.md`; describes retired multi-task Tier 3 flow. Current rules: `~/.claude/CLAUDE.md` + `skills/paseo-pipeline/SKILL.md`.
+
 ## Purpose
 
 Deliver contract-driven changes through Paseo's native multi-agent workspaces and notifications, with Git as execution state. Pipeline applies only when frozen task graph has real concurrency (`maxWidth >= 2` and at least 4 tasks); other changes use Tier 2.

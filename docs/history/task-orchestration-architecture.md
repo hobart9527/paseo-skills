@@ -1,5 +1,7 @@
 # AI 研发任务编排、SDD 与 Enabling Harness 技术架构白皮书
 
+> **Status: Historical snapshot (2026-11) — superseded by [ADR-0015](../adr/0015-single-micro-slice-track-and-pruning-discipline.md).** 本文描述的多任务 Tier 3、`fanout`/`frontier`/`merge-task` 与 4 个软 Hook 已退役；现行运行规则只认 `~/.claude/CLAUDE.md`、[`skills/paseo-pipeline/SKILL.md`](../../skills/paseo-pipeline/SKILL.md)、[`docs/tier2-contract.md`](../tier2-contract.md) 与 [`docs/adr/README.md`](../adr/README.md)。
+
 > **文档定位**：本白皮书面向研发团队，系统阐述从全局提示词原则出发，贯穿 **Tier 0–3 分级任务执行机制、异构多 Agent 编排、SDD（规约驱动开发）工程实践、赋能型 Harness（Enabling Harness）**、**实证有效 vs. 过度设计复盘** 以及 **致命大坑解剖** 的完整架构与核心理念，便于团队深入理解、参考借鉴与渐进落地。
 
 ---

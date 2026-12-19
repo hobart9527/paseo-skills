@@ -1,6 +1,6 @@
 # ADR-0001: Single Source of Truth, Shared Execution Core & Unified CLI Facade
 
-- **Status:** Accepted (core consolidated in `feat/enabling-harness` atop `aba7238` / `e373d11`)
+- **Status:** Accepted (core consolidated in `feat/enabling-harness` atop `aba7238` / `e373d11`); amended by [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md)
 - **Date:** 2026-11-21
 - **Scope:** `skills/paseo-pipeline/lib/*`, `skills/paseo-pipeline/*.mjs`, `hooks/*`, `~/.claude/CLAUDE.md`, `~/.paseo/config.json`
 

@@ -1,5 +1,7 @@
 # Paseo Pipeline Tier 3 v2 Fast-Flow Upgrade Plan
 
+> **Status: Historical — superseded by [ADR-0015](../adr/0015-single-micro-slice-track-and-pruning-discipline.md).** Tier 3 v2 is retired; current rules: `~/.claude/CLAUDE.md` + `skills/paseo-pipeline/SKILL.md`.
+
 - **Date:** 2026-12-17
 - **Trigger:** Forensic root-cause analysis of `approval-hub` session `55a56210` (`submit-attachment-fact-chain`: 190m elapsed, `$118.98+` recorded Claude cost excl. Codex/Antigravity, only 3/8 P0 tasks merged; 89m spent on 105KB contract + R0, `executor.mjs` crashed at 600s and auto-committed under live `T-01`, `T-02` hit 3x Codex 503 + `ceshi→gaogong` serial bottleneck + 3 gate deadlocks).
 - **Decision Record:** [ADR-0014](../adr/0014-tier3-v2-fast-flow-architecture.md).

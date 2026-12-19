@@ -1,6 +1,6 @@
 # ADR-0011: Continuous Supervisor, Cache-First Briefs, and PreTool Boundaries
 
-- **Status:** Accepted
+- **Status:** Accepted; executor partially superseded by [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md)
 - **Date:** 2026-12-05
 - **Context:** Wave 1+2 telemetry across 750 live events revealed remaining execution friction and token waste: wave barriers stalling fast DAG branches behind slow siblings, dynamic headers busting cross-worker prefix caches, manual worktree `cd`/lookup/merge ceremony (`tier2-verify` -> `tier2-merge`), missing PreToolUse enforcement of frozen `Write scope` and `ceshi` immutability, LLM steer turns spent on deterministic faults (`dirty_worktree`, missing deps, `BASE_DRIFT`, `auto_fix_cmd`), slow `git worktree` shadow checkouts, and unchecked `Interface:` / zero-test passes.
 

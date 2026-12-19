@@ -1,6 +1,6 @@
 # ADR-0005: Lightweight Local Telemetry & 30-Day Self-Pruning Governance
 
-- **Status:** Accepted (landed in `feat/enabling-harness`: `lib/telemetry.mjs`, `pipeline-run.mjs report`)
+- **Status:** Accepted (landed in `feat/enabling-harness`: `lib/telemetry.mjs`, `pipeline-run.mjs report`); amended by [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md)
 - **Date:** 2026-11-21
 - **Scope:** `skills/paseo-pipeline/lib/telemetry.mjs`, `pipeline-run.mjs report`, `hooks/*.mjs`
 

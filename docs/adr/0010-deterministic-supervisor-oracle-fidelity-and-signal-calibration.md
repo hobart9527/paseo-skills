@@ -1,6 +1,6 @@
 # ADR-0010: Deterministic Execution Supervisor, Oracle Fidelity & Signal Calibration
 
-- **Status:** Accepted
+- **Status:** Accepted; executor/oracle-check partially superseded by [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md)
 - **Date:** 2026-12-04
 - **Context:** ADR-0001..0009 eliminated prompt bloat and hardened Tier 3 boundaries, yet 30-day live telemetry exposed three systemic bottlenecks: (1) high-friction false positives (`dirty_worktree` on scratch files, `large_file` prompts on small surgical edits, non-behavioral `risk-scan` hits, missing Paseo worktree `repo` attribution, and a 2MB `tool-guard` disk cache), (2) missing deterministic proof of test non-tautology (`TAUTOLOGICAL_ORACLE`) and signature-level upstream code context in `brief.mjs`, and (3) LLM-driven wave/steer orchestration instead of a deterministic state-machine supervisor, alongside no lightweight parallel path for `paseo-tier2`.
 

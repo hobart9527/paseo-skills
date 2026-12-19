@@ -1,6 +1,6 @@
 # ADR-0014: Tier 3 v2 Fast-Flow Architecture (Resilient Supervisor, Lean Contracts & Parallel Adversarial Verification)
 
-- **Status:** Accepted
+- **Status:** Accepted; partially superseded by [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md)
 - **Date:** 2026-12-17
 - **Drivers:** Forensic audit of `approval-hub` session `55a56210` (`submit-attachment-fact-chain`, 190m elapsed / $118.98+ recorded cost with only 3/8 P0 tasks merged) exposed seven systemic Tier 3 bottlenecks: (1) 89m front-loaded contract/R0 waterfall (105KB Markdown, cold-start `hanlin` re-reading 97 files after Phase A audit); (2) serial `Review: strict` (`ceshi` Red → `gaogong` Green) turning critical-path hubs into 60m+ waterfalls plus immutable-test deadlocks; (3) `lib/executor.mjs` falling through a hardcoded 600s `waitAgent` timeout to run `auto_commit_dirty` under a live running worker and crashing `STALLED`; (4) main-session 380K-token polling/heartbeat tax ($24); (5) `worker-check.mjs` reading stale local `tasks.md` instead of `integration/<change>` (`SCOPE_VIOLATION` split-brain) and untracked test artifacts deadlocking with `tool-guard`; (6) `LIVE_MODEL` ignoring `strict`/overhead costs and non-blocking oversized hub tasks starving 50% of the DAG; (7) zero provider circuit breaking on 503/quota faults.
 

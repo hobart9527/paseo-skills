@@ -1,6 +1,6 @@
 # ADR-0009: Tier 3 Boundary Hardening, ROI Fidelity & Acceptance Deduplication
 
-- **Status:** Accepted (landed across `hooks/{tool-guard-hook,tier-write-hook}.mjs`, `merge-task.mjs`, `freeze-check.mjs`, `acceptance-run.mjs`, `pipeline-run.mjs`, `brief.mjs`, `worker-check.mjs`, `lib/{review-record,roles,schedule,verify-policy,telemetry}.mjs`, `SKILL.md`, and `~/.claude/CLAUDE.md`)
+- **Status:** Accepted (landed across `hooks/{tool-guard-hook,tier-write-hook}.mjs`, `merge-task.mjs`, `freeze-check.mjs`, `acceptance-run.mjs`, `pipeline-run.mjs`, `brief.mjs`, `worker-check.mjs`, `lib/{review-record,roles,schedule,verify-policy,telemetry}.mjs`, `SKILL.md`, and `~/.claude/CLAUDE.md`); Tier 3 gates partially superseded by [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md)
 - **Date:** 2026-12-04
 - **Scope:** Cross-tier review boundary, orchestrator write isolation, cache hygiene, Tier 3 ROI/entropy routing, `static_check` oracle floor, `acceptance-run` deduplication, `1+1` hard budget enforcement
 

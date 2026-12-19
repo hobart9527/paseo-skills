@@ -1,5 +1,7 @@
 # D4 作者返工收敛设计（2026-11-08）
 
+> **Status: Historical — superseded by [ADR-0015](../adr/0015-single-micro-slice-track-and-pruning-discipline.md).** Retired design note; current rules: `~/.claude/CLAUDE.md` + `skills/paseo-pipeline/SKILL.md`.
+
 状态：已批准（2026-11-09），按 Tier 2 实施。非流程规范；流程唯一权威仍是 `skills/paseo-pipeline/SKILL.md`。
 
 ## 目标与证据
