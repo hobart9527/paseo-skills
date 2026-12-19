@@ -52,6 +52,13 @@ function countActiveBlocked(entries, mode, branch) {
   return blocked;
 }
 
+export function countActiveBlockedReviews({ cwd = process.cwd(), mode = 'tier2', branch = null, gitDirs = null } = {}) {
+  const root = path.resolve(cwd);
+  const dirs = gitDirs || [commonGitDir(root), gitDirOf(root)];
+  const activeBranch = branch !== null ? branch : (runGit(root, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim() || null);
+  return countActiveBlocked(readReviewLedger(dirs), String(mode || 'tier2').trim().toLowerCase(), activeBranch);
+}
+
 export function recordReview({
   cwd = process.cwd(), mode = 'tier2', verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false,
 } = {}) {

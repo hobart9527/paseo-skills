@@ -15,12 +15,17 @@ delete env.NODE_TEST_CONTEXT;
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const runCli = (cwd, ...args) => spawnSync('node', [PIPELINE_RUN, ...args], { cwd, env, encoding: 'utf8' });
 
-test('proveVerifyCommand rejects no-op/masked commands and accepts real test runners', () => {
+test('proveVerifyCommand rejects arbitrary/no-op/masked commands and accepts real test runners', () => {
   assert.equal(proveVerifyCommand('').ok, false);
+  assert.equal(proveVerifyCommand('pwd').ok, false);
+  assert.equal(proveVerifyCommand('ls -la').ok, false);
   assert.equal(proveVerifyCommand('echo ok').ok, false);
   assert.equal(proveVerifyCommand('true && :').ok, false);
   assert.equal(proveVerifyCommand('node --test || true').ok, false);
+  assert.equal(proveVerifyCommand('node --test test/a.test.mjs; pwd').ok, false);
   assert.equal(proveVerifyCommand('node --test test/a.test.mjs').ok, true);
+  assert.equal(proveVerifyCommand('npm test').ok, true);
+  assert.equal(proveVerifyCommand('bash skills/paseo-pipeline/install.sh --dry-run').ok, true);
 });
 
 test('discoverPackageVerifyCommands resolves package.json test scripts', (t) => {
@@ -62,15 +67,30 @@ test('end-to-end: risky diff requires review signoff, enforces 1+1 budget, and d
   const mBlocked = runCli(wt, 'tier2-merge', 'feat/auth-fix', '--base', 'main', '--json');
   assert.notEqual(mBlocked.status, 0);
 
-  // 2) Record 2 BLOCKED rounds -> 3rd non-HUMAN_ACCEPT review blocked by 1+1 budget
+  // 2) Record 2 BLOCKED rounds -> 3rd non-HUMAN_ACCEPT review blocked by 1+1 budget, AND auto-review refuses to dispatch on next commit
   assert.equal(runCli(wt, 'record-review', '--mode', 'tier2', '--verdict', 'BLOCKED', '--reviewer', 'anchasi-1', '--sha', tip, '--reason', 'r1').status, 0);
   assert.equal(runCli(wt, 'record-review', '--mode', 'tier2', '--verdict', 'BLOCKED', '--reviewer', 'anchasi-1', '--sha', tip, '--reason', 'r2').status, 0);
   const b3 = runCli(wt, 'record-review', '--mode', 'tier2', '--verdict', 'PASS', '--reviewer', 'anchasi-1', '--sha', tip);
   assert.notEqual(b3.status, 0);
   assert.match(b3.stderr, /1\+1 budget/);
 
+  fs.writeFileSync(path.join(wt, 'src/auth/token.mjs'), 'export const verifyToken = (s) => typeof s === "string" && s.trim().length > 0;\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'fix(auth): trim token');
+  const tip2 = git(wt, 'rev-parse', 'HEAD');
+  const markerFile = path.join(tmp, 'should-not-run.flag');
+  const autoBlocked = spawnSync('node', [PIPELINE_RUN, 'tier2-verify', 'main', '--auto-verify', '--auto-review', '--json'], {
+    cwd: wt, encoding: 'utf8', env: { ...env, PIPELINE_AUTO_REVIEW_CMD: `touch ${JSON.stringify(markerFile)} && echo PASS` },
+  });
+  assert.equal(autoBlocked.status, 0, autoBlocked.stderr + autoBlocked.stdout);
+  const autoData = JSON.parse(autoBlocked.stdout);
+  assert.equal(autoData.verdict, 'REVIEW_REQUIRED');
+  assert.equal(autoData.autoReview?.ok, false);
+  assert.match(autoData.autoReview?.error || '', /1\+1 budget/);
+  assert.equal(fs.existsSync(markerFile), false, 'auto-review must not dispatch reviewer after 1+1 budget exhaustion');
+
   // 3) HUMAN_ACCEPT overrides exhausted budget -> tier2-verify PASS -> main drifts -> tier2-merge syncs drift, verifies, and --ff-only merges
-  assert.equal(runCli(wt, 'record-review', '--mode', 'tier2', '--verdict', 'HUMAN_ACCEPT', '--sha', tip, '--reason', 'accepted').status, 0);
+  assert.equal(runCli(wt, 'record-review', '--mode', 'tier2', '--verdict', 'HUMAN_ACCEPT', '--sha', tip2, '--reason', 'accepted').status, 0);
   const v2 = runCli(wt, 'tier2-verify', 'main', '--auto-verify', '--json');
   assert.equal(v2.status, 0, v2.stderr + v2.stdout);
   assert.equal(JSON.parse(v2.stdout).verdict, 'PASS');

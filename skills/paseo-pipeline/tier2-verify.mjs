@@ -10,7 +10,7 @@ import { filterDirtyPorcelain, walkFiles } from './lib/paths.mjs';
 import { proveVerifyCommand, isBroadVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest } from './lib/verify-runner.mjs';
 import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
-import { findReviewSignoff, isSignoffOnlyDescendant, recordReview } from './lib/review-record.mjs';
+import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews } from './lib/review-record.mjs';
 
 const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 const SCHEMA = {
@@ -166,34 +166,39 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   let autoReview = null;
 
   if (verdict === 'REVIEW_REQUIRED' && parsed.options['auto-review'] && !workingTreeMode) {
-    const [{ ensureLocalWorkspace, dispatchPaseoAgent, waitPaseoAgent, getPaseoAgentLogs, parseAutoReviewOutput }, { runBrief }] = await Promise.all([import('./lib/paseo.mjs'), import('./brief.mjs')]);
-    const briefRes = await runBrief(['tier2-review', ...(currentChangeName ? ['--change', currentChangeName] : []), '--base', base, '--repo', ctx.root, '--json'], { cwd: ctx.root, quiet: true });
-    const briefPrompt = briefRes.data?.prompt || `Review ${ctx.branch || tip} against ${base} at ${ctx.root} and return PASS or BLOCKED.`;
-    let [rawText, reviewerId, dispatchErr] = ['', 'anchasi-auto', null];
-    if (process.env.PIPELINE_AUTO_REVIEW_CMD) {
-      const r = spawnSync('sh', ['-c', process.env.PIPELINE_AUTO_REVIEW_CMD], { cwd: ctx.root, encoding: 'utf8', input: briefPrompt, env: { ...process.env, PIPELINE_REVIEW_SHA: tip, PIPELINE_REVIEW_BASE: base, PIPELINE_REVIEW_CWD: ctx.root } });
-      if (r.status !== 0) dispatchErr = (r.stderr || `exit ${r.status}`).trim();
-      rawText = (r.stdout || '').trim();
-      if (process.env.PIPELINE_AUTO_REVIEW_ID) reviewerId = process.env.PIPELINE_AUTO_REVIEW_ID;
+    const priorBlocked = countActiveBlockedReviews({ cwd: ctx.root, mode: 'tier2', branch: ctx.branch || null });
+    if (priorBlocked >= 2) {
+      autoReview = { ok: false, reviewer: 'anchasi-auto', verdict: null, error: `TIER2 review 1+1 budget (max 2 BLOCKED rounds) exhausted (${priorBlocked} prior BLOCKED verdicts); escalate to human for HUMAN_ACCEPT or abort` };
     } else {
-      const ws = ensureLocalWorkspace(ctx.root, { title: `tier2-review ${ctx.branch || tip.slice(0, 7)}` });
-      const disp = ws.ok ? dispatchPaseoAgent({ role: 'anchasi', title: `[Review] tier2 ${ctx.branch || tip.slice(0, 7)}`, prompt: briefPrompt, workspaceId: ws.workspaceId, cwd: ctx.root, labels: { 'pipeline.role': 'anchasi' } }) : null;
-      if (!ws.ok) dispatchErr = ws.error;
-      else if (!disp.ok) dispatchErr = disp.error;
-      else {
-        reviewerId = disp.agentId;
-        const waited = waitPaseoAgent(disp.agentId, { timeoutSeconds: Math.min(600, Math.max(60, Math.round(timeout / 1000))) });
-        if (!waited.ok) dispatchErr = waited.error || waited.message;
-        rawText = getPaseoAgentLogs(disp.agentId, { tail: 20, filter: 'text' }).lastText || waited.message || '';
+      const [{ ensureLocalWorkspace, dispatchPaseoAgent, waitPaseoAgent, getPaseoAgentLogs, parseAutoReviewOutput }, { runBrief }] = await Promise.all([import('./lib/paseo.mjs'), import('./brief.mjs')]);
+      const briefRes = await runBrief(['tier2-review', ...(currentChangeName ? ['--change', currentChangeName] : []), '--base', base, '--repo', ctx.root, '--json'], { cwd: ctx.root, quiet: true });
+      const briefPrompt = briefRes.data?.prompt || `Review ${ctx.branch || tip} against ${base} at ${ctx.root} and return PASS or BLOCKED.`;
+      let [rawText, reviewerId, dispatchErr] = ['', 'anchasi-auto', null];
+      if (process.env.PIPELINE_AUTO_REVIEW_CMD) {
+        const r = spawnSync('sh', ['-c', process.env.PIPELINE_AUTO_REVIEW_CMD], { cwd: ctx.root, encoding: 'utf8', input: briefPrompt, env: { ...process.env, PIPELINE_REVIEW_SHA: tip, PIPELINE_REVIEW_BASE: base, PIPELINE_REVIEW_CWD: ctx.root } });
+        if (r.status !== 0) dispatchErr = (r.stderr || `exit ${r.status}`).trim();
+        rawText = (r.stdout || '').trim();
+        if (process.env.PIPELINE_AUTO_REVIEW_ID) reviewerId = process.env.PIPELINE_AUTO_REVIEW_ID;
+      } else {
+        const ws = ensureLocalWorkspace(ctx.root, { title: `tier2-review ${ctx.branch || tip.slice(0, 7)}` });
+        const disp = ws.ok ? dispatchPaseoAgent({ role: 'anchasi', title: `[Review] tier2 ${ctx.branch || tip.slice(0, 7)}`, prompt: briefPrompt, workspaceId: ws.workspaceId, cwd: ctx.root, labels: { 'pipeline.role': 'anchasi' } }) : null;
+        if (!ws.ok) dispatchErr = ws.error;
+        else if (!disp.ok) dispatchErr = disp.error;
+        else {
+          reviewerId = disp.agentId;
+          const waited = waitPaseoAgent(disp.agentId, { timeoutSeconds: Math.min(600, Math.max(60, Math.round(timeout / 1000))) });
+          if (!waited.ok) dispatchErr = waited.error || waited.message;
+          rawText = getPaseoAgentLogs(disp.agentId, { tail: 20, filter: 'text' }).lastText || waited.message || '';
+        }
       }
+      const parsedRev = parseAutoReviewOutput(rawText, reviewerId);
+      reviewerId = parsedRev.reviewerId;
+      if (!dispatchErr && ['PASS', 'BLOCKED', 'INCOMPLETE'].includes(parsedRev.verdict)) {
+        recordReview({ cwd: ctx.root, mode: 'tier2', verdict: parsedRev.verdict, reviewer: reviewerId, sha: tip, changeDir: changeDir || undefined, reason: parsedRev.reason || undefined, writeReviewMd: Boolean(changeDir) });
+        autoReview = { ok: true, reviewer: reviewerId, verdict: parsedRev.verdict, reason: parsedRev.reason || '' };
+        ({ reviewSignoff, reviewBlocked, reviewSatisfied, ok, verdict } = evalReview());
+      } else autoReview = { ok: false, reviewer: reviewerId, verdict: parsedRev.verdict, error: dispatchErr || `unparseable reviewer verdict: ${rawText.slice(0, 120)}` };
     }
-    const parsedRev = parseAutoReviewOutput(rawText, reviewerId);
-    reviewerId = parsedRev.reviewerId;
-    if (!dispatchErr && ['PASS', 'BLOCKED', 'INCOMPLETE'].includes(parsedRev.verdict)) {
-      recordReview({ cwd: ctx.root, mode: 'tier2', verdict: parsedRev.verdict, reviewer: reviewerId, sha: tip, changeDir: changeDir || undefined, reason: parsedRev.reason || undefined, writeReviewMd: Boolean(changeDir) });
-      autoReview = { ok: true, reviewer: reviewerId, verdict: parsedRev.verdict, reason: parsedRev.reason || '' };
-      ({ reviewSignoff, reviewBlocked, reviewSatisfied, ok, verdict } = evalReview());
-    } else autoReview = { ok: false, reviewer: reviewerId, verdict: parsedRev.verdict, error: dispatchErr || `unparseable reviewer verdict: ${rawText.slice(0, 120)}` };
   }
 
   const nextActions = verdict === 'REVIEW_REQUIRED' ? [{

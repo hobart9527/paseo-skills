@@ -296,6 +296,17 @@ async function main() {
       const targetDir = wsHit && (wsHit.worktreeRoot || wsHit.cwd) ? realOr(wsHit.worktreeRoot || wsHit.cwd) : (hookCwd ? realOr(hookCwd) : null);
       const conflict = assessWorktreeConcurrency(targetDir, { isWriter: !callIsReadOnly, isReviewer: callIsReviewer, paseoHomeFn: paseoHome });
       if (conflict) return deny(conflict);
+      if (callIsReviewer && targetDir) {
+        const revWt = inspectWorktreeAt(targetDir);
+        if (revWt) {
+          const { countActiveBlockedReviews } = await import('../lib/review-record.mjs');
+          const revBranch = readWorktreeBranch(revWt.gitDir);
+          const blockedRounds = countActiveBlockedReviews({ cwd: revWt.wtRoot, mode: 'tier2', branch: revBranch, gitDirs: [revWt.commonDir, revWt.gitDir] });
+          if (blockedRounds >= 2) {
+            return deny(`[tool-guard] Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on ${revBranch || 'detached'} (${blockedRounds} recorded BLOCKED verdicts). Escalate unresolved blockers verbatim to the user for HUMAN_ACCEPT or fix/abort instead of dispatching a 3rd reviewer.`);
+          }
+        }
+      }
     }
   }
 
