@@ -64,24 +64,6 @@ function runPaseoJson(args, timeout = 10_000) {
   return { ok: !res.error && res.status === 0, status: res.status ?? 1, res, data: tryJson(res.stdout), detail: (res.stderr || res.error?.message || res.stdout || '').trim() };
 }
 
-export function listAgents() {
-  const r = runPaseoJson(['ls', '--all', '--json']);
-  if (!r.ok) return { error: 'cannot resolve agent provider/model from `paseo ls --all --json`' };
-  return Array.isArray(r.data) ? { agents: r.data } : { error: 'invalid JSON from `paseo ls --all --json`' };
-}
-
-export function inspectAgent(agentId, { timeout = 10_000 } = {}) {
-  const r = runPaseoJson(['inspect', agentId, '--json'], timeout);
-  return r.ok && r.data && typeof r.data === 'object' && !Array.isArray(r.data) ? r.data : null;
-}
-
-export function listPaseoAgents({ label = null, timeout = 10_000 } = {}) {
-  const args = ['ls', '--global', '--background', ...(label ? ['--label', label] : []), '--json'];
-  const r = runPaseoJson(args, timeout);
-  if (!r.ok) return { error: `cannot read Paseo state (\`paseo ${args.join(' ')}\`)` };
-  return Array.isArray(r.data) ? { agents: r.data } : { error: 'invalid Paseo agent list' };
-}
-
 export function listPaseoWorkspaces({ timeout = 10_000 } = {}) {
   const r = runPaseoJson(['workspace', 'ls', '--background', '--json'], timeout);
   if (!r.ok) return { error: `cannot read Paseo workspaces${r.detail ? `: ${r.detail}` : ''}` };
@@ -139,15 +121,6 @@ export function getPaseoAgentLogs(id, { tail = 20, filter = 'text', timeout = 10
   const entries = Array.isArray(r.data) ? r.data : (Array.isArray(r.data?.entries) ? r.data.entries : String(r.res.stdout || '').split('\n').map(tryJson).filter(Boolean));
   const parts = entries.map((e) => (typeof e === 'string' ? e : (e?.text ?? e?.message ?? e?.content ?? ''))).filter((t) => typeof t === 'string' && t.trim());
   return { ok: true, entries, lastText: parts.at(-1) || parts.join('\n') };
-}
-
-export function sendPaseoPrompt(id, prompt, { behavior = null, wait = false, timeout = 30_000 } = {}) {
-  const f = path.join(os.tmpdir(), `paseo-send-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
-  fs.writeFileSync(f, String(prompt || ''), 'utf8');
-  try {
-    const r = runPaseoJson(['send', id, '--prompt-file', f, ...(behavior ? ['--behavior', behavior] : []), ...(wait ? [] : ['--no-wait']), '--json'], timeout);
-    return !r.ok || !r.data ? { ok: false, agentId: id, error: r.detail || 'paseo send failed' } : { ok: true, agentId: r.data.agentId || id, status: r.data.status, message: r.data.message || '', data: r.data };
-  } finally { try { fs.rmSync(f, { force: true }); } catch {} }
 }
 
 export const isProviderFaultText = (text) => PROVIDER_FAULT_RE.test(String(text || ''));

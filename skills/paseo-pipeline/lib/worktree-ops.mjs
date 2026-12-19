@@ -15,30 +15,6 @@ export const parseOrFail = (schema, argv) => { try { return parseOptions(argv, s
 export const relInside = (base, target) => { const r = path.relative(base, target).split(path.sep).join('/'); return !r || r.startsWith('..') || path.isAbsolute(r) ? null : r; };
 export const shaOf = (cwd, ref) => runGit(cwd, ['rev-parse', ref]).stdout.trim();
 export const headBranchOf = (cwd) => runGit(cwd, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
-export const logHydration = (h) => { if (h) console.log(`hydration: attempted=${h.attempted}${h.tool ? ` tool=${h.tool} ok=${h.ok}` : ` reason=${h.skippedReason}`}`); };
-
-function copyTsBuildInfoCaches(pRoot, wtReal) {
-  let copied = 0;
-  const skip = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', '.next']);
-  const walk = (relDir, depth) => {
-    if (depth > 3) return;
-    let entries;
-    try { entries = fs.readdirSync(relDir ? path.join(pRoot, relDir) : pRoot, { withFileTypes: true }); } catch { return; }
-    for (const ent of entries) {
-      if (skip.has(ent.name)) continue;
-      const rel = relDir ? `${relDir}/${ent.name}` : ent.name;
-      if (ent.isDirectory()) walk(rel, depth + 1);
-      else if (ent.isFile() && ent.name.endsWith('.tsbuildinfo')) {
-        const dest = path.join(wtReal, rel);
-        if (!fs.existsSync(dest)) {
-          try { fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.copyFileSync(path.join(pRoot, rel), dest); copied += 1; } catch {}
-        }
-      }
-    }
-  };
-  walk('', 0);
-  return copied;
-}
 
 export function hydrateWorktree(wt, { allowSymlink = true } = {}) {
   const runCmd = (cmd, args, tool) => {
@@ -74,8 +50,7 @@ export function hydrateWorktree(wt, { allowSymlink = true } = {}) {
               excludedInGitInfo = true;
             } catch {}
           }
-          const buildCachesCopied = copyTsBuildInfoCaches(pRoot, wtReal);
-          return { attempted: true, tool: 'symlink', ok: true, durationMs: Date.now() - t0, excludedInGitInfo, ...(buildCachesCopied ? { buildCachesCopied } : {}) };
+          return { attempted: true, tool: 'symlink', ok: true, durationMs: Date.now() - t0, excludedInGitInfo };
         } catch {}
       }
     }

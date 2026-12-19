@@ -4,14 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { runGit } from './git.mjs';
-import { realOrResolved, isTestPath, FIXTURE_DIR, isEphemeralScratch, filterDirtyPorcelain, EXEMPT, walkFiles } from './paths.mjs';
+import { realOrResolved, isTestPath, FIXTURE_DIR, isEphemeralScratch, filterDirtyPorcelain, EXEMPT } from './paths.mjs';
 import { readJsonObject, normalizeRelPath } from './hook-core.mjs';
 import { missingDependency, dependencyMessage } from './toolchain.mjs';
 import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
 
-const RUNNABLE_TEST_FILE_RE = /\.(?:test|spec|e2e)\.(?:[cm]?[jt]sx?)$|(?:^|\/)test_[^/]*\.py$|(?:^|\/)[^/]+_test\.py$|(?:^|\/)[^/]+_test\.go$/i;
+const RUNNABLE_TEST_RE = /\.(?:test|spec|e2e)\.(?:[cm]?[jt]sx?)$|(?:^|\/)test_[^/]*\.py$|(?:^|\/)[^/]+_test\.py$|(?:^|\/)[^/]+_test\.go$/i;
 const FAILURE_DIGEST_RE = /(?:✖|✗|\bFAIL(?:ED)?\b|AssertionError|TypeError|ReferenceError|SyntaxError|\bError:|error TS\d+|---\s*FAIL:|Traceback|panic:)/i;
-const SKIP_TEST_WALK_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', '.next', 'fixtures']);
 const TRIVIAL_VERIFY_RE = /^(?:true|:|echo\b|printf\b|exit\s+0)\b/i;
 const BROAD_VERIFY_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\s|$)|(?:bash|sh)\s+\S*run-all\.sh(?:\s|$)|pytest(?:\s+-q)?$|go\s+test\s+\.\/\.\.\.$|cargo\s+test$|make\s+test$)/i;
 
@@ -19,12 +18,8 @@ export function proveVerifyCommand(raw) {
   const command = String(raw || '').replace(/^`(.+)`$/, '$1').trim();
   if (!command) return { ok: false, command, reason: 'empty Verify command' };
   const segs = command.split(/\s*(?:&&|;)\s*/).map((s) => s.trim()).filter(Boolean);
-  if (!segs.length || segs.every((s) => TRIVIAL_VERIFY_RE.test(s))) {
-    return { ok: false, command, reason: 'trivial no-op Verify command (echo/true/exit 0)' };
-  }
-  if (/\|\|\s*(?:true|:|exit\s+0)\b/.test(command)) {
-    return { ok: false, command, reason: 'Verify masks failures with `|| true`' };
-  }
+  if (!segs.length || segs.every((s) => TRIVIAL_VERIFY_RE.test(s))) return { ok: false, command, reason: 'trivial no-op Verify command (echo/true/exit 0)' };
+  if (/\|\|\s*(?:true|:|exit\s+0)\b/.test(command)) return { ok: false, command, reason: 'Verify masks failures with `|| true`' };
   return { ok: true, command };
 }
 
@@ -33,48 +28,35 @@ export const isBroadVerifyCommand = (command) => BROAD_VERIFY_RE.test(String(com
 export function worktreeFingerprint(cwd, { ephemeralPaths = [] } = {}) {
   const res = runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']);
   if (res.status !== 0) return null;
-  if (!Array.isArray(ephemeralPaths) || !ephemeralPaths.length) return res.stdout;
-  return filterDirtyPorcelain(res.stdout, { ephemeralPaths }).dirtyText;
+  return Array.isArray(ephemeralPaths) && ephemeralPaths.length ? filterDirtyPorcelain(res.stdout, { ephemeralPaths }).dirtyText : res.stdout;
 }
 
 export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capture = true, streamToStdout = false, maxBytes = 1024 * 1024, extraEnv = null } = {}) {
   return new Promise((resolve) => {
     const childEnv = { ...process.env, ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}) };
     delete childEnv.NODE_TEST_CONTEXT;
-    const child = spawn('/bin/bash', ['-c', `set -o pipefail; ${command}`], {
-      cwd, env: childEnv, detached: true, stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
-    });
+    const child = spawn('/bin/bash', ['-c', `set -o pipefail; ${command}`], { cwd, env: childEnv, detached: true, stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
     const [outChunks, errChunks] = [[], []];
     let [totalBytes, timedOut, overflow, error] = [0, false, false, null];
-
-    const killTree = (sig = 'SIGKILL') => {
-      try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch {} }
-    };
+    const killTree = (sig = 'SIGKILL') => { try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch {} } };
     const timer = setTimeout(() => { timedOut = true; killTree('SIGTERM'); setTimeout(() => killTree('SIGKILL'), 2000).unref(); }, timeout);
 
     if (capture) {
       const append = (chunks, buf) => {
         if (streamToStdout && totalBytes <= maxBytes) process.stdout.write(buf);
-        chunks.push(buf);
-        totalBytes += buf.length;
+        chunks.push(buf); totalBytes += buf.length;
         if (totalBytes > maxBytes) { overflow = true; killTree('SIGKILL'); }
       };
-      child.stdout.on('data', (chunk) => append(outChunks, chunk));
-      child.stderr.on('data', (chunk) => append(errChunks, chunk));
+      child.stdout.on('data', (c) => append(outChunks, c));
+      child.stderr.on('data', (c) => append(errChunks, c));
     }
-
     child.on('error', (err) => { error = err.message; });
     child.on('close', (status, signal) => {
       clearTimeout(timer);
-      const stdout = Buffer.concat(outChunks).toString('utf8');
-      const stderr = Buffer.concat(errChunks).toString('utf8');
+      const [stdout, stderr] = [Buffer.concat(outChunks).toString('utf8'), Buffer.concat(errChunks).toString('utf8')];
       const output = `${stdout}${stderr}`;
       const missing = status !== 0 ? missingDependency(output, cwd) : null;
-      resolve({
-        status, signal, timedOut, overflow, error,
-        stdout: stdout.slice(0, maxBytes), stderr: stderr.slice(0, maxBytes), output,
-        missingDependency: missing, missingMessage: missing ? dependencyMessage(missing, cwd) : null,
-      });
+      resolve({ status, signal, timedOut, overflow, error, stdout: stdout.slice(0, maxBytes), stderr: stderr.slice(0, maxBytes), output, missingDependency: missing, missingMessage: missing ? dependencyMessage(missing, cwd) : null });
     });
   });
 }
@@ -82,76 +64,43 @@ export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capt
 export function parseTestOutput(output) {
   const raw = String(output || '');
   if (!raw.trim()) return null;
-  let framework = null;
-  let [total, passed, failed, skipped, todo] = [0, 0, 0, 0, 0];
-
-  const ntTests = raw.match(/^(?:ℹ\s*|#\s+)tests\s+(\d+)\s*$/m);
-  if (ntTests) {
-    framework = 'node:test';
-    const num = (re) => Number(raw.match(re)?.[1] ?? 0);
-    total = Number(ntTests[1]);
-    passed = num(/^(?:ℹ\s*|#\s+)pass\s+(\d+)\s*$/m);
-    failed = num(/^(?:ℹ\s*|#\s+)fail\s+(\d+)\s*$/m);
-    skipped = num(/^(?:ℹ\s*|#\s+)skipped\s+(\d+)\s*$/m);
-    todo = num(/^(?:ℹ\s*|#\s+)todo\s+(\d+)\s*$/m);
-  } else {
-    const vj = raw.match(/Tests:\s*(?:(\d+)\s+failed,\s*)?(?:(\d+)\s+skipped,\s*)?(\d+)\s+passed,\s*(\d+)\s+total/i)
-      || raw.match(/Tests\s+(?:(\d+)\s+failed\s*\|\s*)?(?:(\d+)\s+skipped\s*\|\s*)?(\d+)\s+passed\s*\((\d+)\)/i);
-    if (vj) {
-      framework = 'vitest/jest';
-      failed = Number(vj[1] ?? 0); skipped = Number(vj[2] ?? 0); passed = Number(vj[3] ?? 0); total = Number(vj[4] ?? (passed + failed + skipped));
-    } else if (/^collected\s+(\d+)\s+items?/m.test(raw) || /==+\s*\d+\s+(?:passed|failed|skipped|no tests ran)\b/m.test(raw)) {
-      framework = 'pytest';
-      passed = Number(raw.match(/\b(\d+)\s+passed\b/i)?.[1] ?? 0);
-      failed = Number(raw.match(/\b(\d+)\s+failed\b/i)?.[1] ?? 0);
-      skipped = Number(raw.match(/\b(\d+)\s+skipped\b/i)?.[1] ?? 0);
-      total = Number(raw.match(/^collected\s+(\d+)\s+items?/m)?.[1] ?? (passed + failed + skipped));
-    } else if (/---\s+(?:PASS|FAIL|SKIP):\s+\S+/m.test(raw) || /\[no test files\]/m.test(raw)) {
-      framework = 'go test';
-      passed = (raw.match(/^---\s+PASS:/gm) || []).length;
-      failed = (raw.match(/^---\s+FAIL:/gm) || []).length;
-      skipped = (raw.match(/^---\s+SKIP:/gm) || []).length;
-      total = passed + failed + skipped;
-    }
+  const num = (re) => Number(raw.match(re)?.[1] ?? 0);
+  const nt = raw.match(/^(?:ℹ\s*|#\s+)tests\s+(\d+)\s*$/m);
+  if (nt) {
+    const total = Number(nt[1]);
+    return { framework: 'node:test', total, passed: num(/^(?:ℹ\s*|#\s+)pass\s+(\d+)\s*$/m), failed: num(/^(?:ℹ\s*|#\s+)fail\s+(\d+)\s*$/m), skipped: num(/^(?:ℹ\s*|#\s+)skipped\s+(\d+)\s*$/m), todo: num(/^(?:ℹ\s*|#\s+)todo\s+(\d+)\s*$/m), empty: total === 0 };
   }
-  return framework ? { framework, total, passed, failed, skipped, todo, empty: total === 0 } : null;
-}
-
-function truncateUtf8Line(line, budgetBytes) {
-  if (budgetBytes <= 0) return '';
-  const buf = Buffer.from(line, 'utf8');
-  if (buf.length <= budgetBytes) return line;
-  const suffix = budgetBytes > 12 ? '...' : '';
-  return `${buf.subarray(0, Math.max(1, budgetBytes - Buffer.byteLength(suffix, 'utf8'))).toString('utf8').replace(/�+$/, '')}${suffix}`;
+  const vj = raw.match(/Tests:\s*(?:(\d+)\s+failed,\s*)?(?:(\d+)\s+skipped,\s*)?(\d+)\s+passed,\s*(\d+)\s+total/i) || raw.match(/Tests\s+(?:(\d+)\s+failed\s*\|\s*)?(?:(\d+)\s+skipped\s*\|\s*)?(\d+)\s+passed\s*\((\d+)\)/i);
+  if (vj) {
+    const [failed, skipped, passed] = [Number(vj[1] ?? 0), Number(vj[2] ?? 0), Number(vj[3] ?? 0)];
+    const total = Number(vj[4] ?? (passed + failed + skipped));
+    return { framework: 'vitest/jest', total, passed, failed, skipped, todo: 0, empty: total === 0 };
+  }
+  if (/^collected\s+(\d+)\s+items?/m.test(raw) || /==+\s*\d+\s+(?:passed|failed|skipped|no tests ran)\b/m.test(raw)) {
+    const [passed, failed, skipped] = [num(/\b(\d+)\s+passed\b/i), num(/\b(\d+)\s+failed\b/i), num(/\b(\d+)\s+skipped\b/i)];
+    const total = Number(raw.match(/^collected\s+(\d+)\s+items?/m)?.[1] ?? (passed + failed + skipped));
+    return { framework: 'pytest', total, passed, failed, skipped, todo: 0, empty: total === 0 };
+  }
+  if (/---\s+(?:PASS|FAIL|SKIP):\s+\S+/m.test(raw) || /\[no test files\]/m.test(raw)) {
+    const [passed, failed, skipped] = [(raw.match(/^---\s+PASS:/gm) || []).length, (raw.match(/^---\s+FAIL:/gm) || []).length, (raw.match(/^---\s+SKIP:/gm) || []).length];
+    return { framework: 'go test', total: passed + failed + skipped, passed, failed, skipped, todo: 0, empty: passed + failed + skipped === 0 };
+  }
+  return null;
 }
 
 export function extractFailureDigest(output, { maxLines = 15, maxBytes = 2048 } = {}) {
   const raw = String(output || '');
   if (!raw.trim()) return '';
-  const lines = raw.split(/\r?\n/);
-  const kept = [];
-  const seen = new Set();
+  const [lines, kept, seen] = [raw.split(/\r?\n/), [], new Set()];
   let usedBytes = 0;
-
   const tryPush = (line) => {
     const cleaned = line.trimEnd();
-    if (!cleaned.trim()) return false;
-    if (seen.has(cleaned)) return true;
-    if (kept.length >= maxLines) return false;
-    const sep = kept.length ? 1 : 0;
-    const cost = Buffer.byteLength(cleaned, 'utf8') + sep;
-    if (usedBytes + cost > maxBytes) {
-      const rem = maxBytes - usedBytes - sep;
-      if (rem > 0 && (kept.length === 0 || rem >= 64)) {
-        const clipped = truncateUtf8Line(cleaned, rem);
-        if (clipped && !seen.has(clipped)) { seen.add(clipped); kept.push(clipped); usedBytes += Buffer.byteLength(clipped, 'utf8') + sep; }
-      }
-      return false;
-    }
+    if (!cleaned.trim() || seen.has(cleaned) || kept.length >= maxLines) return !cleaned.trim() || seen.has(cleaned);
+    const cost = Buffer.byteLength(cleaned, 'utf8') + (kept.length ? 1 : 0);
+    if (usedBytes + cost > maxBytes) return false;
     seen.add(cleaned); kept.push(cleaned); usedBytes += cost;
     return true;
   };
-
   for (let i = 0; i < lines.length; i += 1) {
     if (!FAILURE_DIGEST_RE.test(lines[i])) continue;
     if (!tryPush(lines[i])) break;
@@ -170,9 +119,7 @@ export async function runVerifyCommand(command, { cwd = process.cwd(), timeout =
   try {
     tmpVerifyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-verify-'));
     extraEnv.PASEO_TEST_TMPDIR = tmpVerifyDir;
-    for (const [k, v] of Object.entries(harnessCfg?.verify?.env || {})) {
-      extraEnv[k] = String(v).replace(/\$\{PASEO_TEST_TMPDIR\}/g, tmpVerifyDir);
-    }
+    for (const [k, v] of Object.entries(harnessCfg?.verify?.env || {})) extraEnv[k] = String(v).replace(/\$\{PASEO_TEST_TMPDIR\}/g, tmpVerifyDir);
   } catch {}
   try {
     const before = checkDirty ? worktreeFingerprint(cwd, { ephemeralPaths }) : null;
@@ -184,7 +131,7 @@ export async function runVerifyCommand(command, { cwd = process.cwd(), timeout =
     const testSummary = parseTestOutput(res.output);
     return { ...res, durationMs, dirtyChanged, testSummary, ok: !res.error && res.status === 0 && !res.signal && !res.timedOut && !res.overflow && !dirtyChanged };
   } finally {
-    if (tmpVerifyDir) { try { fs.rmSync(tmpVerifyDir, { recursive: true, force: true }); } catch {} }
+    if (tmpVerifyDir) try { fs.rmSync(tmpVerifyDir, { recursive: true, force: true }); } catch {}
   }
 }
 
@@ -207,26 +154,19 @@ const detectJsRunner = (pkg) => {
 };
 
 export function extractNodeTestPrefix(pkg) {
-  const testSeg = String(pkg?.scripts?.test || '').split(/\s*(?:&&|;)\s*/).find((s) => /\bnode\b[^\n]*--test\b/.test(s));
-  if (!testSeg) return 'node --test';
-  const m = testSeg.trim().match(/^((?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*)node\s+((?:(?!--test\b)[^\s]+\s+)*)--test((?:\s+(?:--(?:import|loader|require|experimental-[a-z-]+|test-reporter)(?:=\S+|\s+\S+)|-[rC]\s+\S+))*)/);
-  if (!m) return 'node --test';
-  const envPrefix = (m[1] || '').trim();
-  const flags = [(m[2] || '').replace(/\s+/g, ' ').trim(), (m[3] || '').replace(/\s+/g, ' ').trim()].filter(Boolean).join(' ');
-  return [envPrefix, 'node --test', flags].filter(Boolean).join(' ');
+  const seg = String(pkg?.scripts?.test || '').split(/\s*(?:&&|;)\s*/).find((s) => /\bnode\b[^\n]*--test\b/.test(s));
+  const m = seg?.trim().match(/^((?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*)node\s+((?:(?!--test\b)[^\s]+\s+)*)--test((?:\s+(?:--(?:import|loader|require|experimental-[a-z-]+|test-reporter)(?:=\S+|\s+\S+)|-[rC]\s+\S+))*)/);
+  return m ? [(m[1] || '').trim(), 'node --test', (m[2] || '').replace(/\s+/g, ' ').trim(), (m[3] || '').replace(/\s+/g, ' ').trim()].filter(Boolean).join(' ') : 'node --test';
 }
 
 function formatNarrowCommands(realRoot, { jsByPkg, pyTests, goPkgs, getPkg }) {
   const commands = [];
   for (const pkgDir of [...jsByPkg.keys()].sort()) {
-    const pkg = getPkg(pkgDir);
-    const runner = detectJsRunner(pkg);
-    const relPkg = path.relative(realRoot, pkgDir).split(path.sep).join('/') || '.';
-    const filesForPkg = [...jsByPkg.get(pkgDir)].sort();
-    const relFiles = filesForPkg.map((f) => (relPkg === '.' ? f : path.posix.relative(relPkg, f)));
-    const fileArgs = relFiles.map(shellArg).join(' ');
-    if (runner === 'vitest') commands.push(relPkg === '.' ? `npx vitest run ${fileArgs}` : `npx --prefix ${JSON.stringify(relPkg)} vitest run ${fileArgs}`);
-    else if (runner === 'jest') commands.push(relPkg === '.' ? `npx jest ${fileArgs}` : `npx --prefix ${JSON.stringify(relPkg)} jest ${fileArgs}`);
+    const [pkg, filesForPkg] = [getPkg(pkgDir), [...jsByPkg.get(pkgDir)].sort()];
+    const [runner, relPkg] = [detectJsRunner(pkg), path.relative(realRoot, pkgDir).split(path.sep).join('/') || '.'];
+    const relArgs = filesForPkg.map((f) => (relPkg === '.' ? f : path.posix.relative(relPkg, f))).map(shellArg).join(' ');
+    if (runner === 'vitest') commands.push(relPkg === '.' ? `npx vitest run ${relArgs}` : `npx --prefix ${JSON.stringify(relPkg)} vitest run ${relArgs}`);
+    else if (runner === 'jest') commands.push(relPkg === '.' ? `npx jest ${relArgs}` : `npx --prefix ${JSON.stringify(relPkg)} jest ${relArgs}`);
     else commands.push(`${extractNodeTestPrefix(pkg)} ${filesForPkg.map(shellArg).join(' ')}`);
   }
   if (pyTests.size) commands.push(`pytest -q ${[...pyTests].sort().map(shellArg).join(' ')}`);
@@ -236,12 +176,11 @@ function formatNarrowCommands(realRoot, { jsByPkg, pyTests, goPkgs, getPkg }) {
 
 export function buildNarrowTestCommandsForFiles(rootDir, testFiles) {
   const realRoot = realOrResolved(rootDir);
-  const pkgCache = new Map();
+  const [pkgCache, jsByPkg, pyTests, goPkgs] = [new Map(), new Map(), new Set(), new Set()];
   const getPkg = (d) => (pkgCache.has(d) ? pkgCache.get(d) : pkgCache.set(d, readPkgJson(d)).get(d));
-  const [jsByPkg, pyTests, goPkgs] = [new Map(), new Set(), new Set()];
   for (const raw of testFiles || []) {
     const rel = normalizeRelPath(raw);
-    if (!rel || !RUNNABLE_TEST_FILE_RE.test(rel) || !fs.existsSync(path.resolve(realRoot, rel))) continue;
+    if (!rel || !RUNNABLE_TEST_RE.test(rel) || !fs.existsSync(path.resolve(realRoot, rel))) continue;
     if (rel.endsWith('.py')) pyTests.add(rel);
     else if (rel.endsWith('_test.go')) { const d = path.posix.dirname(rel); goPkgs.add(d === '.' ? '.' : `./${d}`); }
     else {
@@ -252,53 +191,14 @@ export function buildNarrowTestCommandsForFiles(rootDir, testFiles) {
   return formatNarrowCommands(realRoot, { jsByPkg, pyTests, goPkgs, getPkg });
 }
 
-function findReverseImportTests(relSource, pkgDir, realRoot, testIndexCache) {
-  if (!testIndexCache.has(pkgDir)) {
-    const entries = [];
-    for (const sub of ['test', 'tests', '__tests__', 'src']) {
-      const subDir = path.join(pkgDir, sub);
-      for (const relInSub of walkFiles(subDir, { skipDirs: SKIP_TEST_WALK_DIRS, maxDepth: 5, maxFiles: 250 - entries.length })) {
-        const full = path.join(subDir, relInSub);
-        const rel = path.relative(realRoot, full).split(path.sep).join('/');
-        if (!RUNNABLE_TEST_FILE_RE.test(rel) || FIXTURE_DIR.test(rel)) continue;
-        let head = '';
-        try {
-          const fd = fs.openSync(full, 'r');
-          const buf = Buffer.alloc(6144);
-          head = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString('utf8');
-          fs.closeSync(fd);
-        } catch {}
-        entries.push({ rel, head });
-      }
-    }
-    testIndexCache.set(pkgDir, entries);
-  }
-  const baseName = path.posix.basename(relSource);
-  const stem = baseName.slice(0, baseName.length - path.posix.extname(baseName).length);
-  if (!stem || stem === 'index' || stem.length < 3) return [];
-  const importRe = new RegExp(`(?:from|import|require)\\s*\\(?\\s*['"][^'"]*(?:^|/)${stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\.[a-z]+)?['"]`, 'm');
-  const hits = [];
-  for (const entry of testIndexCache.get(pkgDir)) {
-    if (importRe.test(entry.head)) hits.push(entry.rel);
-    if (hits.length >= 8) break;
-  }
-  return hits;
-}
-
 export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = null, workingTree = false } = {}) {
-  const realRoot = realOrResolved(rootDir);
-  const changedSet = new Set();
+  const [realRoot, changedSet] = [realOrResolved(rootDir), new Set()];
   const addLines = (list) => { for (const f of list) { const c = normalizeRelPath(f); if (c && !isEphemeralScratch(c)) changedSet.add(c); } };
   if (Array.isArray(files) && files.length > 0) addLines(files);
   else {
     const baseDiff = runGit(realRoot, ['diff', '--name-only', `${baseRef}...HEAD`]);
     if (baseDiff.status === 0) addLines(baseDiff.stdout.split(/\r?\n/));
-    if (workingTree) {
-      for (const args of [['diff', '--name-only'], ['diff', '--cached', '--name-only'], ['ls-files', '--others', '--exclude-standard']]) {
-        const r = runGit(realRoot, args);
-        if (r.status === 0) addLines(r.stdout.split(/\r?\n/));
-      }
-    }
+    if (workingTree) for (const args of [['diff', '--name-only'], ['diff', '--cached', '--name-only'], ['ls-files', '--others', '--exclude-standard']]) { const r = runGit(realRoot, args); if (r.status === 0) addLines(r.stdout.split(/\r?\n/)); }
   }
   const changed = [...changedSet];
   if (!changed.length) return { commands: [], matchedTests: [], fallbackToFull: false };
@@ -306,14 +206,10 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
   const harnessCfg = loadHarnessConfig(realRoot);
   const harnessHit = harnessCfg ? matchHarnessDomains(harnessCfg, changed.filter((f) => !EXEMPT(f))) : null;
   if (harnessHit?.commands.length && !harnessHit.unmatchedFiles.length) {
-    return {
-      commands: [...new Set([...(harnessCfg.verify.fast || []), ...harnessHit.commands, ...(harnessCfg.verify.invariants || [])])],
-      matchedTests: harnessHit.matchedFiles, unmappedSources: [], fallbackToFull: false, harnessDomainMatched: true,
-    };
+    return { commands: [...new Set([...(harnessCfg.verify.fast || []), ...harnessHit.commands, ...(harnessCfg.verify.invariants || [])])], matchedTests: harnessHit.matchedFiles, unmappedSources: [], fallbackToFull: false, harnessDomainMatched: true };
   }
 
-  const [pkgCache, testIndexCache, jsByPkg, pyTests, goPkgs, tsTypecheckPkgs, matchedSet] = [new Map(), new Map(), new Map(), new Set(), new Set(), new Set(), new Set()];
-  const unmappedSources = [];
+  const [pkgCache, jsByPkg, pyTests, goPkgs, tsTypecheckPkgs, matchedSet, unmappedSources] = [new Map(), new Map(), new Set(), new Set(), new Set(), new Set(), []];
   const getPkg = (d) => (pkgCache.has(d) ? pkgCache.get(d) : pkgCache.set(d, readPkgJson(d)).get(d));
   const nearestPkg = (rel) => walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (d) => fs.existsSync(path.join(d, 'package.json'))) || realRoot;
   const addJs = (pkgDir, relTest) => { matchedSet.add(relTest); (jsByPkg.get(pkgDir) ?? jsByPkg.set(pkgDir, new Set()).get(pkgDir)).add(relTest); };
@@ -321,100 +217,61 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
 
   for (const rel of changed) {
     const pkgDir = nearestPkg(rel);
-    if (/\.[cm]?tsx?$/.test(rel) && typeof getPkg(pkgDir)?.scripts?.typecheck === 'string' && getPkg(pkgDir).scripts.typecheck.trim()) tsTypecheckPkgs.add(pkgDir);
-    if (isTestPath(rel) && !FIXTURE_DIR.test(rel) && RUNNABLE_TEST_FILE_RE.test(rel) && existsRel(rel)) {
+    if (/\.[cm]?tsx?$/.test(rel) && getPkg(pkgDir)?.scripts?.typecheck?.trim()) tsTypecheckPkgs.add(pkgDir);
+    if (isTestPath(rel) && !FIXTURE_DIR.test(rel) && RUNNABLE_TEST_RE.test(rel) && existsRel(rel)) {
       matchedSet.add(rel);
       if (rel.endsWith('.py')) pyTests.add(rel);
-      else if (rel.endsWith('_test.go')) { const d = path.posix.dirname(rel); goPkgs.add(d === '.' ? '.' : `./${d}`); }
+      else if (rel.endsWith('_test.go')) goPkgs.add(path.posix.dirname(rel) === '.' ? '.' : `./${path.posix.dirname(rel)}`);
       else addJs(pkgDir, rel);
       continue;
     }
-
-    const dirRel = path.posix.dirname(rel);
-    const dirPrefix = dirRel === '.' ? '' : `${dirRel}/`;
-    const baseName = path.posix.basename(rel);
-    const ext = path.posix.extname(baseName);
+    const [dirRel, baseName] = [path.posix.dirname(rel), path.posix.basename(rel)];
+    const [dirPrefix, ext] = [dirRel === '.' ? '' : `${dirRel}/`, path.posix.extname(baseName)];
     const stem = baseName.slice(0, baseName.length - ext.length);
     let mapped = 0;
 
     if (stem && ext === '.py') {
-      const cands = [`${dirPrefix}test_${stem}.py`, `${dirPrefix}${stem}_test.py`];
-      walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (anc) => {
-        const pfx = path.relative(realRoot, anc).split(path.sep).join('/');
-        cands.push(`${pfx ? `${pfx}/` : ''}tests/test_${stem}.py`, `${pfx ? `${pfx}/` : ''}test/test_${stem}.py`);
-        return false;
-      });
+      const cands = [`${dirPrefix}test_${stem}.py`, `${dirPrefix}${stem}_test.py`, `tests/test_${stem}.py`, `test/test_${stem}.py`];
       for (const c of cands) if (existsRel(c)) { matchedSet.add(c); pyTests.add(c); mapped += 1; }
     } else if (stem && ext === '.go') {
-      try {
-        if (fs.readdirSync(path.dirname(path.resolve(realRoot, rel))).some((n) => n.endsWith('_test.go'))) {
-          const pkgSpec = dirRel === '.' ? '.' : `./${dirRel}`;
-          matchedSet.add(pkgSpec); goPkgs.add(pkgSpec); mapped += 1;
-        }
-      } catch {}
+      try { if (fs.readdirSync(path.dirname(path.resolve(realRoot, rel))).some((n) => n.endsWith('_test.go'))) { const s = dirRel === '.' ? '.' : `./${dirRel}`; matchedSet.add(s); goPkgs.add(s); mapped += 1; } } catch {}
     } else if (stem && /^\.[cm]?[jt]sx?$/.test(ext)) {
       const testExts = [...new Set([ext, '.mjs', '.js', '.ts', '.tsx', '.jsx'])];
-      const candidates = new Set();
+      const cands = new Set();
       for (const te of testExts) {
-        candidates.add(`${dirPrefix}${stem}.test${te}`); candidates.add(`${dirPrefix}${stem}.spec${te}`);
-        candidates.add(`${dirPrefix}__tests__/${stem}.test${te}`); candidates.add(`${dirPrefix}__tests__/${stem}.spec${te}`);
+        cands.add(`${dirPrefix}${stem}.test${te}`); cands.add(`${dirPrefix}${stem}.spec${te}`);
+        cands.add(`${dirPrefix}__tests__/${stem}.test${te}`);
       }
       walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (anc) => {
         const ancRel = path.relative(realRoot, anc).split(path.sep).join('/');
         const pfx = ancRel ? `${ancRel}/` : '';
-        const relInAnc = ancRel ? (rel.startsWith(`${ancRel}/`) ? rel.slice(ancRel.length + 1) : '') : rel;
-        const stripped = relInAnc.replace(/^(?:src|lib|hooks|app)\//, '').replace(/\.[^.]+$/, '');
-        for (const te of testExts) {
-          candidates.add(`${pfx}test/${stem}.test${te}`); candidates.add(`${pfx}tests/${stem}.test${te}`);
-          candidates.add(`${pfx}test/${stem}.spec${te}`); candidates.add(`${pfx}tests/${stem}.spec${te}`);
-          if (stripped && stripped !== stem) { candidates.add(`${pfx}test/${stripped}.test${te}`); candidates.add(`${pfx}tests/${stripped}.test${te}`); }
-        }
+        for (const te of testExts) { cands.add(`${pfx}test/${stem}.test${te}`); cands.add(`${pfx}tests/${stem}.test${te}`); cands.add(`${pfx}test/${stem}.spec${te}`); }
         return false;
       });
-      for (const c of candidates) if (existsRel(c)) { addJs(pkgDir, c); mapped += 1; }
-      if (mapped === 0 && !EXEMPT(rel)) {
-        for (const rev of findReverseImportTests(rel, pkgDir, realRoot, testIndexCache)) { addJs(pkgDir, rev); mapped += 1; }
-      }
+      for (const c of cands) if (existsRel(c)) { addJs(pkgDir, c); mapped += 1; }
     }
     if (mapped === 0 && !EXEMPT(rel)) unmappedSources.push(rel);
   }
 
-  const typecheckCommands = [...tsTypecheckPkgs].sort().map((d) => {
-    const r = path.relative(realRoot, d).split(path.sep).join('/') || '.';
-    return r === '.' ? 'npm run typecheck' : `npm --prefix ${JSON.stringify(r)} run typecheck`;
-  });
+  const typecheckCommands = [...tsTypecheckPkgs].sort().map((d) => { const r = path.relative(realRoot, d).split(path.sep).join('/') || '.'; return r === '.' ? 'npm run typecheck' : `npm --prefix ${JSON.stringify(r)} run typecheck`; });
   const matchedTests = [...matchedSet].sort();
-  const harnessMatched = new Set(harnessHit?.matchedFiles || []);
-  const uncovered = unmappedSources.filter((f) => !harnessMatched.has(f));
+  const uncovered = unmappedSources.filter((f) => !(harnessHit?.matchedFiles || []).includes(f));
   const domainFallback = harnessHit?.commands || [];
   if ((!matchedTests.length && !domainFallback.length) || uncovered.length > 0) {
-    return {
-      commands: [...new Set([...typecheckCommands, ...discoverPackageVerifyCommands(realRoot, baseRef, { files: changed })])],
-      matchedTests, unmappedSources: uncovered, fallbackToFull: true,
-    };
+    return { commands: [...new Set([...typecheckCommands, ...discoverPackageVerifyCommands(realRoot, baseRef, { files: changed })])], matchedTests, unmappedSources: uncovered, fallbackToFull: true };
   }
-  const commands = [...typecheckCommands, ...domainFallback, ...formatNarrowCommands(realRoot, { jsByPkg, pyTests, goPkgs, getPkg }), ...(harnessCfg?.verify?.invariants || [])];
-  return { commands: [...new Set(commands)], matchedTests, unmappedSources: [], fallbackToFull: false };
+  return { commands: [...new Set([...typecheckCommands, ...domainFallback, ...formatNarrowCommands(realRoot, { jsByPkg, pyTests, goPkgs, getPkg }), ...(harnessCfg?.verify?.invariants || [])])], matchedTests, unmappedSources: [], fallbackToFull: false };
 }
 
 export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null } = {}) {
-  const changed = Array.isArray(files) && files.length > 0
-    ? files
-    : ((runGit(rootDir, ['diff', '--name-only', `${baseRef}...HEAD`]).stdout || '').split(/\r?\n/).filter(Boolean));
+  const changed = Array.isArray(files) && files.length > 0 ? files : ((runGit(rootDir, ['diff', '--name-only', `${baseRef}...HEAD`]).stdout || '').split(/\r?\n/).filter(Boolean));
   if (!changed.length) return [];
   const realRoot = realOrResolved(rootDir);
   const harnessCfg = loadHarnessConfig(realRoot);
   if (harnessCfg?.verify?.full?.length) return [...new Set(harnessCfg.verify.full)];
 
-  const [pkgDirs, nearestPkgDir] = [new Set(), new Map()];
-  for (const rel of changed) {
-    nearestPkgDir.set(rel, walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (d) => {
-      if (!fs.existsSync(path.join(d, 'package.json'))) return false;
-      pkgDirs.add(d);
-      return true;
-    }));
-  }
-  const [cmds, usable] = [[], new Set()];
+  const [pkgDirs, nearestPkgDir, cmds, usable, runAllScripts] = [new Set(), new Map(), [], new Set(), new Set()];
+  for (const rel of changed) nearestPkgDir.set(rel, walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (d) => (fs.existsSync(path.join(d, 'package.json')) ? (pkgDirs.add(d), true) : false)));
   for (const dir of [...pkgDirs].sort()) {
     const testScript = readPkgJson(dir)?.scripts?.test;
     if (typeof testScript === 'string' && testScript.trim() && !/no test specified/i.test(testScript)) {
@@ -423,19 +280,14 @@ export function discoverPackageVerifyCommands(rootDir, baseRef, { files = null }
       usable.add(dir);
     }
   }
-  const runAllScripts = new Set();
   for (const rel of changed.filter((f) => !nearestPkgDir.get(f) || !usable.has(nearestPkgDir.get(f)))) {
     walkAncestors(path.dirname(path.resolve(realRoot, rel)), realRoot, (dir) => {
       let hit = false;
-      for (const td of ['test', 'tests']) {
-        const cand = path.join(dir, td, 'run-all.sh');
-        if (fs.existsSync(cand)) { runAllScripts.add(path.relative(realRoot, cand).split(path.sep).join('/')); hit = true; }
-      }
+      for (const td of ['test', 'tests']) { const c = path.join(dir, td, 'run-all.sh'); if (fs.existsSync(c)) { runAllScripts.add(path.relative(realRoot, c).split(path.sep).join('/')); hit = true; } }
       return hit;
     });
   }
   for (const relScript of [...runAllScripts].sort()) cmds.push(`bash ${shellArg(relScript)}`);
-
   if (!cmds.length) {
     const readIf = (rel) => { try { return fs.readFileSync(path.join(realRoot, rel), 'utf8'); } catch { return null; } };
     if (/^test\s*:/m.test(readIf('Makefile') || '')) cmds.push('make test');

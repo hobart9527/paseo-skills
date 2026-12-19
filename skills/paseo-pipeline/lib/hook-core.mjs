@@ -1,11 +1,9 @@
-// Zero-dependency shared hook, worktree & scope primitives (ADR-0001 / ADR-0008 / ADR-0011).
-// Strictly node:fs, node:os, node:path only to keep hook cold start minimal.
+// Zero-dependency shared hook, worktree & scope primitives (node:fs/os/path only).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const TASK_BRANCH_RE = /^task\/[^/]+\/[A-Za-z][A-Za-z0-9]*-\d+(?:-a\d+)?$/;
-export const INTEGRATION_BRANCH_RE = /^integration\/[^/]+$/;
+export const TASK_BRANCH_RE = /^(?:task|slice)\/[^/]+/;
 export const ORCHESTRATOR_TITLE_RE = /\b(?:shangshu|orchestrator|coordinator)\b|尚书|协调/i;
 export const READ_ONLY_AGENT_TITLE_RE = /(?:^|\b)(?:review|tier2-review|r0|final|recon|audit|anchasi|chanpin)(?:\b|$)|审查|评审|复审|复核|签注|按察司|中书|调研/i;
 export const WRITE_AGENT_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch|gongbu|gaogong|jiangzuo|hanlin|ceshi)(?:\b|$)|修复|实现|工部|高工|将作|翰林/i;
@@ -30,15 +28,11 @@ export function isInside(parent, child) {
   return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
 }
 
-export function normalizeRelPath(raw) {
-  return String(raw || '').trim().replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '');
-}
+export const normalizeRelPath = (raw) => String(raw || '').trim().replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '');
 
 export function pathsOverlap(a, b) {
-  const na = normalizeRelPath(a);
-  const nb = normalizeRelPath(b);
-  if (!na || !nb) return false;
-  return na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
+  const [na, nb] = [normalizeRelPath(a), normalizeRelPath(b)];
+  return Boolean(na && nb) && (na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`));
 }
 
 export function isPathWithinScopes(relPath, scopes) {
@@ -69,23 +63,6 @@ export async function readStdinJson() {
 }
 
 export const tierGateStateDir = () => process.env.PIPELINE_TIER_GATE_STATE || path.join(os.tmpdir(), 'paseo-tier-gate');
-export const sessionStateFile = (sid) => path.join(tierGateStateDir(), `${String(sid).replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
-export const sessionSnapFile = (sid) => sessionStateFile(sid).replace(/\.json$/, '.snap.json');
-
-export function worktreeCompactLimitFromEnv(fallback = 2) {
-  const raw = String(process.env.PIPELINE_WORKTREE_COMPACT_LIMIT ?? '').trim().toLowerCase();
-  if (raw === '0' || raw === 'off' || raw === 'false') return 0;
-  if (!raw) return fallback;
-  const n = Number.parseInt(raw, 10);
-  return Number.isInteger(n) && n >= 1 ? n : fallback;
-}
-
-export function fileSig(target) {
-  try {
-    const st = fs.statSync(target);
-    return st.isFile() ? `${st.size}:${st.mtimeMs}` : 'nonfile';
-  } catch { return 'missing'; }
-}
 
 export function inspectWorktreeAt(target) {
   if (!target) return null;
@@ -119,12 +96,7 @@ export function inspectWorktreeAt(target) {
           if (relCommon) commonDir = realOr(path.resolve(gitDir, relCommon));
         } catch {}
         const wtRoot = realOr(current);
-        return {
-          wtRoot, gitDir, commonDir,
-          isLinked: /(?:^|[\\/])worktrees[\\/]/.test(gitDirRaw) || realOr(gitDir) !== realOr(commonDir),
-          rel: path.relative(wtRoot, resolved).split(path.sep).join('/'),
-          resolved,
-        };
+        return { wtRoot, gitDir, commonDir, isLinked: /(?:^|[\\/])worktrees[\\/]/.test(gitDirRaw) || realOr(gitDir) !== realOr(commonDir), rel: path.relative(wtRoot, resolved).split(path.sep).join('/'), resolved };
       }
     } catch {}
     const parent = path.dirname(current);
@@ -141,30 +113,12 @@ export function readWorktreeBranch(gitDir) {
   } catch { return null; }
 }
 
-export function readHeadShaFast(wtInfo) {
-  if (!wtInfo?.gitDir) return null;
-  try {
-    const headText = fs.readFileSync(path.join(wtInfo.gitDir, 'HEAD'), 'utf8').trim();
-    if (/^[0-9a-f]{40,64}$/i.test(headText)) return headText;
-    if (headText.startsWith('ref: ')) {
-      const refPath = headText.slice(5).trim();
-      for (const base of new Set([wtInfo.gitDir, wtInfo.commonDir || wtInfo.gitDir])) {
-        try {
-          const sha = fs.readFileSync(path.join(base, refPath), 'utf8').trim();
-          if (/^[0-9a-f]{40,64}$/i.test(sha)) return sha;
-        } catch {}
-      }
-    }
-  } catch {}
-  return null;
-}
-
 export function primaryRootFromGitDir(gitDir) {
   if (!gitDir) return null;
   try {
-    const commondirPath = path.join(gitDir, 'commondir');
-    if (fs.existsSync(commondirPath)) {
-      const common = fs.realpathSync(path.resolve(gitDir, fs.readFileSync(commondirPath, 'utf8').trim()));
+    const cp = path.join(gitDir, 'commondir');
+    if (fs.existsSync(cp)) {
+      const common = fs.realpathSync(path.resolve(gitDir, fs.readFileSync(cp, 'utf8').trim()));
       if (path.basename(common) === '.git') return path.dirname(common);
     }
   } catch {}
@@ -176,16 +130,14 @@ export const readTaskGuard = (gitDir) => (gitDir ? readJsonObject(path.join(gitD
 
 export function writeTaskGuard(gitDir, guard) {
   if (!gitDir) return null;
-  const payload = { version: 1, readOnly: false, ...guard, updatedAt: new Date().toISOString() };
   const filePath = path.join(gitDir, 'paseo-task-guard.json');
   fs.mkdirSync(gitDir, { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(filePath, `${JSON.stringify({ version: 1, readOnly: false, ...guard, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8');
   return filePath;
 }
 
 export function clearTaskGuard(gitDir) {
-  if (!gitDir) return;
-  try { fs.rmSync(path.join(gitDir, 'paseo-task-guard.json'), { force: true }); } catch {}
+  if (gitDir) try { fs.rmSync(path.join(gitDir, 'paseo-task-guard.json'), { force: true }); } catch {}
 }
 
 export const encodePaseoDir = (dir) => String(dir || '').replace(/^\/+/, '').replace(/[\\/]+/g, '-');
@@ -208,14 +160,13 @@ export function detectPipelineAgentRole(roots, opts = {}) {
   const labelRole = String(meta.labels?.['pipeline.role'] || '').trim().toLowerCase();
   if (['chanpin', 'anchasi', 'hanlin'].includes(labelRole)) return labelRole;
   const title = `${meta.title || ''} ${meta.name || ''}`;
-  const m = title.match(/^\[Pipeline\]\s+(chanpin|anchasi|hanlin)\b/i) || title.match(/\b(chanpin|anchasi|hanlin)\b/i);
+  const m = title.match(/^\[(?:Pipeline|Slice)\]\s+(chanpin|anchasi|hanlin)\b/i) || title.match(/\b(chanpin|anchasi|hanlin)\b/i);
   return m ? m[1].toLowerCase() : null;
 }
 
-/** Single authoritative 6-rule write boundary for Write/Edit hooks and Bash confinement. */
 export function evaluateWriteBoundary({
   root, rel, gitDir = null, callerCwd = '', extraRoots = [], checkCallerInWt = true,
-  prefix = '[tier-gate]', scopeCode = 'task_scope_violation', isShell = false,
+  prefix = '[tool-guard]', scopeCode = 'task_scope_violation', isShell = false,
 }) {
   const roots = [primaryRootFromGitDir(gitDir), root, callerCwd, ...extraRoots].filter(Boolean);
   const agentRole = detectPipelineAgentRole(roots);
@@ -223,50 +174,23 @@ export function evaluateWriteBoundary({
     return { reasonCode: 'readonly_role_write', reason: `${prefix} Read-only role (${agentRole}) cannot modify repository files: ${rel}` };
   }
   if (agentRole === 'hanlin' && rel !== 'openspec' && !rel.startsWith('openspec/')) {
-    return {
-      reasonCode: 'hanlin_outside_openspec',
-      reason: isShell
-        ? `${prefix} Author role (hanlin) may only modify files under openspec/; shell write blocked: ${rel}`
-        : `${prefix} Author role (hanlin) may only edit under openspec/; blocked: ${rel}`,
-    };
+    return { reasonCode: 'hanlin_outside_openspec', reason: `${prefix} Author role (hanlin) may only edit under openspec/; blocked: ${rel}` };
   }
   const guard = readTaskGuard(gitDir);
   if (!guard) return null;
-  const guardTier = /^slice:/i.test(String(guard.taskId || '')) ? '2' : '3';
   if (guard.readOnly === true) {
-    return { tier: guardTier, reasonCode: 'readonly_role_write', reason: `${prefix} Read-only guarded workspace (${guard.role || 'observer'}) cannot edit files: ${rel}` };
+    return { reasonCode: 'readonly_role_write', reason: `${prefix} Read-only guarded workspace (${guard.role || 'observer'}) cannot edit files: ${rel}` };
   }
   if (checkCallerInWt && typeof callerCwd === 'string' && callerCwd && !isInside(root, realOr(callerCwd))) return null;
   if (Array.isArray(guard.immutablePaths) && guard.immutablePaths.includes(rel)) {
-    const callerId = String(process.env.PASEO_AGENT_ID || '').trim();
-    const isOriginalCeshi = Boolean(callerId && Array.isArray(guard.ceshiAuthors) && guard.ceshiAuthors.includes(callerId));
-    if (!isOriginalCeshi) {
-      return {
-        tier: guardTier,
-        reasonCode: 'ceshi_red_immutable',
-        reason: isShell
-          ? `${prefix} Shell write blocked on immutable ceshi Red test path: ${rel}`
-          : `${prefix} ceshi Red test path is immutable: ${rel} (fix implementation or report blocked: instead of weakening Red tests)`,
-      };
-    }
+    return { reasonCode: 'immutable_path_write', reason: `${prefix} Immutable test path cannot be edited: ${rel}` };
   }
   if (guard.change && (rel === `openspec/changes/${guard.change}` || rel.startsWith(`openspec/changes/${guard.change}/`))) {
-    return {
-      tier: guardTier,
-      reasonCode: 'frozen_contract_edit',
-      reason: isShell
-        ? `${prefix} Shell write blocked on frozen OpenSpec contract: ${rel}`
-        : `${prefix} Frozen OpenSpec contract is read-only for task worker ${guard.taskId || ''}: ${rel}`,
-    };
+    return { reasonCode: 'frozen_contract_edit', reason: `${prefix} Frozen OpenSpec contract is read-only for worker ${guard.taskId || ''}: ${rel}` };
   }
   if (rel !== 'handoff-progress.md' && Array.isArray(guard.scopes) && guard.scopes.length > 0 && !isPathWithinScopes(rel, guard.scopes)) {
-    return {
-      tier: guardTier,
-      reasonCode: scopeCode,
-      reason: isShell
-        ? `${prefix} Shell write to ${rel} escapes ${guard.taskId || 'task'} frozen Write scope (${guard.scopes.join(', ')}). Do not retry out-of-scope writes; commit valid in-scope work and report "blocked: scope expansion needed for ${rel}" to parent.`
-        : `${prefix} ${rel} is outside ${guard.taskId || 'task'} frozen Write scope (${guard.scopes.join(', ')}). Do not retry out-of-scope edits; commit valid in-scope work and report "blocked: scope expansion needed for ${rel}" to parent.`,
-    };
+    const kind = isShell ? `Shell write to ${rel} escapes` : `${rel} is outside`;
+    return { reasonCode: scopeCode, reason: `${prefix} ${kind} ${guard.taskId || 'task'} frozen Write scope (${guard.scopes.join(', ')}). Commit valid in-scope work and report "blocked: scope expansion needed for ${rel}".` };
   }
   return null;
 }
@@ -278,9 +202,7 @@ export function isOrchestratorMeta(meta) {
   return ORCHESTRATOR_TITLE_RE.test(`${meta.title || ''} ${meta.name || ''}`);
 }
 
-export function isSpawnedWorkerMeta(meta) {
-  return Boolean(meta && typeof meta === 'object' && meta.labels?.['paseo.parent-agent-id'] && !isOrchestratorMeta(meta));
-}
+export const isSpawnedWorkerMeta = (meta) => Boolean(meta && typeof meta === 'object' && meta.labels?.['paseo.parent-agent-id'] && !isOrchestratorMeta(meta));
 
 export function classifyAgentMetaAccess(meta) {
   if (!meta || typeof meta !== 'object') return 'writer';
@@ -300,12 +222,10 @@ export function classifyAgentMetaAccess(meta) {
 export function findActiveWorktreeAgents(targetDir, {
   paseoHome = process.env.PASEO_HOME || path.join(os.homedir(), '.paseo'),
   excludeAgentId = String(process.env.PASEO_AGENT_ID || '').trim(),
-  staleMs = 60 * 60 * 1000,
-  now = Date.now(),
+  staleMs = 60 * 60 * 1000, now = Date.now(),
 } = {}) {
   if (typeof targetDir !== 'string' || !targetDir.trim()) return [];
-  const seen = new Set();
-  const active = [];
+  const [seen, active] = [new Set(), []];
   for (const dir of [...new Set([targetDir, realOr(targetDir)])]) {
     const agentDir = path.join(paseoHome, 'agents', encodePaseoDir(dir));
     let files;
@@ -313,9 +233,7 @@ export function findActiveWorktreeAgents(targetDir, {
     for (const name of files) {
       if (!name.endsWith('.json')) continue;
       const full = path.join(agentDir, name);
-      if (staleMs > 0) {
-        try { if (now - fs.statSync(full).mtimeMs > Math.max(staleMs * 2, 24 * 3600_000)) continue; } catch { continue; }
-      }
+      if (staleMs > 0) try { if (now - fs.statSync(full).mtimeMs > Math.max(staleMs * 2, 24 * 3600_000)) continue; } catch { continue; }
       const meta = readJsonObject(full);
       if (!meta || meta.archivedAt || String(meta.lastStatus || '').trim().toLowerCase() !== 'running') continue;
       const id = String(meta.id || name.slice(0, -5)).trim();
@@ -323,14 +241,7 @@ export function findActiveWorktreeAgents(targetDir, {
       const ts = Date.parse(meta.lastActivityAt || meta.updatedAt || '');
       if (staleMs > 0 && Number.isFinite(ts) && now - ts > staleMs) continue;
       seen.add(id);
-      active.push({
-        id,
-        title: String(meta.title || meta.name || '').trim(),
-        provider: String(meta.provider || '').trim(),
-        labels: meta.labels && typeof meta.labels === 'object' ? meta.labels : {},
-        access: classifyAgentMetaAccess(meta),
-        isOrchestrator: isOrchestratorMeta(meta),
-      });
+      active.push({ id, title: String(meta.title || meta.name || '').trim(), provider: String(meta.provider || '').trim(), labels: meta.labels && typeof meta.labels === 'object' ? meta.labels : {}, access: classifyAgentMetaAccess(meta), isOrchestrator: isOrchestratorMeta(meta) });
     }
   }
   return active;
@@ -345,111 +256,32 @@ export function readTranscriptTail(transcriptPath, maxTailBytes = 96 * 1024) {
     if (size <= 0) return '';
     const readFrom = Math.max(0, size - maxTailBytes);
     const buf = Buffer.alloc(size - readFrom);
-    const bytes = fs.readSync(fd, buf, 0, buf.length, readFrom);
-    let text = buf.subarray(0, bytes).toString('utf8');
-    if (readFrom > 0) {
-      const nl = text.indexOf('\n');
-      text = nl >= 0 ? text.slice(nl + 1) : '';
-    }
+    let text = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, readFrom)).toString('utf8');
+    if (readFrom > 0) { const nl = text.indexOf('\n'); text = nl >= 0 ? text.slice(nl + 1) : ''; }
     return text;
-  } catch { return ''; } finally {
-    try { fs.closeSync(fd); } catch {}
-  }
+  } catch { return ''; } finally { try { fs.closeSync(fd); } catch {} }
 }
-
-function matchAutoCompactWindow(model, modelSettings) {
-  if (!model || !modelSettings || typeof modelSettings !== 'object') return null;
-  const lower = String(model).trim().toLowerCase();
-  if (!lower || lower === '<synthetic>') return null;
-  for (const [k, v] of Object.entries(modelSettings)) {
-    if (k.toLowerCase() === lower && Number.isInteger(v?.autoCompactWindow) && v.autoCompactWindow >= 50_000) return v.autoCompactWindow;
-  }
-  for (const [k, v] of Object.entries(modelSettings).sort((a, b) => b[0].length - a[0].length)) {
-    if (lower.includes(k.toLowerCase()) && Number.isInteger(v?.autoCompactWindow) && v.autoCompactWindow >= 50_000) return v.autoCompactWindow;
-  }
-  return null;
-}
-
-/** Single-pass transcript tail scan returning both model autoCompactWindow and latest context tokens. */
-export function readTranscriptSnapshot({
-  transcriptPath = '', cwd = '',
-  settingsPath = process.env.CLAUDE_SETTINGS_FILE || path.join(os.homedir(), '.claude', 'settings.json'),
-  maxTailBytes = 96 * 1024,
-} = {}) {
-  const settings = readJsonObject(settingsPath);
-  const modelSettings = settings?.modelSettings && typeof settings.modelSettings === 'object' ? settings.modelSettings : null;
-  let apiModel = '';
-  let msgModel = '';
-  let tokens = null;
-  const text = readTranscriptTail(transcriptPath, maxTailBytes);
-  if (text) {
-    for (const line of text.split('\n')) {
-      const hasModel = modelSettings && line.includes('"model"');
-      const hasUsage = line.includes('"usage"');
-      if (!hasModel && !hasUsage) continue;
-      try {
-        const entry = JSON.parse(line);
-        if (hasModel) {
-          const pm = entry?.params?.model;
-          if (typeof pm === 'string' && pm.trim() && pm.trim() !== '<synthetic>') apiModel = pm.trim();
-          const mm = entry?.message?.model;
-          if (typeof mm === 'string' && mm.trim() && mm.trim() !== '<synthetic>') msgModel = mm.trim();
-        }
-        if (hasUsage) {
-          const u = entry?.message?.usage;
-          if (u && typeof u === 'object') {
-            const total = (Number(u.input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0);
-            if (total > 0) tokens = total;
-          }
-        }
-      } catch {}
-    }
-  }
-  let autoCompactWindow = null;
-  if (modelSettings) {
-    for (const candidate of [apiModel, msgModel]) {
-      const win = matchAutoCompactWindow(candidate, modelSettings);
-      if (win) { autoCompactWindow = win; break; }
-    }
-    if (!autoCompactWindow && typeof cwd === 'string' && cwd.trim()) {
-      const meta = findPaseoAgentMeta([cwd]);
-      autoCompactWindow = matchAutoCompactWindow(meta?.config?.model || meta?.persistence?.metadata?.model || '', modelSettings);
-    }
-    if (!autoCompactWindow) {
-      autoCompactWindow = matchAutoCompactWindow(String(process.env.ANTHROPIC_MODEL || settings?.env?.ANTHROPIC_MODEL || '').trim(), modelSettings);
-    }
-  }
-  return { autoCompactWindow, tokens };
-}
-
-export const readModelAutoCompactWindow = (opts = {}) => readTranscriptSnapshot(opts).autoCompactWindow;
 
 export function readLatestContextTokens(transcriptPath, maxTailBytes = 48 * 1024) {
-  return readTranscriptSnapshot({ transcriptPath, settingsPath: '', maxTailBytes }).tokens;
-}
-
-export function hasActiveChildSubscriptions({
-  agentId = String(process.env.PASEO_AGENT_ID || '').trim(),
-  paseoHome = process.env.PASEO_HOME || path.join(os.homedir(), '.paseo'),
-} = {}) {
-  if (!agentId) return { active: false, count: 0, childIds: [] };
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(paseoHome, 'finish-subscriptions.json'), 'utf8'));
-    if (!Array.isArray(raw)) return { active: false, count: 0, childIds: [] };
-    const hits = raw
-      .filter((e) => e && typeof e === 'object' && String(e.callerAgentId || '').trim() === agentId && typeof e.childAgentId === 'string' && e.childAgentId.trim())
-      .map((e) => e.childAgentId.trim());
-    return { active: hits.length > 0, count: hits.length, childIds: hits };
-  } catch { return { active: false, count: 0, childIds: [] }; }
+  const text = readTranscriptTail(transcriptPath, maxTailBytes);
+  let tokens = null;
+  for (const line of text.split('\n')) {
+    if (!line.includes('"usage"')) continue;
+    try {
+      const u = JSON.parse(line)?.message?.usage;
+      if (u && typeof u === 'object') {
+        const total = (Number(u.input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0);
+        if (total > 0) tokens = total;
+      }
+    } catch {}
+  }
+  return tokens;
 }
 
 const SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
-
 export function sleepMsSync(ms) {
   const wait = Math.max(1, Math.floor(Number(ms) || 1));
-  if (SLEEP_BUF) {
-    try { Atomics.wait(SLEEP_BUF, 0, 0, wait); return; } catch {}
-  }
+  if (SLEEP_BUF) try { Atomics.wait(SLEEP_BUF, 0, 0, wait); return; } catch {}
   const end = Date.now() + wait;
   while (Date.now() < end) {}
 }
@@ -462,9 +294,7 @@ export function withDirLock(lockDir, fn, { timeoutMs = 2500, staleMs = 10_000, p
     try { fs.mkdirSync(lockDir); acquired = true; break; }
     catch (err) {
       if (err?.code !== 'EEXIST') break;
-      try {
-        if (Date.now() - fs.statSync(lockDir).mtimeMs > staleMs) fs.rmSync(lockDir, { recursive: true, force: true });
-      } catch {}
+      try { if (Date.now() - fs.statSync(lockDir).mtimeMs > staleMs) fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
       if (Date.now() >= deadline) break;
       sleepMsSync(pollMs);
     }

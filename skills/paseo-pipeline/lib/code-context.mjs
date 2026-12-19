@@ -7,7 +7,6 @@ import { readJsonObject } from './hook-core.mjs';
 
 const IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.turbo', '__pycache__', '.venv', 'venv', 'target']);
 const CODE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.go', '.rs']);
-const CORE_FACTS_HEADING_RE = /^##\s+(?:Concept Owners|Invariants|Hotspots|Architecture|Guardrails|Verify)/i;
 const JS_SIG_RE = /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?\s+[A-Za-z_$][\w$]*\s*\([^)]*\)|class\s+[A-Za-z_$][\w$]*|const\s+[A-Za-z_$][\w$]*(?:\s*:\s*[^=]+)?\s*=|type\s+[A-Za-z_$][\w$]*|interface\s+[A-Za-z_$][\w$]*|enum\s+[A-Za-z_$][\w$]*)/;
 const SIG_BY_EXT = {
   '.py': /^(?:async\s+)?def\s+[A-Za-z_]\w*\s*\([^)]*\)|^class\s+[A-Za-z_]\w*/,
@@ -54,34 +53,6 @@ export function extractExportedSignatures(sourceText, ext = '.js', maxLines = 24
 
 export const walkRepoFiles = (repoRoot, maxFiles = 250) => walkFiles(repoRoot, { skipDirs: IGNORE_DIRS, skipHidden: true, sort: true, maxFiles });
 
-const scopeTokens = (scopePaths) => [...new Set((scopePaths || [])
-  .flatMap((s) => String(s || '').replace(/[*?]/g, '').split('/'))
-  .map((t) => path.basename(t, path.extname(t)).trim().toLowerCase())
-  .filter((t) => t.length >= 2))];
-
-export function extractTestPreamble(repoRoot, scopePaths = [], maxLines = 25, preWalked = null) {
-  if (!repoRoot || !fs.existsSync(repoRoot)) return null;
-  const files = (preWalked || walkRepoFiles(repoRoot, 250)).filter((f) => isTestPath(f) && CODE_EXTS.has(path.extname(f).toLowerCase()));
-  if (!files.length) return null;
-  const tokens = scopeTokens(scopePaths).filter((t) => !['src', 'lib', 'app', 'index'].includes(t));
-  let [bestFile, bestScore] = [files[0], -1];
-  for (const f of files) {
-    const low = f.toLowerCase();
-    const score = tokens.reduce((acc, tok) => acc + (low.includes(tok) ? 2 : 0), 0);
-    if (score > bestScore) { bestScore = score; bestFile = f; }
-  }
-  let content = '';
-  try { content = fs.readFileSync(path.join(repoRoot, bestFile), 'utf8'); } catch { return null; }
-  const out = [];
-  for (const line of content.split(/\r?\n/)) {
-    if (/^\s*(?:test|it|describe|assert|expect)\s*\(|^\s*def\s+test_/.test(line)) break;
-    out.push(line);
-    if (out.length >= maxLines) break;
-  }
-  const text = out.join('\n').trim();
-  return text ? { file: bestFile, text } : null;
-}
-
 export function extractImportTargets(sourceText, relFile, repoRoot, knownFiles = null) {
   if (typeof sourceText !== 'string' || !sourceText.trim() || !relFile || !repoRoot) return [];
   const rawSpecs = new Set();
@@ -104,28 +75,6 @@ export function extractImportTargets(sourceText, relFile, repoRoot, knownFiles =
   }
   return targets;
 }
-
-function selectBaselineSections(factsText, { coreOnly = false, scopePaths = [], maxChars = 1600 } = {}) {
-  if (typeof factsText !== 'string' || !factsText.trim()) return '';
-  const tokens = coreOnly ? [] : scopeTokens(scopePaths);
-  const picked = [];
-  for (const sec of factsText.split(/\n(?=##\s+)/)) {
-    const lines = sec.split(/\r?\n/);
-    const heading = lines[0] || '';
-    const isCore = CORE_FACTS_HEADING_RE.test(heading);
-    if (coreOnly && !isCore) continue;
-    const body = lines.slice(1).filter((l) => l.trim() && (coreOnly ? !/^<!--.*-->$/.test(l.trim()) : (isCore || tokens.some((tok) => l.toLowerCase().includes(tok)))));
-    if (coreOnly ? body.length : (isCore || body.length)) {
-      const rendered = (heading.startsWith('## ') ? `${heading}\n${body.join('\n')}` : body.join('\n')).trim();
-      if (rendered) picked.push(rendered);
-    }
-  }
-  const combined = picked.join('\n\n').trim() || (coreOnly ? '' : factsText.trim());
-  return combined.length > maxChars ? `${combined.slice(0, maxChars - 20)}\n... [truncated]` : combined;
-}
-
-export const extractCoreBaselineInvariants = (factsText, maxChars = 1600) => selectBaselineSections(factsText, { coreOnly: true, maxChars });
-export const extractRelevantBaselineFacts = (factsText, scopePaths = [], maxChars = 2400) => selectBaselineSections(factsText, { coreOnly: false, scopePaths, maxChars });
 
 function matchedScopeCodeFiles(repoRoot, scopePaths, preWalked = null) {
   if (!repoRoot || !fs.existsSync(repoRoot)) return { matched: [], rawSet: new Set() };

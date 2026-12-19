@@ -44,7 +44,6 @@ export function parseOptions(args, schema) {
   return { positional, options };
 }
 
-export const planOptions = { json: 'boolean', 'worker-cap': 'value', 'idle-minutes': 'value', 'other-change': 'repeat', 'allow-attempt-over': 'repeat' };
 const realPath = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
 export const isMain = (metaUrl) => Boolean(process.argv[1]) && realPath(fileURLToPath(metaUrl)) === realPath(process.argv[1]);
 export const emitOut = (json, payload, renderText) => (json ? console.log(JSON.stringify(payload, null, 2)) : renderText());

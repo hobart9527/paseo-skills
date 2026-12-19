@@ -4,13 +4,7 @@ import path from 'node:path';
 import { realOr, isInside, normalizeRelPath, pathsOverlap, isPathWithinScopes } from './hook-core.mjs';
 
 export { realOr as realOrResolved, isInside as isInsideDir, normalizeRelPath, pathsOverlap, isPathWithinScopes };
-export const DEFAULT_LIMIT = 3;
 export const FIXTURE_DIR = /(?:^|\/)(?:fixtures?|testdata|__snapshots__)(?:\/|$)/i;
-export const NON_SUBSTANTIVE_SCOPE = /^(?:openspec\/.*|docs\/.*|[^/]*\.md|run-log\.md)$/i;
-
-const WORKSPACE_ROOTS = new Set(['packages', 'apps', 'services', 'crates', 'skills']);
-const SOURCE_TEST_ROOTS = new Set(['src', 'test', 'tests', '__tests__', 'spec', 'e2e']);
-const SOURCE_TEST_SCOPE = '(src/test)';
 
 const normSlash = (v) => String(v || '').replace(/\\/g, '/');
 const hasPrefix = (rel, prefixes) => prefixes.some((p) => rel === p || rel.startsWith(`${p}/`));
@@ -31,15 +25,6 @@ export function isDocPath(file) {
 
 export const UNCOUNTED = (rel) => isTestPath(rel) || isDocPath(rel);
 export const EXEMPT = (rel) => hasPrefix(normSlash(rel), ['openspec', '.superpowers']) || UNCOUNTED(rel);
-export const CHURN_EXEMPT = (rel) => hasPrefix(normSlash(rel), ['openspec', '.superpowers', 'docs/prototypes', 'docs/specs']);
-export const isSubstantiveScope = (scope) => !NON_SUBSTANTIVE_SCOPE.test(String(scope || '').trim());
-
-export function scopeKey(rel) {
-  const parts = normSlash(rel).split('/');
-  if (parts.length > 2 && WORKSPACE_ROOTS.has(parts[0])) return `${parts[0]}/${parts[1]}`;
-  if (parts.length > 1 && SOURCE_TEST_ROOTS.has(parts[0])) return SOURCE_TEST_SCOPE;
-  return parts.length > 1 ? parts[0] : '.';
-}
 
 export function existingAncestor(target) {
   let cur = path.resolve(target || '.');
