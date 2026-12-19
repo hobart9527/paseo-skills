@@ -18,17 +18,15 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
     name: "slice_dispatch",
     title: "Dispatch Tier 2 Micro-Slice",
     description:
-      "Atomically prepare and dispatch an isolated Tier 2 micro-slice worker in 1 hop: runs WW-overlap + RW-Scope import dependency radar, enforces per-repo concurrency cap, writes task guard, and launches the Paseo worker.",
-    input: z.object({
+      "Prepare and dispatch an isolated Tier 2 micro-slice worker in 1 hop: runs WW-overlap + RW-Scope import dependency radar, enforces per-repo concurrency cap, writes task guard, and launches the Paseo worker.",
+    input: z.strictObject({
       slug: z.string().min(1).max(48).describe("Short kebab-case slice identifier"),
       goal: z.string().min(1).describe("Concrete objective for the worker"),
       scope: z.array(z.string().min(1)).min(1).describe("Frozen Write scope paths (relative to repo root)"),
       role: z.enum(["gongbu", "gaogong", "jiangzuo"]).optional().describe("Implementer role (default: gongbu)"),
       base: z.string().optional().describe("Base branch (default: current feature branch or default branch)"),
       verify: z.array(z.string().min(1)).optional().describe("Explicit verify command(s)"),
-      allowOverlap: z.boolean().optional().describe("Override WW/RW radar block when explicitly needed"),
       autoLand: z.boolean().optional().describe("Automatically enqueue onto the repo Merge Train when worker finishes with clean commits"),
-      cleanup: z.boolean().optional().describe("Remove slice worktree and branch after landing (default: true)"),
       cwd: z.string().optional().describe("Repository or worktree directory (default: caller agent cwd)"),
     }),
     async execute(input, { agent, paseo, signal }) {
@@ -36,6 +34,9 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       const wt = inspectWorktreeFast(targetCwd);
       if (!wt) return { isError: true, text: `Not a git repository: ${targetCwd}` };
 
+      if (input.autoLand && (!wt.isLinked || !wt.branch || (input.base && input.base !== wt.branch))) {
+        return { isError: true, text: "Auto-land requires a linked feature worktree and its current branch." };
+      }
       const cap = maxConcurrentWriters();
       const activeWriters = store.countActiveWritersForRepo(wt.primaryRoot);
       if (activeWriters.length >= cap) {
@@ -51,8 +52,8 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       const args = ["dispatch-slice", input.slug, "--goal", input.goal, "--role", role, "--prepare-only", "--cwd", targetCwd, "--json"];
       for (const s of input.scope) args.push("--scope", s);
       if (input.base) args.push("--base", input.base);
+      if (input.autoLand) args.push("--feature-only");
       for (const v of input.verify ?? []) args.push("--verify", v);
-      if (input.allowOverlap) args.push("--allow-overlap");
 
       const prepRes = await runPipelineJson(args, { cwd: targetCwd, timeout: 60_000, signal });
       const prep = prepRes.data || {};
@@ -138,7 +139,6 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         parentAgentId: agent.id,
         status: "running",
         autoLand: Boolean(input.autoLand),
-        cleanup: input.cleanup !== false,
         verify: input.verify ?? [],
         createdAt: now,
         updatedAt: now,
@@ -171,16 +171,14 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
     name: "slice_land",
     title: "Land Tier 2 Slice via Merge Train",
     description:
-      "Queue a slice branch onto the per-repository serialized Merge Train: runs cross-provider diff-scope audit, drift-safe tier2-verify, --ff-only merge, and optional worktree/branch cleanup.",
-    input: z.object({
+      "Queue a slice branch onto the per-repository serialized Merge Train: runs cross-provider diff-scope audit, drift-safe tier2-verify, --ff-only merge, only into the tracked linked feature branch. Never deletes branches.",
+    input: z.strictObject({
       branch: z.string().min(1).describe("Slice branch name (e.g. slice/my-slice)"),
       base: z.string().optional().describe("Base branch to land into"),
       verify: z.array(z.string().min(1)).optional().describe("Explicit verify command(s)"),
       autoVerify: z.boolean().optional().describe("Auto-discover verification commands (default: true)"),
       autoReview: z.boolean().optional().describe("Run automated review gate if risk-scan requires it"),
-      cleanup: z.boolean().optional().describe("Remove linked worktree and branch after landing (default: true)"),
       noArchive: z.boolean().optional().describe("Skip archiving OpenSpec change"),
-      skipScopeAudit: z.boolean().optional().describe("Bypass diff-scope audit only with explicit approval"),
       async: z.boolean().optional().describe("Return immediately once queued and notify caller via queued message on finish"),
       cwd: z.string().optional().describe("Repository or worktree directory (default: caller agent cwd)"),
     }),
@@ -190,17 +188,20 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       if (!wt) return { isError: true, text: `Not a git repository: ${targetCwd}` };
 
       const sliceKey = store.sliceKey(wt.primaryRoot, input.branch);
+      const slice = store.getSlice(sliceKey);
+      if (!slice || slice.parentAgentId !== agent.id || (input.base && input.base !== slice.baseBranch) ||
+          !["ready_to_land", "failed"].includes(slice.status) || store.findActiveInWorktree(slice.worktree).length) {
+        return { isError: true, text: "Only inactive, owned slices may land into their recorded feature base." };
+      }
       const { position, promise } = mergeTrain.enqueue(
         {
           repoRoot: wt.primaryRoot,
           branch: input.branch,
-          baseBranch: input.base ?? store.getSlice(sliceKey)?.baseBranch ?? null,
-          verify: input.verify,
+          baseBranch: slice.baseBranch,
+          verify: input.verify ?? slice.verify,
           autoVerify: input.autoVerify,
           autoReview: input.autoReview,
-          cleanup: input.cleanup ?? true,
           noArchive: input.noArchive,
-          skipScopeAudit: input.skipScopeAudit,
           parentAgentId: input.async ? agent.id : null,
           sliceKey,
         },

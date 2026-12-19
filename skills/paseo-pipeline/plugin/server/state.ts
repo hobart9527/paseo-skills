@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { paseoHome, readJsonObject, realOr } from "./config";
+import { TASK_BRANCH_RE, paseoHome, readJsonObject, realOr } from "./config";
 
 export type AgentAccess = "writer" | "reviewer" | "reader";
 export type SliceStatus = "prepared" | "running" | "ready_to_land" | "landing" | "landed" | "failed" | "canceled";
@@ -40,7 +40,6 @@ export interface TrackedSliceRecord {
   parentAgentId: string | null;
   status: SliceStatus;
   autoLand: boolean;
-  cleanup: boolean;
   verify: string[];
   createdAt: number;
   updatedAt: number;
@@ -92,7 +91,7 @@ export class ControlStateStore {
   prune(now = Date.now()): void {
     let changed = false;
     for (const [id, rec] of Object.entries(this.state.agents)) {
-      if (now - (rec.lastActivityAt || rec.startedAt) > STALE_AGENT_MS) {
+      if (!rec.inTurn && now - (rec.lastActivityAt || rec.startedAt) > STALE_AGENT_MS) {
         delete this.state.agents[id];
         changed = true;
       }
@@ -148,7 +147,7 @@ export class ControlStateStore {
     this.prune();
     const norm = realOr(repoRoot);
     return Object.values(this.state.agents).filter(
-      (a) => !a.isOrchestrator && a.inTurn && a.access === "writer" && a.repoRoot === norm,
+      (a) => !a.isOrchestrator && a.inTurn && a.access === "writer" && a.repoRoot === norm && TASK_BRANCH_RE.test(a.branch || ""),
     );
   }
 

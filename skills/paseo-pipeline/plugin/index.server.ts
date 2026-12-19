@@ -2,11 +2,11 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
 import { execCommand } from "@getpaseo/plugin/server";
 import { TASK_BRANCH_RE, emitTelemetry, inspectWorktreeFast, isPluginBypassed } from "./server/config";
-import { evaluateAgentCreateBefore, evaluateAgentOpenBefore } from "./server/guards";
-import { MergeTrain } from "./server/merge-train";
+import { checkAdmission, evaluateAgentCreateBefore, evaluateAgentOpenBefore } from "./server/guards";
+import { MergeTrain, notifyParentQueued } from "./server/merge-train";
 import { ControlStateStore, type AgentAccess } from "./server/state";
 import { createPipelineTools } from "./server/tools";
-import { handleTurnAfter, startWatchdog } from "./server/watchdog";
+import { handleTurnAfter, startWatchdog, stopAndConfirm } from "./server/watchdog";
 
 function recordTrackedAgent(agent: PluginHookAgent, store: ControlStateStore): void {
   const ctrl =
@@ -29,7 +29,7 @@ function recordTrackedAgent(agent: PluginHookAgent, store: ControlStateStore): v
     role: typeof ctrl?.role === "string" ? ctrl.role : null,
     access,
     isOrchestrator: ctrl?.isOrchestrator === true,
-    providerPair: agent.provider || null,
+    providerPair: typeof ctrl?.providerPair === "string" ? ctrl.providerPair : agent.provider || null,
     title: agent.title,
     sliceKey: typeof ctrl?.sliceKey === "string" ? ctrl.sliceKey : null,
     startedAt: now,
@@ -57,6 +57,13 @@ export default function contribute(server: PluginServerContext) {
   unsubs.push(
     server.addHook("agent.open.before", async ({ request }, ctx) => {
       lastPaseo = ctx.paseo;
+      if (!isPluginBypassed() && request.purpose === "interactive") {
+        const tracked = store.getAgent(request.agentId);
+        const meta = request.metadata?.["pipeline.control"] as Partial<{ access: AgentAccess; isOrchestrator: boolean }> | undefined;
+        if (tracked || meta) checkAdmission(request.cwd, tracked ?? {
+          access: meta?.access ?? "writer", isOrchestrator: meta?.isOrchestrator === true,
+        }, store, request.agentId);
+      }
       return evaluateAgentOpenBefore(request, tools);
     }),
   );
@@ -87,8 +94,18 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.turn.before", async ({ agent }, ctx) => {
       lastPaseo = ctx.paseo;
       if (isPluginBypassed()) return;
-      if (!store.getAgent(agent.id)) recordTrackedAgent(agent, store);
-      else store.touchAgent(agent.id, { inTurn: true, stallHandled: false });
+      // Warm sessions skip open.before. turn.before is notification-only: interrupt
+      // the conflicting newcomer and retain its lock until termination is confirmed.
+      recordTrackedAgent(agent, store);
+      const rec = store.getAgent(agent.id)!;
+      try {
+        checkAdmission(agent.cwd, rec, store, agent.id);
+      } catch (error) {
+        const stopped = await stopAndConfirm(rec, store, ctx.paseo);
+        const message = `[pipeline-control] Turn conflict ${agent.id}: ${String(error)}. ${stopped ? "Stopped" : "Stop unconfirmed; lock retained"}.`;
+        await notifyParentQueued(ctx.paseo, agent.parentAgentId, message);
+        await server.notifications.send({ title: "Pipeline turn conflict", body: message });
+      }
     }),
   );
 

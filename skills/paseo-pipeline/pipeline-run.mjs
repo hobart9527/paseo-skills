@@ -105,9 +105,9 @@ async function dispatch() {
     return 0;
   }
   if (command === 'dispatch-slice') {
-    const parsed = parseOrFail({ goal: 'value', scope: 'repeat', role: 'value', base: 'value', verify: 'repeat', 'allow-overlap': 'boolean', 'prepare-only': 'boolean', 'dry-run': 'boolean', cli: 'boolean', 'worktree-root': 'value', cwd: 'value', json: 'boolean' }, rest);
+    const parsed = parseOrFail({ goal: 'value', scope: 'repeat', role: 'value', base: 'value', verify: 'repeat', 'feature-only': 'boolean', 'allow-overlap': 'boolean', 'prepare-only': 'boolean', 'dry-run': 'boolean', cli: 'boolean', 'worktree-root': 'value', cwd: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length !== 1) fail(`Usage: pipeline-run.mjs ${USAGE['dispatch-slice']}`);
-    const out = (await import('./lib/slice-dispatch.mjs')).dispatchSlice({ slug: parsed.positional[0], goal: parsed.options.goal || '', scope: parsed.options.scope || [], role: parsed.options.role || 'gongbu', base: parsed.options.base || null, verify: parsed.options.verify || [], worktreeRoot: parsed.options['worktree-root'] || null, cwd: parsed.options.cwd || process.cwd(), allowOverlap: Boolean(parsed.options['allow-overlap']), prepareOnly: Boolean(parsed.options['prepare-only']), dryRun: Boolean(parsed.options['dry-run']), cli: Boolean(parsed.options.cli), hydrateFn: hydrateWorktree });
+    const out = (await import('./lib/slice-dispatch.mjs')).dispatchSlice({ slug: parsed.positional[0], goal: parsed.options.goal || '', scope: parsed.options.scope || [], role: parsed.options.role || 'gongbu', base: parsed.options.base || null, verify: parsed.options.verify || [], worktreeRoot: parsed.options['worktree-root'] || null, cwd: parsed.options.cwd || process.cwd(), featureOnly: Boolean(parsed.options['feature-only']), allowOverlap: Boolean(parsed.options['allow-overlap']), prepareOnly: Boolean(parsed.options['prepare-only']), dryRun: Boolean(parsed.options['dry-run']), cli: Boolean(parsed.options.cli), hydrateFn: hydrateWorktree });
     emitOut(parsed.options.json, out, () => {
       if (!out.ok) { console.error(`[dispatch-slice] FAILED (${out.stage}): ${out.error}`); return; }
       const stateLabel = out.agentId ? ` agent=${out.agentId}` : (out.dryRun ? ' (dry-run)' : (out.workspaceId ? ` workspace=${out.workspaceId}` : ' (prepared)'));
@@ -119,9 +119,9 @@ async function dispatch() {
     return out.ok ? 0 : (out.code ?? 1);
   }
   if (command === 'land-slice') {
-    const parsed = parseOrFail({ base: 'value', verify: 'repeat', 'auto-verify': 'boolean', 'auto-review': 'boolean', cleanup: 'boolean', 'no-archive': 'boolean', 'skip-scope-audit': 'boolean', timeout: 'value', cwd: 'value', json: 'boolean' }, rest);
+    const parsed = parseOrFail({ base: 'value', verify: 'repeat', 'auto-verify': 'boolean', 'auto-review': 'boolean', cleanup: 'boolean', 'no-archive': 'boolean', 'feature-only': 'boolean', 'skip-scope-audit': 'boolean', timeout: 'value', cwd: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length !== 1) fail(`Usage: pipeline-run.mjs ${USAGE['land-slice']}`);
-    const out = await (await import('./lib/slice-dispatch.mjs')).landSlice({ branch: parsed.positional[0], base: parsed.options.base || null, verify: parsed.options.verify || [], autoVerify: parsed.options['auto-verify'] !== false, autoReview: Boolean(parsed.options['auto-review']), cleanup: Boolean(parsed.options.cleanup), noArchive: Boolean(parsed.options['no-archive']), skipScopeAudit: Boolean(parsed.options['skip-scope-audit']), timeout: parsed.options.timeout || null, cwd: parsed.options.cwd || process.cwd() });
+    const out = await (await import('./lib/slice-dispatch.mjs')).landSlice({ branch: parsed.positional[0], base: parsed.options.base || null, verify: parsed.options.verify || [], autoVerify: parsed.options['auto-verify'] !== false, autoReview: Boolean(parsed.options['auto-review']), cleanup: Boolean(parsed.options.cleanup), noArchive: Boolean(parsed.options['no-archive']), featureOnly: Boolean(parsed.options['feature-only']), skipScopeAudit: Boolean(parsed.options['skip-scope-audit']), timeout: parsed.options.timeout || null, cwd: parsed.options.cwd || process.cwd() });
     emitOut(parsed.options.json, out, () => { if (!out.ok) { console.error(`[land-slice] FAILED (${out.stage}): ${out.error}`); return; } console.log(`[land-slice] ok: ${out.branch} -> ${out.base} @ ${out.mergedSha?.slice(0, 7) || 'HEAD'}${out.cleanup ? ` (cleanup wt=${out.cleanup.removedWorktree} branch=${out.cleanup.deletedBranch})` : ''}`); });
     return out.ok ? 0 : (out.code ?? 1);
   }

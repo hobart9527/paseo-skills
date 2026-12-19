@@ -30,18 +30,19 @@ before(() => {
   const ts = req('typescript');
   outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-plugin-build-'));
   fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
-  for (const name of ['config', 'state', 'guards', 'merge-train', 'watchdog']) {
-    const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
+  fs.mkdirSync(path.join(outDir, 'server'));
+  for (const name of ['index.server', ...['config', 'state', 'guards', 'merge-train', 'watchdog', 'tools'].map(n => `server/${n}`)]) {
+    const src = fs.readFileSync(path.join(PLUGIN_DIR, `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
     });
     fs.writeFileSync(path.join(outDir, `${name}.js`), out.outputText, 'utf8');
   }
   const load = createRequire(path.join(PLUGIN_DIR, 'package.json'));
-  cfgMod = load(path.join(outDir, 'config.js'));
-  stateMod = load(path.join(outDir, 'state.js'));
-  guardsMod = load(path.join(outDir, 'guards.js'));
-  watchdogMod = load(path.join(outDir, 'watchdog.js'));
+  cfgMod = load(path.join(outDir, 'server', 'config.js'));
+  stateMod = load(path.join(outDir, 'server', 'state.js'));
+  guardsMod = load(path.join(outDir, 'server', 'guards.js'));
+  watchdogMod = load(path.join(outDir, 'server', 'watchdog.js'));
 });
 
 after(() => {
@@ -56,6 +57,10 @@ function makeRepoWithWorktrees(t, branches = ['slice/s1', 'slice/s2', 'slice/s3'
   fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
   fs.mkdirSync(home, { recursive: true });
   fs.writeFileSync(path.join(repo, 'src/a.ts'), 'export const a = 1;\n');
+  fs.writeFileSync(path.join(repo, 'a.test.mjs'), `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+test('a stays exported', () => assert.match(readFileSync('src/a.ts', 'utf8'), /export const a = 1;/));\n`);
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo, env: GIT_ENV });
   execFileSync('git', ['add', '.'], { cwd: repo, env: GIT_ENV });
   execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo, env: GIT_ENV });
@@ -76,6 +81,108 @@ function makeRepoWithWorktrees(t, branches = ['slice/s1', 'slice/s2', 'slice/s3'
   }
   return { tmp, repo: fs.realpathSync(repo), home, worktrees };
 }
+
+function runtime(t) {
+  const { repo, home, worktrees } = makeRepoWithWorktrees(t, ['feature', 'slice/s1', 'slice/s2']);
+  const env = { ...process.env };
+  const stateFile = path.join(home, 'state.json');
+  Object.assign(process.env, { PASEO_HOME: home, PIPELINE_CONTROL_STATE_FILE: stateFile,
+    PIPELINE_HOME: SKILL_ROOT, PIPELINE_TELEMETRY: 'off', PIPELINE_MAX_CONCURRENT_WRITERS: '1',
+    PIPELINE_PROVIDER_HEALTH_FILE: path.join(home, 'health.json'), PIPELINE_PLUGIN_BYPASS: '0',
+    PIPELINE_REVIEW_STALL_MS: '240000', PATH: `${home}:${env.PATH}` });
+  const stops = path.join(home, 'stops');
+  fs.writeFileSync(path.join(home, 'paseo'), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${stops}"\nexit 1\n`, { mode: 0o755 });
+  const hooks = {};
+  const notices = [];
+  const ctx = { paseo: { agents: { ref: () => ({ send: async msg => notices.push(msg) }) } } };
+  const contribute = createRequire(import.meta.url)(path.join(outDir, 'index.server.js')).default;
+  const dispose = contribute({ addHook(key, fn) { hooks[key] = data => fn(data, ctx); return () => {}; }, notifications: { send: async () => {} } });
+  t.after(async () => { await dispose(); for (const k of Object.keys(process.env)) if (!(k in env)) delete process.env[k]; Object.assign(process.env, env); });
+  async function create(id, role, cwd) {
+    const config = { provider: role === 'anchasi' ? 'codex' : 'claude', title: `[Pipeline] ${role}`, cwd };
+    const { metadata } = await hooks['agent.create.before']({ request: { config } });
+    const agent = { ...config, id, metadata, parentAgentId: 'caller' };
+    await hooks['agent.create.after']({ agent });
+    await hooks['agent.turn.before']({ agent });
+    return agent;
+  }
+  const open = agent => hooks['agent.open.before']({ request: { ...agent, agentId: agent.id, purpose: 'interactive', reason: 'resume', capabilities: { tools: true } } });
+  return { repo, home, worktrees, stops, create, open, hooks, ctx, notices, state: () => JSON.parse(fs.readFileSync(stateFile)) };
+}
+
+test('registered hooks recheck writer resume against review and cap; failed stop retains exclusion', async t => {
+  const { hooks, create, open, worktrees, stops, state, notices } = runtime(t);
+  const writer = await create('w', 'gongbu', worktrees['slice/s1']);
+  const end = agent => hooks['agent.turn.after']({ agent, outcome: { kind: 'completed' } });
+  await end(writer);
+  const reviewer = await create('r', 'anchasi', writer.cwd);
+  await assert.rejects(open(writer), { code: 'worktree_concurrency_conflict' });
+  await hooks['agent.turn.before']({ agent: writer });
+  assert.match(fs.readFileSync(stops, 'utf8'), /stop w/);
+  assert.equal(state().agents.w.inTurn, true);
+  assert.equal(state().agents.r.inTurn, true);
+  assert.match(notices.join(' '), /conflict/);
+  await end(writer); await end(reviewer);
+  const second = await create('w2', 'gongbu', worktrees['slice/s2']);
+  await assert.rejects(open(writer), { code: 'max_concurrent_writers' });
+  await end(second);
+  await open(writer);
+});
+
+test('watchdog uses real timeline activity and keeps lock on failed stop', async t => {
+  const { create, worktrees, stops, state, ctx, home } = runtime(t);
+  await create('review-test', 'anchasi', worktrees.feature);
+  const store = new stateMod.ControlStateStore(home);
+  const old = Date.now() - 263000;
+  let timestamp = new Date(Date.now() - 15000).toISOString();
+  const ref = { refresh: async () => ({ agent: { status: 'running' } }),
+    timeline: { refetch: async () => ({ entries: [{ timestamp }] }) }, send: async () => {} };
+  ctx.paseo.agents.ref = () => ref;
+  const tick = () => watchdogMod.checkReviewers(store, { send: async () => {} }, ctx.paseo);
+  store.touchAgent('review-test', { lastActivityAt: old });
+  await tick();
+  assert.equal(fs.existsSync(stops), false);
+  assert.equal(state().agents['review-test'].lastActivityAt, Date.parse(timestamp));
+  timestamp = new Date(old).toISOString();
+  store.touchAgent('review-test', { lastActivityAt: old });
+  await tick();
+  assert.match(fs.readFileSync(stops, 'utf8'), /stop review-test/);
+  assert.equal(state().agents['review-test'].inTurn, true);
+  assert.equal(fs.existsSync(path.join(home, 'health.json')), false);
+});
+
+test('registered dispatch and land tools run real CLI, refuse overrides and default branch', async t => {
+  const { open, ctx, repo, worktrees, hooks } = runtime(t);
+  const agent = { id: 'caller', cwd: worktrees.feature };
+  const { tools } = await open(agent);
+  const dispatch = tools.find(tool => tool.name === 'slice_dispatch');
+  const land = tools.find(tool => tool.name === 'slice_land');
+  const call = (tool, input) => tool.execute(tool.input.parse(input), { ...ctx, agent, signal: new AbortController().signal });
+  const input = { slug: 'real', goal: 'update a', scope: ['src/a.ts'] };
+  assert.equal(land.input.safeParse({ branch: 'slice/real', skipScopeAudit: true }).success, false);
+  assert.equal(dispatch.input.safeParse({ ...input, cleanup: true }).success, false);
+  ctx.paseo.workspaces = { open: async () => ({ id: 'ws' }) };
+  let worker;
+  ctx.paseo.agents.create = async req => (worker = { ...req, id: 'worker' });
+  const result = await call(dispatch, input);
+  assert.equal(result.structuredContent.ok, true, result.text);
+  assert.equal(worker.cwd, result.structuredContent.worktree);
+  assert.match(worker.prompt, /src\/a.ts/);
+  const branch = result.structuredContent.branch;
+  const git = (...args) => execFileSync('git', args, { cwd: worker.cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
+  const main = git('rev-parse', 'main');
+  fs.appendFileSync(path.join(worker.cwd, 'src/a.ts'), '// test\n');
+  git('commit', '-qam', 'test: update a');
+  await hooks['agent.turn.after']({ agent: worker, outcome: { kind: 'completed' } });
+  const blocked = await call(land, { branch, base: 'main' });
+  assert.equal(blocked.isError, true);
+  assert.equal(git('rev-parse', 'main'), main);
+  const result2 = await call(land, { branch, verify: ['node --test'], noArchive: true });
+  assert.equal(result2.isError, false, JSON.stringify(result2.structuredContent));
+  assert.equal(git('rev-parse', 'feature'), git('rev-parse', branch));
+  assert.ok(fs.existsSync(worker.cwd));
+  assert.ok(fs.existsSync(repo));
+});
 
 test('plugin agent.create.before enforces cross-provider concurrency lock, per-repo writer cap, and 1+1 review budget', (t) => {
   const { repo, home, worktrees } = makeRepoWithWorktrees(t);

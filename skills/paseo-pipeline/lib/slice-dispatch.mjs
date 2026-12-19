@@ -1,7 +1,7 @@
 // Atomic 1-call Tier 2 micro-slice dispatch & landing (single default concurrent track).
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGit, repoTopLevel, primaryWorktree, defaultBranchOf, listWorktreesMaybe, gitDirOf, resolveCommit, detectWorktreeOverlaps, diffNamesZ } from './git.mjs';
+import { runGit, repoTopLevel, primaryWorktree, defaultBranchOf, listWorktreesMaybe, gitDirOf, resolveCommit, detectWorktreeOverlaps } from './git.mjs';
 import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard, readTaskGuard, isPathWithinScopes, emitTelemetry } from './hook-core.mjs';
 import { IMPLEMENTER_ROLES } from './roles.mjs';
 import { discoverIncrementalVerifyCommands } from './verify-runner.mjs';
@@ -58,9 +58,19 @@ function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scop
   ].join('\n');
 }
 
+// Model tools may only land into an existing linked feature checkout. Never infer
+// permission from a tool argument; keep manual CLI operations separate.
+function featureTarget(root, base) {
+  const remote = runGit(root, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']).stdout.trim();
+  if (!base || ['main', 'master', remote.replace(/^origin\//, '')].includes(base) || /^(slice|task)\//.test(base)) return false;
+  return listWorktreesMaybe(root).some(w => w.branch === base && fs.realpathSync(w.path) !== root);
+}
+
+const manualOnly = () => ({ ok: false, code: 43, stage: 'authorization', error: 'Plugin requires a linked non-default feature target. Default merge, cleanup and overrides require separate human approval.' });
+
 export function dispatchSlice({
   slug, goal = '', scope = [], role = 'gongbu', base = null, verify = [], worktreeRoot = null,
-  cwd = process.cwd(), allowOverlap = false, prepareOnly = false, dryRun = false, cli = false, hydrateFn = null, driver = null,
+  cwd = process.cwd(), featureOnly = false, allowOverlap = false, prepareOnly = false, dryRun = false, cli = false, hydrateFn = null, driver = null,
 } = {}) {
   const [cleanSlug, cleanGoal, chosenRole, scopes] = [String(slug || '').trim(), String(goal || '').trim(), String(role || 'gongbu').trim().toLowerCase(), normalizeScopes(scope)];
   if (!cleanSlug || !VALID_SLUG.test(cleanSlug)) return { ok: false, code: 2, stage: 'validate', error: `invalid slice slug "${cleanSlug}" (expected [a-z0-9][a-z0-9._-]{0,47})` };
@@ -75,6 +85,7 @@ export function dispatchSlice({
   const callerBranch = root !== originRoot ? readWorktreeBranch(gitDirOf(root)) : null;
   const defaultBase = callerBranch && !callerBranch.startsWith('slice/') && callerBranch !== defBranch ? callerBranch : defBranch;
   const baseBranch = base || defaultBase;
+  if (featureOnly && (allowOverlap || !featureTarget(originRoot, baseBranch))) return manualOnly();
   if (!resolveCommit(originRoot, baseBranch)) return { ok: false, code: 3, stage: 'validate', error: `cannot resolve base ref "${baseBranch}"` };
 
   const preWalked = scopes.length ? walkRepoFiles(originRoot, 250) : null;
@@ -147,7 +158,7 @@ export function dispatchSlice({
   return { ok: true, dispatchMode: 'cli', slug: cleanSlug, role: chosenRole, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, agentId: disp.agentId, scopes, readScopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload: mcpPayload, ...(cliWarning ? { cliWarning } : {}) };
 }
 
-export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, noArchive = false, skipScopeAudit = false, timeout = null, cwd = process.cwd() } = {}) {
+export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, noArchive = false, featureOnly = false, skipScopeAudit = false, timeout = null, cwd = process.cwd() } = {}) {
   const root = repoTopLevel(path.resolve(cwd));
   if (!root) return { ok: false, code: 3, stage: 'git', error: `not a git repository: ${cwd}` };
   const originRoot = primaryWorktree(root) || root;
@@ -155,13 +166,19 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
   const callerBranch = root !== originRoot ? readWorktreeBranch(gitDirOf(root)) : null;
   const inferredBase = callerBranch && callerBranch !== branch && !callerBranch.startsWith('slice/') && callerBranch !== defBranch ? callerBranch : defBranch;
   const baseBranch = base || inferredBase;
+  if (featureOnly && (cleanup || skipScopeAudit || !branch.startsWith('slice/') || !featureTarget(originRoot, baseBranch))) return manualOnly();
   const wtRaw = listWorktreesMaybe(originRoot).find((w) => w.branch === branch)?.path || null;
   const wtCwd = wtRaw ? fs.realpathSync(wtRaw) : originRoot;
   const gDir = wtRaw ? gitDirOf(wtCwd) : null;
-  if (!skipScopeAudit && gDir) {
-    const guard = readTaskGuard(gDir);
+  if (!skipScopeAudit) {
+    const guard = gDir && readTaskGuard(gDir);
+    if ((featureOnly || branch.startsWith('slice/')) && !guard?.scopes?.length) {
+      return { ok: false, code: 42, stage: 'scope-audit', error: 'Missing frozen slice guard' };
+    }
     if (guard && Array.isArray(guard.scopes) && guard.scopes.length > 0) {
-      const changed = diffNamesZ(wtCwd, [`${baseBranch}...${branch}`]).map(normalizeRelPath).filter((f) => f && f !== 'handoff-progress.md');
+      const diff = runGit(wtCwd, ['diff', '--no-renames', '--name-only', '-z', `${baseBranch}...${branch}`, '--']);
+      if (diff.status !== 0) return { ok: false, code: 42, stage: 'scope-audit', error: 'Cannot read slice diff' };
+      const changed = diff.stdout.split('\0').map(normalizeRelPath).filter((f) => f && f !== 'handoff-progress.md');
       const escapedFiles = changed.filter((f) => !isPathWithinScopes(f, guard.scopes));
       if (escapedFiles.length > 0) {
         emitTelemetry({ event: 'slice_land', verdict: 'scope_audit_failed', tier: '2', ok: false, stage: 'scope-audit', cwd: originRoot });

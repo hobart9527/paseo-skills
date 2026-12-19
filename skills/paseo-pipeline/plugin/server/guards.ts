@@ -84,6 +84,62 @@ export function classifyCreateIntent(
   return { role, access, isOrchestrator, providerPair: pair };
 }
 
+export function checkAdmission(
+  cwd: string, intent: Pick<ClassifiedAgentIntent, "access" | "isOrchestrator">, store: ControlStateStore, self?: string,
+): void {
+  const wt = inspectWorktreeFast(cwd);
+  if (wt && !intent.isOrchestrator) {
+    const activeInWt = store.findActiveInWorktree(wt.wtRoot).filter(a => a.agentId !== self);
+    const runningReviewer = activeInWt.find((a) => a.access === "reviewer");
+    const runningWriter = activeInWt.find((a) => a.access === "writer");
+    const desc = (a: { agentId: string; title: string | null }) =>
+      `${a.agentId.slice(0, 8)}${a.title ? ` "${a.title.slice(0, 48)}"` : ""}`;
+    if (intent.access === "writer" && runningReviewer) {
+      emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
+      throw new PolicyError(
+        "worktree_concurrency_conflict",
+        `[pipeline-control] Review agent ${desc(runningReviewer)} is running in ${wt.wtRoot}. Wait for review completion before dispatching a writer.`,
+      );
+    }
+    if (intent.access === "writer" && runningWriter) {
+      emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
+      throw new PolicyError(
+        "worktree_concurrency_conflict",
+        `[pipeline-control] Writer agent ${desc(runningWriter)} is already running in ${wt.wtRoot}. Single-writer invariant: wait for commit or isolate parallel slices via \`slice_dispatch\`.`,
+      );
+    }
+    if (intent.access === "reviewer" && runningWriter) {
+      emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
+      throw new PolicyError(
+        "worktree_concurrency_conflict",
+        `[pipeline-control] Writer agent ${desc(runningWriter)} is still running in ${wt.wtRoot}. Wait for a clean commit before dispatching an independent reviewer.`,
+      );
+    }
+    if (intent.access === "writer" && wt.isLinked && TASK_BRANCH_RE.test(wt.branch || "")) {
+      const cap = maxConcurrentWriters();
+      const activeWriters = store.countActiveWritersForRepo(wt.primaryRoot).filter(a => a.agentId !== self);
+      if (activeWriters.length >= cap) {
+        emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "max_concurrent_writers", cwd });
+        const runningDesc = activeWriters.map((a) => `${a.branch || a.agentId.slice(0, 8)}`).join(", ");
+        throw new PolicyError(
+          "max_concurrent_writers",
+          `[pipeline-control] Per-repo concurrent writer cap (${cap}) reached for ${wt.primaryRoot} (active: ${runningDesc}). Wait for an active slice to finish before dispatching another writer.`,
+        );
+      }
+    }
+    if (intent.access === "reviewer") {
+      const blockedRounds = countActiveBlockedReviews(wt, "tier2");
+      if (blockedRounds >= 2) {
+        emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "review_budget_exceeded", cwd });
+        throw new PolicyError(
+          "review_budget_exceeded",
+          `[pipeline-control] Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on ${wt.branch || "detached"} (${blockedRounds} recorded BLOCKED verdicts). Escalate unresolved blockers verbatim to the user for HUMAN_ACCEPT or fix/abort.`,
+        );
+      }
+    }
+  }
+}
+
 export function evaluateAgentCreateBefore(
   request: PluginHookRequests["agent.create.before"],
   store: ControlStateStore,
@@ -107,59 +163,7 @@ export function evaluateAgentCreateBefore(
       );
     }
 
-    if (wt && !intent.isOrchestrator) {
-      const activeInWt = store.findActiveInWorktree(wt.wtRoot);
-      const runningReviewer = activeInWt.find((a) => a.access === "reviewer");
-      const runningWriter = activeInWt.find((a) => a.access === "writer");
-      const desc = (a: { agentId: string; title: string | null }) =>
-        `${a.agentId.slice(0, 8)}${a.title ? ` "${a.title.slice(0, 48)}"` : ""}`;
-
-      if (intent.access === "writer" && runningReviewer) {
-        emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
-        throw new PolicyError(
-          "worktree_concurrency_conflict",
-          `[pipeline-control] Review agent ${desc(runningReviewer)} is running in ${wt.wtRoot}. Wait for review completion before dispatching a writer.`,
-        );
-      }
-      if (intent.access === "writer" && runningWriter) {
-        emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
-        throw new PolicyError(
-          "worktree_concurrency_conflict",
-          `[pipeline-control] Writer agent ${desc(runningWriter)} is already running in ${wt.wtRoot}. Single-writer invariant: wait for commit or isolate parallel slices via \`slice_dispatch\`.`,
-        );
-      }
-      if (intent.access === "reviewer" && runningWriter) {
-        emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
-        throw new PolicyError(
-          "worktree_concurrency_conflict",
-          `[pipeline-control] Writer agent ${desc(runningWriter)} is still running in ${wt.wtRoot}. Wait for a clean commit before dispatching an independent reviewer.`,
-        );
-      }
-
-      if (intent.access === "writer" && wt.isLinked && TASK_BRANCH_RE.test(wt.branch || "")) {
-        const cap = maxConcurrentWriters();
-        const activeWriters = store.countActiveWritersForRepo(wt.primaryRoot);
-        if (activeWriters.length >= cap) {
-          emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "max_concurrent_writers", cwd });
-          const runningDesc = activeWriters.map((a) => `${a.branch || a.agentId.slice(0, 8)}`).join(", ");
-          throw new PolicyError(
-            "max_concurrent_writers",
-            `[pipeline-control] Per-repo concurrent writer cap (${cap}) reached for ${wt.primaryRoot} (active: ${runningDesc}). Wait for an active slice to finish before dispatching another writer.`,
-          );
-        }
-      }
-
-      if (intent.access === "reviewer") {
-        const blockedRounds = countActiveBlockedReviews(wt, "tier2");
-        if (blockedRounds >= 2) {
-          emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "review_budget_exceeded", cwd });
-          throw new PolicyError(
-            "review_budget_exceeded",
-            `[pipeline-control] Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on ${wt.branch || "detached"} (${blockedRounds} recorded BLOCKED verdicts). Escalate unresolved blockers verbatim to the user for HUMAN_ACCEPT or fix/abort.`,
-          );
-        }
-      }
-    }
+    checkAdmission(cwd, intent, store);
 
     let nextConfig = request.config;
     if (intent.providerPair && isProviderCoolingDown(intent.providerPair, home)) {
@@ -188,6 +192,7 @@ export function evaluateAgentCreateBefore(
       ...(request.metadata || {}),
       "pipeline.control": {
         ...(metaControl || {}),
+        providerPair: nextConfig.model ? `${nextConfig.provider}/${nextConfig.model}` : nextConfig.provider,
         role: intent.role,
         access: intent.access,
         isOrchestrator: intent.isOrchestrator,

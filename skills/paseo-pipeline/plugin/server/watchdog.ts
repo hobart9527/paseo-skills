@@ -9,7 +9,7 @@ import {
   reviewStallMs,
 } from "./config";
 import { notifyParentQueued, type MergeTrain } from "./merge-train";
-import type { ControlStateStore } from "./state";
+import type { ControlStateStore, TrackedAgentRecord } from "./state";
 
 async function hasCleanCommitsAhead(worktree: string, baseBranch: string): Promise<boolean> {
   try {
@@ -69,7 +69,6 @@ export async function handleTurnAfter(
           branch: slice.branch,
           baseBranch: slice.baseBranch,
           verify: slice.verify,
-          cleanup: slice.cleanup,
           parentAgentId: slice.parentAgentId || agent.parentAgentId,
           sliceKey: slice.key,
         },
@@ -85,63 +84,70 @@ export async function handleTurnAfter(
   }
 }
 
-export function startWatchdog(
-  store: ControlStateStore,
-  notifications: PluginNotifications,
-  getPaseo: () => PaseoApi | null,
-): () => void {
-  const timer = setInterval(async () => {
-    if (isPluginBypassed()) return;
-    const paseo = getPaseo();
-    if (!paseo) return;
-    const now = Date.now();
-    const threshold = reviewStallMs();
+export async function stopAndConfirm(rec: TrackedAgentRecord, store: ControlStateStore, paseo: PaseoApi): Promise<boolean> {
+  if (store.getAgent(rec.agentId) !== rec) return false;
+  try {
+    await execCommand("paseo", ["stop", rec.agentId], { timeout: 10_000 });
+    const status = (await paseo.agents.ref(rec.agentId).refresh())?.agent?.status;
+    if (!status || !["idle", "closed", "error"].includes(status)) return false;
+    const current = store.getAgent(rec.agentId);
+    if (current === rec) store.touchAgent(rec.agentId, { inTurn: false, stallHandled: true });
+    else if (current?.inTurn) return false;
+    return true;
+  } catch (err) {
+    console.error("[pipeline-control] stop unconfirmed", rec.agentId, String(err));
+    return false;
+  }
+}
 
-    for (const rec of store.listActiveAgents()) {
-      if (!rec.inTurn || rec.stallHandled) continue;
-      if (rec.access !== "reviewer") continue;
-      if (now - rec.lastActivityAt < threshold) continue;
-
-      try {
-        const ref = paseo.agents.ref(rec.agentId);
-        const snap = await ref.refresh();
-        const status = snap?.agent?.status;
-        if (status && status !== "running" && status !== "initializing") {
-          store.touchAgent(rec.agentId, { inTurn: false });
-          continue;
-        }
-      } catch {
+export async function checkReviewers(store: ControlStateStore, notifications: PluginNotifications, paseo: PaseoApi) {
+  const threshold = reviewStallMs();
+  for (const rec of store.listActiveAgents()) {
+    if (!rec.inTurn || rec.access !== "reviewer" || rec.stallHandled || Date.now() - rec.lastActivityAt < threshold) continue;
+    try {
+      const ref = paseo.agents.ref(rec.agentId);
+      const status = (await ref.refresh())?.agent?.status;
+      if (store.getAgent(rec.agentId) !== rec) continue;
+      if (status !== "running") {
+        if (status && ["idle", "closed", "error"].includes(status)) store.touchAgent(rec.agentId, { inTurn: false });
         continue;
       }
-
-      store.touchAgent(rec.agentId, { stallHandled: true, inTurn: false });
-      const pair = rec.providerPair || "codex/unknown";
-      const elapsedSec = Math.round((now - rec.lastActivityAt) / 1000);
-      markProviderUnhealthy(pair, { reason: `reviewer stalled >${elapsedSec}s` });
-      emitTelemetry({ event: "watchdog", action: "reviewer_stall_cancel", agentId: rec.agentId, pair, elapsedSec, cwd: rec.cwd });
-
-      try {
-        await execCommand("paseo", ["stop", rec.agentId], { timeout: 10_000 });
-      } catch {}
-
-      const fb = resolveHealthyFallback("anchasi", pair);
-      const failoverHint = fb ? ` Failover target \`${fb.pair}\` is ready (provider \`${pair}\` marked cooling down).` : "";
-      await notifyParentQueued(
-        paseo,
-        rec.parentAgentId,
-        `[pipeline-control] Watchdog canceled stalled reviewer ${rec.agentId.slice(0, 8)} (\`${pair}\`, silent ${elapsedSec}s).${failoverHint} Re-dispatch reviewer cleanly to continue.`,
-      );
-      try {
-        await notifications.send({
-          title: "Stalled reviewer canceled",
-          body: `${rec.title || rec.agentId.slice(0, 8)} (${pair}) stalled ${elapsedSec}s and was stopped.${failoverHint}`,
-          key: `reviewer-stall:${rec.agentId}`,
-          ...(rec.parentAgentId ? { open: { type: "agent", agentId: rec.parentAgentId } } : {}),
-        });
-      } catch {}
+      // Lifecycle timestamps bound the turn, not the last tool or assistant activity.
+      const page = await ref.timeline.refetch({ direction: "tail", limit: 1 });
+      const at = Date.parse(page.entries.at(-1)?.timestamp ?? "");
+      if (page.error || page.hasNewer || !Number.isFinite(at) || store.getAgent(rec.agentId) !== rec) continue;
+      const last = Math.max(rec.lastActivityAt, at);
+      const elapsed = Date.now() - last;
+      if (elapsed < threshold) {
+        store.touchAgent(rec.agentId, { lastActivityAt: last });
+        continue;
+      }
+      const stopped = await stopAndConfirm(rec, store, paseo);
+      const elapsedSec = Math.floor(elapsed / 1000);
+      const pair = rec.providerPair;
+      if (stopped && pair) markProviderUnhealthy(pair, { reason: `reviewer stalled ${elapsedSec}s` });
+      const action = stopped ? "reviewer_stall_cancel" : "reviewer_stop_unconfirmed";
+      emitTelemetry({ event: "watchdog", action, agentId: rec.agentId, pair, elapsedSec, cwd: rec.cwd });
+      const body = `[pipeline-control] Reviewer ${rec.agentId.slice(0, 8)} silent ${elapsedSec}s. ${stopped
+        ? "Stop confirmed. Re-dispatch independent review."
+        : "Stop unconfirmed. Check status before dispatching anyone else."}`;
+      await notifyParentQueued(paseo, rec.parentAgentId, body);
+      await notifications.send({ title: "Reviewer inactivity", body, key: `reviewer-stall:${rec.agentId}` });
+    } catch (err) {
+      console.error("[pipeline-control] review activity unavailable", rec.agentId, String(err));
     }
-  }, 30_000);
+  }
+}
 
+export function startWatchdog(store: ControlStateStore, notifications: PluginNotifications, getPaseo: () => PaseoApi | null) {
+  let busy = false;
+  const timer = setInterval(async () => {
+    const paseo = getPaseo();
+    if (busy || isPluginBypassed() || !paseo) return;
+    busy = true;
+    try { await checkReviewers(store, notifications, paseo); }
+    finally { busy = false; }
+  }, 30_000);
   timer.unref?.();
   return () => clearInterval(timer);
 }

@@ -11,9 +11,7 @@ export interface MergeTrainJob {
   verify?: string[];
   autoVerify?: boolean;
   autoReview?: boolean;
-  cleanup?: boolean;
   noArchive?: boolean;
-  skipScopeAudit?: boolean;
   timeoutMs?: number;
   parentAgentId?: string | null;
   sliceKey?: string | null;
@@ -57,7 +55,7 @@ export async function runPipelineJson(
 ): Promise<{ status: number; data: Record<string, unknown> | null; stdout: string; stderr: string }> {
   const cli = path.join(resolvePipelineHome(), "pipeline-run.mjs");
   try {
-    const { stdout, stderr } = await execCommand(process.execPath, [cli, ...args], { cwd, timeout, signal });
+    const { stdout, stderr } = await execCommand("node", [cli, ...args], { cwd, timeout, signal });
     return { status: 0, data: parseJsonLoose(stdout), stdout, stderr };
   } catch (err) {
     const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
@@ -122,14 +120,12 @@ export class MergeTrain {
     const sliceKey = job.sliceKey || this.store.sliceKey(job.repoRoot, job.branch);
     this.store.updateSlice(sliceKey, { status: "landing", lastError: null });
 
-    const args = ["land-slice", job.branch];
+    const args = ["land-slice", job.branch, "--feature-only"];
     if (job.baseBranch) args.push("--base", job.baseBranch);
     for (const v of job.verify ?? []) args.push("--verify", v);
     if (job.autoVerify === false) args.push("--no-auto-verify");
     if (job.autoReview) args.push("--auto-review");
-    if (job.cleanup !== false) args.push("--cleanup");
     if (job.noArchive) args.push("--no-archive");
-    if (job.skipScopeAudit) args.push("--skip-scope-audit");
     args.push("--cwd", job.repoRoot, "--json");
 
     const res = await runPipelineJson(args, { cwd: job.repoRoot, timeout: job.timeoutMs ?? 300_000, signal });
