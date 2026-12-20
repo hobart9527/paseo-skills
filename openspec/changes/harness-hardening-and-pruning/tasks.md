@@ -16,7 +16,7 @@
   - Verify with: node --test skills/paseo-pipeline/test/wave-b-context-verify.test.mjs skills/paseo-pipeline/test/rw-scope-and-audit.test.mjs skills/paseo-pipeline/test/tool-output-hook.test.mjs
   - Scenarios: SCEN-HH-02, SCEN-HH-03, SCEN-HH-04
 
-- [ ] 1.3 T-03 Harden plugin provider-health keys, reconcile stale inTurn writers, classify shangshu as reader, isolate plugin test telemetry, and support tracked review turn-after handling
+- [x] 1.3 T-03 Harden plugin provider-health keys, reconcile stale inTurn writers, classify shangshu as reader, isolate plugin test telemetry, and support tracked review turn-after handling
   - Depends on: none
   - Write scope: skills/paseo-pipeline/plugin/server/config.ts, skills/paseo-pipeline/plugin/server/guards.ts, skills/paseo-pipeline/plugin/server/state.ts, skills/paseo-pipeline/plugin/server/watchdog.ts, skills/paseo-pipeline/test/plugin-control-plane.test.mjs
   - Entry: Plugin modules `plugin/server/{config,guards,state,watchdog}.ts`

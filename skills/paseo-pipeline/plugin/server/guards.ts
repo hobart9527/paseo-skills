@@ -23,6 +23,7 @@ import {
   profilePair,
   readTaskGuard,
   resolveHealthyFallback,
+  resolveProviderPair,
   roleForProfile,
 } from "./config";
 import type { AgentAccess, ControlStateStore } from "./state";
@@ -55,6 +56,7 @@ export function classifyCreateIntent(
   const title = typeof cfg.title === "string" ? cfg.title.trim() : "";
   const titleRoleMatch = title.match(/^\[(?:Pipeline|Slice)\]\s+([a-z]+)\b/i);
   const role = metaRole || titleRoleMatch?.[1]?.toLowerCase() || roleForProfile(matchedProf) || null;
+  const resolvedPair = resolveProviderPair(cfg.provider, cfg.model, role, home);
 
   const isOrchestrator =
     role === "shangshu" ||
@@ -62,10 +64,10 @@ export function classifyCreateIntent(
     metaControl?.isOrchestrator === true;
 
   let access: AgentAccess = "writer";
-  if (role === "anchasi") {
-    access = "reviewer";
-  } else if (role === "chanpin") {
+  if (isOrchestrator || role === "chanpin") {
     access = "reader";
+  } else if (role === "anchasi") {
+    access = "reviewer";
   } else if (role && ROLE_META[role]?.isWriter) {
     access = "writer";
   } else {
@@ -81,7 +83,7 @@ export function classifyCreateIntent(
     }
   }
 
-  return { role, access, isOrchestrator, providerPair: pair };
+  return { role, access, isOrchestrator, providerPair: resolvedPair };
 }
 
 export function checkAdmission(
@@ -200,7 +202,11 @@ export function evaluateAgentCreateBefore(
       ...(request.metadata || {}),
       "pipeline.control": {
         ...(metaControl || {}),
-        providerPair: nextConfig.model ? `${nextConfig.provider}/${nextConfig.model}` : nextConfig.provider,
+        providerPair:
+          (nextConfig.model ? `${nextConfig.provider}/${nextConfig.model}` : null) ||
+          intent.providerPair ||
+          nextConfig.provider ||
+          null,
         role: intent.role,
         access: intent.access,
         isOrchestrator: intent.isOrchestrator,

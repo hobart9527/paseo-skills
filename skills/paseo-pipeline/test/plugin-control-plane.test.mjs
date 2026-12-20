@@ -828,3 +828,348 @@ test('computeWaveNextCue reports ready tasks, closure task, and all-checked cue 
   const cue3 = await mergeTrainMod.computeWaveNextCue(repo, 'feat/cue');
   assert.match(cue3, /All tasks checked/);
 });
+
+test('SCEN-HH-03: emitTelemetry skips default file under NODE_TEST_CONTEXT unless PIPELINE_TELEMETRY_FILE is set', (t) => {
+  const { home } = makeRepoWithWorktrees(t, []);
+  const prev = {
+    PASEO_HOME: process.env.PASEO_HOME,
+    PIPELINE_TELEMETRY: process.env.PIPELINE_TELEMETRY,
+    PIPELINE_TELEMETRY_FILE: process.env.PIPELINE_TELEMETRY_FILE,
+    NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT,
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+
+  process.env.PASEO_HOME = home;
+  delete process.env.PIPELINE_TELEMETRY;
+  delete process.env.PIPELINE_TELEMETRY_FILE;
+  process.env.NODE_TEST_CONTEXT = 'child-v8';
+
+  cfgMod.emitTelemetry({ event: 'test_isolation_check' });
+  const defaultFile = path.join(home, 'harness-metrics.jsonl');
+  assert.equal(fs.existsSync(defaultFile), false);
+
+  const explicitFile = path.join(home, 'explicit-metrics.jsonl');
+  process.env.PIPELINE_TELEMETRY_FILE = explicitFile;
+  cfgMod.emitTelemetry({ event: 'test_explicit_write' });
+  assert.equal(fs.existsSync(defaultFile), false);
+  const rows = fs.readFileSync(explicitFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].event, 'test_explicit_write');
+});
+
+test('SCEN-HH-04: cooldown matches bare provider prefix and guards resolve full provider/model pair', (t) => {
+  const { home, worktrees } = makeRepoWithWorktrees(t, ['slice/hh04']);
+  const healthFile = path.join(home, 'provider-health.json');
+  const prev = {
+    PASEO_HOME: process.env.PASEO_HOME,
+    PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
+    PIPELINE_PROVIDER_HEALTH_FILE: process.env.PIPELINE_PROVIDER_HEALTH_FILE,
+    PIPELINE_TELEMETRY: process.env.PIPELINE_TELEMETRY,
+    PIPELINE_PLUGIN_BYPASS: process.env.PIPELINE_PLUGIN_BYPASS,
+  };
+  Object.assign(process.env, {
+    PASEO_HOME: home,
+    PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json'),
+    PIPELINE_PROVIDER_HEALTH_FILE: healthFile,
+    PIPELINE_TELEMETRY: 'off',
+    PIPELINE_PLUGIN_BYPASS: '0',
+  });
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+
+  // resolveProviderPair preserves full pair from profile metadata when model is omitted
+  assert.equal(cfgMod.resolveProviderPair('codex', undefined, 'anchasi', home), 'codex/gpt-5');
+  assert.equal(cfgMod.resolveProviderPair('codex', undefined, null, home), 'codex/gpt-5');
+  assert.equal(cfgMod.resolveProviderPair('claude', undefined, 'gaogong', home), 'claude/opus');
+  // Ambiguous provider with 2 claude profiles and no role stays bare instead of guessing
+  assert.equal(cfgMod.resolveProviderPair('claude', undefined, null, home), 'claude');
+  // Explicit model always wins; mismatched role provider must not override explicit provider
+  assert.equal(cfgMod.resolveProviderPair('codex', 'custom', 'anchasi', home), 'codex/custom');
+  assert.equal(cfgMod.resolveProviderPair('codex', undefined, 'gongbu', home), 'codex/gpt-5');
+
+  // classifyCreateIntent resolves bare codex + anchasi -> codex/gpt-5
+  const intent = guardsMod.classifyCreateIntent(
+    { config: { provider: 'codex', cwd: worktrees['slice/hh04'], title: '[Review] anchasi hh04' }, metadata: { 'pipeline.control': { role: 'anchasi' } } },
+    home,
+  );
+  assert.equal(intent.role, 'anchasi');
+  assert.equal(intent.access, 'reviewer');
+  assert.equal(intent.providerPair, 'codex/gpt-5');
+
+  // evaluateAgentCreateBefore preserves resolved providerPair when healthy
+  const store = new stateMod.ControlStateStore(home);
+  const healthyRes = guardsMod.evaluateAgentCreateBefore(
+    { config: { provider: 'codex', cwd: worktrees['slice/hh04'], title: '[Review] anchasi hh04' }, workspaceId: 'ws1', metadata: { 'pipeline.control': { role: 'anchasi' } } },
+    store,
+    home,
+  );
+  assert.equal(healthyRes.metadata['pipeline.control'].providerPair, 'codex/gpt-5');
+
+  // Bare provider cooldown matches exact pair and provider/model queries
+  cfgMod.markProviderUnhealthy('codex', { reason: '429 Too Many Requests', home });
+  assert.equal(cfgMod.isProviderCoolingDown('codex', home), true);
+  assert.equal(cfgMod.isProviderCoolingDown('codex/gpt-5', home), true);
+  assert.equal(cfgMod.isProviderCoolingDown('codex/gpt', home), true);
+  assert.equal(cfgMod.isProviderCoolingDown('claude/flash', home), false);
+
+  // Exact pair cooldown matches exact pair only, not sibling models
+  fs.rmSync(healthFile, { force: true });
+  cfgMod.markProviderUnhealthy('claude/flash', { reason: '503 Service Unavailable', home });
+  assert.equal(cfgMod.isProviderCoolingDown('claude/flash', home), true);
+  assert.equal(cfgMod.isProviderCoolingDown('claude/opus', home), false);
+});
+
+test('SCEN-HH-05: shangshu is reader and checkStaleWriters reconciles idle/closed/error/missing writers', async (t) => {
+  const { repo, home, worktrees } = makeRepoWithWorktrees(t, ['slice/sw1', 'slice/sw2', 'slice/sw3', 'slice/sw4', 'slice/sw5', 'slice/sw6']);
+  const telFile = path.join(home, 'watchdog-metrics.jsonl');
+  const prev = {
+    PASEO_HOME: process.env.PASEO_HOME,
+    PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
+    PIPELINE_TELEMETRY_FILE: process.env.PIPELINE_TELEMETRY_FILE,
+    PIPELINE_WRITER_STALL_MS: process.env.PIPELINE_WRITER_STALL_MS,
+  };
+  Object.assign(process.env, {
+    PASEO_HOME: home,
+    PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json'),
+    PIPELINE_TELEMETRY_FILE: telFile,
+  });
+  delete process.env.PIPELINE_WRITER_STALL_MS;
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+
+  // writerStallMs default and min clamp
+  assert.equal(cfgMod.writerStallMs(), 10 * 60_000);
+  process.env.PIPELINE_WRITER_STALL_MS = '500';
+  assert.equal(cfgMod.writerStallMs(), 10 * 60_000);
+  process.env.PIPELINE_WRITER_STALL_MS = '15000';
+  assert.equal(cfgMod.writerStallMs(), 15_000);
+
+  // shangshu / orchestrator must always classify as reader, never writer
+  for (const req of [
+    { config: { provider: 'claude', model: 'opus', modeId: 'auto', title: 'Main', cwd: repo }, metadata: { 'pipeline.control': { role: 'shangshu' } } },
+    { config: { provider: 'claude', model: 'opus', modeId: 'full-access', title: '[Pipeline] shangshu main', cwd: repo }, metadata: {} },
+    { config: { provider: 'claude', model: 'opus', modeId: 'auto', title: 'Orchestrator session', cwd: repo }, metadata: {} },
+    { config: { provider: 'claude', model: 'opus', modeId: 'auto', title: 'Plain', cwd: repo }, metadata: { 'pipeline.control': { isOrchestrator: true } } },
+  ]) {
+    const intent = guardsMod.classifyCreateIntent(req, home);
+    assert.equal(intent.isOrchestrator, true);
+    assert.equal(intent.access, 'reader');
+  }
+
+  const store = new stateMod.ControlStateStore(home);
+  const old = Date.now() - 20_000;
+  const baseAgent = (id, br, extra = {}) => ({
+    agentId: id, parentAgentId: 'orch', workspaceId: `ws-${id}`, cwd: worktrees[br],
+    repoRoot: repo, wtRoot: worktrees[br], branch: br, role: 'gongbu', access: 'writer',
+    isOrchestrator: false, providerPair: 'claude/flash', title: `[Slice] ${id}`, sliceKey: null,
+    startedAt: old, lastActivityAt: old, inTurn: true, stallHandled: false, ...extra,
+  });
+  store.upsertAgent(baseAgent('w-idle', 'slice/sw1'));
+  store.upsertAgent(baseAgent('w-closed', 'slice/sw2'));
+  store.upsertAgent(baseAgent('w-404', 'slice/sw3'));
+  store.upsertAgent(baseAgent('w-running', 'slice/sw4'));
+  store.upsertAgent(baseAgent('w-fresh', 'slice/sw5', { lastActivityAt: Date.now(), startedAt: Date.now() }));
+  store.upsertAgent(baseAgent('w-neterr', 'slice/sw6'));
+  store.upsertAgent(baseAgent('w-missing', 'slice/sw1', { cwd: repo, wtRoot: repo, branch: 'main' }));
+  store.upsertAgent(baseAgent('w-orch', 'slice/sw4', { access: 'writer', isOrchestrator: true, role: 'shangshu' }));
+
+  const fakePaseo = {
+    agents: {
+      ref: (id) => ({
+        refresh: async () => {
+          if (id === 'w-idle') return { agent: { status: 'idle' } };
+          if (id === 'w-closed') return { agent: { status: 'closed' } };
+          if (id === 'w-missing') return null;
+          if (id === 'w-404') throw Object.assign(new Error('Agent not found'), { status: 404 });
+          if (id === 'w-neterr') throw new Error('ECONNRESET transient');
+          return { agent: { status: 'running' } };
+        },
+      }),
+    },
+  };
+
+  await watchdogMod.checkStaleWriters(store, fakePaseo);
+
+  assert.equal(store.getAgent('w-idle').inTurn, false);
+  assert.equal(store.getAgent('w-closed').inTurn, false);
+  assert.equal(store.getAgent('w-404').inTurn, false);
+  assert.equal(store.getAgent('w-missing').inTurn, false);
+  assert.equal(store.getAgent('w-running').inTurn, true);
+  assert.equal(store.getAgent('w-fresh').inTurn, true);
+  assert.equal(store.getAgent('w-neterr').inTurn, true);
+  assert.equal(store.getAgent('w-orch').inTurn, true);
+
+  // Released slots unblock findActiveInWorktree and countActiveWritersForRepo
+  assert.equal(store.findActiveInWorktree(worktrees['slice/sw1']).length, 0);
+  assert.deepEqual(store.countActiveWritersForRepo(repo).map(a => a.agentId).sort(), ['w-fresh', 'w-neterr', 'w-running']);
+
+  const events = fs.readFileSync(telFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(events.length, 4);
+  for (const ev of events) {
+    assert.equal(ev.event, 'watchdog');
+    assert.equal(ev.action, 'stale_writer_reconciled');
+  }
+});
+
+test('SCEN-HH-07: state store review CRUD/pruning and handleTurnAfter async review lifecycle', async (t) => {
+  const { home, repo, worktrees } = makeRepoWithWorktrees(t, ['feature']);
+  const { prepareReviewSnapshot, releaseReviewSnapshot, countActiveBlockedReviews } = await import('../lib/review-record.mjs');
+  const prev = {
+    PASEO_HOME: process.env.PASEO_HOME,
+    PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
+    PIPELINE_HOME: process.env.PIPELINE_HOME,
+    PIPELINE_TELEMETRY: process.env.PIPELINE_TELEMETRY,
+    PIPELINE_PLUGIN_BYPASS: process.env.PIPELINE_PLUGIN_BYPASS,
+    PIPELINE_PROVIDER_HEALTH_FILE: process.env.PIPELINE_PROVIDER_HEALTH_FILE,
+  };
+  Object.assign(process.env, {
+    PASEO_HOME: home,
+    PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json'),
+    PIPELINE_HOME: SKILL_ROOT,
+    PIPELINE_TELEMETRY: 'off',
+    PIPELINE_PLUGIN_BYPASS: '0',
+    PIPELINE_PROVIDER_HEALTH_FILE: path.join(home, 'health.json'),
+  });
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+
+  const store = new stateMod.ControlStateStore(home);
+  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktrees.feature, env: GIT_ENV, encoding: 'utf8' }).trim();
+  const oldTs = Date.now() - 25 * 60 * 60_000;
+
+  // Review CRUD + stale pruning
+  const staleKey = store.reviewKey(repo, 'feature', 'a'.repeat(40));
+  store.upsertReview({
+    key: staleKey, repoRoot: repo, sourceWorktree: worktrees.feature, reviewWorktree: '/tmp/old',
+    workspaceId: null, branch: 'feature', baseBranch: 'main', sha: 'a'.repeat(40), change: null,
+    agentId: 'rev-old', parentAgentId: 'p', providerPair: 'codex/gpt-5', status: 'completed',
+    verdict: 'PASS', createdAt: oldTs, updatedAt: oldTs,
+  });
+  assert.equal(store.listReviews(repo, false).length, 0);
+  assert.equal(store.getReview(staleKey), null);
+
+  // parseReviewVerdictText handles markdown, JSON, and ignores lowercase prose
+  assert.equal(watchdogMod.parseReviewVerdictText('All tests should pass now').verdict, null);
+  assert.equal(watchdogMod.parseReviewVerdictText('Findings...\n**VERDICT: BLOCKED** — missing null check').verdict, 'BLOCKED');
+  assert.equal(watchdogMod.parseReviewVerdictText(JSON.stringify({ verdict: 'PASS', reason: 'clean' })).verdict, 'PASS');
+
+  // 1) Completed BLOCKED review records verdict, releases snapshot, and notifies parent with repair brief command
+  const snap1 = prepareReviewSnapshot(worktrees.feature, sha);
+  const rKey1 = store.reviewKey(repo, 'feature', sha);
+  const now1 = Date.now();
+  store.upsertReview({
+    key: rKey1, repoRoot: repo, sourceWorktree: worktrees.feature, reviewWorktree: snap1,
+    workspaceId: 'ws-r1', branch: 'feature', baseBranch: 'main', sha, change: 'demo-change',
+    agentId: 'rev-blocked', parentAgentId: 'parent-r', providerPair: 'codex/gpt-5', status: 'running',
+    createdAt: now1, updatedAt: now1,
+  });
+  store.upsertAgent({
+    agentId: 'rev-blocked', parentAgentId: 'parent-r', workspaceId: 'ws-r1', cwd: snap1,
+    repoRoot: repo, wtRoot: snap1, branch: null, role: 'anchasi', access: 'reviewer',
+    isOrchestrator: false, providerPair: 'codex/gpt-5', title: '[Review] anchasi', sliceKey: null,
+    startedAt: now1, lastActivityAt: now1, inTurn: true, stallHandled: false,
+  });
+  const sent = [];
+  const makePaseo = (text) => ({
+    agents: {
+      ref: () => ({
+        send: async (msg, opts) => sent.push({ msg, opts }),
+        timeline: {
+          refetch: async () => ({
+            entries: [{ timestamp: new Date(Date.now() + 50).toISOString(), item: { type: 'assistant_message', text } }],
+          }),
+        },
+      }),
+    },
+  });
+  await watchdogMod.handleTurnAfter(
+    { agent: { id: 'rev-blocked', parentAgentId: 'parent-r', provider: 'codex/gpt-5', cwd: snap1, metadata: {} }, outcome: { kind: 'completed' } },
+    makePaseo('1. Bug in src/a.ts line 1.\nVERDICT: BLOCKED — missing validation'),
+    store,
+    { enqueue: () => assert.fail('review must not enqueue merge train') },
+  );
+  assert.equal(store.getReview(rKey1).status, 'completed');
+  assert.equal(store.getReview(rKey1).verdict, 'BLOCKED');
+  assert.equal(fs.existsSync(snap1), false);
+  assert.equal(countActiveBlockedReviews({ cwd: worktrees.feature, branch: 'feature' }), 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].opts.activeTurnBehavior, 'queue');
+  assert.match(sent[0].msg, /BLOCKED/);
+  assert.match(sent[0].msg, /missing validation/);
+  assert.match(sent[0].msg, /brief\.mjs repair/);
+  assert.match(sent[0].msg, /--change demo-change/);
+
+  // 2) Failed and canceled reviews do NOT charge budget
+  const rKey2 = store.reviewKey(repo, 'feature', 'b'.repeat(40));
+  store.upsertReview({
+    key: rKey2, repoRoot: repo, sourceWorktree: worktrees.feature, reviewWorktree: '/tmp/snap2',
+    workspaceId: 'ws-r2', branch: 'feature', baseBranch: 'main', sha: 'b'.repeat(40), change: null,
+    agentId: 'rev-fail', parentAgentId: 'parent-r', providerPair: 'codex/gpt-5', status: 'running',
+    createdAt: now1, updatedAt: now1,
+  });
+  await watchdogMod.handleTurnAfter(
+    { agent: { id: 'rev-fail', parentAgentId: 'parent-r', provider: 'codex/gpt-5', cwd: worktrees.feature, metadata: {} }, outcome: { kind: 'failed', error: { message: 'boom' } } },
+    makePaseo(''),
+    store,
+    { enqueue: () => {} },
+  );
+  assert.equal(store.getReview(rKey2).status, 'failed');
+  assert.equal(countActiveBlockedReviews({ cwd: worktrees.feature, branch: 'feature' }), 1);
+  assert.match(sent.at(-1).msg, /No review budget charged/);
+
+  store.updateReview(rKey2, { status: 'running', agentId: 'rev-cancel' });
+  await watchdogMod.handleTurnAfter(
+    { agent: { id: 'rev-cancel', parentAgentId: 'parent-r', provider: 'codex/gpt-5', cwd: worktrees.feature, metadata: {} }, outcome: { kind: 'canceled', reason: 'user aborted' } },
+    makePaseo(''),
+    store,
+    { enqueue: () => {} },
+  );
+  assert.equal(store.getReview(rKey2).status, 'canceled');
+  assert.equal(countActiveBlockedReviews({ cwd: worktrees.feature, branch: 'feature' }), 1);
+  assert.match(sent.at(-1).msg, /canceled/);
+
+  // 3) Completed PASS review records PASS, releases snapshot, and resets blocked budget
+  const snap3 = prepareReviewSnapshot(worktrees.feature, sha);
+  try {
+    store.upsertReview({
+      key: rKey1, repoRoot: repo, sourceWorktree: worktrees.feature, reviewWorktree: snap3,
+      workspaceId: 'ws-r3', branch: 'feature', baseBranch: 'main', sha, change: null,
+      agentId: 'rev-pass', parentAgentId: 'parent-r', providerPair: 'codex/gpt-5', status: 'running',
+      createdAt: Date.now(), updatedAt: Date.now(),
+    });
+    store.upsertAgent({
+      agentId: 'rev-pass', parentAgentId: 'parent-r', workspaceId: 'ws-r3', cwd: snap3,
+      repoRoot: repo, wtRoot: snap3, branch: null, role: 'anchasi', access: 'reviewer',
+      isOrchestrator: false, providerPair: 'codex/gpt-5', title: '[Review] anchasi pass', sliceKey: null,
+      startedAt: Date.now(), lastActivityAt: Date.now(), inTurn: true, stallHandled: false,
+    });
+    await watchdogMod.handleTurnAfter(
+      { agent: { id: 'rev-pass', parentAgentId: 'parent-r', provider: 'codex/gpt-5', cwd: snap3, metadata: {} }, outcome: { kind: 'completed' } },
+      makePaseo('All checks look good.\n**VERDICT: PASS**'),
+      store,
+      { enqueue: () => assert.fail('review must not enqueue merge train') },
+    );
+    assert.equal(store.getReview(rKey1).status, 'completed');
+    assert.equal(store.getReview(rKey1).verdict, 'PASS');
+    assert.equal(fs.existsSync(snap3), false);
+    assert.equal(countActiveBlockedReviews({ cwd: worktrees.feature, branch: 'feature' }), 0);
+    assert.match(sent.at(-1).msg, /Async review PASS/);
+  } finally {
+    if (fs.existsSync(snap3)) releaseReviewSnapshot(snap3);
+  }
+  store.removeReview(rKey1);
+  assert.equal(store.getReview(rKey1), null);
+});

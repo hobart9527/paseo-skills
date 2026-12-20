@@ -93,6 +93,11 @@ export function reviewStallMs(): number {
   return Number.isFinite(n) && n >= 10_000 ? Math.floor(n) : 4 * 60_000;
 }
 
+export function writerStallMs(): number {
+  const n = Number(process.env.PIPELINE_WRITER_STALL_MS ?? 10 * 60_000);
+  return Number.isFinite(n) && n >= 10_000 ? Math.floor(n) : 10 * 60_000;
+}
+
 let cachedPipelineHome: string | null = null;
 export function resolvePipelineHome(): string {
   // A linked checkout can be newer than the CLI exported by the login shell.
@@ -145,6 +150,7 @@ export function emitTelemetry(record: Record<string, unknown>): void {
   try {
     const flag = String(process.env.PIPELINE_TELEMETRY ?? "").trim().toLowerCase();
     if (flag === "0" || flag === "off" || flag === "false") return;
+    if (!process.env.PIPELINE_TELEMETRY_FILE && process.env.NODE_TEST_CONTEXT) return;
     const file = process.env.PIPELINE_TELEMETRY_FILE || path.join(paseoHome(), "harness-metrics.jsonl");
     const { cwd, ...rest } = record;
     let repo = typeof rest.repo === "string" ? rest.repo : "";
@@ -179,6 +185,30 @@ export function profilePair(p: ProfileEntry | null | undefined): string | null {
   return p?.provider && p?.model ? `${p.provider}/${p.model}` : null;
 }
 
+export function resolveProviderPair(
+  provider: string | null | undefined,
+  model?: string | null,
+  role?: string | null,
+  home = paseoHome(),
+): string | null {
+  const prov = typeof provider === "string" ? provider.trim() : "";
+  const mod = typeof model === "string" ? model.trim() : "";
+  if (prov && mod) return `${prov}/${mod}`;
+  if (prov.includes("/")) return prov;
+  if (role) {
+    const prof = resolveProfileForRole(role, home);
+    if (prof && (!prov || prof.provider === prov)) {
+      const pair = profilePair(prof);
+      if (pair) return pair;
+    }
+  }
+  if (prov) {
+    const matching = loadProfiles(home).filter((p) => p.provider === prov && Boolean(profilePair(p)));
+    if (matching.length === 1) return profilePair(matching[0]);
+  }
+  return prov || null;
+}
+
 export function resolveProfileForRole(roleQuery: string, home = paseoHome()): ProfileEntry | null {
   const key = String(roleQuery || "").trim().toLowerCase();
   if (!key) return null;
@@ -211,8 +241,12 @@ export function readProviderHealth(home = paseoHome()): Record<string, ProviderH
 
 export function isProviderCoolingDown(pair: string | null | undefined, home = paseoHome(), now = Date.now()): boolean {
   if (!pair) return false;
-  const rec = readProviderHealth(home)[pair];
-  return Boolean(rec && typeof rec.cooldownUntil === "number" && rec.cooldownUntil > now);
+  const health = readProviderHealth(home);
+  const keys = [pair, ...(pair.includes("/") ? [pair.split("/")[0]] : [])].filter(Boolean);
+  return keys.some((k) => {
+    const rec = health[k];
+    return Boolean(rec && typeof rec.cooldownUntil === "number" && rec.cooldownUntil > now);
+  });
 }
 
 export function markProviderUnhealthy(

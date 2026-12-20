@@ -4,6 +4,7 @@ import { TASK_BRANCH_RE, paseoHome, readJsonObject, realOr } from "./config";
 
 export type AgentAccess = "writer" | "reviewer" | "reader";
 export type SliceStatus = "prepared" | "running" | "ready_to_land" | "landing" | "landed" | "failed" | "canceled";
+export type ReviewStatus = "running" | "completed" | "failed" | "canceled";
 
 export interface TrackedAgentRecord {
   agentId: string;
@@ -48,14 +49,35 @@ export interface TrackedSliceRecord {
   nudgeSentAt?: number | null;
 }
 
+export interface TrackedReviewRecord {
+  key: string;
+  repoRoot: string;
+  sourceWorktree: string;
+  reviewWorktree: string;
+  workspaceId: string | null;
+  branch: string;
+  baseBranch: string;
+  sha: string;
+  change: string | null;
+  agentId: string | null;
+  parentAgentId: string | null;
+  providerPair: string | null;
+  status: ReviewStatus;
+  verdict?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 interface PersistedState {
   version: 1;
   agents: Record<string, TrackedAgentRecord>;
   slices: Record<string, TrackedSliceRecord>;
+  reviews: Record<string, TrackedReviewRecord>;
 }
 
 const STALE_AGENT_MS = 60 * 60_000;
 const STALE_SLICE_MS = 24 * 60 * 60_000;
+const STALE_REVIEW_MS = 24 * 60 * 60_000;
 
 export class ControlStateStore {
   private readonly filePath: string;
@@ -73,6 +95,7 @@ export class ControlStateStore {
       version: 1,
       agents: raw?.agents && typeof raw.agents === "object" ? { ...raw.agents } : {},
       slices: raw?.slices && typeof raw.slices === "object" ? { ...raw.slices } : {},
+      reviews: raw?.reviews && typeof raw.reviews === "object" ? { ...raw.reviews } : {},
     };
   }
 
@@ -89,6 +112,10 @@ export class ControlStateStore {
     return `${realOr(repoRoot)}::${branch}`;
   }
 
+  reviewKey(repoRoot: string, branch: string, sha: string): string {
+    return `${realOr(repoRoot)}::${branch}::${sha}`;
+  }
+
   prune(now = Date.now()): void {
     let changed = false;
     for (const [id, rec] of Object.entries(this.state.agents)) {
@@ -100,6 +127,12 @@ export class ControlStateStore {
     for (const [k, s] of Object.entries(this.state.slices)) {
       if ((s.status === "landed" || s.status === "canceled") && now - s.updatedAt > STALE_SLICE_MS) {
         delete this.state.slices[k];
+        changed = true;
+      }
+    }
+    for (const [k, r] of Object.entries(this.state.reviews)) {
+      if (r.status !== "running" && now - r.updatedAt > STALE_REVIEW_MS) {
+        delete this.state.reviews[k];
         changed = true;
       }
     }
@@ -180,6 +213,44 @@ export class ControlStateStore {
     const norm = repoRoot ? realOr(repoRoot) : null;
     return Object.values(this.state.slices)
       .filter((s) => (!norm || s.repoRoot === norm) && (includeCompleted || (s.status !== "landed" && s.status !== "canceled")))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  upsertReview(review: TrackedReviewRecord): void {
+    this.state.reviews[review.key] = review;
+    this.save();
+  }
+
+  getReview(key: string | null | undefined): TrackedReviewRecord | null {
+    if (!key) return null;
+    return this.state.reviews[key] || null;
+  }
+
+  findReviewByAgent(agentId: string): TrackedReviewRecord | null {
+    return Object.values(this.state.reviews).find((r) => r.agentId === agentId) || null;
+  }
+
+  updateReview(key: string, patch: Partial<TrackedReviewRecord>): TrackedReviewRecord | null {
+    const cur = this.state.reviews[key];
+    if (!cur) return null;
+    const next = { ...cur, ...patch, updatedAt: Date.now() };
+    this.state.reviews[key] = next;
+    this.save();
+    return next;
+  }
+
+  removeReview(key: string): void {
+    if (this.state.reviews[key]) {
+      delete this.state.reviews[key];
+      this.save();
+    }
+  }
+
+  listReviews(repoRoot?: string | null, includeCompleted = false): TrackedReviewRecord[] {
+    this.prune();
+    const norm = repoRoot ? realOr(repoRoot) : null;
+    return Object.values(this.state.reviews)
+      .filter((r) => (!norm || r.repoRoot === norm) && (includeCompleted || r.status === "running"))
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }
 }

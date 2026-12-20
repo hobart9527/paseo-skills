@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { execCommand, type PluginHookAgent, type PluginNotifications, type PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import {
@@ -7,10 +8,12 @@ import {
   isPluginBypassed,
   markProviderUnhealthy,
   resolveHealthyFallback,
+  resolvePipelineHome,
   reviewStallMs,
+  writerStallMs,
 } from "./config";
-import { notifyParentQueued, type MergeTrain } from "./merge-train";
-import type { ControlStateStore, TrackedAgentRecord } from "./state";
+import { notifyParentQueued, runPipelineJson, type MergeTrain } from "./merge-train";
+import type { ControlStateStore, TrackedAgentRecord, TrackedReviewRecord } from "./state";
 
 async function inspectSliceCommits(worktree: string, baseBranch: string): Promise<{ clean: boolean; ahead: number }> {
   try {
@@ -47,10 +50,15 @@ function isTurnBoundaryItem(item: Record<string, unknown>): boolean {
   return false;
 }
 
-async function isSilentEmptyExit(paseo: PaseoApi, agentId: string, turnStartedAt: number | null = null): Promise<boolean> {
+async function collectTurnEntries(
+  paseo: PaseoApi,
+  agentId: string,
+  turnStartedAt: number | null = null,
+  limit = 20,
+): Promise<unknown[] | null> {
   try {
-    const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 20 });
-    if (page?.error) return false;
+    const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit });
+    if (page?.error) return null;
     const entries = Array.isArray(page?.entries) ? page.entries : [];
     const turnEntries: unknown[] = [];
     for (let i = entries.length - 1; i >= 0; i -= 1) {
@@ -61,17 +69,129 @@ async function isSilentEmptyExit(paseo: PaseoApi, agentId: string, turnStartedAt
       if (item && isTurnBoundaryItem(item)) break;
       turnEntries.push(entry);
     }
-    let sawToolCall = false;
-    let sawAssistantText = false;
-    for (const entry of turnEntries) {
-      const item = timelineItemOf(entry);
-      if (!item) continue;
-      if (item.type === "tool_call") sawToolCall = true;
-      if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim().length > 0) sawAssistantText = true;
-    }
-    return !sawToolCall && !sawAssistantText;
+    return turnEntries.reverse();
   } catch {
-    return false;
+    return null;
+  }
+}
+
+async function isSilentEmptyExit(paseo: PaseoApi, agentId: string, turnStartedAt: number | null = null): Promise<boolean> {
+  const turnEntries = await collectTurnEntries(paseo, agentId, turnStartedAt, 20);
+  if (!turnEntries) return false;
+  let sawToolCall = false;
+  let sawAssistantText = false;
+  for (const entry of turnEntries) {
+    const item = timelineItemOf(entry);
+    if (!item) continue;
+    if (item.type === "tool_call") sawToolCall = true;
+    if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim().length > 0) sawAssistantText = true;
+  }
+  return !sawToolCall && !sawAssistantText;
+}
+
+async function fetchTailAssistantText(paseo: PaseoApi, agentId: string, turnStartedAt: number | null = null): Promise<string> {
+  const turnEntries = await collectTurnEntries(paseo, agentId, turnStartedAt, 40);
+  if (!turnEntries) return "";
+  const chunks: string[] = [];
+  for (const entry of turnEntries) {
+    const item = timelineItemOf(entry);
+    if (item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim().length > 0) {
+      chunks.push(item.text.trim());
+    }
+  }
+  return chunks.join("\n\n");
+}
+
+export function parseReviewVerdictText(text: string): { verdict: "PASS" | "BLOCKED" | "INCOMPLETE" | null; reason: string } {
+  const raw = String(text || "").trim();
+  if (!raw) return { verdict: null, reason: "empty reviewer output" };
+  try {
+    const j = JSON.parse(raw) as { verdict?: unknown; reason?: unknown };
+    if (j && typeof j.verdict === "string") {
+      const v = j.verdict.trim().toUpperCase();
+      if (v === "PASS" || v === "BLOCKED" || v === "INCOMPLETE") {
+        return { verdict: v, reason: typeof j.reason === "string" ? j.reason.trim() : "" };
+      }
+    }
+  } catch {}
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const m = /^(?:[-*#>]+\s*)?(?:\*{0,2})(?:VERDICT|RESULT|Decision)?\s*:?\s*\*{0,2}\b(PASS|BLOCKED|INCOMPLETE)\b\*{0,2}(?:\s*[-—:]\s*(.+))?$/i.exec(lines[i]);
+    if (m) return { verdict: m[1].toUpperCase() as "PASS" | "BLOCKED" | "INCOMPLETE", reason: (m[2] || "").trim() };
+  }
+  const matches = [...raw.matchAll(/\b(BLOCKED|INCOMPLETE|PASS)\b/g)];
+  if (matches.length) return { verdict: matches[matches.length - 1][1].toUpperCase() as "PASS" | "BLOCKED" | "INCOMPLETE", reason: lines[lines.length - 1] || "" };
+  return { verdict: null, reason: lines.slice(-3).join(" ").slice(0, 200) };
+}
+
+async function handleReviewTurnCompleted(
+  review: TrackedReviewRecord,
+  agent: PluginHookAgent,
+  tracked: TrackedAgentRecord | null,
+  turnStartedAt: number | null,
+  paseo: PaseoApi,
+  store: ControlStateStore,
+): Promise<void> {
+  const text = await fetchTailAssistantText(paseo, agent.id, turnStartedAt);
+  const parsed = parseReviewVerdictText(text);
+  const verdict = parsed.verdict ?? "INCOMPLETE";
+  const reason = parsed.reason.replace(/\r?\n+/g, " ").trim().slice(0, 200);
+  const parentId = review.parentAgentId || tracked?.parentAgentId || agent.parentAgentId;
+
+  const args = [
+    "record-review",
+    "--mode", "tier2",
+    "--cwd", review.reviewWorktree,
+    "--sha", review.sha,
+    "--reviewer", agent.id,
+    "--verdict", verdict,
+  ];
+  if (reason) args.push("--reason", reason);
+  if (review.change && fs.existsSync(path.join(review.sourceWorktree, "openspec", "changes", review.change))) {
+    args.push("--change-dir", `openspec/changes/${review.change}`);
+  }
+  args.push("--json");
+
+  const recRes = await runPipelineJson(args, { cwd: review.repoRoot, timeout: 60_000 });
+  const ok = recRes.status === 0 && recRes.data?.ok === true;
+  if (!ok) {
+    const errText = (typeof recRes.data?.error === "string" ? recRes.data.error : recRes.stderr.trim() || "record-review failed").slice(0, 200);
+    store.updateReview(review.key, { status: "failed", verdict });
+    await notifyParentQueued(
+      paseo,
+      parentId,
+      `[pipeline-control] Async review parsed \`${verdict}\` for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`, but record-review failed: ${errText}`,
+    );
+    return;
+  }
+
+  store.updateReview(review.key, { status: "completed", verdict });
+  const released = recRes.data?.snapshotReleased === true ? " (snapshot released)" : "";
+  const budgetNote = recRes.data?.budgetExhausted === true && verdict === "BLOCKED"
+    ? " TIER2 1+1 budget exhausted; escalate unresolved items verbatim to human for HUMAN_ACCEPT."
+    : "";
+
+  if (verdict === "PASS") {
+    await notifyParentQueued(
+      paseo,
+      parentId,
+      `[pipeline-control] Async review PASS for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)})${released}.`,
+    );
+  } else if (verdict === "BLOCKED") {
+    const excerpt = (text || reason).trim().slice(0, 400);
+    const briefCli = path.join(resolvePipelineHome(), "brief.mjs");
+    const repairCmd = `node ${briefCli} repair --repo ${review.sourceWorktree}${review.change ? ` --change ${review.change}` : ""} --base ${review.baseBranch}`;
+    await notifyParentQueued(
+      paseo,
+      parentId,
+      `[pipeline-control] Async review BLOCKED for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)})${released}.${budgetNote}\nFindings excerpt:\n${excerpt}\nRepair brief: \`${repairCmd}\``,
+    );
+  } else {
+    await notifyParentQueued(
+      paseo,
+      parentId,
+      `[pipeline-control] Async review INCOMPLETE for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)})${released}${reason ? `: ${reason.slice(0, 160)}` : ""}. No BLOCKED budget charged; re-dispatch or inspect reviewer output.`,
+    );
   }
 }
 
@@ -85,6 +205,7 @@ export async function handleTurnAfter(
   const existing = store.getAgent(agent.id);
   const turnStartedAt = existing?.lastActivityAt ?? existing?.startedAt ?? null;
   const tracked = store.touchAgent(agent.id, { inTurn: false });
+  const review = store.findReviewByAgent(agent.id);
 
   if (outcome.kind === "failed") {
     const errMsg = outcome.error?.message || "";
@@ -100,14 +221,37 @@ export async function handleTurnAfter(
         `[pipeline-control] Provider fault on \`${pair}\` (agent ${agent.id.slice(0, 8)}): ${errMsg.slice(0, 140)}. Marked cooling down${fb ? `; next dispatch for \`${role}\` will auto-failover to \`${fb.pair}\`` : ""}.`,
       );
     }
+    if (review && review.status === "running") {
+      store.updateReview(review.key, { status: "failed" });
+      await notifyParentQueued(
+        paseo,
+        review.parentAgentId || tracked?.parentAgentId || agent.parentAgentId,
+        `[pipeline-control] Async review failed for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)}): ${errMsg.slice(0, 160)}. No review budget charged.`,
+      );
+      return;
+    }
     const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
     if (slice) store.updateSlice(slice.key, { status: "failed", lastError: errMsg.slice(0, 200) });
     return;
   }
 
   if (outcome.kind === "canceled") {
+    if (review && review.status === "running") {
+      store.updateReview(review.key, { status: "canceled" });
+      await notifyParentQueued(
+        paseo,
+        review.parentAgentId || tracked?.parentAgentId || agent.parentAgentId,
+        `[pipeline-control] Async review canceled for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)})${outcome.reason ? `: ${outcome.reason}` : ""}. No review budget charged.`,
+      );
+      return;
+    }
     const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
     if (slice && slice.status === "running") store.updateSlice(slice.key, { status: "canceled", lastError: outcome.reason });
+    return;
+  }
+
+  if (review && review.status === "running") {
+    await handleReviewTurnCompleted(review, agent, tracked, turnStartedAt, paseo, store);
     return;
   }
 
@@ -275,6 +419,52 @@ export async function checkOrphanSlices(
   }
 }
 
+const NOT_FOUND_ERROR_RE = /\b(?:not[_\s-]?found|404|no such agent|unknown agent|missing agent|does not exist)\b/i;
+
+export async function checkStaleWriters(store: ControlStateStore, paseo: PaseoApi): Promise<void> {
+  const threshold = writerStallMs();
+  for (const rec of store.listActiveAgents()) {
+    if (!rec.inTurn || rec.access !== "writer" || rec.isOrchestrator) continue;
+    const elapsed = Date.now() - (rec.lastActivityAt || rec.startedAt);
+    if (elapsed < threshold) continue;
+    let reconcileReason: string | null = null;
+    try {
+      const res = await paseo.agents.ref(rec.agentId).refresh();
+      if (store.getAgent(rec.agentId) !== rec) continue;
+      if (!res || !res.agent) {
+        reconcileReason = "missing";
+      } else if (res.agent.status && ["idle", "closed", "error"].includes(res.agent.status)) {
+        reconcileReason = res.agent.status;
+      }
+    } catch (err) {
+      const e = err as { code?: unknown; status?: unknown; message?: unknown };
+      const msg = err instanceof Error ? err.message : String(err);
+      const isNotFound =
+        e?.code === "NOT_FOUND" ||
+        e?.code === "ENOENT" ||
+        e?.status === 404 ||
+        NOT_FOUND_ERROR_RE.test(msg);
+      if (!isNotFound) {
+        console.error("[pipeline-control] stale writer check unavailable", rec.agentId, msg);
+        continue;
+      }
+      if (store.getAgent(rec.agentId) !== rec) continue;
+      reconcileReason = "not_found";
+    }
+    if (!reconcileReason) continue;
+    store.touchAgent(rec.agentId, { inTurn: false });
+    emitTelemetry({
+      event: "watchdog",
+      action: "stale_writer_reconciled",
+      agentId: rec.agentId,
+      pair: rec.providerPair,
+      status: reconcileReason,
+      elapsedSec: Math.floor(elapsed / 1000),
+      cwd: rec.cwd,
+    });
+  }
+}
+
 export function startWatchdog(store: ControlStateStore, notifications: PluginNotifications, getPaseo: () => PaseoApi | null) {
   let busy = false;
   const timer = setInterval(async () => {
@@ -283,6 +473,7 @@ export function startWatchdog(store: ControlStateStore, notifications: PluginNot
     busy = true;
     try {
       await checkReviewers(store, notifications, paseo);
+      await checkStaleWriters(store, paseo);
       await checkOrphanSlices(store, paseo);
     } finally {
       busy = false;
