@@ -5,20 +5,44 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseOptions, isMain, emitOut } from './lib/cli.mjs';
-import { runGit, repoContext, gitDirOf, resolveCommit, detectWorktreeOverlaps } from './lib/git.mjs';
-import { filterDirtyPorcelain, walkFiles } from './lib/paths.mjs';
+import { runGit, repoContext, gitDirOf, resolveCommit, detectWorktreeOverlaps, defaultBranchOf } from './lib/git.mjs';
+import { filterDirtyPorcelain, walkFiles, isTestPath, isDocPath } from './lib/paths.mjs';
 import { proveVerifyCommand, isBroadVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest } from './lib/verify-runner.mjs';
 import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews, releaseReviewSnapshot } from './lib/review-record.mjs';
 import { emitTelemetry } from './lib/hook-core.mjs';
-import { findOpenSpecChange, validateOpenSpecChange } from './lib/openspec.mjs';
+import { findOpenSpecChange, validateOpenSpecChange, checkContractStructure, findStaleChanges, checkSpecClosure } from './lib/openspec.mjs';
 
-const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
+const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none <reason>] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 const SCHEMA = {
   'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', fast: 'boolean', incremental: 'boolean',
-  'working-tree': 'boolean', 'no-fail-fast': 'boolean', 'auto-review': 'boolean', cwd: 'value', timeout: 'value', 'no-cache': 'boolean', json: 'boolean',
+  'working-tree': 'boolean', 'no-fail-fast': 'boolean', 'auto-review': 'boolean', closure: 'boolean',
+  'contract-none': 'value', 'defer-review': 'boolean', cwd: 'value', timeout: 'value', 'no-cache': 'boolean', json: 'boolean',
 };
+const SOURCE_EXT_RE = /\.(?:m?js|cjs|ts|tsx|jsx|py|go|rs|rb|java|kt|swift|scala|c|cc|cpp|h|hpp|cs|php|sh|bash|zsh|sql|vue|svelte|css|scss|html)$/i;
+const isChangedSourceFile = (f) => SOURCE_EXT_RE.test(f) && !isTestPath(f) && !isDocPath(f) && !f.startsWith('openspec/');
+
+function changedEntries(cwd, base, workingTreeMode) {
+  const entries = new Map();
+  const addDiff = (args) => {
+    const res = runGit(cwd, ['diff', '--no-renames', '--name-status', '-z', ...args]);
+    if (res.status !== 0) return;
+    const parts = res.stdout.split('\0').filter(Boolean);
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const status = parts[i] || '';
+      const file = parts[i + 1];
+      if (file) entries.set(file, status[0] || 'M');
+    }
+  };
+  addDiff([`${base}...HEAD`]);
+  if (workingTreeMode) {
+    addDiff(['HEAD']);
+    const untracked = runGit(cwd, ['ls-files', '--others', '--exclude-standard', '-z']);
+    if (untracked.status === 0) for (const f of untracked.stdout.split('\0').filter(Boolean)) if (!entries.has(f)) entries.set(f, 'A');
+  }
+  return entries;
+}
 
 function computeContractDigest(dir) {
   if (!dir) return '';
@@ -73,18 +97,63 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const [autoDiscoveredVerify, advisories] = [[], dirtyState.scratchUntracked.length ? [`ADVISORY_EPHEMERAL_SCRATCH: ignoring untracked scratch file(s): ${dirtyState.scratchUntracked.join(', ')}`] : []];
   let changeDir = parsed.options['change-dir'] ? path.resolve(cwd, parsed.options['change-dir']) : null;
   let openSpecChangeSource = changeDir ? 'explicit' : null;
+  let boundNone = false;
+  let boundNoneReason = null;
   if (!changeDir) {
     const found = findOpenSpecChange({ cwd, root: ctx.root, base });
     if (found?.error) return failUsage(`[tier2-verify] ${found.error}`);
-    if (found) { changeDir = found.dir; openSpecChangeSource = found.source; }
+    if (found?.mode === 'none') {
+      boundNone = true;
+      boundNoneReason = found.reason || '';
+      openSpecChangeSource = found.source;
+    } else if (found) {
+      changeDir = found.dir;
+      openSpecChangeSource = found.source;
+    }
+  }
+  const contractNoneReason = parsed.options['contract-none'] !== undefined ? String(parsed.options['contract-none']).trim() : '';
+  if (!changeDir && !boundNone && !contractNoneReason) {
+    const entries = changedEntries(cwd, base, workingTreeMode);
+    const srcChanged = [...entries.keys()].filter(isChangedSourceFile).sort();
+    const newSpecDocs = [...entries.entries()].filter(([f, st]) => st === 'A' && /^docs\/specs\/.*\.md$/i.test(f)).map(([f]) => f).sort();
+    if (srcChanged.length > 5 || newSpecDocs.length > 0) {
+      const reasons = [
+        ...(srcChanged.length > 5 ? [`${srcChanged.length} changed source files (>5): ${srcChanged.slice(0, 8).join(', ')}`] : []),
+        ...(newSpecDocs.length ? [`new docs/specs/*.md added: ${newSpecDocs.join(', ')}`] : []),
+      ];
+      const prepareCmd = `node "$PIPELINE_HOME/pipeline-run.mjs" prepare-author openspec/changes/<name> --repo ${JSON.stringify(ctx.root)} --schema paseo-tier2 --scaffold`;
+      const bindNoneCmd = 'node "$PIPELINE_HOME/pipeline-run.mjs" bind-change --none "<reason>"';
+      const escapeFlag = '--contract-none "<reason>"';
+      const error = `Tier 2-Spec contract gate: ${reasons.join('; ')} without a bound OpenSpec change or --contract-none. Recover with: 1) ${prepareCmd} and bind-change <name>; 2) opt out with ${bindNoneCmd} or re-run with ${escapeFlag}.`;
+      const gateReport = {
+        verdict: 'FAIL', code: 45, stage: 'openspec', gate: 'tier2-spec', reasons, recovery: { prepareAuthor: prepareCmd, bindNone: bindNoneCmd, contractNone: escapeFlag }, error,
+        verifyLayer, mode: workingTreeMode ? 'working_tree' : 'committed', repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base, tip,
+        contractChecked: false, openSpecChange: null, openSpecChangeSource: null, verifyCached: false, advisories, autoDiscoveredVerify: [], unprovableVerify: [], verifyResults: [],
+        autoReview: null, worktreeOverlaps: [], reviewSignoff: null, risk: null, nextActions: [],
+      };
+      if (!quiet) emitOut(parsed.options.json, gateReport, () => {
+        console.log(`[tier2-verify] ${ctx.branch || 'detached'} @ ${tip.slice(0, 7)} (base ${base.slice(0, 7)})`);
+        console.error(`FAIL: ${error}`);
+        console.log('RESULT tier2-verify: FAIL');
+      });
+      emitTelemetry({ event: 'tier2_verify', verdict: 'FAIL', tier: '2', gate: 'tier2-spec', ok: false, riskClasses: [], cwd: ctx.root });
+      return { status: 45, data: gateReport, stderr: '' };
+    }
   }
   let [currentChangeName, openSpecStrictExit, openSpecStrictError] = [null, null, null];
+  let structure = null;
   if (changeDir) {
     if (!fs.existsSync(changeDir)) return failUsage(`[tier2-verify] missing change directory: ${changeDir}`);
     currentChangeName = path.basename(changeDir);
     const osCheck = validateOpenSpecChange({ cwd, name: currentChangeName });
     openSpecStrictExit = osCheck.status;
     openSpecStrictError = osCheck.error || null;
+    structure = checkContractStructure({ dir: changeDir, repoRoot: ctx.root });
+    for (const adv of structure.advisories || []) if (!advisories.includes(adv)) advisories.push(adv);
+  }
+  if (!structure) {
+    const stale = findStaleChanges({ root: ctx.root, exclude: currentChangeName });
+    if (stale.length) advisories.push(`ADVISE_ARCHIVE_STALE: ${stale.length} other unarchived OpenSpec change(s): ${stale.join(', ')}`);
   }
 
   if (!verifyCommands.length && (parsed.options['auto-verify'] || incrementalMode)) {
@@ -127,7 +196,14 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const fastRank = (cmd) => (isBroadVerifyCommand(cmd) ? 2 : /(?:^|\s)(?:node\s+--check|tsc\s+--noEmit|ruff\s+check|eslint\b)/.test(cmd) ? 0 : 1);
   const ordered = provable.map((cmd, idx) => ({ cmd, idx, rank: fastRank(cmd) })).sort((a, b) => a.rank - b.rank || a.idx - b.idx).map((i) => i.cmd);
 
-  const contractOk = !changeDir || (!openSpecStrictError && openSpecStrictExit === 0);
+  const closureRequested = Boolean(parsed.options.closure) || ['main', 'master'].includes(base) || base === defaultBranchOf(ctx.root);
+  let specClosure = null;
+  if (closureRequested && changeDir) {
+    specClosure = checkSpecClosure({ cwd, base: risk.base || base, head: tip, dir: changeDir });
+    for (const adv of specClosure.advisories || []) if (!advisories.includes(adv)) advisories.push(adv);
+  }
+  const closureOk = !specClosure || specClosure.ok;
+  const contractOk = !changeDir || (!openSpecStrictError && openSpecStrictExit === 0 && !(structure && !structure.ok));
   const prechecksOk = isolatedWorktree && (workingTreeMode || !dirty) && contractOk && verifyCommands.length > 0 && !unprovableVerify.length;
   let [verifyResults, allVerifyPassed, verifyCached] = [[], prechecksOk, false];
   const contractDigest = computeContractDigest(changeDir);
@@ -164,14 +240,19 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
     }
   }
 
+  const defaultBr = defaultBranchOf(ctx.root) || 'main';
+  const canDeferReview = Boolean(parsed.options['defer-review']) && String(ctx.branch || '').startsWith('slice/') && ![defaultBr, 'main', 'master'].includes(base);
   const evalReview = () => {
     const signoff = findReviewSignoff({ cwd, changeDir, sha: tip, mode: 'tier2' });
     const blocked = signoff?.verdict === 'BLOCKED';
-    const satisfied = ['PASS', 'HUMAN_ACCEPT'].includes(signoff?.verdict) || (!risk.reviewRequired && countActiveBlockedReviews({ cwd: ctx.root, branch: ctx.branch }) === 0);
-    const overallOk = prechecksOk && allVerifyPassed && !blocked;
-    return { reviewSignoff: signoff, reviewBlocked: blocked, reviewSatisfied: satisfied, ok: overallOk, verdict: !overallOk ? 'FAIL' : (satisfied ? 'PASS' : 'REVIEW_REQUIRED') };
+    const activeBlocked = countActiveBlockedReviews({ cwd: ctx.root, branch: ctx.branch });
+    const satisfied = ['PASS', 'HUMAN_ACCEPT'].includes(signoff?.verdict) || (!risk.reviewRequired && activeBlocked === 0);
+    const deferred = !satisfied && canDeferReview && !blocked && activeBlocked === 0 && Boolean(risk.reviewRequired);
+    if (deferred && !advisories.includes('REVIEW_DEFERRED_TO_FEATURE_CLOSE')) advisories.push('REVIEW_DEFERRED_TO_FEATURE_CLOSE');
+    const overallOk = prechecksOk && allVerifyPassed && !blocked && closureOk;
+    return { reviewSignoff: signoff, reviewBlocked: blocked, reviewSatisfied: satisfied || deferred, reviewDeferred: deferred, ok: overallOk, verdict: !overallOk ? 'FAIL' : ((satisfied || deferred) ? 'PASS' : 'REVIEW_REQUIRED') };
   };
-  let { reviewSignoff, reviewBlocked, reviewSatisfied, ok, verdict } = evalReview();
+  let { reviewSignoff, reviewBlocked, reviewSatisfied, reviewDeferred, ok, verdict } = evalReview();
   let autoReview = null;
 
   if (verdict === 'REVIEW_REQUIRED' && parsed.options['auto-review'] && !workingTreeMode) {
@@ -210,7 +291,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         if (!dispatchErr && ['PASS', 'BLOCKED', 'INCOMPLETE'].includes(parsedRev.verdict)) {
           recordReview({ cwd: reviewWorktree, mode: 'tier2', verdict: parsedRev.verdict, reviewer: reviewerId, sha: tip, changeDir: changeDir || undefined, reason: parsedRev.reason || undefined, writeReviewMd: false });
           autoReview = { ok: true, reviewer: reviewerId, verdict: parsedRev.verdict, reason: parsedRev.reason || '' };
-          ({ reviewSignoff, reviewBlocked, reviewSatisfied, ok, verdict } = evalReview());
+          ({ reviewSignoff, reviewBlocked, reviewSatisfied, reviewDeferred, ok, verdict } = evalReview());
         } else autoReview = { ok: false, reviewer: reviewerId, verdict: parsedRev.verdict, error: dispatchErr || `unparseable reviewer verdict: ${rawText.slice(0, 120)}` };
       } catch (error) {
         autoReview = { ok: false, verdict: null, error: error.message };
@@ -236,13 +317,18 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
 
   const report = {
     verdict, verifyLayer, mode: workingTreeMode ? 'working_tree' : 'committed', repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base: risk.base, tip,
-    contractChecked: Boolean(changeDir), openSpecChange: currentChangeName, openSpecChangeSource, verifyCached, openSpecStrictExit, openSpecStrictError, advisories, autoDiscoveredVerify, unprovableVerify, verifyResults,
+    contractChecked: Boolean(changeDir), openSpecChange: currentChangeName, openSpecChangeSource, openSpecBoundNone: boundNone, openSpecBoundNoneReason: boundNoneReason,
+    verifyCached, openSpecStrictExit, openSpecStrictError, contractStructure: structure,
+    contractNone: contractNoneReason || null, specClosure, reviewDeferred: Boolean(reviewDeferred),
+    advisories, autoDiscoveredVerify, unprovableVerify, verifyResults,
     autoReview, worktreeOverlaps: worktreeRadar.overlaps, reviewSignoff, risk, nextActions,
   };
   if (!quiet) {
     emitOut(parsed.options.json, report, () => {
       console.log(`[tier2-verify] ${ctx.branch || 'detached'} @ ${tip.slice(0, 7)} (base ${risk.base.slice(0, 7)})\nisolatedWorktree=${isolatedWorktree} clean=${!dirty} verifies=${verifyResults.length} layer=${verifyLayer} riskReviewRequired=${risk.reviewRequired}`);
       if (changeDir && (openSpecStrictError || openSpecStrictExit !== 0)) console.error(`FAIL: openspec validate --strict failed (${openSpecStrictError || `exit ${openSpecStrictExit}`})`);
+      if (structure && !structure.ok) for (const e of structure.errors) console.error(`FAIL: contract-check: ${e.message}`);
+      if (specClosure && !specClosure.ok) console.error(`FAIL: ${specClosure.error}`);
       for (const b of unprovableVerify) console.error(`FAIL: unprovable Verify "${b.command}": ${b.reason}`);
       if (!verifyCommands.length) console.error(`FAIL: no Verify commands supplied; pass --verify "<cmd>" or --auto-verify`);
       for (const adv of advisories) console.log(`ADVISE: ${adv}`);
