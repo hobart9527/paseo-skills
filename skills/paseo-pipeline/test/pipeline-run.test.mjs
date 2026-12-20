@@ -145,3 +145,37 @@ test('dispatch-slice binds OpenSpec change/task, validates strict, and injects s
   assert.equal(bad.status, 44, bad.stderr + bad.stdout);
   assert.equal(JSON.parse(bad.stdout).stage, 'openspec');
 });
+
+test('archiveLocalWorkspaceForPath archives matching idle workspace without --force and skips missing/active/disabled', async (t) => {
+  const { archiveLocalWorkspaceForPath } = await import('../lib/paseo.mjs');
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-ws-arch-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const wtDir = path.join(tmp, 'slice-demo');
+  const otherDir = path.join(tmp, 'other-dir');
+  fs.mkdirSync(wtDir, { recursive: true });
+  fs.mkdirSync(path.join(tmp, 'projects'), { recursive: true });
+  fs.writeFileSync(path.join(tmp, 'projects', 'workspaces.json'), JSON.stringify([
+    { workspaceId: 'wks_demo_1', cwd: wtDir, archivedAt: null, updatedAt: '2026-12-20T01:00:00Z' },
+    { workspaceId: 'wks_old_1', cwd: wtDir, archivedAt: '2026-12-19T00:00:00Z', updatedAt: '2026-12-19T00:00:00Z' },
+  ]));
+
+  const calls = [];
+  const runner = (args) => { calls.push(args); return { ok: true, status: 0, data: { status: 'archived' }, detail: '' }; };
+
+  const miss = archiveLocalWorkspaceForPath(otherDir, { home: tmp, runner });
+  assert.equal(miss.skipped, true);
+  assert.equal(miss.reason, 'not-found');
+  assert.equal(calls.length, 0);
+
+  const ok = archiveLocalWorkspaceForPath(wtDir, { home: tmp, runner });
+  assert.deepEqual(ok, { ok: true, archived: true, workspaceId: 'wks_demo_1' });
+  assert.deepEqual(calls, [['workspace', 'archive', 'wks_demo_1', '--json']]);
+
+  const prev = process.env.PIPELINE_ARCHIVE_WORKSPACES;
+  process.env.PIPELINE_ARCHIVE_WORKSPACES = 'off';
+  t.after(() => { if (prev === undefined) delete process.env.PIPELINE_ARCHIVE_WORKSPACES; else process.env.PIPELINE_ARCHIVE_WORKSPACES = prev; });
+  const off = archiveLocalWorkspaceForPath(wtDir, { home: tmp, runner });
+  assert.equal(off.skipped, true);
+  assert.equal(off.reason, 'disabled');
+  assert.equal(calls.length, 1);
+});

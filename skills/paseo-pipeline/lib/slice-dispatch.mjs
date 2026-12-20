@@ -6,7 +6,7 @@ import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard, r
 import { IMPLEMENTER_ROLES } from './roles.mjs';
 import { discoverIncrementalVerifyCommands } from './verify-runner.mjs';
 import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, extractScopeReadDependencies, walkRepoFiles } from './code-context.mjs';
-import { ensureLocalWorkspace, dispatchPaseoAgent } from './paseo.mjs';
+import { ensureLocalWorkspace, dispatchPaseoAgent, archiveLocalWorkspaceForPath } from './paseo.mjs';
 import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
 import { isTestPath, isDocPath } from './paths.mjs';
 import { findOpenSpecChange, validateOpenSpecChange, readOpenSpecContract, readChangeBinding, writeChangeBinding, checkContractStructure, markTaskCompleted } from './openspec.mjs';
@@ -334,7 +334,12 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
     const rmWt = runGit(originRoot, ['worktree', 'remove', wtCwd]);
     const isMergedIntoBase = rmWt.status === 0 && runGit(originRoot, ['merge-base', '--is-ancestor', branch, baseBranch]).status === 0;
     const delBr = isMergedIntoBase ? runGit(originRoot, ['branch', '-D', branch]) : { status: 1 };
-    cleanupInfo = { removedWorktree: rmWt.status === 0, deletedBranch: delBr.status === 0 };
+    const wsArch = rmWt.status === 0 ? archiveLocalWorkspaceForPath(wtCwd) : null;
+    cleanupInfo = {
+      removedWorktree: rmWt.status === 0,
+      deletedBranch: delBr.status === 0,
+      ...(wsArch && !wsArch.skipped ? { archivedWorkspace: wsArch.archived === true, ...(wsArch.workspaceId ? { workspaceId: wsArch.workspaceId } : {}) } : {}),
+    };
   }
   emitTelemetry({ event: 'slice_land', verdict: 'landed', tier: '2', ok: true, cwd: originRoot });
   return { ok: true, branch, base: baseBranch, mergedSha: shipRes.data.merge?.mergedSha || null, archive: shipRes.data.merge?.archive || null, taskLedger, cleanup: cleanupInfo, ship: shipRes.data };

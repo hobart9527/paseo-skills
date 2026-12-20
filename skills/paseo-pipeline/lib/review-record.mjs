@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { runGit, gitDirOf, commonGitDir, resolveCommit, diffNamesZ, repoTopLevel } from './git.mjs';
 import { withDirLock, emitTelemetry, readTaskGuard, writeTaskGuard } from './hook-core.mjs';
+import { archiveLocalWorkspaceForPath } from './paseo.mjs';
 
 export const REVIEW_MODES = ['tier2', 'tier1'];
 export const REVIEW_VERDICTS = ['PASS', 'BLOCKED', 'INCOMPLETE', 'HUMAN_ACCEPT'];
@@ -95,7 +96,9 @@ export function releaseReviewSnapshot(dir) {
   const guard = readTaskGuard(gitDirOf(dir));
   if (!guard?.reviewSource || !guard.readOnly || guard.taskId !== `review:${guard.reviewSha}`) return false;
   try { checkReviewTree(dir, guard.reviewSha, null); } catch { return false; }
-  return runGit(guard.reviewSource, ['worktree', 'remove', dir]).status === 0;
+  const removed = runGit(guard.reviewSource, ['worktree', 'remove', dir]).status === 0;
+  if (removed) try { archiveLocalWorkspaceForPath(dir); } catch {}
+  return removed;
 }
 
 export function recordReview({

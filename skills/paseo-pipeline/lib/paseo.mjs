@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { realOrResolved } from './paths.mjs';
 import { ROLES, profileIdOf, roleFallbackChain } from './roles.mjs';
+import { findActiveWorktreeAgents } from './hook-core.mjs';
 
 const GENERIC_ROLE_PREFIXES = /^(?:兼容入口|测试|开发|审查|调研|架构|协调|攻坚|界面)$/;
 const profileCache = new Map();
@@ -89,6 +90,36 @@ export function ensureLocalWorkspace(dir, { title = null, background = true, tim
   return !r.ok || !r.data?.workspaceId
     ? { ok: false, error: `paseo workspace create failed: ${r.detail}` }
     : { ok: true, reused: false, workspaceId: r.data.workspaceId, cwd: realDir, workspace: r.data };
+}
+
+export function archiveLocalWorkspaceForPath(dir, { home = null, timeout = 10_000, runner = runPaseoJson } = {}) {
+  const flag = String(process.env.PIPELINE_ARCHIVE_WORKSPACES ?? '').trim().toLowerCase();
+  if (flag === '0' || flag === 'off' || flag === 'false') return { ok: true, skipped: true, reason: 'disabled' };
+  if (!dir) return { ok: true, skipped: true, reason: 'no-dir' };
+  const baseHome = home || paseoHome();
+  const realDir = realOrResolved(dir);
+  let workspaces;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(baseHome, 'projects', 'workspaces.json'), 'utf8'));
+    workspaces = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return { ok: true, skipped: true, reason: 'no-registry' };
+  }
+  const match = workspaces
+    .filter((ws) => ws && !ws.archivedAt && typeof ws.workspaceId === 'string' && ws.workspaceId.trim()
+      && [ws.cwd, ws.worktreeRoot].some((p) => typeof p === 'string' && p && realOrResolved(p) === realDir))
+    .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))[0];
+  if (!match) return { ok: true, skipped: true, reason: 'not-found' };
+  const workspaceId = match.workspaceId.trim();
+  try {
+    if (findActiveWorktreeAgents(realDir, { paseoHome: baseHome }).length > 0) {
+      return { ok: false, skipped: true, reason: 'active-agent', workspaceId };
+    }
+  } catch {}
+  const r = runner(['workspace', 'archive', workspaceId, '--json'], timeout);
+  return r.ok
+    ? { ok: true, archived: true, workspaceId }
+    : { ok: false, archived: false, workspaceId, error: r.detail || 'paseo workspace archive failed' };
 }
 
 export function dispatchPaseoAgent({ role = null, provider = null, model = null, thinkingOptionId = null, modeId = null, title, prompt, workspaceId = null, cwd = null, labels = null, wait = false, configPath = null, timeout = 30_000 } = {}) {
