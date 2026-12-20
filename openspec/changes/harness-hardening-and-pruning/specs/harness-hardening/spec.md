@@ -1,0 +1,61 @@
+## Purpose
+Harden the Paseo micro-slice golden path, eliminate control-plane deadlocks and blind spots, bring independent review into the 1-hop async plugin control plane, and prune high-friction or dead harness code without losing hard safety invariants.
+
+- **Invariants:** Hard safety boundaries (scope lock, non-default landing, 1+1 review budget, cross-provider diff-scope audit, no self-review) remain enforced. Default branch merges and destructive branch deletions remain human-gated.
+
+## ADDED Requirements
+
+### Requirement: Single-Pass Drift-Synced Slice Verification
+The merge pipeline SHALL avoid running duplicate full verification suites when landing a clean unreviewed `slice/*` branch onto a drifted non-default feature branch.
+
+#### Scenario: SCEN-HH-01 Pre-verify drift sync eliminates duplicate verify on parallel slices
+- **WHEN** `runTier2Ship` lands a clean `slice/*` branch onto a drifted non-default feature branch with no pre-sync `PASS` review signoff
+- **THEN** `runTier2Ship` merges the drifted feature base into the slice branch before executing `tier2-verify`, runs verification once on the synced tip, and fast-forwards the feature branch without running a second post-drift verification pass
+
+### Requirement: Unbounded Explicit-Scope Context & Test Telemetry Isolation
+Scope dependency analysis, JIT symbol context, CLI provider health checks, and telemetry emission SHALL operate reliably on large repositories and isolated test runs.
+
+#### Scenario: SCEN-HH-02 Explicit scopes bypass 250-file repo walk truncation
+- **WHEN** `matchedScopeCodeFiles`, `summarizeScopeSymbols`, or `extractScopeReadDependencies` receives explicit file or directory scope paths in a repository with more than 250 files
+- **THEN** the explicit scope files are resolved directly from the filesystem without being dropped by the 250-file repo-wide walk cap, and their 1-hop imported dependencies and symbol outlines are returned
+
+#### Scenario: SCEN-HH-03 Test runs do not pollute production harness telemetry
+- **WHEN** `emitTelemetry` runs under `node --test` (`NODE_TEST_CONTEXT` set) without an explicit `PIPELINE_TELEMETRY_FILE`
+- **THEN** no record is appended to `~/.paseo/harness-metrics.jsonl`, while explicit `PIPELINE_TELEMETRY_FILE` invocations still write normally
+
+#### Scenario: SCEN-HH-04 Provider circuit breaker matches both canonical pair and bare provider cooldowns
+- **WHEN** a provider cooldown entry is stored under a canonical `provider/model` key or a bare `provider` prefix key (such as `"codex"`)
+- **THEN** `isProviderCoolingDown("codex/gpt")` returns true in both CLI (`lib/paseo.mjs`) and plugin (`plugin/server/config.ts`), and `recordTrackedAgent` / `guards.ts` preserve full `provider/model` pairs whenever profile metadata is available
+
+### Requirement: Control-Plane Liveness, Role Hygiene & Session-Handoff Continuity
+The Paseo daemon plugin SHALL prevent permanent concurrency-slot deadlocks, misclassified orchestrator roles, and cross-session landing lockouts.
+
+#### Scenario: SCEN-HH-05 Watchdog reconciles stale inTurn writers and shangshu is non-writer
+- **WHEN** a tracked writer agent remains `inTurn: true` past its staleness threshold while Paseo reports it `idle`, `closed`, `error`, or missing
+- **THEN** the watchdog marks `inTurn: false` to release its per-repo writer slot and worktree lock, and `shangshu` orchestrator sessions are classified with `access: "reader"` rather than `"writer"`
+
+#### Scenario: SCEN-HH-06 Session-handoff landing and failed-dispatch rollback
+- **WHEN** a new interactive non-worker orchestrator session in the same repository and target feature worktree invokes `slice_land` for an inactive slice created by a prior compacted session
+- **THEN** `slice_land` allows landing onto the recorded feature base; and if `slice_dispatch` fails during `ws.agents.create`, the newly prepared slice worktree and `paseo-task-guard.json` are rolled back so no orphaned radar lock remains
+
+### Requirement: 1-Hop Async Review Tool & Automatic Merged-Slice Cleanup
+The plugin control plane SHALL support 1-hop asynchronous independent review and clean up merged temporary slice worktrees without duplicating `tasks.md` parsing.
+
+#### Scenario: SCEN-HH-07 1-hop async slice_review lifecycle
+- **WHEN** an orchestrator invokes the plugin `slice_review` tool on a clean committed branch
+- **THEN** the plugin prepares a detached read-only review snapshot via `brief tier2-review --snapshot`, dispatches an external heterogeneous `anchasi` reviewer (honoring 1+1 budget and circuit-breaker failover), and on `agent.turn.after` parses the verdict, records it via `record-review`, releases the clean snapshot, and notifies the parent (including repair guidance on `BLOCKED`)
+
+#### Scenario: SCEN-HH-08 Safe slice worktree cleanup and single-source next-wave cues
+- **WHEN** `land-slice` lands a `slice/*` branch onto a linked feature branch via `MergeTrain`
+- **THEN** `land-slice` returns structured `nextWave` task readiness computed by `lib/openspec.mjs#parseTier2Tasks` (removing duplicate regex parsing from `merge-train.ts`) and removes the merged `slice/*` worktree + archives its idle local Paseo workspace once ancestor merge is verified, while preserving non-slice branches and refusing default-branch cleanup
+
+### Requirement: Pruning Over-Engineered Guards & Aligning SSOT
+High-friction redundant guards and dead code SHALL be removed and documentation/prompt contracts aligned to one source of truth.
+
+#### Scenario: SCEN-HH-09 Remove PreToolUse Bash file-read hard deny and dead role exports
+- **WHEN** an agent runs a read-only Bash command such as `cat`, `sed -n`, `head`, or `tail`
+- **THEN** `tool-guard-hook.mjs` allows it through (relying on `tool-output-hook.mjs` O(1) compaction), while still blocking Bash write-escapes, slice merge bypasses, and busy-wait polling; dead `workerBudgetForRole` and `recommendedWorkerRole` exports are removed from `lib/roles.mjs`
+
+#### Scenario: SCEN-HH-10 Fix boundNone inheritance, shift-left worker self-check, and sync docs/ADR-0017
+- **WHEN** `dispatch-slice` inherits a `none` contract binding and compiles a slice brief
+- **THEN** the `none` reason is preserved accurately into child binding, the slice brief includes the pre-commit SCEN/4-baseline self-check and aligned 120-step hard cap, and `SKILL.md`, `plugin/OVERVIEW.md`, `README.md`, `docs/ARCHITECTURE.md`, and `ADR-0017` reflect the hardened golden path
