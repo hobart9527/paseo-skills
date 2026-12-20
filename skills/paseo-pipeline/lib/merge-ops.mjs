@@ -31,7 +31,7 @@ function resolveDriftSignoff({ signoffCwd, root, relChangeDir, tipSha, tipRef, d
   return { tipSignoff, validSha };
 }
 
-function syncDriftMerge(branchWt, branchTip, baseShaBefore, { baseBranch, branch }) {
+export function syncDriftMerge(branchWt, branchTip, baseShaBefore, { baseBranch, branch }) {
   if (runGit(branchWt, ['merge', '--no-ff', '--no-edit', baseShaBefore]).status !== 0) {
     runGit(branchWt, ['merge', '--abort']);
     return { ok: false, code: 10, error: `${baseBranch} drifted and conflicts with ${branch}; resolve manually in ${branchWt} and re-run tier2-verify` };

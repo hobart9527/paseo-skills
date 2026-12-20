@@ -18,7 +18,7 @@
   - Verify with: `node --test skills/paseo-pipeline/test/sdd-separation-of-powers.test.mjs skills/paseo-pipeline/test/openspec-sdd-ladder.test.mjs`
   - Scenarios: SCEN-SOP-01, SCEN-SOP-04
 
-- [ ] 1.2 T-02 Implement `ceshi` Red slice dispatch/landing, Red-before-code gate, and `immutableTests` locking
+- [x] 1.2 T-02 Implement `ceshi` Red slice dispatch/landing, Red-before-code gate, and `immutableTests` locking
   - Depends on: T-01
   - Write scope: skills/paseo-pipeline/lib/slice-dispatch.mjs, skills/paseo-pipeline/lib/merge-ops.mjs
   - Entry: `node skills/paseo-pipeline/pipeline-run.mjs dispatch-slice` / `land-slice`

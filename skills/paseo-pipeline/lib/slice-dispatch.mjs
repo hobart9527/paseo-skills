@@ -2,16 +2,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runGit, repoTopLevel, primaryWorktree, defaultBranchOf, listWorktreesMaybe, gitDirOf, resolveCommit, detectWorktreeOverlaps } from './git.mjs';
-import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard, readTaskGuard, isPathWithinScopes, emitTelemetry } from './hook-core.mjs';
+import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard, readTaskGuard, isPathWithinScopes, pathsOverlap, emitTelemetry } from './hook-core.mjs';
 import { IMPLEMENTER_ROLES } from './roles.mjs';
-import { discoverIncrementalVerifyCommands } from './verify-runner.mjs';
+import { discoverIncrementalVerifyCommands, proveVerifyCommand, runVerifyCommand } from './verify-runner.mjs';
 import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, extractScopeReadDependencies, walkRepoFiles } from './code-context.mjs';
 import { ensureLocalWorkspace, dispatchPaseoAgent, archiveLocalWorkspaceForPath } from './paseo.mjs';
 import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
-import { isTestPath, isDocPath } from './paths.mjs';
-import { findOpenSpecChange, validateOpenSpecChange, readOpenSpecContract, readChangeBinding, writeChangeBinding, checkContractStructure, markTaskCompleted, parseTier2Tasks } from './openspec.mjs';
+import { isTestPath, isDocPath, filterDirtyPorcelain } from './paths.mjs';
+import { findOpenSpecChange, validateOpenSpecChange, readOpenSpecContract, readChangeBinding, writeChangeBinding, checkContractStructure, markTaskCompleted, parseTier2Tasks, computeSpecHash, checkSpecIntegrity, scanScenarios } from './openspec.mjs';
 
-const VALID_ROLES = new Set(IMPLEMENTER_ROLES);
+const VALID_ROLES = new Set([...IMPLEMENTER_ROLES, 'ceshi']);
 const VALID_SLUG = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
 const MICRO_SLICE_MAX_SRC_FILES = 5;
 const MONOLITH_FILE_LINES = 1500;
@@ -62,6 +62,7 @@ function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scop
     ...(verifyCommands.length ? [`- Verify commands:\n${verifyCommands.map((c) => `  - \`${c}\``).join('\n')}`] : []),
     ...(harnessCfg?.verify?.invariants?.length ? [`- Repo invariants: ${harnessCfg.verify.invariants.join(' ; ')}`] : []),
     '', `## Execution Craft & Rules`,
+    ...(role === 'ceshi' ? ['- **Immutable Red Oracle (`ceshi`):** Write test-only failing behavioral acceptance tests covering every claimed `SCEN-*` ID. Never edit production code. Tests MUST fail genuinely (non-zero exit, no missing deps) before implementation starts.'] : []),
     '- **Baseline-First & Behavioral Verification:** Run Verify once before editing (missing deps = env fault). For bug fixes, reproduce with a narrow Red test first; tests must exercise real behavior and fail if prod change is reverted.',
     '- **Frozen Scope & Isolation:** Stay strictly inside your Write scope and this linked worktree; never edit primary checkout or probe guard configs.',
     '- **Tool Hygiene:** Use parallel native `Read(file_path, offset, limit)`, `Grep`, and `Glob` for code inspection (large Bash outputs are truncated at 8KB by PostToolUse; reserve Bash for tests and git).',
@@ -122,7 +123,13 @@ export function dispatchSlice({
   if (!cleanSlug || !VALID_SLUG.test(cleanSlug)) return { ok: false, code: 2, stage: 'validate', error: `invalid slice slug "${cleanSlug}" (expected [a-z0-9][a-z0-9._-]{0,47})` };
   if (!cleanGoal) return { ok: false, code: 2, stage: 'validate', error: 'dispatch-slice requires --goal "<objective>"' };
   if (!scopes.length) return { ok: false, code: 2, stage: 'validate', error: 'dispatch-slice requires non-empty --scope "<path1,path2>"' };
-  if (!VALID_ROLES.has(chosenRole)) return { ok: false, code: 2, stage: 'validate', error: `invalid --role "${chosenRole}" (allowed: ${IMPLEMENTER_ROLES.join(', ')})` };
+  if (!VALID_ROLES.has(chosenRole)) return { ok: false, code: 2, stage: 'validate', error: `invalid --role "${chosenRole}" (allowed: ${[...VALID_ROLES].join(', ')})` };
+  if (chosenRole === 'ceshi') {
+    const nonTestScopes = scopes.filter((s) => !isTestPath(s));
+    if (nonTestScopes.length > 0) {
+      return { ok: false, code: 2, stage: 'validate', error: `ceshi role may only scope test files (isTestPath); non-test path(s) rejected: ${nonTestScopes.join(', ')}` };
+    }
+  }
 
   const root = repoTopLevel(path.resolve(cwd));
   if (!root) return { ok: false, code: 3, stage: 'validate', error: `not a git repository: ${cwd}` };
@@ -134,6 +141,8 @@ export function dispatchSlice({
   if (featureOnly && (allowOverlap || !featureTarget(originRoot, baseBranch))) return manualOnly();
   if (!resolveCommit(originRoot, baseBranch)) return { ok: false, code: 3, stage: 'validate', error: `cannot resolve base ref "${baseBranch}"` };
 
+  const baseWt = listWorktreesMaybe(originRoot).find((w) => !w.prunable && w.branch === baseBranch);
+  const parentBinding = readChangeBinding(gitDirOf(root)) || (baseWt?.path ? readChangeBinding(gitDirOf(baseWt.path)) : null);
   const taskId = task ? String(task).trim().toUpperCase() : null;
   const changeInfo = findOpenSpecChange({ cwd: root, root, base: baseBranch, change });
   if (changeInfo?.error) return { ok: false, code: 2, stage: 'openspec', error: changeInfo.error };
@@ -141,6 +150,10 @@ export function dispatchSlice({
   let openSpec = null;
   let structure = null;
   if (changeInfo?.name) {
+    const integrity = checkSpecIntegrity({ dir: changeInfo.dir, binding: parentBinding, changeName: changeInfo.name });
+    if (!integrity.ok) {
+      return { ok: false, code: 47, stage: 'openspec', reasonCode: 'SPEC_DRIFT', error: integrity.error };
+    }
     const validated = validateOpenSpecChange({ cwd: root, name: changeInfo.name });
     if (!validated.ok) {
       return { ok: false, code: 44, stage: 'openspec', error: `OpenSpec validate --strict failed for ${changeInfo.name}: ${validated.error}` };
@@ -154,6 +167,30 @@ export function dispatchSlice({
     openSpec = { ...changeInfo, ...contract };
   } else if (taskId) {
     return { ok: false, code: 2, stage: 'openspec', error: `--task ${taskId} requires --change <name> or a unique active OpenSpec change` };
+  }
+  const boundOpenSpec = parentBinding?.mode === 'openspec' && (!openSpec || parentBinding.change === openSpec.name) ? parentBinding : null;
+  const boundImmutableTests = Array.isArray(boundOpenSpec?.immutableTests) ? boundOpenSpec.immutableTests : [];
+  if (boundOpenSpec && chosenRole !== 'ceshi') {
+    if (boundImmutableTests.length === 0) {
+      return {
+        ok: false,
+        code: 48,
+        stage: 'openspec',
+        reasonCode: 'RED_ORACLE_REQUIRED',
+        error: `RED_ORACLE_REQUIRED: bound Tier 2-Spec change "${boundOpenSpec.change}" has no landed ceshi Red acceptance tests yet. Dispatch a role="ceshi" test-only slice first.`,
+      };
+    }
+    const overlappingImmutable = scopes.filter((s) => boundImmutableTests.some((t) => pathsOverlap(s, t)));
+    if (overlappingImmutable.length > 0) {
+      return {
+        ok: false,
+        code: 48,
+        stage: 'openspec',
+        reasonCode: 'IMMUTABLE_TEST_IN_SCOPE',
+        overlappingImmutable,
+        error: `IMMUTABLE_TEST_IN_SCOPE: implementer (${chosenRole}) scope overlaps locked immutable Red test(s): ${overlappingImmutable.join(', ')}. Only role="ceshi" may amend immutable test files.`,
+      };
+    }
   }
   const contractFields = { change: openSpec?.name || null, task: taskId, scenarios: openSpec?.scenarios || [] };
   const branch = `slice/${cleanSlug}`;
@@ -229,11 +266,10 @@ export function dispatchSlice({
 
   const hydration = typeof hydrateFn === 'function' ? hydrateFn(worktreePath) : null;
   const childGitDir = gitDirOf(worktreePath);
-  const baseWt = listWorktreesMaybe(originRoot).find((w) => !w.prunable && w.branch === baseBranch);
-  const parentBinding = readChangeBinding(gitDirOf(root)) || (baseWt?.path ? readChangeBinding(gitDirOf(baseWt.path)) : null);
-  const bindingToInherit = parentBinding || (openSpec ? { mode: 'openspec', change: openSpec.name } : (contractNoneReason ? { mode: 'none', reason: contractNoneReason } : (boundNone ? { mode: 'none', reason: changeInfo.reason } : null)));
+  const bindingToInherit = parentBinding || (openSpec ? { mode: 'openspec', change: openSpec.name, specHash: computeSpecHash(openSpec.dir), immutableTests: [] } : (contractNoneReason ? { mode: 'none', reason: contractNoneReason } : (boundNone ? { mode: 'none', reason: changeInfo.reason } : null)));
   if (bindingToInherit) writeChangeBinding(childGitDir, bindingToInherit);
-  const guardPath = writeTaskGuard(childGitDir, { taskId: `slice:${cleanSlug}`, role: chosenRole, task: taskId, change: openSpec?.name || (boundNone ? null : cleanSlug), scopes, readScopes, immutablePaths: [] });
+  const guardImmutablePaths = chosenRole !== 'ceshi' ? [...boundImmutableTests] : [];
+  const guardPath = writeTaskGuard(childGitDir, { taskId: `slice:${cleanSlug}`, role: chosenRole, task: taskId, change: openSpec?.name || (boundNone ? null : cleanSlug), scenarios: openSpec?.scenarios || [], scopes, readScopes, immutablePaths: guardImmutablePaths });
   if (prepareOnly) {
     emitTelemetry({ event: 'slice_dispatch', verdict: 'prepared', tier: '2', ok: true, cwd: originRoot });
     return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, ...contractFields, branch, base: baseBranch, worktree: worktreePath, createdBranch, createdWorktree, scopes, readScopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload };
@@ -307,15 +343,151 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
   const wtCwd = wtRaw ? fs.realpathSync(wtRaw) : originRoot;
   const gDir = wtRaw ? gitDirOf(wtCwd) : null;
   const sliceGuard = gDir ? readTaskGuard(gDir) : null;
+  const targetBaseRaw = listWorktreesMaybe(originRoot).find((w) => !w.prunable && w.branch === baseBranch)?.path
+    || (readWorktreeBranch(gitDirOf(originRoot)) === baseBranch ? originRoot : null);
+  const targetBase = targetBaseRaw ? (() => { try { return fs.realpathSync(targetBaseRaw); } catch { return targetBaseRaw; } })() : null;
+  const baseBinding = targetBase ? readChangeBinding(gitDirOf(targetBase)) : null;
+
+  const diffFiles = () => {
+    const diff = runGit(wtCwd, ['diff', '--no-renames', '--name-only', '-z', `${baseBranch}...${branch}`, '--']);
+    if (diff.status !== 0) return null;
+    return diff.stdout.split('\0').map(normalizeRelPath).filter((f) => f && f !== 'handoff-progress.md');
+  };
+
+  if (sliceGuard?.role === 'ceshi') {
+    if (!targetBase) return { ok: false, code: 3, stage: 'git', error: `checkout ${baseBranch} in a clean worktree before landing ceshi slice` };
+    if (filterDirtyPorcelain(runGit(wtCwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).realDirtyLines.length > 0) {
+      return { ok: false, code: 3, stage: 'git', error: `ceshi slice worktree ${wtCwd} has uncommitted changes` };
+    }
+    if (filterDirtyPorcelain(runGit(targetBase, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).realDirtyLines.length > 0) {
+      return { ok: false, code: 3, stage: 'git', error: `${baseBranch} worktree ${targetBase} has uncommitted changes` };
+    }
+    const changed = diffFiles();
+    if (!changed) return { ok: false, code: 42, stage: 'scope-audit', error: 'Cannot read ceshi slice diff' };
+    const nonTestFiles = changed.filter((f) => !isTestPath(f));
+    if (nonTestFiles.length > 0) {
+      return { ok: false, code: 42, stage: 'scope-audit', branch, base: baseBranch, escapedFiles: nonTestFiles, error: `ceshi Red slice may only modify test files; non-test file(s) rejected: ${nonTestFiles.join(', ')}` };
+    }
+    if (!skipScopeAudit && Array.isArray(sliceGuard.scopes) && sliceGuard.scopes.length > 0) {
+      const escapedFiles = changed.filter((f) => !isPathWithinScopes(f, sliceGuard.scopes));
+      if (escapedFiles.length > 0) {
+        return { ok: false, code: 42, stage: 'scope-audit', branch, base: baseBranch, escapedFiles, allowedScopes: sliceGuard.scopes, error: `Cross-provider diff scope audit failed: ${escapedFiles.join(', ')} outside frozen Write scope (${sliceGuard.scopes.join(', ')}).` };
+      }
+    }
+    let claimedScenarios = Array.isArray(sliceGuard.scenarios) ? sliceGuard.scenarios.map((s) => String(s).toUpperCase()) : [];
+    if (!claimedScenarios.length && sliceGuard.task && sliceGuard.change) {
+      const changeDir = path.join(targetBase, 'openspec', 'changes', sliceGuard.change);
+      if (fs.existsSync(changeDir)) {
+        const contract = readOpenSpecContract({ dir: changeDir, task: sliceGuard.task });
+        if (!contract.error && Array.isArray(contract.scenarios)) claimedScenarios = contract.scenarios.map((s) => String(s).toUpperCase());
+      }
+    }
+    const testTexts = [];
+    for (const rel of changed.filter((f) => isTestPath(f))) {
+      try { testTexts.push(fs.readFileSync(path.join(wtCwd, rel), 'utf8')); continue; } catch {}
+      const show = runGit(wtCwd, ['show', `${branch}:${rel}`]);
+      if (show.status === 0) testTexts.push(show.stdout);
+    }
+    const traced = new Set(scanScenarios(testTexts.join('\n')));
+    const untracedScenarios = claimedScenarios.filter((id) => !traced.has(id));
+    if (untracedScenarios.length > 0) {
+      return { ok: false, code: 42, stage: 'scen-trace', reasonCode: 'SCEN_UNTRACED', branch, base: baseBranch, untracedScenarios, error: `SCEN_UNTRACED: ceshi Red slice missing claimed SCEN ID(s) in changed test files: ${untracedScenarios.join(', ')}` };
+    }
+    let mergeTip = resolveCommit(originRoot, `refs/heads/${branch}`);
+    const baseShaBefore = resolveCommit(targetBase, baseBranch);
+    if (!mergeTip || !baseShaBefore) return { ok: false, code: 3, stage: 'git', error: `cannot resolve ${branch} or ${baseBranch}` };
+    const { syncDriftMerge } = await import('./merge-ops.mjs');
+    if (runGit(targetBase, ['merge-base', '--is-ancestor', baseShaBefore, mergeTip]).status !== 0) {
+      const sync = syncDriftMerge(wtCwd, mergeTip, baseShaBefore, { baseBranch, branch });
+      if (!sync.ok) return { ok: false, code: sync.code || 10, stage: 'drift-sync', error: sync.error };
+      mergeTip = sync.mergeTip;
+    }
+    let verifyList = (Array.isArray(verify) ? verify : [verify]).filter(Boolean);
+    if (!verifyList.length) verifyList = discoverIncrementalVerifyCommands(wtCwd, baseBranch, { files: changed }).commands || [];
+    if (!verifyList.length) return { ok: false, code: 2, stage: 'red-oracle', error: 'ceshi land-slice requires at least one Red verify command' };
+    const redVerifyResults = [];
+    for (const cmd of verifyList) {
+      const proved = proveVerifyCommand(cmd);
+      if (!proved.ok) return { ok: false, code: 2, stage: 'red-oracle', error: `unprovable Red verify "${cmd}": ${proved.reason}` };
+      const res = await runVerifyCommand(proved.command, { cwd: wtCwd, timeout: Number(timeout || 300_000) });
+      if (res.missingDependency) {
+        return { ok: false, code: 1, stage: 'red-oracle', reasonCode: 'MISSING_DEPENDENCY', error: `Red verify command failed due to missing dependency (env fault, not a valid Red failure): ${proved.command}` };
+      }
+      if (res.ok || res.status === 0) {
+        return { ok: false, code: 48, stage: 'red-oracle', reasonCode: 'RED_TEST_PASSED_PREMATURELY', error: `RED_TEST_PASSED_PREMATURELY: Red verify command exited 0 (${proved.command}); ceshi acceptance tests must fail genuinely before implementation.` };
+      }
+      redVerifyResults.push({ command: proved.command, status: res.status, ok: false, redConfirmed: true, durationMs: res.durationMs });
+    }
+    if (resolveCommit(originRoot, `refs/heads/${branch}`) !== mergeTip || resolveCommit(targetBase, 'HEAD') !== baseShaBefore) {
+      return { ok: false, code: 3, stage: 'git', error: 'Source or target changed during ceshi Red verification' };
+    }
+    const ff = runGit(targetBase, ['merge', '--ff-only', mergeTip]);
+    if (ff.status !== 0) return { ok: false, code: 1, stage: 'merge', error: `fast-forward merge of ceshi slice failed: ${ff.stderr}` };
+    const mergedSha = resolveCommit(targetBase, 'HEAD');
+    let taskLedger = null;
+    if (sliceGuard?.task && sliceGuard?.change) {
+      const changeDir = path.join(targetBase, 'openspec', 'changes', sliceGuard.change);
+      if (fs.existsSync(changeDir)) {
+        const marked = markTaskCompleted({ dir: changeDir, task: sliceGuard.task, sha: mergedSha });
+        if (marked.ok && marked.changed) {
+          const rel = path.posix.join('openspec', 'changes', sliceGuard.change, 'tasks.md');
+          const add = runGit(targetBase, ['add', rel]);
+          const cm = add.status === 0 ? runGit(targetBase, ['commit', '-m', `chore(openspec): mark ${marked.task} complete`]) : null;
+          taskLedger = { attempted: true, ...marked, committed: Boolean(cm && cm.status === 0), ...(cm && cm.status === 0 ? { commitSha: resolveCommit(targetBase, 'HEAD') } : {}) };
+        } else taskLedger = { attempted: true, ...marked };
+      }
+    }
+    const landedTests = changed.filter((f) => isTestPath(f));
+    const currentBaseBinding = readChangeBinding(gitDirOf(targetBase));
+    const bindingChange = (currentBaseBinding?.mode === 'openspec' ? currentBaseBinding.change : null) || sliceGuard.change || null;
+    let immutableTests = [];
+    if (bindingChange) {
+      const existingImmutable = currentBaseBinding?.mode === 'openspec' && currentBaseBinding.change === bindingChange && Array.isArray(currentBaseBinding.immutableTests)
+        ? currentBaseBinding.immutableTests
+        : [];
+      immutableTests = [...new Set([...existingImmutable, ...landedTests].map(normalizeRelPath).filter(Boolean))].sort();
+      const specHash = currentBaseBinding?.mode === 'openspec' && currentBaseBinding.change === bindingChange && currentBaseBinding.specHash
+        ? currentBaseBinding.specHash
+        : computeSpecHash(path.join(targetBase, 'openspec', 'changes', bindingChange));
+      writeChangeBinding(gitDirOf(targetBase), { mode: 'openspec', change: bindingChange, specHash, immutableTests });
+    }
+    const updatedBaseBinding = readChangeBinding(gitDirOf(targetBase));
+    const nextWave = computeNextWave(targetBase, updatedBaseBinding, sliceGuard?.change || null, Boolean(sliceGuard?.task));
+    const shouldCleanup = Boolean(cleanup || cleanupSlice);
+    let cleanupInfo = null;
+    if (gDir) clearTaskGuard(gDir);
+    if (shouldCleanup && wtRaw && wtCwd !== originRoot) {
+      const isMergedIntoBase = runGit(originRoot, ['merge-base', '--is-ancestor', branch, baseBranch]).status === 0;
+      const rmWt = isMergedIntoBase ? runGit(originRoot, ['worktree', 'remove', wtCwd]) : { status: 1 };
+      const delBr = !featureOnly && rmWt.status === 0 && isMergedIntoBase ? runGit(originRoot, ['branch', '-D', branch]) : { status: 1 };
+      const wsArch = rmWt.status === 0 ? archiveLocalWorkspaceForPath(wtCwd) : null;
+      cleanupInfo = { removedWorktree: rmWt.status === 0, deletedBranch: !featureOnly && delBr.status === 0, ...(wsArch && !wsArch.skipped ? { archivedWorkspace: wsArch.archived === true, ...(wsArch.workspaceId ? { workspaceId: wsArch.workspaceId } : {}) } : {}) };
+    }
+    emitTelemetry({ event: 'slice_land', verdict: 'ceshi_red_landed', tier: '2', ok: true, cwd: originRoot });
+    return { ok: true, role: 'ceshi', branch, base: baseBranch, mergedSha, immutableTests, redVerifyResults, taskLedger, nextWave, cleanup: cleanupInfo };
+  }
+
   if (!skipScopeAudit) {
     const guard = sliceGuard;
     if ((featureOnly || branch.startsWith('slice/')) && !guard?.scopes?.length) {
       return { ok: false, code: 42, stage: 'scope-audit', error: 'Missing frozen slice guard' };
     }
+    const changed = diffFiles();
+    if (!changed) return { ok: false, code: 42, stage: 'scope-audit', error: 'Cannot read slice diff' };
+    const lockedImmutable = [...new Set([
+      ...(Array.isArray(guard?.immutablePaths) ? guard.immutablePaths : []),
+      ...(Array.isArray(baseBinding?.immutableTests) ? baseBinding.immutableTests : []),
+    ].map(normalizeRelPath).filter(Boolean))];
+    const immutableViolations = changed.filter((f) => lockedImmutable.some((p) => pathsOverlap(f, p)));
+    if (immutableViolations.length > 0) {
+      emitTelemetry({ event: 'slice_land', verdict: 'immutable_test_modified', tier: '2', ok: false, stage: 'scope-audit', cwd: originRoot });
+      return {
+        ok: false, code: 42, stage: 'scope-audit', reasonCode: 'IMMUTABLE_TEST_MODIFIED', branch, base: baseBranch,
+        escapedFiles: immutableViolations, immutableViolations,
+        error: `Cross-provider immutable test audit failed: non-ceshi slice modified locked Red test(s): ${immutableViolations.join(', ')}. Revert edits to immutable test files.`,
+      };
+    }
     if (guard && Array.isArray(guard.scopes) && guard.scopes.length > 0) {
-      const diff = runGit(wtCwd, ['diff', '--no-renames', '--name-only', '-z', `${baseBranch}...${branch}`, '--']);
-      if (diff.status !== 0) return { ok: false, code: 42, stage: 'scope-audit', error: 'Cannot read slice diff' };
-      const changed = diff.stdout.split('\0').map(normalizeRelPath).filter((f) => f && f !== 'handoff-progress.md');
       const escapedFiles = changed.filter((f) => !isPathWithinScopes(f, guard.scopes));
       if (escapedFiles.length > 0) {
         emitTelemetry({ event: 'slice_land', verdict: 'scope_audit_failed', tier: '2', ok: false, stage: 'scope-audit', cwd: originRoot });
@@ -346,9 +518,6 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
     return { ok: false, code: shipRes.status || 1, stage: shipRes.data?.stage || 'tier2-ship', branch, base: baseBranch, ship: shipRes.data, error: shipRes.data?.error || 'tier2-ship failed' };
   }
 
-  const targetBaseRaw = listWorktreesMaybe(originRoot).find((w) => !w.prunable && w.branch === baseBranch)?.path
-    || (readWorktreeBranch(gitDirOf(originRoot)) === baseBranch ? originRoot : null);
-  const targetBase = targetBaseRaw ? (() => { try { return fs.realpathSync(targetBaseRaw); } catch { return targetBaseRaw; } })() : null;
   let taskLedger = null;
   if (sliceGuard?.task && sliceGuard?.change) {
     const changeDir = targetBase ? path.join(targetBase, 'openspec', 'changes', sliceGuard.change) : null;
@@ -367,8 +536,8 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
       } else taskLedger = { attempted: true, ...marked };
     }
   }
-  const baseBinding = targetBase ? readChangeBinding(gitDirOf(targetBase)) : null;
-  const nextWave = computeNextWave(targetBase, baseBinding, sliceGuard?.change || null, Boolean(sliceGuard?.task));
+  const updatedBaseBinding = targetBase ? readChangeBinding(gitDirOf(targetBase)) : null;
+  const nextWave = computeNextWave(targetBase, updatedBaseBinding, sliceGuard?.change || null, Boolean(sliceGuard?.task));
 
   const shouldCleanup = Boolean(cleanup || cleanupSlice);
   let cleanupInfo = null;
