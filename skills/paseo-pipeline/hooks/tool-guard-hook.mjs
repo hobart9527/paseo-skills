@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Unified PreToolUse hard-safety guard:
 // 1) Write/Edit scope & read-only role lock
-// 2) Bash write-escape, busy-wait, and large file dump block
+// 2) Bash write-escape, slice merge bypass, and busy-wait block
 // 3) Agent built-in independent review block
 // 4) Paseo MCP single-writer lock, worker nested-spawn block, role binding & 429/503 failover
 import fs from 'node:fs';
@@ -11,7 +11,7 @@ import {
   primaryRootFromGitDir, findPaseoAgentMeta, isSpawnedWorkerMeta, findActiveWorktreeAgents,
   evaluateWriteBoundary, emitTelemetry, TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
 } from '../lib/hook-core.mjs';
-import { assessBashWriteEscape, assessBashFileRead, assessSliceMergeBypass, isBusyWaitPolling } from '../lib/bash-guard.mjs';
+import { assessBashWriteEscape, assessSliceMergeBypass, isBusyWaitPolling } from '../lib/bash-guard.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const BRANCH_OFF_EXTRAS = ['branch', 'prNumber', 'forge'];
@@ -234,8 +234,6 @@ async function main() {
     if (bashEscape) return deny(bashEscape.reason, bashEscape.reasonCode, hookCwd);
     const mergeBypass = assessSliceMergeBypass(input.command, hookCwd);
     if (mergeBypass) return deny(mergeBypass.reason, mergeBypass.reasonCode, hookCwd);
-    const bashRead = assessBashFileRead(input.command, hookCwd);
-    if (bashRead) return deny(bashRead.reason, bashRead.reasonCode, hookCwd);
     return;
   }
   if (typeof name !== 'string' || !name.startsWith('mcp__')) return;

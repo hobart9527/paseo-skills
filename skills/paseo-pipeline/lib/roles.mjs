@@ -16,23 +16,3 @@ export function roleFallbackChain(roleName) {
   const key = String(roleName || '').trim().toLowerCase();
   return key ? [...new Set([key, ...(ROLES[key]?.fallbacks || [])])] : [];
 }
-
-const UI_SCOPE_RE = /\.(?:tsx|jsx|vue|svelte)$|(?:^|\/)(?:ui|components|pages|views|styles)(?:\/|$)/i;
-
-export const WORKER_BUDGETS = Object.freeze({
-  gongbu: Object.freeze({ softSteps: 60, hardSteps: 100, softTurns: 20 }),
-  gaogong: Object.freeze({ softSteps: 50, hardSteps: 80, softTurns: 18 }),
-  jiangzuo: Object.freeze({ softSteps: 50, hardSteps: 85, softTurns: 18 }),
-  ceshi: Object.freeze({ softSteps: 45, hardSteps: 75, softTurns: 15 }),
-});
-
-export const workerBudgetForRole = (roleName) => WORKER_BUDGETS[String(roleName || '').trim().toLowerCase()] || WORKER_BUDGETS.gongbu;
-
-// Default every slice to gongbu. Only UI-specific slices recommend jiangzuo;
-// gaogong stays an explicit escalation after gongbu fails or for a genuinely
-// unsliceable hard problem, never a static risk/estimate promotion.
-export function recommendedWorkerRole(task = {}) {
-  const scope = Array.isArray(task?.scope) ? task.scope : [];
-  if (scope.length > 0 && scope.every((item) => UI_SCOPE_RE.test(String(item)))) return 'jiangzuo';
-  return 'gongbu';
-}
