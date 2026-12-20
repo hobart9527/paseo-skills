@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../pipeline-run.mjs', import.meta.url));
+const briefScript = fileURLToPath(new URL('../brief.mjs', import.meta.url));
 const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
 delete env.NODE_TEST_CONTEXT;
 
@@ -197,6 +198,46 @@ test('R1 repair: prepare-author refreshes generated baseline-facts sections whil
   assert.equal((facts.match(/^## Existing Capabilities$/gm) || []).length, 1);
   assert.match(facts, /## Existing Capabilities[\s\S]*billing[\s\S]*invoices and preserve payment history/);
   assert.doesNotMatch(facts, /## Project Domain Constitution/);
+});
+
+test('R2 edge: linked feature worktree without config.yaml never inherits primary checkout constitution', (t) => {
+  const { tmp, repo } = makeRepo(t);
+  const featWt = path.join(tmp, 'wt-feat-no-config');
+  git(repo, 'worktree', 'add', '-q', '-b', 'feat/no-config', featWt, 'main');
+  // Primary checkout gains a constitution after the feature worktree was branched without one.
+  write(repo, 'openspec/config.yaml', 'schema: paseo-tier2\ncontext: |\n  PRIMARY-ONLY-LEAK-SENTINEL constitution.\nrules:\n  specs:\n    - Reuse existing capabilities with MODIFIED or REMOVED deltas.\n');
+  git(repo, 'add', 'openspec/config.yaml');
+  git(repo, 'commit', '-qm', 'docs: add primary-only constitution');
+  assert.equal(fs.existsSync(path.join(featWt, 'openspec/config.yaml')), false);
+
+  const dispatch = run(featWt, ['dispatch-slice', 'no-leak', '--goal', 'verify no cross-worktree leak', '--scope', 'src/a.mjs', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
+  assert.equal(dispatch.status, 0, dispatch.stderr + dispatch.stdout);
+  const dispatchPrompt = JSON.parse(dispatch.stdout).createAgentPayload.initialPrompt;
+  assert.doesNotMatch(dispatchPrompt, /## Project Domain Constitution/);
+  assert.doesNotMatch(dispatchPrompt, /PRIMARY-ONLY-LEAK-SENTINEL/);
+
+  for (const role of ['tier2', 'tier2-review']) {
+    const res = spawnSync('node', [briefScript, role, '--repo', featWt, '--change', 'no-leak', '--json'], { cwd: featWt, env, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    const prompt = JSON.parse(res.stdout).prompt;
+    assert.doesNotMatch(prompt, /## Project Domain Constitution/);
+    assert.doesNotMatch(prompt, /PRIMARY-ONLY-LEAK-SENTINEL/);
+  }
+});
+
+test('R2 edge: prepare-author caps rendered Existing Capabilities section to 2400 UTF-8 bytes', (t) => {
+  const { repo } = makeRepo(t);
+  write(repo, 'openspec/specs/huge/spec.md', `# Huge\n\nPurpose: ${'x'.repeat(3000)}\n`);
+  const res = run(repo, ['prepare-author', 'openspec/changes/huge-cap', '--scaffold', '--json']);
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  const facts = fs.readFileSync(path.join(repo, 'openspec/changes/huge-cap/baseline-facts.md'), 'utf8');
+  const start = facts.indexOf('## Existing Capabilities');
+  assert.ok(start >= 0, 'Existing Capabilities section missing');
+  const next = facts.indexOf('\n## ', start + 1);
+  const section = facts.slice(start, next === -1 ? undefined : next).replace(/\n+$/, '');
+  assert.ok(Buffer.byteLength(section, 'utf8') <= 2400, `section is ${Buffer.byteLength(section, 'utf8')} bytes`);
+  assert.match(section, /huge/);
+  assert.match(section, /\.\.\./);
 });
 
 test('R1 repair: dispatch-slice rejects bound spec that fails strict validation even when loose validate passes', (t) => {

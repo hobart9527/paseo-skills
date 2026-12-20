@@ -17,13 +17,53 @@ export const relInside = (base, target) => { const r = path.relative(base, targe
 export const shaOf = (cwd, ref) => runGit(cwd, ['rev-parse', ref]).stdout.trim();
 export const headBranchOf = (cwd) => runGit(cwd, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
 
-function existingCapabilitiesBody(existingCapabilities) {
-  const lines = [];
-  if (existingCapabilities.length) {
-    lines.push('Reuse existing capabilities via `MODIFIED` or `REMOVED` deltas instead of duplicating them.', '');
-    for (const cap of existingCapabilities) lines.push(`- \`${cap.id}\` (${cap.relPath}): ${cap.purpose || '(no purpose summary)'}`);
-  } else {
-    lines.push('- None found under `openspec/specs/`.');
+const CAPABILITY_SECTION_MAX_BYTES = 2400;
+
+function truncateUtf8Bytes(text, maxBytes) {
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let out = '';
+  let used = 0;
+  for (const ch of text) {
+    const size = Buffer.byteLength(ch, 'utf8');
+    if (used + size > maxBytes) break;
+    out += ch;
+    used += size;
+  }
+  return out;
+}
+
+function renderExistingCapabilitiesSection(existingCapabilities, maxBytes = CAPABILITY_SECTION_MAX_BYTES) {
+  const lines = ['## Existing Capabilities', ''];
+  if (!existingCapabilities.length) return [...lines, '- None found under `openspec/specs/`.'];
+  lines.push('Reuse existing capabilities via `MODIFIED` or `REMOVED` deltas instead of duplicating them.', '');
+  const items = existingCapabilities.map((cap) => `- \`${cap.id}\` (${cap.relPath}): ${cap.purpose || '(no purpose summary)'}`);
+  let used = Buffer.byteLength(lines.join('\n'), 'utf8');
+  for (let i = 0; i < items.length; i++) {
+    const avail = maxBytes - used - 1; // 1 byte for the joining newline
+    if (avail <= 0) break;
+    const full = items[i];
+    const fullBytes = Buffer.byteLength(full, 'utf8');
+    if (fullBytes <= avail) {
+      lines.push(full);
+      used += 1 + fullBytes;
+      continue;
+    }
+    const marker = i < items.length - 1 ? '... [truncated]' : '...';
+    const textBudget = avail - Buffer.byteLength(marker, 'utf8');
+    if (textBudget > 0) {
+      const clipped = truncateUtf8Bytes(full, textBudget).replace(/\s+$/, '');
+      const line = `${clipped}${marker}`;
+      if (Buffer.byteLength(line, 'utf8') <= avail) lines.push(line);
+    }
+    break;
+  }
+  if (Buffer.byteLength(lines.join('\n'), 'utf8') > maxBytes) {
+    // Defensive guard: shrink the final line to the hard byte ceiling.
+    while (lines.length && Buffer.byteLength(lines.join('\n'), 'utf8') > maxBytes) {
+      lines[lines.length - 1] = truncateUtf8Bytes(lines[lines.length - 1], Math.max(0, Buffer.byteLength(lines[lines.length - 1], 'utf8') - 1));
+      if (!lines[lines.length - 1]) lines.pop();
+    }
   }
   return lines;
 }
@@ -64,7 +104,7 @@ function joinSections(preamble, sections) {
 
 function upsertGeneratedBaselineSections(factsPath, { existingCapabilities, constitution }) {
   const { preamble, sections } = splitH2Sections(fs.readFileSync(factsPath, 'utf8'));
-  const capLines = ['## Existing Capabilities', '', ...existingCapabilitiesBody(existingCapabilities)];
+  const capLines = renderExistingCapabilitiesSection(existingCapabilities);
   const capIdx = sections.findIndex((s) => s.heading === 'Existing Capabilities');
   if (capIdx >= 0) sections[capIdx] = { heading: 'Existing Capabilities', lines: capLines };
   else sections.unshift({ heading: 'Existing Capabilities', lines: capLines });
@@ -179,9 +219,7 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
       '',
       `- Generated: ${new Date().toISOString()} | Change: \`${change}\` | Branch: \`${branch}\` | HEAD: \`${head.slice(0, 12)}\` | Dirty: ${dirtyCount}`,
       '',
-      '## Existing Capabilities',
-      '',
-      ...existingCapabilitiesBody(existingCapabilities),
+      ...renderExistingCapabilitiesSection(existingCapabilities),
       '',
       '## Verified Code Facts',
       '',

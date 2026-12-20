@@ -55,7 +55,7 @@ function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scop
   const preWalked = scopes.length ? walkRepoFiles(repoRoot, 250) : null;
   const scopeOutline = scopes.length ? summarizeScopeSymbols(repoRoot, scopes, 1400, preWalked) : '';
   const importedSigs = scopes.length ? summarizeImportedSignatures(repoRoot, scopes, 1200, preWalked) : '';
-  const constitution = readProjectConstitution(constitutionRoot, 2000) || (constitutionRoot !== repoRoot ? readProjectConstitution(repoRoot, 2000) : '');
+  const constitution = readProjectConstitution(constitutionRoot, 2000);
   return [
     `# Tier 2 Slice: ${slug}`, '', `## Goal`, goal, '',
     `## Frozen Slice Contract`, `- Branch: \`${branch}\` (base: \`${baseBranch}\`)`,

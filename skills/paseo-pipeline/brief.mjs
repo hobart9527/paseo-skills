@@ -188,7 +188,7 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
   }
 
   if (role === 'tier2' || role === 'tier2-review') {
-    const constitution = readProjectConstitution(repo, 2000) || (primaryRoot ? readProjectConstitution(primaryRoot, 2000) : '');
+    const constitution = readProjectConstitution(repo, 2000);
     if (constitution) appendSection(['## Project Domain Constitution', constitution]);
   }
 
