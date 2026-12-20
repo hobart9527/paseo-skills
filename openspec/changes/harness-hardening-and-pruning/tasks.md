@@ -9,7 +9,7 @@
   - Verify with: node --test skills/paseo-pipeline/test/convergence.test.mjs
   - Scenarios: SCEN-HH-01
 
-- [ ] 1.2 T-02 Fix explicit-scope 250-file truncation, isolate NODE_TEST_CONTEXT telemetry, and fix CLI provider-prefix cooldown
+- [x] 1.2 T-02 Fix explicit-scope 250-file truncation, isolate NODE_TEST_CONTEXT telemetry, and fix CLI provider-prefix cooldown
   - Depends on: none
   - Write scope: skills/paseo-pipeline/lib/code-context.mjs, skills/paseo-pipeline/lib/hook-core.mjs, skills/paseo-pipeline/lib/paseo.mjs, skills/paseo-pipeline/test/wave-b-context-verify.test.mjs, skills/paseo-pipeline/test/rw-scope-and-audit.test.mjs, skills/paseo-pipeline/test/tool-output-hook.test.mjs
   - Entry: Module exports in `lib/code-context.mjs`, `lib/hook-core.mjs`, `lib/paseo.mjs`

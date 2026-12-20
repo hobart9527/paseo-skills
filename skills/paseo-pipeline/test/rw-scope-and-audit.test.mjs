@@ -108,3 +108,32 @@ test('landSlice diff-scope audit blocks out-of-scope edits (cross-provider enfor
   assert.equal(approved.cleanup.removedWorktree, true);
   assert.equal(approved.cleanup.deletedBranch, true);
 });
+
+test('SCEN-HH-02: RW-Scope radar resolves explicit scopes beyond 250-file walk cap', (t) => {
+  const { repo, wtRoot } = makeRepo(t);
+  fs.mkdirSync(path.join(repo, 'src', 'aaa'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'src', 'zzz'), { recursive: true });
+  for (let i = 0; i < 260; i += 1) {
+    fs.writeFileSync(path.join(repo, 'src', 'aaa', `pad-${String(i).padStart(3, '0')}.mjs`), `export const p${i} = ${i};\n`);
+  }
+  fs.writeFileSync(path.join(repo, 'src', 'zzz', 'types.mjs'), 'export const LATE_VER = 1;\n');
+  fs.writeFileSync(path.join(repo, 'src', 'zzz', 'service.mjs'), 'import { LATE_VER } from "./types.mjs";\nexport const getLate = () => LATE_VER;\n');
+  execFileSync('git', ['add', '.'], { cwd: repo, env: GIT_ENV });
+  execFileSync('git', ['commit', '-qm', 'add >250 files'], { cwd: repo, env: GIT_ENV });
+
+  const s1 = dispatchSlice({
+    slug: 'late-types', goal: 'update late types', scope: ['src/zzz/types.mjs'],
+    cwd: repo, worktreeRoot: wtRoot, prepareOnly: true,
+  });
+  assert.equal(s1.ok, true);
+
+  const s2 = dispatchSlice({
+    slug: 'late-service', goal: 'update late service', scope: ['src/zzz/service.mjs'],
+    cwd: repo, worktreeRoot: wtRoot, prepareOnly: true,
+  });
+  assert.equal(s2.ok, false);
+  assert.equal(s2.code, 41);
+  assert.equal(s2.stage, 'rw-radar');
+  assert.equal(s2.rwDependencies[0].direction, 'reads-active-writes');
+  assert.deepEqual(s2.rwDependencies[0].files, ['src/zzz/types.mjs']);
+});
