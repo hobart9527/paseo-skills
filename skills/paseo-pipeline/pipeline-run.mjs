@@ -5,11 +5,13 @@ import path from 'node:path';
 import { emitOut } from './lib/cli.mjs';
 
 const USAGE = {
-  'dispatch-slice': 'dispatch-slice <slug> --goal "<text>" --scope "<p1,p2>" [--role gongbu|gaogong|jiangzuo] [--change <openspec-change>] [--task <T-id>] [--base main] [--verify <cmd>]... [--allow-overlap] [--prepare-only] [--dry-run] [--cli] [--worktree-root <dir>] [--cwd <dir>] [--json]',
-  'land-slice': 'land-slice <branch> [--base main] [--verify <cmd>]... [--auto-verify] [--auto-review] [--cleanup] [--no-archive] [--skip-scope-audit] [--timeout ms] [--cwd <dir>] [--json]',
-  'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
-  'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--no-archive] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
-  'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--auto-review] [--no-archive] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
+  'dispatch-slice': 'dispatch-slice <slug> --goal "<text>" --scope "<p1,p2>" [--role gongbu|gaogong|jiangzuo] [--change <openspec-change>] [--task <T-id>] [--contract-none "<reason>"] [--base main] [--verify <cmd>]... [--allow-overlap] [--prepare-only] [--dry-run] [--cli] [--worktree-root <dir>] [--cwd <dir>] [--json]',
+  'land-slice': 'land-slice <branch> [--base main] [--verify <cmd>]... [--auto-verify] [--auto-review] [--cleanup] [--no-archive] [--contract-none "<reason>"] [--skip-scope-audit] [--timeout ms] [--cwd <dir>] [--json]',
+  'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
+  'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--no-archive] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
+  'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--auto-review] [--no-archive] [--closure] [--contract-none "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
+  'bind-change': 'bind-change [<name>|--none "<reason>"|--clear] [--cwd <dir>] [--json]',
+  'contract-check': 'contract-check [--change <name>] [--cwd <dir>] [--json]',
   'escalate-tier2': 'escalate-tier2 [<slug>] [--into <worktree>] [--branch <name>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]',
   'risk-scan': 'risk-scan <base> [<head>] [--cwd <dir>] [--working-tree] [--files <p1,p2>] [--tracked-only] [--json] [--require-clean]',
   brief: 'brief <tier2|tier2-review|repair> --repo <path> [--change <name>] [--base <sha>] [--goal <text>] [--inherit-facts <file>] [--findings <file>] [--json]',
@@ -60,6 +62,63 @@ async function dispatch() {
     emitOut(parsed.options.json, { dir: rootDir, ...h }, () => { console.log(`[hydrate] ${rootDir}: attempted=${h.attempted}${h.tool ? ` tool=${h.tool} ok=${h.ok}` : ` reason=${h.skippedReason}`}`); if (h.attempted && !h.ok && h.error) console.error(h.error); });
     return h.attempted && !h.ok ? 1 : 0;
   }
+  if (command === 'bind-change') {
+    const parsed = parseOrFail({ none: 'value', clear: 'boolean', cwd: 'value', json: 'boolean' }, rest);
+    if (parsed.positional.length > 1) fail(`Usage: pipeline-run.mjs ${USAGE['bind-change']}`);
+    const targetCwd = path.resolve(parsed.options.cwd || process.cwd());
+    const g = await git();
+    const gitDir = g.gitDirOf(targetCwd);
+    if (!gitDir) fail(`not a git repository: ${targetCwd}`, 3);
+    const os = await import('./lib/openspec.mjs');
+    const name = parsed.positional[0] || null;
+    const modeCount = [Boolean(name), parsed.options.none !== undefined, Boolean(parsed.options.clear)].filter(Boolean).length;
+    if (modeCount !== 1) fail(`Usage: pipeline-run.mjs ${USAGE['bind-change']}`, 2);
+    let out;
+    if (parsed.options.clear) {
+      os.clearChangeBinding(gitDir);
+      out = { ok: true, mode: 'cleared', gitDir, binding: null };
+    } else if (parsed.options.none !== undefined) {
+      const reason = String(parsed.options.none).trim();
+      if (!reason) fail('bind-change --none requires a non-empty reason', 2);
+      const bindingPath = os.writeChangeBinding(gitDir, { mode: 'none', reason });
+      if (!bindingPath) fail('failed to write change binding', 1);
+      out = { ok: true, mode: 'none', reason, bindingPath, binding: os.readChangeBinding(gitDir) };
+    } else {
+      const rootDir = g.repoTopLevel(targetCwd) || targetCwd;
+      const found = os.findOpenSpecChange({ cwd: targetCwd, root: rootDir, change: name });
+      if (found?.error) fail(found.error, 2);
+      const bindingPath = os.writeChangeBinding(gitDir, { mode: 'openspec', change: found.name });
+      if (!bindingPath) fail('failed to write change binding', 1);
+      out = { ok: true, mode: 'openspec', change: found.name, bindingPath, binding: os.readChangeBinding(gitDir) };
+    }
+    emitOut(parsed.options.json, out, () => console.log(out.mode === 'cleared' ? `[bind-change] cleared (${gitDir})` : out.mode === 'none' ? `[bind-change] none: ${out.reason}` : `[bind-change] openspec: ${out.change} (${out.bindingPath})`));
+    return 0;
+  }
+  if (command === 'contract-check') {
+    const parsed = parseOrFail({ change: 'value', cwd: 'value', json: 'boolean' }, rest);
+    if (parsed.positional.length) fail(`Usage: pipeline-run.mjs ${USAGE['contract-check']}`, 2);
+    const targetCwd = path.resolve(parsed.options.cwd || process.cwd());
+    const g = await git();
+    const rootDir = g.repoTopLevel(targetCwd);
+    if (!rootDir) fail(`not a git repository: ${targetCwd}`, 3);
+    const os = await import('./lib/openspec.mjs');
+    const found = os.findOpenSpecChange({ cwd: targetCwd, root: rootDir, base: null, change: parsed.options.change || null });
+    if (found?.error) fail(found.error, 2);
+    if (!found || found.mode === 'none') {
+      const out = { ok: true, skipped: true, reason: found?.mode === 'none' ? 'bound-none' : 'no-change', change: null, source: found?.source || null, ...(found?.mode === 'none' ? { noneReason: found.reason } : {}) };
+      emitOut(parsed.options.json, out, () => console.log(`[contract-check] skipped (${out.reason})`));
+      return 0;
+    }
+    const startedAt = Date.now();
+    const result = os.checkContractStructure({ dir: found.dir, repoRoot: rootDir });
+    const out = { ...result, ok: result.ok, change: found.name, source: found.source, durationMs: Date.now() - startedAt };
+    emitOut(parsed.options.json, out, () => {
+      console.log(`[contract-check] ${found.name} (${found.source}): ${result.ok ? 'PASS' : 'FAIL'} errors=${result.errors.length} advisories=${result.advisories.length} (${out.durationMs}ms)`);
+      for (const e of result.errors) console.error(`FAIL: ${e.code}: ${e.message}`);
+      for (const a of result.advisories) console.log(`ADVISE: ${a}`);
+    });
+    return result.ok ? 0 : 1;
+  }
   if (command === 'record-review') {
     const parsed = parseOrFail({ mode: 'value', verdict: 'value', reviewer: 'value', sha: 'value', 'change-dir': 'value', 'write-review-md': 'boolean', reason: 'value', cwd: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length) fail('record-review takes options only (--mode --verdict --reviewer ...)');
@@ -105,9 +164,9 @@ async function dispatch() {
     return 0;
   }
   if (command === 'dispatch-slice') {
-    const parsed = parseOrFail({ goal: 'value', scope: 'repeat', role: 'value', base: 'value', change: 'value', task: 'value', verify: 'repeat', 'feature-only': 'boolean', 'allow-overlap': 'boolean', 'prepare-only': 'boolean', 'dry-run': 'boolean', cli: 'boolean', 'worktree-root': 'value', cwd: 'value', json: 'boolean' }, rest);
+    const parsed = parseOrFail({ goal: 'value', scope: 'repeat', role: 'value', base: 'value', change: 'value', task: 'value', 'contract-none': 'value', verify: 'repeat', 'feature-only': 'boolean', 'allow-overlap': 'boolean', 'prepare-only': 'boolean', 'dry-run': 'boolean', cli: 'boolean', 'worktree-root': 'value', cwd: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length !== 1) fail(`Usage: pipeline-run.mjs ${USAGE['dispatch-slice']}`);
-    const out = (await import('./lib/slice-dispatch.mjs')).dispatchSlice({ slug: parsed.positional[0], goal: parsed.options.goal || '', scope: parsed.options.scope || [], role: parsed.options.role || 'gongbu', base: parsed.options.base || null, change: parsed.options.change || null, task: parsed.options.task || null, verify: parsed.options.verify || [], worktreeRoot: parsed.options['worktree-root'] || null, cwd: parsed.options.cwd || process.cwd(), featureOnly: Boolean(parsed.options['feature-only']), allowOverlap: Boolean(parsed.options['allow-overlap']), prepareOnly: Boolean(parsed.options['prepare-only']), dryRun: Boolean(parsed.options['dry-run']), cli: Boolean(parsed.options.cli), hydrateFn: hydrateWorktree });
+    const out = (await import('./lib/slice-dispatch.mjs')).dispatchSlice({ slug: parsed.positional[0], goal: parsed.options.goal || '', scope: parsed.options.scope || [], role: parsed.options.role || 'gongbu', base: parsed.options.base || null, change: parsed.options.change || null, task: parsed.options.task || null, contractNone: parsed.options['contract-none'] || null, verify: parsed.options.verify || [], worktreeRoot: parsed.options['worktree-root'] || null, cwd: parsed.options.cwd || process.cwd(), featureOnly: Boolean(parsed.options['feature-only']), allowOverlap: Boolean(parsed.options['allow-overlap']), prepareOnly: Boolean(parsed.options['prepare-only']), dryRun: Boolean(parsed.options['dry-run']), cli: Boolean(parsed.options.cli), hydrateFn: hydrateWorktree });
     emitOut(parsed.options.json, out, () => {
       if (!out.ok) { console.error(`[dispatch-slice] FAILED (${out.stage}): ${out.error}`); return; }
       const stateLabel = out.agentId ? ` agent=${out.agentId}` : (out.dryRun ? ' (dry-run)' : (out.workspaceId ? ` workspace=${out.workspaceId}` : ' (prepared)'));
@@ -119,9 +178,9 @@ async function dispatch() {
     return out.ok ? 0 : (out.code ?? 1);
   }
   if (command === 'land-slice') {
-    const parsed = parseOrFail({ base: 'value', verify: 'repeat', 'auto-verify': 'boolean', 'auto-review': 'boolean', cleanup: 'boolean', 'no-archive': 'boolean', 'feature-only': 'boolean', 'skip-scope-audit': 'boolean', timeout: 'value', cwd: 'value', json: 'boolean' }, rest);
+    const parsed = parseOrFail({ base: 'value', verify: 'repeat', 'auto-verify': 'boolean', 'auto-review': 'boolean', cleanup: 'boolean', 'no-archive': 'boolean', 'feature-only': 'boolean', 'skip-scope-audit': 'boolean', 'contract-none': 'value', timeout: 'value', cwd: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length !== 1) fail(`Usage: pipeline-run.mjs ${USAGE['land-slice']}`);
-    const out = await (await import('./lib/slice-dispatch.mjs')).landSlice({ branch: parsed.positional[0], base: parsed.options.base || null, verify: parsed.options.verify || [], autoVerify: parsed.options['auto-verify'] !== false, autoReview: Boolean(parsed.options['auto-review']), cleanup: Boolean(parsed.options.cleanup), noArchive: Boolean(parsed.options['no-archive']), featureOnly: Boolean(parsed.options['feature-only']), skipScopeAudit: Boolean(parsed.options['skip-scope-audit']), timeout: parsed.options.timeout || null, cwd: parsed.options.cwd || process.cwd() });
+    const out = await (await import('./lib/slice-dispatch.mjs')).landSlice({ branch: parsed.positional[0], base: parsed.options.base || null, verify: parsed.options.verify || [], autoVerify: parsed.options['auto-verify'] !== false, autoReview: Boolean(parsed.options['auto-review']), cleanup: Boolean(parsed.options.cleanup), noArchive: Boolean(parsed.options['no-archive']), featureOnly: Boolean(parsed.options['feature-only']), skipScopeAudit: Boolean(parsed.options['skip-scope-audit']), contractNone: parsed.options['contract-none'] || null, timeout: parsed.options.timeout || null, cwd: parsed.options.cwd || process.cwd() });
     emitOut(parsed.options.json, out, () => { if (!out.ok) { console.error(`[land-slice] FAILED (${out.stage}): ${out.error}`); return; } console.log(`[land-slice] ok: ${out.branch} -> ${out.base} @ ${out.mergedSha?.slice(0, 7) || 'HEAD'}${out.cleanup ? ` (cleanup wt=${out.cleanup.removedWorktree} branch=${out.cleanup.deletedBranch})` : ''}`); });
     return out.ok ? 0 : (out.code ?? 1);
   }

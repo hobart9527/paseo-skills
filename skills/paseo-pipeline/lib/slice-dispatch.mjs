@@ -8,8 +8,8 @@ import { discoverIncrementalVerifyCommands } from './verify-runner.mjs';
 import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, extractScopeReadDependencies, walkRepoFiles } from './code-context.mjs';
 import { ensureLocalWorkspace, dispatchPaseoAgent } from './paseo.mjs';
 import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
-import { isTestPath } from './paths.mjs';
-import { findOpenSpecChange, validateOpenSpecChange, readOpenSpecContract } from './openspec.mjs';
+import { isTestPath, isDocPath } from './paths.mjs';
+import { findOpenSpecChange, validateOpenSpecChange, readOpenSpecContract, readChangeBinding, writeChangeBinding, checkContractStructure, markTaskCompleted } from './openspec.mjs';
 
 const VALID_ROLES = new Set(IMPLEMENTER_ROLES);
 const VALID_SLUG = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
@@ -82,10 +82,38 @@ function featureTarget(root, base) {
 
 const manualOnly = () => ({ ok: false, code: 43, stage: 'authorization', error: 'Plugin requires a linked non-default feature target. Default merge, cleanup and overrides require separate human approval.' });
 
+function existingSliceCount(originRoot, baseBranch, currentBranch) {
+  const names = new Set();
+  for (const wt of listWorktreesMaybe(originRoot)) {
+    if (wt.prunable || !wt.branch) continue;
+    if (wt.branch !== currentBranch && wt.branch.startsWith('slice/')) names.add(wt.branch);
+  }
+  const refs = runGit(originRoot, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/slice/']);
+  if (refs.status === 0) {
+    for (const name of refs.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+      if (name === currentBranch || !resolveCommit(originRoot, name)) continue;
+      if (runGit(originRoot, ['merge-base', '--is-ancestor', name, baseBranch]).status === 0) names.add(name);
+    }
+  }
+  return names.size;
+}
+
+function tier2SpecGateFailure({ slug, branch, baseBranch, reasons, originRoot }) {
+  const prepareCmd = `node "$PIPELINE_HOME/pipeline-run.mjs" prepare-author openspec/changes/<name> --repo ${JSON.stringify(originRoot)} --schema paseo-tier2 --scaffold`;
+  const bindCmd = 'node "$PIPELINE_HOME/pipeline-run.mjs" bind-change <name>';
+  const noneCmd = 'node "$PIPELINE_HOME/pipeline-run.mjs" bind-change --none "<reason>"';
+  const escapeFlag = '--contract-none "<reason>"';
+  return {
+    ok: false, code: 45, stage: 'openspec', gate: 'tier2-spec', slug, branch, base: baseBranch, reasons,
+    recovery: { prepareAuthor: prepareCmd, bindChange: bindCmd, bindNone: noneCmd, contractNone: escapeFlag },
+    error: `Tier 2-Spec contract gate: ${reasons.join('; ')} without a bound OpenSpec change or --contract-none. Recover with: 1) ${prepareCmd} && ${bindCmd}; 2) opt out with ${noneCmd} or pass ${escapeFlag}.`,
+  };
+}
+
 export function dispatchSlice({
   slug, goal = '', scope = [], role = 'gongbu', base = null, verify = [], worktreeRoot = null,
   cwd = process.cwd(), featureOnly = false, allowOverlap = false, prepareOnly = false, dryRun = false, cli = false, hydrateFn = null, driver = null,
-  change = null, task = null,
+  change = null, task = null, contractNone = null,
 } = {}) {
   const [cleanSlug, cleanGoal, chosenRole, scopes] = [String(slug || '').trim(), String(goal || '').trim(), String(role || 'gongbu').trim().toLowerCase(), normalizeScopes(scope)];
   if (!cleanSlug || !VALID_SLUG.test(cleanSlug)) return { ok: false, code: 2, stage: 'validate', error: `invalid slice slug "${cleanSlug}" (expected [a-z0-9][a-z0-9._-]{0,47})` };
@@ -106,19 +134,26 @@ export function dispatchSlice({
   const taskId = task ? String(task).trim().toUpperCase() : null;
   const changeInfo = findOpenSpecChange({ cwd: root, root, base: baseBranch, change });
   if (changeInfo?.error) return { ok: false, code: 2, stage: 'openspec', error: changeInfo.error };
+  const boundNone = changeInfo?.mode === 'none';
   let openSpec = null;
-  if (changeInfo) {
+  let structure = null;
+  if (changeInfo?.name) {
     const validated = validateOpenSpecChange({ cwd: root, name: changeInfo.name });
     if (!validated.ok) {
       return { ok: false, code: 44, stage: 'openspec', error: `OpenSpec validate --strict failed for ${changeInfo.name}: ${validated.error}` };
     }
     const contract = readOpenSpecContract({ dir: changeInfo.dir, task: taskId });
     if (contract.error) return { ok: false, code: 2, stage: 'openspec', error: contract.error };
+    structure = checkContractStructure({ dir: changeInfo.dir, repoRoot: originRoot });
+    if (!structure.ok) {
+      return { ok: false, code: 46, stage: 'openspec', gate: 'contract-check', error: `OpenSpec contract check failed for ${changeInfo.name}: ${structure.errors.map((e) => e.message).join('; ')}`, structure };
+    }
     openSpec = { ...changeInfo, ...contract };
   } else if (taskId) {
     return { ok: false, code: 2, stage: 'openspec', error: `--task ${taskId} requires --change <name> or a unique active OpenSpec change` };
   }
   const contractFields = { change: openSpec?.name || null, task: taskId, scenarios: openSpec?.scenarios || [] };
+  const branch = `slice/${cleanSlug}`;
 
   const preWalked = scopes.length ? walkRepoFiles(originRoot, 250) : null;
   const readScopes = extractScopeReadDependencies(originRoot, scopes, preWalked);
@@ -135,7 +170,20 @@ export function dispatchSlice({
     };
   }
 
-  const branch = `slice/${cleanSlug}`;
+  const sourceScopes = scopes.filter((s) => !isTestPath(s) && !isDocPath(s));
+  const touchesSpecs = scopes.some((s) => /^docs\/specs(?:\/|$)/.test(normalizeRelPath(s)));
+  const onFeatureBranch = baseBranch !== defBranch && !/^slice\//.test(baseBranch);
+  const sliceCount = existingSliceCount(originRoot, baseBranch, branch);
+  const contractNoneReason = contractNone ? String(contractNone).trim() : '';
+  const gateReasons = [];
+  if (onFeatureBranch && sliceCount >= 1) gateReasons.push(`${sliceCount} existing slice branch/worktree on ${baseBranch}`);
+  if (onFeatureBranch && touchesSpecs) gateReasons.push('scope touches docs/specs/');
+  if (onFeatureBranch && sourceScopes.length > MICRO_SLICE_MAX_SRC_FILES) gateReasons.push(`${sourceScopes.length} source files in scope (>${MICRO_SLICE_MAX_SRC_FILES})`);
+  if (gateReasons.length && !openSpec && !boundNone && !contractNoneReason) {
+    if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'contract_blocked', tier: '2', ok: false, stage: 'openspec', cwd: originRoot });
+    return tier2SpecGateFailure({ slug: cleanSlug, branch, baseBranch, reasons: gateReasons, originRoot });
+  }
+
   const wtRoot = worktreeRoot ? path.resolve(worktreeRoot) : path.join(path.dirname(originRoot), `${path.basename(originRoot)}-slices`);
   const existingWt = listWorktreesMaybe(originRoot).find((w) => w.branch === branch)?.path || null;
   const targetWt = existingWt || path.join(wtRoot, `slice-${cleanSlug}`);
@@ -145,7 +193,7 @@ export function dispatchSlice({
   if (!verifyCommands.length) verifyCommands = discoverIncrementalVerifyCommands(originRoot, baseBranch, { files: scopes }).commands || [];
 
   const title = `[Slice] ${chosenRole} ${cleanSlug}`.slice(0, 60);
-  const advisories = computeSliceAdvisories(originRoot, scopes);
+  const advisories = [...computeSliceAdvisories(originRoot, scopes), ...(structure?.advisories || [])];
   const nextCommand = `node "$PIPELINE_HOME/pipeline-run.mjs" land-slice ${branch} --base ${baseBranch} --cleanup --json`;
   const brief = buildSliceBrief({ slug: cleanSlug, goal: cleanGoal, role: chosenRole, branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot: originRoot, openSpec, taskId });
   const createAgentPayload = {
@@ -177,7 +225,12 @@ export function dispatchSlice({
   } else worktreePath = fs.realpathSync(worktreePath);
 
   const hydration = typeof hydrateFn === 'function' ? hydrateFn(worktreePath) : null;
-  const guardPath = writeTaskGuard(gitDirOf(worktreePath), { taskId: `slice:${cleanSlug}`, role: chosenRole, change: openSpec?.name || cleanSlug, scopes, readScopes, immutablePaths: [] });
+  const childGitDir = gitDirOf(worktreePath);
+  const baseWt = listWorktreesMaybe(originRoot).find((w) => !w.prunable && w.branch === baseBranch);
+  const parentBinding = readChangeBinding(gitDirOf(root)) || (baseWt?.path ? readChangeBinding(gitDirOf(baseWt.path)) : null);
+  const bindingToInherit = parentBinding || (openSpec ? { mode: 'openspec', change: openSpec.name } : null);
+  if (bindingToInherit) writeChangeBinding(childGitDir, bindingToInherit);
+  const guardPath = writeTaskGuard(childGitDir, { taskId: `slice:${cleanSlug}`, role: chosenRole, task: taskId, change: openSpec?.name || (boundNone ? null : cleanSlug), scopes, readScopes, immutablePaths: [] });
   if (prepareOnly) {
     emitTelemetry({ event: 'slice_dispatch', verdict: 'prepared', tier: '2', ok: true, cwd: originRoot });
     return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, ...contractFields, branch, base: baseBranch, worktree: worktreePath, createdBranch, createdWorktree, scopes, readScopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload };
@@ -201,7 +254,7 @@ export function dispatchSlice({
   return { ok: true, dispatchMode: 'cli', slug: cleanSlug, role: chosenRole, ...contractFields, branch, base: baseBranch, worktree: worktreePath, workspaceId: ws.workspaceId, agentId: disp.agentId, scopes, readScopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload: mcpPayload, ...(cliWarning ? { cliWarning } : {}) };
 }
 
-export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, noArchive = false, featureOnly = false, skipScopeAudit = false, timeout = null, cwd = process.cwd() } = {}) {
+export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, noArchive = false, featureOnly = false, skipScopeAudit = false, timeout = null, contractNone = null, cwd = process.cwd() } = {}) {
   const root = repoTopLevel(path.resolve(cwd));
   if (!root) return { ok: false, code: 3, stage: 'git', error: `not a git repository: ${cwd}` };
   const originRoot = primaryWorktree(root) || root;
@@ -213,8 +266,9 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
   const wtRaw = listWorktreesMaybe(originRoot).find((w) => w.branch === branch)?.path || null;
   const wtCwd = wtRaw ? fs.realpathSync(wtRaw) : originRoot;
   const gDir = wtRaw ? gitDirOf(wtCwd) : null;
+  const sliceGuard = gDir ? readTaskGuard(gDir) : null;
   if (!skipScopeAudit) {
-    const guard = gDir && readTaskGuard(gDir);
+    const guard = sliceGuard;
     if ((featureOnly || branch.startsWith('slice/')) && !guard?.scopes?.length) {
       return { ok: false, code: 42, stage: 'scope-audit', error: 'Missing frozen slice guard' };
     }
@@ -233,10 +287,13 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
     }
   }
   const verifyList = (Array.isArray(verify) ? verify : [verify]).filter(Boolean);
+  const deferReview = branch.startsWith('slice/') && baseBranch !== defBranch && !autoReview;
   const shipArgs = [
     baseBranch, '--branch', branch, ...verifyList.flatMap((v) => ['--verify', v]),
     ...(!verifyList.length && autoVerify ? ['--auto-verify'] : []),
     ...(autoReview ? ['--auto-review'] : []), ...(noArchive ? ['--no-archive'] : []),
+    ...(deferReview ? ['--defer-review'] : []),
+    ...(contractNone ? ['--contract-none', String(contractNone)] : []),
     ...(timeout ? ['--timeout', String(timeout)] : []), '--cwd', wtCwd, '--json',
   ];
   const { runTier2Ship } = await import('./merge-ops.mjs');
@@ -249,6 +306,28 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
     return { ok: false, code: shipRes.status || 1, stage: shipRes.data?.stage || 'tier2-ship', branch, base: baseBranch, ship: shipRes.data, error: shipRes.data?.error || 'tier2-ship failed' };
   }
 
+  let taskLedger = null;
+  if (sliceGuard?.task && sliceGuard?.change) {
+    const targetBaseRaw = listWorktreesMaybe(originRoot).find((w) => !w.prunable && w.branch === baseBranch)?.path
+      || (readWorktreeBranch(gitDirOf(originRoot)) === baseBranch ? originRoot : null);
+    const targetBase = targetBaseRaw ? (() => { try { return fs.realpathSync(targetBaseRaw); } catch { return targetBaseRaw; } })() : null;
+    const changeDir = targetBase ? path.join(targetBase, 'openspec', 'changes', sliceGuard.change) : null;
+    if (changeDir && fs.existsSync(changeDir)) {
+      const marked = markTaskCompleted({ dir: changeDir, task: sliceGuard.task, sha: shipRes.data.merge?.mergedSha || null });
+      if (marked.ok && marked.changed) {
+        const rel = path.posix.join('openspec', 'changes', sliceGuard.change, 'tasks.md');
+        const add = runGit(targetBase, ['add', rel]);
+        const cm = add.status === 0 ? runGit(targetBase, ['commit', '-m', `chore(openspec): mark ${marked.task} complete`]) : null;
+        taskLedger = {
+          attempted: true, ...marked,
+          committed: Boolean(cm && cm.status === 0),
+          ...(cm && cm.status === 0 ? { commitSha: resolveCommit(targetBase, 'HEAD') } : {}),
+          ...(add.status !== 0 ? { error: add.stderr.trim() } : (cm && cm.status !== 0 ? { error: cm.stderr.trim() } : {})),
+        };
+      } else taskLedger = { attempted: true, ...marked };
+    }
+  }
+
   let cleanupInfo = null;
   if (gDir) clearTaskGuard(gDir);
   if (cleanup && wtRaw && wtCwd !== originRoot) {
@@ -258,5 +337,5 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
     cleanupInfo = { removedWorktree: rmWt.status === 0, deletedBranch: delBr.status === 0 };
   }
   emitTelemetry({ event: 'slice_land', verdict: 'landed', tier: '2', ok: true, cwd: originRoot });
-  return { ok: true, branch, base: baseBranch, mergedSha: shipRes.data.merge?.mergedSha || null, archive: shipRes.data.merge?.archive || null, cleanup: cleanupInfo, ship: shipRes.data };
+  return { ok: true, branch, base: baseBranch, mergedSha: shipRes.data.merge?.mergedSha || null, archive: shipRes.data.merge?.archive || null, taskLedger, cleanup: cleanupInfo, ship: shipRes.data };
 }
