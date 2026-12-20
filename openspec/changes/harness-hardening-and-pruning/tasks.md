@@ -2,7 +2,7 @@
 
 ## 1. Wave 1 — Parallel Core & Plugin Foundations (Disjoint)
 
-- [ ] 1.1 T-01 Pre-verify drift sync in merge-ops to eliminate duplicate full Verify on parallel slices
+- [x] 1.1 T-01 Pre-verify drift sync in merge-ops to eliminate duplicate full Verify on parallel slices
   - Depends on: none
   - Write scope: skills/paseo-pipeline/lib/merge-ops.mjs, skills/paseo-pipeline/test/convergence.test.mjs
   - Entry: CLI `node skills/paseo-pipeline/pipeline-run.mjs tier2-ship`
