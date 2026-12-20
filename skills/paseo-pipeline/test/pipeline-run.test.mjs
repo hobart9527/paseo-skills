@@ -146,6 +146,78 @@ test('dispatch-slice binds OpenSpec change/task, validates strict, and injects s
   assert.equal(JSON.parse(bad.stdout).stage, 'openspec');
 });
 
+test('R1 repair: dispatch-slice reads project constitution from linked feature worktree branch', (t) => {
+  const { tmp, repo } = makeRepo(t);
+  const featWt = path.join(tmp, 'wt-feat-constitution');
+  git(repo, 'worktree', 'add', '-q', '-b', 'feat/living-constitution', featWt, 'main');
+  write(featWt, 'openspec/config.yaml', 'schema: paseo-tier2\ncontext: |\n  Feature branch sentinel constitution.\nrules:\n  specs:\n    - Reuse existing capabilities with MODIFIED or REMOVED deltas.\n');
+  git(featWt, 'add', 'openspec/config.yaml');
+  git(featWt, 'commit', '-qm', 'docs: add feature-branch constitution');
+
+  const res = run(featWt, ['dispatch-slice', 'const-feat', '--goal', 'verify feature branch constitution', '--scope', 'src/a.mjs', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  const prompt = JSON.parse(res.stdout).createAgentPayload.initialPrompt;
+  assert.match(prompt, /## Project Domain Constitution[\s\S]*Feature branch sentinel constitution/);
+});
+
+test('R1 repair: prepare-author refreshes generated baseline-facts sections while preserving user facts', (t) => {
+  const { repo } = makeRepo(t);
+  const factsPath = path.join(repo, 'openspec/changes/refresh-demo/baseline-facts.md');
+  write(repo, 'openspec/changes/refresh-demo/baseline-facts.md', [
+    '# Baseline Facts', '',
+    '## Verified Code Facts', '- Custom fact: keep me', '',
+    '## Affected Existing Tests', '- test/a.test.mjs', '',
+    '## Project Domain Constitution', '', 'old stale constitution sentinel',
+    '', '## User Notes', '', '- Hand-written note: preserve me', '',
+  ].join('\n'));
+  write(repo, 'openspec/specs/accounts/spec.md', '# Accounts\n\nPurpose: Keep account records durable and auditable.\n');
+  write(repo, 'openspec/config.yaml', 'schema: paseo-tier2\ncontext: |\n  Refreshed constitution sentinel.\nrules:\n  specs:\n    - Reuse existing capabilities with MODIFIED or REMOVED deltas.\n');
+
+  const first = run(repo, ['prepare-author', 'openspec/changes/refresh-demo', '--repo', repo, '--scaffold', '--json']);
+  assert.equal(first.status, 0, first.stderr + first.stdout);
+  let facts = fs.readFileSync(factsPath, 'utf8');
+  assert.match(facts, /## Verified Code Facts[\s\S]*keep me/);
+  assert.match(facts, /## Affected Existing Tests[\s\S]*test\/a\.test\.mjs/);
+  assert.match(facts, /## User Notes[\s\S]*Hand-written note: preserve me/);
+  assert.equal((facts.match(/^## Existing Capabilities$/gm) || []).length, 1);
+  assert.match(facts, /## Existing Capabilities[\s\S]*accounts[\s\S]*durable and auditable/);
+  assert.match(facts, /MODIFIED/);
+  assert.match(facts, /REMOVED/);
+  assert.equal((facts.match(/^## Project Domain Constitution$/gm) || []).length, 1);
+  assert.match(facts, /## Project Domain Constitution[\s\S]*Refreshed constitution sentinel/);
+  assert.doesNotMatch(facts, /old stale constitution sentinel/);
+
+  write(repo, 'openspec/specs/billing/spec.md', '# Billing\n\nPurpose: Calculate invoices and preserve payment history.\n');
+  fs.rmSync(path.join(repo, 'openspec/config.yaml'));
+  const second = run(repo, ['prepare-author', 'openspec/changes/refresh-demo', '--repo', repo, '--scaffold', '--json']);
+  assert.equal(second.status, 0, second.stderr + second.stdout);
+  facts = fs.readFileSync(factsPath, 'utf8');
+  assert.match(facts, /## Verified Code Facts[\s\S]*keep me/);
+  assert.match(facts, /## User Notes[\s\S]*Hand-written note: preserve me/);
+  assert.equal((facts.match(/^## Existing Capabilities$/gm) || []).length, 1);
+  assert.match(facts, /## Existing Capabilities[\s\S]*billing[\s\S]*invoices and preserve payment history/);
+  assert.doesNotMatch(facts, /## Project Domain Constitution/);
+});
+
+test('R1 repair: dispatch-slice rejects bound spec that fails strict validation even when loose validate passes', (t) => {
+  const { tmp, repo } = makeRepo(t);
+  write(repo, 'openspec/changes/soft-contract/.openspec.yaml', 'schema: paseo-tier2\ncreated: 2026-12-19\n');
+  write(repo, 'openspec/changes/soft-contract/specs/core/spec.md', [
+    '## ADDED Requirements', '', '### Requirement: Soft Wording', '',
+    'The system should remain deterministic.', '',
+    '#### Scenario: SCEN-SOFT-01 works', '- **WHEN** the slice runs', '- **THEN** it succeeds', '',
+  ].join('\n'));
+  write(repo, 'openspec/changes/soft-contract/tasks.md', '# Tier 2 Tasks\n\n- [ ] 1.1 T-01 Implement demo\n  - Depends on: none\n  - Write scope: src/a.mjs\n  - Entry: node src/a.mjs\n  - Verify with: node --test\n  - Scenarios: SCEN-SOFT-01\n');
+  const loose = spawnSync('openspec', ['validate', 'soft-contract'], { cwd: repo, env, encoding: 'utf8' });
+  assert.equal(loose.status, 0, loose.stderr + loose.stdout);
+
+  const res = run(repo, ['dispatch-slice', 'soft-s1', '--goal', 'reject warning-only spec', '--scope', 'src/a.mjs', '--change', 'soft-contract', '--task', 'T-01', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
+  assert.equal(res.status, 44, res.stderr + res.stdout);
+  const data = JSON.parse(res.stdout);
+  assert.equal(data.stage, 'openspec');
+  assert.match(data.error, /--strict/);
+});
+
 test('archiveLocalWorkspaceForPath archives matching idle workspace without --force and skips missing/active/disabled', async (t) => {
   const { archiveLocalWorkspaceForPath } = await import('../lib/paseo.mjs');
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-ws-arch-')));

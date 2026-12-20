@@ -1,7 +1,6 @@
 // Atomic 1-call Tier 2 micro-slice dispatch & landing (single default concurrent track).
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { runGit, repoTopLevel, primaryWorktree, defaultBranchOf, listWorktreesMaybe, gitDirOf, resolveCommit, detectWorktreeOverlaps } from './git.mjs';
 import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard, readTaskGuard, isPathWithinScopes, pathsOverlap, emitTelemetry } from './hook-core.mjs';
 import { IMPLEMENTER_ROLES } from './roles.mjs';
@@ -51,12 +50,12 @@ function contractBriefBlock(openSpec, taskId) {
   ];
 }
 
-function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot, openSpec = null, taskId = null }) {
+function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot, constitutionRoot = repoRoot, openSpec = null, taskId = null }) {
   const repoMap = loadRepoMap(repoRoot, 2200);
   const preWalked = scopes.length ? walkRepoFiles(repoRoot, 250) : null;
   const scopeOutline = scopes.length ? summarizeScopeSymbols(repoRoot, scopes, 1400, preWalked) : '';
   const importedSigs = scopes.length ? summarizeImportedSignatures(repoRoot, scopes, 1200, preWalked) : '';
-  const constitution = readProjectConstitution(repoRoot, 2000);
+  const constitution = readProjectConstitution(constitutionRoot, 2000) || (constitutionRoot !== repoRoot ? readProjectConstitution(repoRoot, 2000) : '');
   return [
     `# Tier 2 Slice: ${slug}`, '', `## Goal`, goal, '',
     `## Frozen Slice Contract`, `- Branch: \`${branch}\` (base: \`${baseBranch}\`)`,
@@ -159,10 +158,7 @@ export function dispatchSlice({
     }
     const validated = validateOpenSpecChange({ cwd: root, name: changeInfo.name });
     if (!validated.ok) {
-      const loose = spawnSync('openspec', ['validate', changeInfo.name], { cwd: root, encoding: 'utf8', timeout: 60_000 });
-      if (loose.error || loose.status !== 0) {
-        return { ok: false, code: 44, stage: 'openspec', error: `OpenSpec validate --strict failed for ${changeInfo.name}: ${validated.error}` };
-      }
+      return { ok: false, code: 44, stage: 'openspec', error: `OpenSpec validate --strict failed for ${changeInfo.name}: ${validated.error}` };
     }
     const contract = readOpenSpecContract({ dir: changeInfo.dir, task: taskId });
     if (contract.error) return { ok: false, code: 2, stage: 'openspec', error: contract.error };
@@ -241,7 +237,7 @@ export function dispatchSlice({
   const title = `[Slice] ${chosenRole} ${cleanSlug}`.slice(0, 60);
   const advisories = [...computeSliceAdvisories(originRoot, scopes), ...(structure?.advisories || [])];
   const nextCommand = `node "$PIPELINE_HOME/pipeline-run.mjs" land-slice ${branch} --base ${baseBranch} --cleanup --json`;
-  const brief = buildSliceBrief({ slug: cleanSlug, goal: cleanGoal, role: chosenRole, branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot: originRoot, openSpec, taskId });
+  const brief = buildSliceBrief({ slug: cleanSlug, goal: cleanGoal, role: chosenRole, branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot: originRoot, constitutionRoot: root, openSpec, taskId });
   const createAgentPayload = {
     provider: chosenRole,
     title,

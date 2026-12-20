@@ -17,6 +17,68 @@ export const relInside = (base, target) => { const r = path.relative(base, targe
 export const shaOf = (cwd, ref) => runGit(cwd, ['rev-parse', ref]).stdout.trim();
 export const headBranchOf = (cwd) => runGit(cwd, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
 
+function existingCapabilitiesBody(existingCapabilities) {
+  const lines = [];
+  if (existingCapabilities.length) {
+    lines.push('Reuse existing capabilities via `MODIFIED` or `REMOVED` deltas instead of duplicating them.', '');
+    for (const cap of existingCapabilities) lines.push(`- \`${cap.id}\` (${cap.relPath}): ${cap.purpose || '(no purpose summary)'}`);
+  } else {
+    lines.push('- None found under `openspec/specs/`.');
+  }
+  return lines;
+}
+
+function splitH2Sections(text) {
+  const lines = String(text).replace(/\r\n/g, '\n').split('\n');
+  const preamble = [];
+  const sections = [];
+  let fenceChar = null;
+  let current = null;
+  for (const line of lines) {
+    const fence = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (fence) fenceChar = fenceChar ? (fence[1][0] === fenceChar ? null : fenceChar) : fence[1][0];
+    const heading = !fenceChar && line.match(/^##\s+(.+?)\s*$/);
+    if (heading) {
+      current = { heading: heading[1], lines: [line] };
+      sections.push(current);
+    } else if (current) {
+      current.lines.push(line);
+    } else {
+      preamble.push(line);
+    }
+  }
+  return { preamble, sections };
+}
+
+function joinSections(preamble, sections) {
+  const parts = [];
+  const pre = preamble.join('\n').replace(/\s+$/, '');
+  if (pre.trim()) parts.push(pre);
+  for (const sec of sections) {
+    const body = sec.lines.slice();
+    while (body.length && body[body.length - 1].trim() === '') body.pop();
+    parts.push(body.join('\n'));
+  }
+  return `${parts.join('\n\n')}\n`;
+}
+
+function upsertGeneratedBaselineSections(factsPath, { existingCapabilities, constitution }) {
+  const { preamble, sections } = splitH2Sections(fs.readFileSync(factsPath, 'utf8'));
+  const capLines = ['## Existing Capabilities', '', ...existingCapabilitiesBody(existingCapabilities)];
+  const capIdx = sections.findIndex((s) => s.heading === 'Existing Capabilities');
+  if (capIdx >= 0) sections[capIdx] = { heading: 'Existing Capabilities', lines: capLines };
+  else sections.unshift({ heading: 'Existing Capabilities', lines: capLines });
+  const conIdx = sections.findIndex((s) => s.heading === 'Project Domain Constitution');
+  if (constitution) {
+    const conLines = ['## Project Domain Constitution', '', ...constitution.split('\n')];
+    if (conIdx >= 0) sections[conIdx] = { heading: 'Project Domain Constitution', lines: conLines };
+    else sections.push({ heading: 'Project Domain Constitution', lines: conLines });
+  } else if (conIdx >= 0) {
+    sections.splice(conIdx, 1);
+  }
+  fs.writeFileSync(factsPath, joinSections(preamble, sections));
+}
+
 export function hydrateWorktree(wt, { allowSymlink = true } = {}) {
   const runCmd = (cmd, args, tool) => {
     const t0 = Date.now();
@@ -119,18 +181,16 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
       '',
       '## Existing Capabilities',
       '',
+      ...existingCapabilitiesBody(existingCapabilities),
+      '',
+      '## Verified Code Facts',
+      '',
+      '## Affected Existing Tests',
     ];
-    if (existingCapabilities.length) {
-      lines.push('Reuse existing capabilities via `MODIFIED` or `REMOVED` deltas instead of duplicating them.', '');
-      for (const cap of existingCapabilities) {
-        lines.push(`- \`${cap.id}\` (${cap.relPath}): ${cap.purpose || '(no purpose summary)'}`);
-      }
-    } else {
-      lines.push('- None found under `openspec/specs/`.');
-    }
-    lines.push('', '## Verified Code Facts', '', '## Affected Existing Tests');
     if (constitution) lines.push('', '## Project Domain Constitution', '', constitution);
     fs.writeFileSync(factsPath, `${lines.join('\n')}\n`);
+  } else {
+    upsertGeneratedBaselineSections(factsPath, { existingCapabilities, constitution });
   }
 
   const payload = { change, changeDir: dir, schema, repo: root, head, branch, dirtyCount, base: baseCand, ...(hydration ? { hydration } : {}), baselineFactsPath: factsPath, existingCapabilities, hasConstitution: Boolean(constitution), ...(repoMapPath ? { repoMapPath } : {}), ...(scaffolded.length ? { scaffolded } : {}) };
