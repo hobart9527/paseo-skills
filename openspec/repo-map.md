@@ -4,12 +4,12 @@
 - Sampled files: 250
 
 ## Recent Churn Hotspots
-- `skills/paseo-pipeline/test/plugin-control-plane.test.mjs` (9 recent touches)
-- `skills/paseo-pipeline/plugin/server/watchdog.ts` (6 recent touches)
-- `skills/paseo-pipeline/plugin/server/tools.ts` (5 recent touches)
+- `skills/paseo-pipeline/test/plugin-control-plane.test.mjs` (5 recent touches)
 - `skills/paseo-pipeline/lib/slice-dispatch.mjs` (4 recent touches)
-- `skills/paseo-pipeline/lib/paseo.mjs` (3 recent touches)
+- `skills/paseo-pipeline/plugin/server/tools.ts` (4 recent touches)
+- `skills/paseo-pipeline/lib/review-record.mjs` (3 recent touches)
 - `skills/paseo-pipeline/plugin/server/config.ts` (3 recent touches)
+- `skills/paseo-pipeline/test/convergence.test.mjs` (3 recent touches)
 
 ## Core Module Signatures
 ### skills/paseo-pipeline/lib/hook-core.mjs
@@ -36,6 +36,14 @@ export function scopeKey(rel)
 export function isTestPath(file)
 export function isDocPath(file)
 ```
+### skills/paseo-pipeline/lib/openspec.mjs
+```
+export const OPENSPEC_MIN_VERSION = '2.4.1';
+export function readChangeBinding(gitDir)
+export function writeChangeBinding(gitDir, binding)
+export function computeSpecHash(dir)
+export function checkSpecIntegrity({ dir, binding = null, changeName = null } = {})
+```
 ### skills/paseo-pipeline/lib/cli.mjs
 ```
 export function argValue(args, name)
@@ -59,14 +67,6 @@ export function loadHarnessConfig(repoRoot)
 export function matchHarnessDomains(config, changedFiles)
 export function matchHarnessRiskPaths(config, relPath)
 ```
-### skills/paseo-pipeline/lib/openspec.mjs
-```
-export const OPENSPEC_MIN_VERSION = '2.4.1';
-export function readChangeBinding(gitDir)
-export function writeChangeBinding(gitDir, binding)
-export function clearChangeBinding(gitDir)
-export function findOpenSpecChange({ cwd, root = null, base = null, change = null } = {})
-```
 ### skills/paseo-pipeline/lib/roles.mjs
 ```
 export const ROLES = JSON.parse(
@@ -75,29 +75,17 @@ export const IMPLEMENTER_ROLES = ROLE_NAMES.filter((id) => ROLES[id].isImplement
 export const WRITER_ROLES = new Set(ROLE_NAMES.filter((id) => ROLES[id].isWriter));
 export const profileIdOf = (role) => `agent_profile_${role}`;
 ```
-### skills/paseo-pipeline/lib/paseo.mjs
+### skills/paseo-pipeline/lib/slice-dispatch.mjs
 ```
-export const paseoHome = () => process.env.PASEO_HOME || path.join(os.homedir(), '.paseo');
-export function loadProfiles({ configPath = null, home = null, strict = false } = {})
-export const profilePair = (p) => (p?.provider && p?.model ? `${p.provider}/${p.model}` : null);
-export function profileMatchTokens(profile, { strict = false } = {})
-export function listPaseoWorkspaces({ timeout = 10_000 } = {})
+export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, cleanupSlice ...
 ```
 ### skills/paseo-pipeline/lib/verify-runner.mjs
 ```
 export function proveVerifyCommand(raw)
 export const isBroadVerifyCommand = (command) => BROAD_VERIFY_RE.test(String(command || '').trim());
+export const isStaticVerifyCommand = (command) => STATIC_VERIFY_RE.test(String(command || '').trim());
 export function worktreeFingerprint(cwd, { ephemeralPaths = [] } = {})
 export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capture = true, streamToStdout = false, maxBytes = 1024 * 102...
-export function parseTestOutput(output)
-```
-### skills/paseo-pipeline/plugin/server/merge-train.ts
-```
-export interface NextWaveInfo
-export function computeWaveNextCue(nextWave: NextWaveInfo | null | undefined): string
-export interface MergeTrainJob
-export interface MergeTrainResult
-export async function notifyParentQueued(paseo: PaseoApi, parentAgentId: string | null | undefined, message: string): Promise<void>
 ```
 ### skills/paseo-pipeline/lib/bash-guard.mjs
 ```
@@ -106,4 +94,12 @@ export function stripQuotedArgs(cmd)
 export function extractRedirTargets(rawCommand)
 export function assessBashWriteEscape(rawCommand, hookCwd)
 export function assessSliceMergeBypass(command, hookCwd = null)
+```
+### skills/paseo-pipeline/lib/paseo.mjs
+```
+export const paseoHome = () => process.env.PASEO_HOME || path.join(os.homedir(), '.paseo');
+export function loadProfiles({ configPath = null, home = null, strict = false } = {})
+export const profilePair = (p) => (p?.provider && p?.model ? `${p.provider}/${p.model}` : null);
+export function profileMatchTokens(profile, { strict = false } = {})
+export function listPaseoWorkspaces({ timeout = 10_000 } = {})
 ```
