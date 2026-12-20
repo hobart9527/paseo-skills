@@ -650,4 +650,41 @@ test('SCEN-SDD-08 regression: silent empty exit scopes to current turn and ignor
   assert.ok(fs.existsSync(healthFile));
   assert.equal(sent.length, 1);
   assert.match(sent[0].msg, /exited silently/);
+
+  // Current-turn tool_call carrying agentMessage (not an inbound paseo-agent-message: delivery) must count as tool activity
+  const sliceKey2 = store.sliceKey(repo, 'slice/non-empty-msg-tool');
+  store.upsertSlice({
+    key: sliceKey2, slug: 'non-empty-msg-tool', repoRoot: repo, branch: 'slice/non-empty-msg-tool', baseBranch: 'main',
+    worktree: worktrees['slice/empty-turn2'], workspaceId: 'ws-e3', role: 'gongbu', scopes: ['src/a.ts'], readScopes: [],
+    agentId: 'worker-e3', parentAgentId: 'parent-1', status: 'running', autoLand: false, verify: [],
+    createdAt: turn2Start, updatedAt: turn2Start,
+  });
+  store.upsertAgent({
+    agentId: 'worker-e3', parentAgentId: 'parent-1', workspaceId: 'ws-e3', cwd: worktrees['slice/empty-turn2'],
+    repoRoot: repo, wtRoot: worktrees['slice/empty-turn2'], branch: 'slice/non-empty-msg-tool', role: 'gongbu', access: 'writer',
+    isOrchestrator: false, providerPair: 'claude/flash', title: '[Slice] gongbu non-empty-msg-tool', sliceKey: sliceKey2,
+    startedAt: turn2Start, lastActivityAt: turn2Start, inTurn: true, stallHandled: false,
+  });
+  const sent2 = [];
+  const ref2 = {
+    refresh: async () => ({ agent: { status: 'idle' } }),
+    send: async (msg, opts) => sent2.push({ msg, opts }),
+    timeline: {
+      refetch: async () => ({
+        entries: [
+          { timestamp: new Date(turn2Start + 100).toISOString(), item: { type: 'tool_call', callId: 'call_123', name: 'send_agent_prompt', agentMessage: { event: 'sent' } } },
+          { timestamp: new Date(turn2Start + 500).toISOString(), item: { type: 'assistant_message', text: '' } },
+        ],
+      }),
+    },
+  };
+  await watchdogMod.handleTurnAfter(
+    { agent: { id: 'worker-e3', parentAgentId: 'parent-1', provider: 'claude/flash', cwd: worktrees['slice/empty-turn2'], metadata: {} }, outcome: { kind: 'completed' } },
+    { agents: { ref: () => ref2 } },
+    store,
+    { enqueue: () => assert.fail('non-autoLand slice must not enqueue') },
+  );
+  assert.equal(store.getSlice(sliceKey2).status, 'ready_to_land');
+  assert.equal(sent2.length, 1);
+  assert.match(sent2[0].msg, /completed turn/);
 });

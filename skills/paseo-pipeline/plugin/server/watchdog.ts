@@ -42,7 +42,7 @@ function entryTimestampMs(entry: unknown): number | null {
 function isTurnBoundaryItem(item: Record<string, unknown>): boolean {
   const t = String(item.type || "");
   if (t === "user_message" || t === "turn_start") return true;
-  if (t === "tool_call" && item.agentMessage && typeof item.agentMessage === "object") return true;
+  if (t === "tool_call" && typeof item.callId === "string" && item.callId.startsWith("paseo-agent-message:")) return true;
   return false;
 }
 
