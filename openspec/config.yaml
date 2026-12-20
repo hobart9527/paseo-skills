@@ -1,32 +1,12 @@
-schema: spec-driven
-
-# Project context (optional)
-# This is shown to AI when creating artifacts.
-# Add your tech stack, conventions, style guides, domain knowledge, etc.
-# Example:
-#   context: |
-#     Tech stack: TypeScript, React, Node.js
-#     We use conventional commits
-#     Domain: e-commerce platform
-
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always include a "Non-goals" section
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
-
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+schema: paseo-tier2
+context: |
+  paseo-skills domain constitution (permanent ADRs).
+  ADR-0015 zero-bloat pruning discipline: one schema (paseo-tier2), two hard hooks, zero new tracks or subcommands, zero-friction Tier 2-Lite.
+  ADR-0018 separation of powers: frozen checkbox-normalized specHash, ceshi-only immutable Red oracle tests, no orchestrator direct code edits on bound Tier 2-Spec worktrees, human-only HUMAN_ACCEPT, cross-provider enforcement.
+rules:
+  specs:
+    - Inspect existing capabilities in openspec/specs/ first; reuse them with MODIFIED/REMOVED deltas, never duplicate names.
+    - Record explicit retirement/negative invariants so ceshi Red tests assert removals too.
+  tasks:
+    - Keep one schema and two hard hooks; add no new tracks or subcommands.
+    - Preserve separation of powers in every task Verify with command.

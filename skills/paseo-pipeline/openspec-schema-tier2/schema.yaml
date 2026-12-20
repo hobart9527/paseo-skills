@@ -8,9 +8,10 @@ artifacts:
     template: spec.md
     instruction: |
       Specify observable behavior, inputs, outputs, errors, external constraints and testable scenarios; avoid implementation details. Executable `Verify with:` commands belong in `tasks.md` (single source of truth; legacy `- **Verify:**` lines remain supported).
-      Create one spec per capability (`specs/<capability>/spec.md`). Use delta headings `ADDED`, `MODIFIED`, `REMOVED`, or `RENAMED Requirements` for existing capabilities, or `## Purpose` (50+ characters) + `## ADDED Requirements` for new capabilities.
+      Before naming a new capability, inspect existing capabilities in `openspec/specs/` (via `baseline-facts.md`, `openspec list --specs`, or `openspec show "<id>" --type spec --json --no-scenarios`). Never duplicate an existing capability name under `specs/`: evolve it in place with `MODIFIED` and `REMOVED` delta headings (or `RENAMED Requirements`), and use `## Purpose` (50+ characters) + `## ADDED Requirements` only for genuinely new capabilities.
       Every requirement uses `### Requirement: <name>` with SHALL/MUST language and at least one `#### Scenario: SCEN-<CAP>-NN <title>` in WHEN/THEN form.
       Declare each SCEN id once and keep ids collision-free across `openspec/specs/` and active `openspec/changes/` (baseline reuse belongs under MODIFIED/REMOVED). Cite supporting baseline facts as `path:line` beside the rule.
+      Document explicit retirement and negative invariants (deleted legacy paths, forbidden terms/fallbacks, removed behaviors) under `REMOVED` or as negative assertions so `ceshi` Red acceptance tests assert the removals as well as the additions.
     requires: []
 
   - id: tasks
