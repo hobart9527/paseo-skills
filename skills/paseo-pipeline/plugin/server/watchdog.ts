@@ -216,14 +216,45 @@ export async function checkReviewers(store: ControlStateStore, notifications: Pl
   }
 }
 
+export async function checkOrphanSlices(
+  store: ControlStateStore,
+  paseo: PaseoApi,
+  { idleThresholdMs = 90_000 }: { idleThresholdMs?: number } = {},
+): Promise<void> {
+  const now = Date.now();
+  for (const slice of store.listSlices(null, false)) {
+    if (slice.status !== "ready_to_land" || slice.nudgeSentAt || !slice.parentAgentId) continue;
+    const elapsedMs = now - slice.updatedAt;
+    if (elapsedMs < idleThresholdMs) continue;
+    try {
+      const status = (await paseo.agents.ref(slice.parentAgentId).refresh())?.agent?.status;
+      if (status !== "idle") continue;
+      const elapsedSec = Math.floor(elapsedMs / 1000);
+      await notifyParentQueued(
+        paseo,
+        slice.parentAgentId,
+        `[pipeline-control] Reminder: slice \`${slice.branch}\` has been ready_to_land for ${elapsedSec}s while parent is idle. Run \`slice_land\` or inspect \`${slice.worktree}\`.`,
+      );
+      store.updateSlice(slice.key, { nudgeSentAt: Date.now() });
+      emitTelemetry({ event: "watchdog", action: "orphan_slice_parent_nudge", branch: slice.branch, cwd: slice.repoRoot });
+    } catch (err) {
+      console.error("[pipeline-control] orphan slice check unavailable", slice.branch, String(err));
+    }
+  }
+}
+
 export function startWatchdog(store: ControlStateStore, notifications: PluginNotifications, getPaseo: () => PaseoApi | null) {
   let busy = false;
   const timer = setInterval(async () => {
     const paseo = getPaseo();
     if (busy || isPluginBypassed() || !paseo) return;
     busy = true;
-    try { await checkReviewers(store, notifications, paseo); }
-    finally { busy = false; }
+    try {
+      await checkReviewers(store, notifications, paseo);
+      await checkOrphanSlices(store, paseo);
+    } finally {
+      busy = false;
+    }
   }, 30_000);
   timer.unref?.();
   return () => clearInterval(timer);

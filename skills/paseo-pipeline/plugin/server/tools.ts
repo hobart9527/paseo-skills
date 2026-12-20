@@ -46,7 +46,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       base: z.string().optional().describe("Base branch (default: current feature branch or default branch)"),
       verify: z.array(z.string().min(1)).optional().describe("Explicit verify command(s)"),
       contractNone: z.string().min(1).optional().describe("Explicit reason to bypass the Tier 2-Spec contract gate for mechanical/refactor slices"),
-      autoLand: z.boolean().optional().describe("Automatically enqueue onto the repo Merge Train when worker finishes with clean commits"),
+      autoLand: z.boolean().optional().describe("Automatically enqueue onto the repo Merge Train when worker finishes with clean commits (default: true on linked feature worktree; pass false to opt out)"),
       cwd: z.string().optional().describe("Repository or worktree directory (default: caller agent cwd)"),
     }),
     async execute(input, { agent, paseo, signal }) {
@@ -54,7 +54,15 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       const wt = inspectWorktreeFast(targetCwd);
       if (!wt) return { isError: true, text: `Not a git repository: ${targetCwd}` };
 
-      if (input.autoLand && (!wt.isLinked || !wt.branch || (input.base && input.base !== wt.branch))) {
+      const canAutoLand = Boolean(
+        wt.isLinked &&
+          wt.branch &&
+          !["main", "master"].includes(wt.branch) &&
+          !wt.branch.startsWith("slice/") &&
+          (!input.base || input.base === wt.branch),
+      );
+      const effectiveAutoLand = input.autoLand ?? canAutoLand;
+      if (input.autoLand === true && !canAutoLand) {
         return { isError: true, text: "Auto-land requires a linked feature worktree and its current branch." };
       }
       const cap = maxConcurrentWriters();
@@ -75,7 +83,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       if (input.change) args.push("--change", input.change);
       if (input.task) args.push("--task", input.task);
       if (input.contractNone) args.push("--contract-none", input.contractNone);
-      if (input.autoLand) args.push("--feature-only");
+      if (effectiveAutoLand) args.push("--feature-only");
       for (const v of input.verify ?? []) args.push("--verify", v);
 
       const prepRes = await runPipelineJson(args, { cwd: targetCwd, timeout: 60_000, signal });
@@ -167,7 +175,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         agentId: created.id,
         parentAgentId: agent.id,
         status: "running",
-        autoLand: Boolean(input.autoLand),
+        autoLand: effectiveAutoLand,
         verify: input.verify ?? [],
         createdAt: now,
         updatedAt: now,
@@ -189,11 +197,11 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         provider: pair,
         scopes: prep.scopes ?? input.scope,
         readScopes: prep.readScopes ?? [],
-        autoLand: Boolean(input.autoLand),
+        autoLand: effectiveAutoLand,
         advisories: prep.advisories ?? [],
       };
       return {
-        text: `Dispatched slice \`${input.slug}\` (${branch} <- ${baseBranch}) to ${role} (${pair}), agentId=${created.id}${input.autoLand ? " [auto-land enabled]" : ""}.`,
+        text: `Dispatched slice \`${input.slug}\` (${branch} <- ${baseBranch}) to ${role} (${pair}), agentId=${created.id}${effectiveAutoLand ? " [auto-land enabled]" : ""}.`,
         structuredContent: result,
       };
     },

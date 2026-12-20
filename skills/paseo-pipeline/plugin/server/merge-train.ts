@@ -147,11 +147,14 @@ export class MergeTrain {
 
     if (ok) {
       this.store.updateSlice(sliceKey, { status: "landed", mergedSha: result.mergedSha, lastError: null });
+      const remainingWriters = this.store.countActiveWritersForRepo(job.repoRoot).length;
+      const remainingQueue = Math.max(0, this.queueDepth(job.repoRoot) - 1);
+      const waveSuffix = remainingWriters === 0 && remainingQueue === 0 ? " [wave complete: 0 active writers, 0 queued]" : "";
       emitTelemetry({ event: "merge_train", verdict: "landed", branch: job.branch, cwd: job.repoRoot, ok: true });
       await notifyParentQueued(
         paseo,
         job.parentAgentId,
-        `[pipeline-control] Merge train landed \`${job.branch}\` -> \`${result.base || "base"}\` @ \`${result.mergedSha?.slice(0, 7) || "HEAD"}\`${result.cleanup?.removedWorktree ? " (worktree cleaned)" : ""}.`,
+        `[pipeline-control] Merge train landed \`${job.branch}\` -> \`${result.base || "base"}\` @ \`${result.mergedSha?.slice(0, 7) || "HEAD"}\`${result.cleanup?.removedWorktree ? " (worktree cleaned)" : ""}.${waveSuffix}`,
       );
     } else {
       this.store.updateSlice(sliceKey, { status: "failed", lastError: result.error || "land failed" });

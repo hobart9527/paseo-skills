@@ -45,6 +45,7 @@ export interface TrackedSliceRecord {
   updatedAt: number;
   mergedSha?: string | null;
   lastError?: string | null;
+  nudgeSentAt?: number | null;
 }
 
 interface PersistedState {

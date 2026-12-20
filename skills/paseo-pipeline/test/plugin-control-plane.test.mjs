@@ -212,7 +212,7 @@ test('registered dispatch and land tools run real CLI, refuse overrides and defa
   const dispatch = tools.find(tool => tool.name === 'slice_dispatch');
   const land = tools.find(tool => tool.name === 'slice_land');
   const call = (tool, input) => tool.execute(tool.input.parse(input), { ...ctx, agent, signal: new AbortController().signal });
-  const input = { slug: 'real', goal: 'update a', scope: ['src/a.ts'], contractNone: 'mechanical update' };
+  const input = { slug: 'real', goal: 'update a', scope: ['src/a.ts'], contractNone: 'mechanical update', autoLand: false };
   assert.equal(land.input.safeParse({ branch: 'slice/real', skipScopeAudit: true }).success, false);
   assert.equal(dispatch.input.safeParse({ ...input, cleanup: true }).success, false);
   let worker;
@@ -222,6 +222,7 @@ test('registered dispatch and land tools run real CLI, refuse overrides and defa
   ctx.paseo.agents.create = async () => assert.fail('unbound create can inherit parent workspace');
   const result = await call(dispatch, input);
   assert.equal(result.structuredContent.ok, true, result.text);
+  assert.equal(result.structuredContent.autoLand, false);
   assert.equal(worker.cwd, result.structuredContent.worktree);
   assert.match(worker.prompt, /src\/a.ts/);
   const branch = result.structuredContent.branch;
@@ -687,4 +688,87 @@ test('SCEN-SDD-08 regression: silent empty exit scopes to current turn and ignor
   assert.equal(store.getSlice(sliceKey2).status, 'ready_to_land');
   assert.equal(sent2.length, 1);
   assert.match(sent2[0].msg, /completed turn/);
+});
+
+test('slice_dispatch defaults autoLand to true on linked feature worktree and honors explicit opt-out', async (t) => {
+  const { open, ctx, worktrees, state } = runtime(t);
+  const caller = { id: 'caller', cwd: worktrees.feature };
+  const { tools } = await open(caller);
+  const dispatch = tools.find(tool => tool.name === 'slice_dispatch');
+  const call = (tool, input) => tool.execute(tool.input.parse(input), { ...ctx, agent: caller, signal: new AbortController().signal });
+  let idx = 0;
+  ctx.paseo.workspaces = { open: async directory => ({ id: `ws-auto-${++idx}`, directory, agents: {
+    create: async req => ({ ...req, cwd: directory, id: `worker-auto-${idx}` }),
+  } }) };
+
+  const defRes = await call(dispatch, { slug: 'auto-def', goal: 'default autoLand', scope: ['src/a.ts'], contractNone: 'mechanical' });
+  assert.equal(defRes.isError, undefined, defRes.text);
+  assert.equal(defRes.structuredContent.autoLand, true);
+  assert.match(defRes.text, /\[auto-land enabled\]/);
+  const defKey = Object.keys(state().slices).find(k => k.endsWith('::slice/auto-def'));
+  assert.equal(state().slices[defKey].autoLand, true);
+
+  const optOutRes = await call(dispatch, { slug: 'auto-off', goal: 'opt out autoLand', scope: ['src/b.ts'], contractNone: 'mechanical', autoLand: false });
+  assert.equal(optOutRes.isError, undefined, optOutRes.text);
+  assert.equal(optOutRes.structuredContent.autoLand, false);
+  assert.doesNotMatch(optOutRes.text, /\[auto-land enabled\]/);
+  const offKey = Object.keys(state().slices).find(k => k.endsWith('::slice/auto-off'));
+  assert.equal(state().slices[offKey].autoLand, false);
+});
+
+test('checkOrphanSlices nudges idle parent once after threshold, skips running parent, and never double-nudges', async (t) => {
+  const { home, repo, worktrees } = makeRepoWithWorktrees(t, ['slice/orphan-idle', 'slice/orphan-busy', 'slice/orphan-fresh']);
+  const prev = {
+    PASEO_HOME: process.env.PASEO_HOME,
+    PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
+    PIPELINE_TELEMETRY: process.env.PIPELINE_TELEMETRY,
+  };
+  Object.assign(process.env, {
+    PASEO_HOME: home,
+    PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json'),
+    PIPELINE_TELEMETRY: 'off',
+  });
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+
+  const store = new stateMod.ControlStateStore(home);
+  const now = Date.now();
+  const base = {
+    repoRoot: repo, baseBranch: 'main', workspaceId: 'ws', role: 'gongbu',
+    scopes: ['src/a.ts'], readScopes: [], agentId: 'w', status: 'ready_to_land',
+    autoLand: false, verify: [], createdAt: now - 200_000,
+  };
+  const idleKey = store.sliceKey(repo, 'slice/orphan-idle');
+  const busyKey = store.sliceKey(repo, 'slice/orphan-busy');
+  const freshKey = store.sliceKey(repo, 'slice/orphan-fresh');
+  store.upsertSlice({ ...base, key: idleKey, slug: 'orphan-idle', branch: 'slice/orphan-idle', worktree: worktrees['slice/orphan-idle'], parentAgentId: 'p-idle', updatedAt: now - 120_000 });
+  store.upsertSlice({ ...base, key: busyKey, slug: 'orphan-busy', branch: 'slice/orphan-busy', worktree: worktrees['slice/orphan-busy'], parentAgentId: 'p-busy', updatedAt: now - 120_000 });
+  store.upsertSlice({ ...base, key: freshKey, slug: 'orphan-fresh', branch: 'slice/orphan-fresh', worktree: worktrees['slice/orphan-fresh'], parentAgentId: 'p-idle', updatedAt: now - 10_000 });
+
+  const sent = [];
+  const fakePaseo = {
+    agents: {
+      ref: (id) => ({
+        refresh: async () => ({ agent: { status: id === 'p-idle' ? 'idle' : 'running' } }),
+        send: async (msg, opts) => { sent.push({ id, msg, opts }); },
+      }),
+    },
+  };
+
+  await watchdogMod.checkOrphanSlices(store, fakePaseo, { idleThresholdMs: 90_000 });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, 'p-idle');
+  assert.equal(sent[0].opts.activeTurnBehavior, 'queue');
+  assert.match(sent[0].msg, /slice\/orphan-idle/);
+  assert.match(sent[0].msg, /ready_to_land/);
+  assert.ok(store.getSlice(idleKey).nudgeSentAt);
+  assert.equal(store.getSlice(busyKey).nudgeSentAt ?? null, null);
+  assert.equal(store.getSlice(freshKey).nudgeSentAt ?? null, null);
+
+  // Calling again must not double-nudge
+  await watchdogMod.checkOrphanSlices(store, fakePaseo, { idleThresholdMs: 90_000 });
+  assert.equal(sent.length, 1);
 });
