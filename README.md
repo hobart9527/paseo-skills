@@ -60,11 +60,11 @@ npm install -g @accesslint/cli @accesslint/chrome playwright @playwright/cli
 ## 🛠️ Skill Highlights
 
 ### 1. `paseo-pipeline`
-- **Single Micro-Slice Track**: `dispatch-slice` → `mcp__paseo__create_agent` → `tier2-verify` → `land-slice` (`--ff-only` onto the linked feature branch), or the same 1-hop flow through native plugin tools `slice_dispatch` / `slice_land` / `wave_status`. Disjoint slices are `<=5` source files in isolated linked worktrees with `paseo-task-guard.json` scope locks and RW-Scope dependency radar.
+- **Single Micro-Slice Track**: `dispatch-slice` → `mcp__paseo__create_agent` → `tier2-verify` → `land-slice` (single-pass drift-synced `--ff-only` onto the linked feature branch with auto-cleanup of merged slice worktrees), or the same 1-hop flow through native plugin tools `slice_dispatch` / `slice_review` / `slice_land` / `wave_status`. Disjoint slices are `<=5` source files in isolated linked worktrees with `paseo-task-guard.json` scope locks and RW-Scope dependency radar.
 - **Lean Contract & Review**: `paseo-tier2` OpenSpec schema (`specs/` + `tasks.md`), JIT `brief.mjs` handoff/reviewer/repair packets, `risk-scan.mjs` high-risk + test-oracle/caveat detection, independent heterogeneous `anchasi` review snapshots, and a bounded `1+1` review budget.
 - **Two Hard Safety Hooks**: `tool-guard-hook.mjs` (`PreToolUse`: write scope, read-only roles, built-in `Agent` review block, worker nested-spawn block, MCP/role alignment) and `tool-output-hook.mjs` (`PostToolUse`: output compaction, step budget, model-aware context watermark).
-- **Native Paseo Control Plugin**: `skills/paseo-pipeline/plugin` (`paseo-pipeline-control`) enforces cross-provider workspaces, concurrency caps, provider circuit-breaker failover, async merge train, and stalled-reviewer watchdog; run `npm ci --prefix skills/paseo-pipeline/plugin` before tests.
-- **Architecture Decisions**: Current entry point [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); decision record index [`docs/adr/README.md`](docs/adr/README.md) through ADR-0015; retired snapshots archived under [`docs/history/`](docs/history/).
+- **Native Paseo Control Plugin**: `skills/paseo-pipeline/plugin` (`paseo-pipeline-control`) enforces cross-provider workspaces, concurrency caps, provider-prefix circuit-breaker failover, stale-writer reconciliation, 1-hop async `slice_review`, handoff-safe `slice_land`, async merge train with merged slice worktree auto-cleanup, and stalled-reviewer watchdog; run `npm ci --prefix skills/paseo-pipeline/plugin` before tests.
+- **Architecture Decisions**: Current entry point [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); decision record index [`docs/adr/README.md`](docs/adr/README.md) through ADR-0017; retired snapshots archived under [`docs/history/`](docs/history/).
 
 ### 2. `paseo-ui` (Paseo UI 2.0)
 - **Dual-Mode Execution**:

@@ -41,7 +41,7 @@
   - Verify with: npm --prefix skills/paseo-pipeline/plugin run typecheck && node --test skills/paseo-pipeline/test/plugin-control-plane.test.mjs
   - Scenarios: SCEN-HH-06, SCEN-HH-07, SCEN-HH-08
 
-- [ ] 3.2 T-06 Align runtime docs, plugin overview, architecture entry, and record ADR-0017
+- [x] 3.2 T-06 Align runtime docs, plugin overview, architecture entry, and record ADR-0017
   - Depends on: T-04
   - Write scope: skills/paseo-pipeline/SKILL.md, skills/paseo-pipeline/plugin/OVERVIEW.md, README.md, docs/ARCHITECTURE.md, docs/adr/README.md, docs/adr/0017-golden-path-hardening-async-review-and-pruning.md
   - Entry: Documentation and ADR index

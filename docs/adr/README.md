@@ -50,6 +50,7 @@ flowchart TB
 | [ADR-0014](0014-tier3-v2-fast-flow-architecture.md) | Tier 3 v2 Fast-Flow Architecture | Partially Superseded | Provider circuit breaker & ephemeral scratch kept; `v2` schema/`adversarial`/`executor` retired |
 | [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md) | Single Micro-Slice Track, Pruning Discipline & Host Plugin Direction | Accepted | Active baseline (`<=4,000` LOC, 2 hard hooks, lean telemetry, Phase 2-Lite plugin target) |
 | [ADR-0016](0016-tier2-progressive-sdd-ladder-and-plugin-closure.md) | Tier 2 Progressive SDD Ladder & Plugin Closure | Accepted | Active (Tier 2-Lite/2-Spec ladder, branch binding, R0 `contract-check`, reviewer spec injection, plugin silent-exit/wakeup closure) |
+| [ADR-0017](0017-golden-path-hardening-async-review-and-pruning.md) | Golden-Path Hardening, Async Review & Pruning | Accepted | Active (single-pass drift sync, explicit-scope context, telemetry isolation, provider-prefix cooldown, stale-writer reconcile, handoff-safe `slice_land`, 1-hop `slice_review`, auto-cleanup, Bash-read deny pruning) |
 
 ## 5-Question Fitness Gate (Before Any New Rule, Hook, or Script)
 
