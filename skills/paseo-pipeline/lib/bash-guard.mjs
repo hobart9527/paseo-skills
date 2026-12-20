@@ -15,6 +15,12 @@ const LOCAL_WATCH_RE = /\b(?:gh\s+(?:run|pr)|grep|rg|tail|head|test\s+-[efds]|st
 const SED_READ_RE = /^(?:(?:\d+|\$|\/(?:\\.|[^/\\])*\/)(?:\s*,\s*(?:\d+|\$|\/(?:\\.|[^/\\])*\/))?\s*)?p$/;
 const SMALL_CAT_MAX_BYTES = 6144;
 const SMALL_CAT_MAX_LINES = 150;
+const BOUNDED_READ_MAX_LINES = 120;
+const BOUNDED_READ_MAX_BYTES = 8192;
+const SLICE_MERGE_OPTIONS_WITH_VALUE = new Set([
+  '-m', '--message', '-F', '--file', '-s', '--strategy', '-X', '--strategy-option',
+  '--into-name', '--cleanup', '--gpg-sign',
+]);
 
 export function stripHeredocBodies(cmd) {
   if (typeof cmd !== 'string' || !cmd.includes('<<')) return cmd;
@@ -248,6 +254,41 @@ function measureSmallCatFiles(files, hookCwd) {
   return { totalBytes, totalLines };
 }
 
+function parseHeadTailCap(tokens) {
+  const [cmd, ...args] = tokens;
+  if (cmd !== 'head' && cmd !== 'tail') return null;
+  const [files] = [[]];
+  let [expect, lines, bytes] = [null, 10, 0];
+  for (const a of args) {
+    if (expect) {
+      if (!/^[+-]?\d+$/.test(a)) return null;
+      if (expect === 'c') bytes = Math.abs(Number.parseInt(a, 10));
+      else lines = Math.abs(Number.parseInt(a, 10));
+      expect = null;
+      continue;
+    }
+    if (a === '--') continue;
+    if (a === '-n' || a === '-c') { expect = a[1]; continue; }
+    if (a.startsWith('-')) {
+      const m = a.match(/^-(?:([nc])(\d+)|(\d+))$/);
+      if (!m) return null;
+      if (m[1] === 'c') bytes = Number.parseInt(m[2], 10);
+      else lines = Number.parseInt(m[2] || m[3], 10);
+      continue;
+    }
+    files.push(a);
+  }
+  if (expect) return null;
+  return { cmd, lines, bytes, files };
+}
+
+function isBoundedTruncStage(tokens) {
+  const cap = parseHeadTailCap(tokens);
+  if (!cap || cap.files.length) return false;
+  if (cap.bytes > 0) return cap.bytes <= BOUNDED_READ_MAX_BYTES;
+  return cap.lines > 0 && cap.lines <= BOUNDED_READ_MAX_LINES;
+}
+
 function classifyReadSegment(tokens, hookCwd = null) {
   const [cmd, ...args] = tokens;
   const no = { read: false, allowed: false, largeDump: false, span: 0 };
@@ -269,19 +310,13 @@ function classifyReadSegment(tokens, hookCwd = null) {
     return { read: true, allowed: true, largeDump: span > 150, span };
   }
   if (cmd === 'head' || cmd === 'tail') {
-    const files = [];
-    let [expect, lines, bytes] = [null, 10, 0];
-    for (const a of args) {
-      if (expect) { if (!/^[+-]?\d+$/.test(a)) return no; if (expect === 'c') bytes = Math.abs(Number.parseInt(a, 10)); else lines = Math.abs(Number.parseInt(a, 10)); expect = null; continue; }
-      if (a === '--') continue;
-      if (a === '-n' || a === '-c') { expect = a[1]; continue; }
-      if (a.startsWith('-')) { const m = a.match(/^-(?:([nc])(\d+)|(\d+))$/); if (!m) return no; if (m[1] === 'c') bytes = Number.parseInt(m[2], 10); else lines = Number.parseInt(m[2] || m[3], 10); continue; }
-      files.push(a);
-    }
-    if (expect || !files.length) return no;
+    const cap = parseHeadTailCap(tokens);
+    if (!cap || !cap.files.length) return no;
+    const { files, lines } = cap;
+    const bytes = cap.bytes;
     const src = files.filter((f) => !isEphemeralPath(f, null, { allowLogs: true, allowJsonl: cmd === 'tail' }));
     const totalLines = src.length * lines;
-    return { read: true, allowed: true, largeDump: src.length > 0 && (src.length * bytes > 8192 || (!bytes && totalLines > 120)), span: totalLines };
+    return { read: true, allowed: true, largeDump: src.length > 0 && (src.length * bytes > BOUNDED_READ_MAX_BYTES || (!bytes && totalLines > BOUNDED_READ_MAX_LINES)), span: totalLines };
   }
   return no;
 }
@@ -294,9 +329,12 @@ export function assessBashFileRead(command, hookCwd = null) {
   if (unquoted.includes('|')) {
     if (/[;\n]/.test(unquoted) || /\b&&\b/.test(command)) return null;
     const stages = splitSegments(command, { splitAll: true });
-    const first = stages.length >= 2 ? classifyReadSegment(tokenize(stages[0]), hookCwd) : null;
+    const stageTokens = stages.map((s) => tokenize(s));
+    const first = stages.length >= 2 ? classifyReadSegment(stageTokens[0], hookCwd) : null;
     const isTrunc = (t) => (t[0] === 'head' || t[0] === 'tail') && t.slice(1).every((a) => a === '--' || a.startsWith('-') || /^[+-]?\d+$/.test(a));
-    if (!first?.read || !first.allowed || !first.largeDump || !stages.slice(1).every((s) => isTrunc(tokenize(s)))) return null;
+    if (!first?.read || !first.allowed) return null;
+    if (isBoundedTruncStage(stageTokens.at(-1))) return null;
+    if (!first.largeDump || !stageTokens.slice(1).every((s) => isTrunc(s))) return null;
     return { reasonCode: 'bash_file_read_use_native', reason: '[tool-guard] Use native Read(file_path, offset, limit) instead of piping large source files through Bash.' };
   }
   let [sawRead, sawLarge, totalSpan] = [false, false, 0];
@@ -309,6 +347,73 @@ export function assessBashFileRead(command, hookCwd = null) {
   }
   if (!sawRead || (!sawLarge && totalSpan <= 150)) return null;
   return { reasonCode: 'bash_file_read_use_native', reason: '[tool-guard] Use native Read(file_path, offset, limit) instead of dumping large source files with Bash `cat`/`sed -n`/`head`/`tail`.' };
+}
+
+function parseGitMergeRefs(segment) {
+  const tokens = tokenize(segment);
+  let i = 0;
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+  if (!tokens[i] || !/(?:^|\/)git$/.test(tokens[i])) return null;
+  i += 1;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (['-C', '-c', '--git-dir', '--work-tree', '--namespace'].includes(t)) { i += 2; continue; }
+    if (t.startsWith('-')) { i += 1; continue; }
+    break;
+  }
+  if (tokens[i] !== 'merge') return null;
+  const refs = [];
+  for (i += 1; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (SLICE_MERGE_OPTIONS_WITH_VALUE.has(t)) { i += 1; continue; }
+    if (t.startsWith('-')) continue;
+    refs.push(t);
+  }
+  return refs;
+}
+
+function listWorktreeBranches(cwd) {
+  const res = spawnSync('git', ['-C', cwd, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', timeout: 3000 });
+  if (res.status !== 0 || !res.stdout) return [];
+  const out = [];
+  let cur = {};
+  const flush = () => {
+    if (cur.path) out.push(cur);
+    cur = {};
+  };
+  for (const line of res.stdout.split(/\r?\n/)) {
+    if (!line.trim()) { flush(); continue; }
+    if (line.startsWith('worktree ')) cur.path = line.slice('worktree '.length).trim();
+    else if (line.startsWith('branch ')) cur.branch = line.slice('branch '.length).trim();
+  }
+  flush();
+  return out;
+}
+
+export function assessSliceMergeBypass(command, hookCwd = null) {
+  if (typeof command !== 'string' || !command.trim()) return null;
+  if (String(process.env.PIPELINE_ALLOW_RAW_SLICE_MERGE ?? '').trim() === '1') return null;
+  const cwd = hookCwd || process.cwd();
+  for (const seg of splitSegments(stripHeredocBodies(command), { splitAll: true })) {
+    const refs = parseGitMergeRefs(seg);
+    if (!refs?.length) continue;
+    for (const raw of refs) {
+      const branch = raw.replace(/^refs\/heads\//, '').replace(/^(?:origin|remotes\/origin)\//, '');
+      if (!/^(?:slice|task)\/[^\s]+$/.test(branch)) continue;
+      const wt = listWorktreeBranches(cwd).find((w) => {
+        const b = String(w.branch || '').replace(/^refs\/heads\//, '');
+        return b === branch;
+      });
+      if (!wt) continue;
+      const info = inspectWorktreeAt(wt.path);
+      if (!readTaskGuard(info?.gitDir)) continue;
+      return {
+        reasonCode: 'slice_merge_bypass',
+        reason: `[tool-guard] Bare \`git merge\` targeting guarded slice branch ${branch} bypasses slice landing gates. Use slice_land or run \`pipeline-run.mjs land-slice ${branch}\` instead.`,
+      };
+    }
+  }
+  return null;
 }
 
 export function isBusyWaitPolling(command) {

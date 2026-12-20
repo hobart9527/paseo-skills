@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { assessSliceMergeBypass } from '../lib/bash-guard.mjs';
 
 const GUARD = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'hooks', 'tool-guard-hook.mjs');
 
@@ -164,6 +165,53 @@ test('pre-dispatch 1+1 review budget denies 3rd anchasi dispatch after 2 BLOCKED
   fs.appendFileSync(ledger, JSON.stringify({ ts: 3, mode: 'tier2', verdict: 'HUMAN_ACCEPT', reviewer: 'human', sha: '1'.repeat(40), branch: 'slice/s1' }) + '\n');
   const resetOk = guard({ tool_name: 'mcp__paseo__create_agent', tool_input: { provider: 'anchasi', workspaceId: 'ws-wt', title: '[Review] tier2 next', initialPrompt: 'review' } }, { PASEO_HOME: home });
   assert.equal(resetOk.permissionDecision, 'allow');
+});
+
+test('bash read guard allows bounded short pipelines and sed slices while blocking large dumps', (t) => {
+  const { wt } = makeWorktree(t);
+  fs.writeFileSync(path.join(wt, 'src/big.txt'), Array.from({ length: 200 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n') + '\n');
+
+  for (const command of [
+    'cat src/big.txt | head -n 80',
+    'cat src/big.txt | tail -n 80',
+    "sed -n '1,120p' src/big.txt",
+    'rg line src/big.txt | head -n 40',
+    'cat src/big.txt | head -n 80 | tail -n 20',
+  ]) {
+    assert.deepEqual(guard({ tool_name: 'Bash', cwd: wt, tool_input: { command } }), {}, command);
+  }
+  for (const command of [
+    'cat src/big.txt',
+    'head -n 300 src/big.txt',
+    "sed -n '1,500p' src/big.txt",
+    'cat src/big.txt | head -n 300',
+    'cat src/big.txt | tail -n 300',
+  ]) {
+    const out = guard({ tool_name: 'Bash', cwd: wt, tool_input: { command } });
+    assert.equal(out.permissionDecision, 'deny', command);
+    assert.match(out.permissionDecisionReason, /native Read/, command);
+  }
+});
+
+test('bare git merge of guarded slice branch is denied unless override or guard cleared', (t) => {
+  const { repo, gitDir } = makeWorktree(t);
+  fs.writeFileSync(path.join(gitDir, 'paseo-task-guard.json'), JSON.stringify({ taskId: 'slice:s1', role: 'gongbu', scopes: ['src/allowed.ts'] }));
+  const cmd = 'git merge slice/s1';
+
+  assert.equal(assessSliceMergeBypass(cmd, repo)?.reasonCode, 'slice_merge_bypass');
+  const denied = guard({ tool_name: 'Bash', cwd: repo, tool_input: { command: cmd } });
+  assert.equal(denied.permissionDecision, 'deny');
+  assert.match(denied.permissionDecisionReason, /slice_land/);
+  assert.match(denied.permissionDecisionReason, /land-slice slice\/s1/);
+
+  assert.equal(assessSliceMergeBypass('git merge --no-ff slice/s1', repo)?.reasonCode, 'slice_merge_bypass');
+  assert.equal(assessSliceMergeBypass('git merge main', repo), null);
+  assert.equal(assessSliceMergeBypass('git merge --abort', repo), null);
+  assert.equal(assessSliceMergeBypass('echo "git merge slice/s1"', repo), null);
+  assert.deepEqual(guard({ tool_name: 'Bash', cwd: repo, tool_input: { command: cmd } }, { PIPELINE_ALLOW_RAW_SLICE_MERGE: '1' }), {});
+
+  fs.rmSync(path.join(gitDir, 'paseo-task-guard.json'));
+  assert.equal(assessSliceMergeBypass(cmd, repo), null);
 });
 
 test('repeated identical failing MCP call is denied on 4th attempt', (t) => {

@@ -5,11 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readLatestContextUsage, readStdinJson, readJsonObject, tierGateStateDir } from '../lib/hook-core.mjs';
+import { emitTelemetry, readLatestContextUsage, readStdinJson, readJsonObject, tierGateStateDir } from '../lib/hook-core.mjs';
 
 const [DEFAULT_MAX_BYTES, READ_DEFAULT_MAX_BYTES, MIN_MAX_BYTES, MAX_MAX_BYTES] = [8192, 49152, 2048, 65536];
 const [SPILL_TTL_MS, COMPACT_RESET_TOKENS, READ_REPEAT_WARN_COUNT, BASH_SEARCH_WARN_COUNT] = [86400_000, 70_000, 4, 6];
-const [DEFAULT_SOFT_STEP_BUDGET, DEFAULT_HARD_STEP_BUDGET] = [60, 100];
+const [DEFAULT_SOFT_STEP_BUDGET, DEFAULT_STRONG_STEP_BUDGET, DEFAULT_HARD_STEP_BUDGET] = [60, 90, 120];
 const SUPPORTED_TOOLS = new Set(['Bash', 'Read', 'Grep']);
 const BASH_READ_CMD_RE = /(?:^|[;&|(\s])(?:sed|cat|rg|grep|head|tail)\b/;
 const BASH_SEARCH_LEAD_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(?:rg|grep|find)\b/;
@@ -39,9 +39,13 @@ function resolveWatermark(name, model, ratio) {
   return Math.round(Math.max(80_000, win - 33_000) * ratio);
 }
 
-export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, toolInput } = {}) {
+export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, toolInput, cwd } = {}) {
   if (typeof sessionId !== 'string' || !sessionId || typeof transcriptPath !== 'string' || !transcriptPath) return { contexts: [] };
-  const [softSteps, hardSteps] = [parseEnvInt('PIPELINE_WORKER_SOFT_STEPS', DEFAULT_SOFT_STEP_BUDGET), parseEnvInt('PIPELINE_WORKER_HARD_STEPS', DEFAULT_HARD_STEP_BUDGET)];
+  const [softSteps, strongSteps, hardSteps] = [
+    parseEnvInt('PIPELINE_WORKER_SOFT_STEPS', DEFAULT_SOFT_STEP_BUDGET),
+    parseEnvInt('PIPELINE_WORKER_STRONG_STEPS', DEFAULT_STRONG_STEP_BUDGET),
+    parseEnvInt('PIPELINE_WORKER_HARD_STEPS', DEFAULT_HARD_STEP_BUDGET),
+  ];
   const isRead = toolName === 'Read' && typeof toolInput?.file_path === 'string' && Boolean(toolInput.file_path.trim());
   const isBashSearch = toolName === 'Bash' && typeof toolInput?.command === 'string' && toolInput.command.split(/&&|;|\n/).some((s) => BASH_SEARCH_LEAD_RE.test(s.trim()));
   const trackStep = typeof toolName === 'string' && Boolean(toolName.trim());
@@ -55,13 +59,13 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
   const prevTokens = typeof loaded.lastTokens === 'number' ? loaded.lastTokens : null;
   const compactDrop = Boolean(tokens) && (loaded.warnEmitted === true || loaded.stopEmitted === true || (prevTokens !== null && prevTokens >= COMPACT_RESET_TOKENS)) && (tokens < COMPACT_RESET_TOKENS || (prevTokens !== null && prevTokens - tokens >= 60_000));
   const state = compactDrop
-    ? { warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, bashSearchCount: 0, bashSearchReminded: false, toolCallCount: 0, budgetSoftReminded: false, budgetHardReminded: false, lastTokens: tokens }
+    ? { warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, bashSearchCount: 0, bashSearchReminded: false, toolCallCount: 0, budgetSoftReminded: false, budgetStrongReminded: false, budgetHardReminded: false, lastTokens: tokens }
     : {
       warnEmitted: loaded.warnEmitted === true, stopEmitted: loaded.stopEmitted === true,
       readCounts: loaded.readCounts && typeof loaded.readCounts === 'object' ? loaded.readCounts : {},
       readReminded: loaded.readReminded && typeof loaded.readReminded === 'object' ? loaded.readReminded : {},
       bashSearchCount: Number(loaded.bashSearchCount) || 0, bashSearchReminded: loaded.bashSearchReminded === true,
-      toolCallCount: Number(loaded.toolCallCount) || 0, budgetSoftReminded: loaded.budgetSoftReminded === true, budgetHardReminded: loaded.budgetHardReminded === true,
+      toolCallCount: Number(loaded.toolCallCount) || 0, budgetSoftReminded: loaded.budgetSoftReminded === true, budgetStrongReminded: loaded.budgetStrongReminded === true, budgetHardReminded: loaded.budgetHardReminded === true,
       lastTokens: tokens || prevTokens,
     };
 
@@ -79,8 +83,12 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
     state.toolCallCount += 1;
     changed = true;
     if (hardSteps > 0 && state.toolCallCount >= hardSteps && !state.budgetHardReminded) {
-      state.budgetHardReminded = state.budgetSoftReminded = true;
-      contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（触及强收敛预算 ${hardSteps}）：立即对已验证增量做 checkpoint commit 并交回父编排者。`);
+      state.budgetHardReminded = state.budgetStrongReminded = state.budgetSoftReminded = true;
+      contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（触及强收敛预算 ${hardSteps}）：立即停止继续探索，对已验证增量做 checkpoint commit 并交回父编排者 handoff。`);
+      emitTelemetry({ event: 'step_budget_exceeded', count: state.toolCallCount, ...(cwd ? { cwd } : {}) });
+    } else if (strongSteps > 0 && state.toolCallCount >= strongSteps && !state.budgetStrongReminded) {
+      state.budgetStrongReminded = state.budgetSoftReminded = true;
+      contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（强预警线 ${strongSteps}）：立即对已验证增量做 checkpoint commit，准备收敛并交回父编排者。`);
     } else if (softSteps > 0 && state.toolCallCount >= softSteps && !state.budgetSoftReminded) {
       state.budgetSoftReminded = true;
       contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（预警线 ${softSteps}）：切回仅跑变更直接影响的窄测试，收敛实现。`);
@@ -236,7 +244,7 @@ async function main() {
   const toolName = payload.tool_name;
   const command = toolName === 'Bash' && typeof payload.tool_input?.command === 'string' ? payload.tool_input.command : '';
   const { changed, output } = compactToolResponse(toolName, payload.tool_response, { command });
-  const contexts = typeof toolName === 'string' && toolName.trim() ? evaluateInTurnReminders({ sessionId: payload.session_id, transcriptPath: payload.transcript_path, toolName, toolInput: payload.tool_input }).contexts : [];
+  const contexts = typeof toolName === 'string' && toolName.trim() ? evaluateInTurnReminders({ sessionId: payload.session_id, transcriptPath: payload.transcript_path, toolName, toolInput: payload.tool_input, cwd: typeof payload.cwd === 'string' ? payload.cwd : undefined }).contexts : [];
   if (!changed && !contexts.length) return;
   fs.writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', ...(changed ? { updatedToolOutput: output } : {}), ...(contexts.length ? { additionalContext: contexts.join('\n') } : {}) } })}\n`);
 }

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { evaluateInTurnReminders } from '../hooks/tool-output-hook.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const HOOK = path.join(here, '..', 'hooks', 'tool-output-hook.mjs');
@@ -199,6 +200,61 @@ test('repeated Bash grep/rg/find >=6 times emits a one-shot advisory and ignores
   writeTokens(15000);
   for (let i = 0; i < 5; i += 1) assert.equal(runBash(`grep -n a${i} src/x.ts`), null);
   assert.match(runBash('rg final src/')?.additionalContext || '', /bash-search-guard/);
+});
+
+test('step budget escalates soft/strong/hard tiers, emits one telemetry alert, and preserves env overrides', (t) => {
+  const { root, env, transcript } = setup(t);
+  const telFile = path.join(root, 'tier-metrics.jsonl');
+  fs.writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { usage: { input_tokens: 10000 } } })}\n`);
+  const call = (sid, extraEnv = {}, cwd = undefined) => runHook({
+    tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: 'ok',
+    session_id: sid, transcript_path: transcript, ...(cwd ? { cwd } : {}),
+  }, { ...env, PIPELINE_TELEMETRY_FILE: telFile, ...extraEnv });
+
+  const tiers = { PIPELINE_WORKER_SOFT_STEPS: '2', PIPELINE_WORKER_STRONG_STEPS: '3', PIPELINE_WORKER_HARD_STEPS: '4' };
+  assert.equal(call('tier-env', tiers, '/repo/wt'), null);
+  assert.match(call('tier-env', tiers, '/repo/wt')?.additionalContext || '', /预警线 2/);
+  const strong = call('tier-env', tiers, '/repo/wt');
+  assert.match(strong?.additionalContext || '', /强预警线 3/);
+  assert.match(strong.additionalContext, /checkpoint commit/);
+  const hard = call('tier-env', tiers, '/repo/wt');
+  assert.match(hard?.additionalContext || '', /强收敛预算 4/);
+  assert.match(hard.additionalContext, /立即停止/);
+  assert.equal(call('tier-env', tiers, '/repo/wt'), null);
+
+  const parseEvents = (file) => fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.event === 'step_budget_exceeded');
+  const events = parseEvents(telFile);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].count, 4);
+  assert.equal(events[0].repo, 'wt');
+
+  const saved = {};
+  const keys = ['PIPELINE_TIER_GATE_STATE', 'PIPELINE_WORKER_SOFT_STEPS', 'PIPELINE_WORKER_STRONG_STEPS', 'PIPELINE_WORKER_HARD_STEPS', 'PIPELINE_TELEMETRY_FILE', 'PIPELINE_IN_TURN_WARN_TOKENS', 'PIPELINE_IN_TURN_STOP_TOKENS'];
+  for (const k of keys) saved[k] = process.env[k];
+  t.after(() => { for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } });
+  process.env.PIPELINE_TIER_GATE_STATE = path.join(root, 'state-default');
+  delete process.env.PIPELINE_WORKER_SOFT_STEPS;
+  delete process.env.PIPELINE_WORKER_STRONG_STEPS;
+  delete process.env.PIPELINE_WORKER_HARD_STEPS;
+  process.env.PIPELINE_IN_TURN_WARN_TOKENS = '0';
+  process.env.PIPELINE_IN_TURN_STOP_TOKENS = '0';
+  const defaultTel = path.join(root, 'default-metrics.jsonl');
+  process.env.PIPELINE_TELEMETRY_FILE = defaultTel;
+
+  const fired = [];
+  for (let i = 1; i <= 120; i += 1) {
+    const { contexts } = evaluateInTurnReminders({ sessionId: 'tier-default', transcriptPath: transcript, toolName: 'Bash', toolInput: { command: 'ls' }, cwd: '/repo/default' });
+    const budget = contexts.find((c) => c.includes('budget-guard'));
+    if (budget) fired.push({ at: i, text: budget });
+  }
+  assert.deepEqual(fired.map((f) => f.at), [60, 90, 120]);
+  assert.match(fired[0].text, /预警线 60/);
+  assert.match(fired[1].text, /强预警线 90/);
+  assert.match(fired[2].text, /强收敛预算 120/);
+  const defaultEvents = parseEvents(defaultTel);
+  assert.equal(defaultEvents.length, 1);
+  assert.equal(defaultEvents[0].count, 120);
+  assert.equal(defaultEvents[0].repo, 'default');
 });
 
 test('auto watermark resolves per-model autoCompactWindow and counts Write/Edit toward step budget', (t) => {
