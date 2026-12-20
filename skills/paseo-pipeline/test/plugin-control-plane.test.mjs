@@ -1499,3 +1499,235 @@ test('SCEN-HH-08: MergeTrain consumes land-slice nextWave cue, auto-cleans merge
   assert.match(sent[0].msg, /\[wave complete: 0 active writers, 0 queued\]/);
   assert.match(sent[0].msg, /Next ready tasks: T-02/);
 });
+
+test('R1 Blocker 1: parseReviewVerdictText honors first-line BLOCKED over fenced/later PASS and records BLOCKED', async (t) => {
+  const { home, repo, worktrees } = makeRepoWithWorktrees(t, ['feature']);
+  const { prepareReviewSnapshot, releaseReviewSnapshot, countActiveBlockedReviews } = await import('../lib/review-record.mjs');
+  const prev = {
+    PASEO_HOME: process.env.PASEO_HOME,
+    PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
+    PIPELINE_HOME: process.env.PIPELINE_HOME,
+    PIPELINE_TELEMETRY: process.env.PIPELINE_TELEMETRY,
+    PIPELINE_PLUGIN_BYPASS: process.env.PIPELINE_PLUGIN_BYPASS,
+  };
+  Object.assign(process.env, {
+    PASEO_HOME: home,
+    PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json'),
+    PIPELINE_HOME: SKILL_ROOT,
+    PIPELINE_TELEMETRY: 'off',
+    PIPELINE_PLUGIN_BYPASS: '0',
+  });
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+
+  // First-line BLOCKED followed by fenced code block containing PASS
+  const fencedBackticks = 'BLOCKED — missing check\n\nExample expected output:\n```md\nVERDICT: PASS\n```\nLater prose mentions PASS.';
+  assert.equal(watchdogMod.parseReviewVerdictText(fencedBackticks).verdict, 'BLOCKED');
+
+  const fencedTildes = '**BLOCKED**\n\n~~~text\nPASS\n~~~';
+  assert.equal(watchdogMod.parseReviewVerdictText(fencedTildes).verdict, 'BLOCKED');
+
+  // Fenced PASS before first non-fenced BLOCKED line is ignored
+  assert.equal(watchdogMod.parseReviewVerdictText('```md\nVERDICT: PASS\n```\nBLOCKED — real issue').verdict, 'BLOCKED');
+
+  // First-line BLOCKED beats explicit VERDICT: PASS later in body
+  assert.equal(watchdogMod.parseReviewVerdictText('BLOCKED\n\nVERDICT: PASS').verdict, 'BLOCKED');
+
+  // Fallback scan (when first non-empty line is not a verdict): BLOCKED wins over PASS regardless of order
+  assert.equal(watchdogMod.parseReviewVerdictText('Review notes:\nVERDICT: BLOCKED — real bug\nVERDICT: PASS').verdict, 'BLOCKED');
+  assert.equal(watchdogMod.parseReviewVerdictText('Review notes:\nVERDICT: PASS\nVERDICT: BLOCKED — real bug').verdict, 'BLOCKED');
+
+  // Full handleTurnAfter path records BLOCKED (never PASS)
+  const store = new stateMod.ControlStateStore(home);
+  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktrees.feature, env: GIT_ENV, encoding: 'utf8' }).trim();
+  const snap = prepareReviewSnapshot(worktrees.feature, sha);
+  const rKey = store.reviewKey(repo, 'feature', sha);
+  const now = Date.now();
+  try {
+    store.upsertReview({
+      key: rKey, repoRoot: repo, sourceWorktree: worktrees.feature, reviewWorktree: snap,
+      workspaceId: 'ws-b1', branch: 'feature', baseBranch: 'main', sha, change: null,
+      agentId: 'rev-b1', parentAgentId: 'parent-b1', providerPair: 'codex/gpt-5', status: 'running',
+      createdAt: now, updatedAt: now,
+    });
+    const sent = [];
+    await watchdogMod.handleTurnAfter(
+      { agent: { id: 'rev-b1', parentAgentId: 'parent-b1', provider: 'codex/gpt-5', cwd: snap, metadata: {} }, outcome: { kind: 'completed' } },
+      {
+        agents: {
+          ref: () => ({
+            send: async (msg) => sent.push(msg),
+            timeline: {
+              refetch: async () => ({
+                entries: [{ timestamp: new Date(now + 50).toISOString(), item: { type: 'assistant_message', text: fencedBackticks } }],
+              }),
+            },
+          }),
+        },
+      },
+      store,
+      { enqueue: () => assert.fail('review must not enqueue merge train') },
+    );
+    assert.equal(store.getReview(rKey).status, 'completed');
+    assert.equal(store.getReview(rKey).verdict, 'BLOCKED');
+    assert.equal(countActiveBlockedReviews({ cwd: worktrees.feature, branch: 'feature' }), 1);
+    assert.match(sent.at(-1), /Async review BLOCKED/);
+    assert.equal(fs.existsSync(snap), false);
+  } finally {
+    if (fs.existsSync(snap)) releaseReviewSnapshot(snap);
+  }
+});
+
+test('R1 Blocker 2: repeated slice_review rejects while first review is still running without overwriting state', async (t) => {
+  const { open, ctx, repo, home, worktrees, hooks } = runtime(t);
+  const caller = { id: 'caller', cwd: worktrees.feature };
+  const { tools } = await open(caller);
+  const reviewTool = tools.find((tool) => tool.name === 'slice_review');
+  const call = (input) => reviewTool.execute(reviewTool.input.parse(input), { ...ctx, agent: caller, signal: new AbortController().signal });
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
+
+  fs.appendFileSync(path.join(worktrees.feature, 'src/a.ts'), '// blocker 2\n');
+  git(worktrees.feature, 'commit', '-qam', 'feat: blocker 2');
+
+  let createCalls = 0;
+  ctx.paseo.workspaces = {
+    open: async (directory) => ({
+      id: `ws-b2-${createCalls + 1}`, directory,
+      agents: {
+        create: async (req) => {
+          createCalls += 1;
+          const created = { ...req, id: `rev-first-${createCalls}`, cwd: directory };
+          await hooks['agent.create.after']({ agent: created });
+          return created;
+        },
+      },
+    }),
+  };
+
+  const first = await call({ base: 'main' });
+  assert.equal(first.isError, undefined, first.text);
+  assert.equal(first.structuredContent.ok, true);
+  assert.equal(createCalls, 1);
+
+  const wtCountBefore = git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
+  const second = await call({ base: 'main' });
+  assert.equal(second.isError, true);
+  assert.equal(second.structuredContent.ok, false);
+  assert.equal(second.structuredContent.stage, 'review-in-progress');
+  assert.equal(second.structuredContent.agentId, 'rev-first-1');
+  assert.equal(second.structuredContent.sha, first.structuredContent.sha);
+  assert.equal(second.structuredContent.reviewWorktree, first.structuredContent.reviewWorktree);
+  assert.equal(createCalls, 1);
+
+  const wtCountAfter = git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
+  assert.equal(wtCountAfter, wtCountBefore);
+
+  const store = new stateMod.ControlStateStore(home);
+  const kept = store.findReviewByAgent('rev-first-1');
+  assert.ok(kept);
+  assert.equal(kept.status, 'running');
+  assert.equal(kept.reviewWorktree, first.structuredContent.reviewWorktree);
+});
+
+test('R1 Blocker 3: slice_review enforces heterogeneous reviewer selection and fails closed when only implementer fallback remains', async (t) => {
+  // Backward-compatibility check for single-string excludePair
+  const { home: bcHome } = makeRepoWithWorktrees(t, []);
+  assert.equal(cfgMod.resolveHealthyFallback('gongbu', 'claude/opus', bcHome)?.pair, undefined);
+  assert.equal(cfgMod.resolveHealthyFallback('gongbu', 'claude/flash', bcHome)?.pair, 'claude/opus');
+  assert.equal(cfgMod.resolveHealthyFallback('gongbu', ['claude/opus'], bcHome), null);
+
+  // Case A: gaogong implemented & landed on feature, anchasi primary + direct Gemini fallback cooling down -> skip gaogong and fail closed
+  const rtA = runtime(t);
+  const gitA = (cwd, ...args) => execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
+  const callerA = { id: 'caller', cwd: rtA.worktrees.feature, background: false, metadata: {} };
+  const { tools: toolsA } = await rtA.open(callerA);
+  const dispatchA = toolsA.find((tool) => tool.name === 'slice_dispatch');
+  const landA = toolsA.find((tool) => tool.name === 'slice_land');
+  const reviewA = toolsA.find((tool) => tool.name === 'slice_review');
+  let workerA = null;
+  rtA.ctx.paseo.workspaces = {
+    open: async (directory) => ({
+      id: 'ws-gaogong-a', directory,
+      agents: {
+        create: async (req) => {
+          workerA = { ...req, id: 'worker-gaogong-a', cwd: directory };
+          await rtA.hooks['agent.create.after']({ agent: workerA });
+          return workerA;
+        },
+      },
+    }),
+  };
+  const dispA = await dispatchA.execute(dispatchA.input.parse({
+    slug: 'impl-gaogong', goal: 'gaogong impl', scope: ['src/a.ts'], role: 'gaogong', contractNone: 'blocker 3a', autoLand: false,
+  }), { ...rtA.ctx, agent: callerA, signal: new AbortController().signal });
+  assert.equal(dispA.structuredContent.ok, true, dispA.text);
+  fs.appendFileSync(path.join(workerA.cwd, 'src/a.ts'), '// blocker 3a\n');
+  gitA(workerA.cwd, 'commit', '-qam', 'feat: blocker 3a');
+  await rtA.hooks['agent.turn.after']({ agent: workerA, outcome: { kind: 'completed' } });
+  const landedA = await landA.execute(landA.input.parse({
+    branch: dispA.structuredContent.branch, verify: ['node --test'], noArchive: true,
+  }), { ...rtA.ctx, agent: callerA, signal: new AbortController().signal });
+  assert.equal(landedA.structuredContent.ok, true, JSON.stringify(landedA.structuredContent));
+
+  cfgMod.markProviderUnhealthy('codex/gpt-5', { reason: '429 Too Many Requests', home: rtA.home });
+  cfgMod.markProviderUnhealthy('antigravity/gemini-4-hydrogen', { reason: '503 Service Unavailable', home: rtA.home });
+
+  const wtCountBefore = gitA(rtA.repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
+  const failRes = await reviewA.execute(reviewA.input.parse({ base: 'main' }), {
+    ...rtA.ctx, agent: callerA, signal: new AbortController().signal,
+  });
+  assert.equal(failRes.isError, true);
+  assert.equal(failRes.structuredContent.ok, false);
+  assert.equal(failRes.structuredContent.stage, 'heterogeneity');
+  assert.ok(failRes.structuredContent.excludedPairs.includes('claude/opus'));
+  const wtCountAfter = gitA(rtA.repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
+  assert.equal(wtCountAfter, wtCountBefore);
+
+  // Case B: distinct healthy hanlin fallback IS available -> skips gaogong and picks hanlin
+  const rtB = runtime(t);
+  const cfgPath = path.join(rtB.home, 'config.json');
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  cfg.daemon.agentProfiles.push({ id: 'agent_profile_hanlin', name: '文书（翰林）', provider: 'deepseek', model: 'r1', modeId: 'auto' });
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg));
+  const future = new Date(Date.now() + 2000);
+  fs.utimesSync(cfgPath, future, future);
+
+  const gitB = (cwd, ...args) => execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
+  const callerB = { id: 'caller', cwd: rtB.worktrees.feature, background: false, metadata: {} };
+  const { tools: toolsB } = await rtB.open(callerB);
+  const dispatchB = toolsB.find((tool) => tool.name === 'slice_dispatch');
+  const reviewB = toolsB.find((tool) => tool.name === 'slice_review');
+  let workerB = null;
+  rtB.ctx.paseo.workspaces = {
+    open: async (directory) => ({
+      id: 'ws-b3b', directory,
+      agents: {
+        create: async (req) => {
+          const created = { ...req, id: req.labels?.['pipeline.role'] === 'anchasi' ? 'rev-b3b' : 'worker-gaogong-b', cwd: directory };
+          if (created.id === 'worker-gaogong-b') workerB = created;
+          await rtB.hooks['agent.create.after']({ agent: created });
+          return created;
+        },
+      },
+    }),
+  };
+  const dispB = await dispatchB.execute(dispatchB.input.parse({
+    slug: 'impl-gaogong-b', goal: 'gaogong impl b', scope: ['src/a.ts'], role: 'gaogong', contractNone: 'blocker 3b', autoLand: false,
+  }), { ...rtB.ctx, agent: callerB, signal: new AbortController().signal });
+  assert.equal(dispB.structuredContent.ok, true, dispB.text);
+  await rtB.hooks['agent.turn.after']({ agent: workerB, outcome: { kind: 'completed' } });
+  fs.appendFileSync(path.join(rtB.worktrees.feature, 'src/a.ts'), '// blocker 3b\n');
+  gitB(rtB.worktrees.feature, 'commit', '-qam', 'feat: blocker 3b');
+  cfgMod.markProviderUnhealthy('codex/gpt-5', { reason: '429 Too Many Requests', home: rtB.home });
+  cfgMod.markProviderUnhealthy('antigravity/gemini-4-hydrogen', { reason: '503 Service Unavailable', home: rtB.home });
+
+  const okRes = await reviewB.execute(reviewB.input.parse({ base: 'main' }), {
+    ...rtB.ctx, agent: callerB, signal: new AbortController().signal,
+  });
+  assert.equal(okRes.isError, undefined, okRes.text);
+  assert.equal(okRes.structuredContent.ok, true);
+  assert.equal(okRes.structuredContent.provider, 'deepseek/r1');
+});

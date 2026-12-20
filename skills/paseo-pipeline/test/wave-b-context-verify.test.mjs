@@ -213,3 +213,27 @@ test('5. SCEN-HH-02: explicit file/dir scopes bypass 250-file walkRepoFiles cap 
   assert.match(globSyms, /export const lateExtra/);
   assert.doesNotMatch(globSyms, /lateEntry/);
 });
+
+test('6. R1 Blocker 4: extractScopeReadDependencies scans all files beyond 12 in explicit directory and file-list scopes', (t) => {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r1-blocker4-')));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const write = (rel, content) => {
+    const full = path.join(repo, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content);
+  };
+  write('src/ext/late-dep.mjs', 'export const lateDep = 42;\n');
+  const fileList = [];
+  for (let i = 0; i < 15; i += 1) {
+    const rel = `src/mod/f-${String(i).padStart(2, '0')}.mjs`;
+    fileList.push(rel);
+    if (i === 13) {
+      write(rel, 'import { lateDep } from "../ext/late-dep.mjs";\nexport const val = lateDep;\n');
+    } else {
+      write(rel, `export const f${i} = ${i};\n`);
+    }
+  }
+
+  assert.deepEqual(extractScopeReadDependencies(repo, ['src/mod']), ['src/ext/late-dep.mjs']);
+  assert.deepEqual(extractScopeReadDependencies(repo, fileList), ['src/ext/late-dep.mjs']);
+});

@@ -200,7 +200,7 @@ export function extractScopeReadDependencies(repoRoot, scopePaths = [], preWalke
   if (!matched.length) return [];
   const owned = new Set(matched);
   const deps = new Set();
-  for (const rel of matched.slice(0, 12)) {
+  for (const rel of matched) {
     let text = textCache?.get(rel);
     if (text === undefined) {
       try { text = fs.readFileSync(path.join(repoRoot, rel), 'utf8'); textCache?.set(rel, text); } catch { continue; }

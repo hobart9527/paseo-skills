@@ -274,24 +274,27 @@ export function markProviderUnhealthy(
 
 export function resolveHealthyFallback(
   roleName: string,
-  excludePair: string,
+  excludePair: string | readonly string[],
   home = paseoHome(),
   now = Date.now(),
 ): { provider: string; model: string; pair: string; profile: ProfileEntry | null; roleUsed: string } | null {
+  const excluded = new Set(
+    (typeof excludePair === "string" ? [excludePair] : excludePair).filter((p): p is string => Boolean(p)),
+  );
   const chain = ROLE_META[roleName]?.fallback ?? [];
   for (const target of chain) {
     if (target.includes("/")) {
       const [prov, ...rest] = target.split("/");
       const model = rest.join("/");
       const prof = loadProfiles(home).find((p) => profilePair(p) === target) || null;
-      if (target !== excludePair && !isProviderCoolingDown(target, home, now)) {
+      if (!excluded.has(target) && !isProviderCoolingDown(target, home, now)) {
         return { provider: prov, model, pair: target, profile: prof, roleUsed: target };
       }
       continue;
     }
     const prof = resolveProfileForRole(target, home);
     const pair = profilePair(prof);
-    if (prof && pair && pair !== excludePair && !isProviderCoolingDown(pair, home, now)) {
+    if (prof && pair && !excluded.has(pair) && !isProviderCoolingDown(pair, home, now)) {
       return { provider: prof.provider!, model: prof.model!, pair, profile: prof, roleUsed: target };
     }
   }

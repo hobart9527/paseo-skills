@@ -15,6 +15,7 @@ import {
   realOr,
   resolveHealthyFallback,
   resolveProfileForRole,
+  resolveProviderPair,
   type WorktreeInspection,
 } from "./config";
 import { runPipelineJson, type MergeTrain } from "./merge-train";
@@ -124,6 +125,45 @@ function canHandoffLandSlice(agent: PluginHookAgent, wt: WorktreeInspection, sli
       !DEFAULT_BRANCHES.has(slice.baseBranch) &&
       !TASK_BRANCH_RE.test(slice.baseBranch),
   );
+}
+
+function collectImplementerPairs(
+  store: ControlStateStore,
+  repoRoot: string,
+  branchName: string,
+  caller: PluginHookAgent,
+): string[] {
+  const excluded = new Set<string>();
+  const addPair = (pair: string | null | undefined) => {
+    if (pair && pair.trim()) excluded.add(pair.trim());
+  };
+
+  for (const slice of store.listSlices(repoRoot, true)) {
+    if (slice.branch !== branchName && slice.baseBranch !== branchName) continue;
+    addPair(profilePair(resolveProfileForRole(slice.role)));
+    if (slice.agentId) addPair(store.getAgent(slice.agentId)?.providerPair);
+  }
+
+  for (const tracked of store.listActiveAgents(repoRoot)) {
+    if (tracked.isOrchestrator || tracked.access !== "writer") continue;
+    if (tracked.branch === branchName || (tracked.branch && TASK_BRANCH_RE.test(tracked.branch))) {
+      addPair(tracked.providerPair);
+    }
+  }
+
+  const callerTracked = store.getAgent(caller.id);
+  const callerWt = caller.cwd ? inspectWorktreeFast(caller.cwd) : null;
+  const callerBranch = callerTracked?.branch ?? callerWt?.branch ?? null;
+  const callerIsWriter = Boolean(callerTracked && !callerTracked.isOrchestrator && callerTracked.access === "writer");
+  if (callerIsWriter && callerBranch === branchName) {
+    addPair(callerTracked?.providerPair);
+    if (caller.provider) {
+      const model = (caller as { model?: string }).model;
+      addPair(resolveProviderPair(caller.provider, model, callerTracked?.role));
+    }
+  }
+
+  return [...excluded];
 }
 
 function resolveRoleDispatchProfile(role: string, fallbackPair: string): {
@@ -481,6 +521,24 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         };
       }
 
+      const candidateReviewKey = store.reviewKey(sourceWt.primaryRoot, branchName, tip);
+      const activeReview = store
+        .listReviews(sourceWt.primaryRoot, false)
+        .find((r) => r.status === "running" && (r.key === candidateReviewKey || r.branch === branchName));
+      if (activeReview) {
+        return {
+          isError: true,
+          text: `A review is already running for \`${branchName}\` @ \`${activeReview.sha.slice(0, 7)}\` (agentId=${activeReview.agentId ?? "unknown"}). Wait for it to finish or cancel it before retrying slice_review.`,
+          structuredContent: {
+            ok: false,
+            stage: "review-in-progress",
+            agentId: activeReview.agentId,
+            sha: activeReview.sha,
+            reviewWorktree: activeReview.reviewWorktree,
+          },
+        };
+      }
+
       const baseRef = input.base || (await resolveDefaultBaseBranch(sourceWt.primaryRoot));
       if (!baseRef) {
         return {
@@ -506,6 +564,27 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           text: `Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on \`${branchName}\` (${blockedRounds} recorded BLOCKED verdicts). Escalate unresolved blockers verbatim to the user for HUMAN_ACCEPT or fix/abort.`,
           structuredContent: { ok: false, stage: "review-budget", branch: branchName, blockedRounds },
         };
+      }
+
+      const excludedPairs = collectImplementerPairs(store, sourceWt.primaryRoot, branchName, agent);
+      const excludedSet = new Set(excludedPairs);
+      const primaryProf = resolveProfileForRole("anchasi");
+      const primaryPair = profilePair(primaryProf) || "codex/gpt-5";
+      let pair = primaryPair;
+      let modeId = primaryProf?.modeId;
+      let thinkingOptionId = primaryProf?.thinkingOptionId;
+      if (isProviderCoolingDown(primaryPair) || excludedSet.has(primaryPair)) {
+        const fb = resolveHealthyFallback("anchasi", [primaryPair, ...excludedPairs]);
+        if (!fb) {
+          return {
+            isError: true,
+            text: `No healthy heterogeneous reviewer provider available for \`${branchName}\` (primary \`${primaryPair}\` unavailable/excluded; excluded implementer pairs: ${excludedPairs.join(", ") || "none"}).`,
+            structuredContent: { ok: false, stage: "heterogeneity", excludedPairs },
+          };
+        }
+        pair = fb.pair;
+        modeId = fb.profile?.modeId ?? modeId;
+        thinkingOptionId = fb.profile?.thinkingOptionId ?? thinkingOptionId;
       }
 
       const bound = readBoundChange(sourceWt.gitDir);
@@ -537,7 +616,6 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         };
       }
 
-      const { pair, modeId, thinkingOptionId } = resolveRoleDispatchProfile("anchasi", "codex/gpt-5");
       let workspaceId: string | null = null;
       let ws;
       try {

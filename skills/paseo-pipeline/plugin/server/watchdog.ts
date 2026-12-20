@@ -102,6 +102,36 @@ async function fetchTailAssistantText(paseo: PaseoApi, agentId: string, turnStar
   return chunks.join("\n\n");
 }
 
+function stripFencedCodeBlocks(raw: string): string {
+  const out: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!fenceChar) {
+      const open = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (open) {
+        fenceChar = open[1][0] as "`" | "~";
+        fenceLen = open[1].length;
+        continue;
+      }
+      out.push(line);
+    } else {
+      const close = fenceChar === "`" ? /^`+\s*$/ : /^~+\s*$/;
+      if (close.test(trimmed) && trimmed.length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+  return out.join("\n");
+}
+
+const FIRST_LINE_VERDICT_RE =
+  /^(?:[-*#>]+\s*)?(?:\*{0,2})(?:(?:VERDICT|RESULT|Decision)\s*:?\s*)?\*{0,2}\s*\b(PASS|BLOCKED|INCOMPLETE)\b\*{0,2}(?:\s*[-—:]\s*(.+))?$/i;
+const EXPLICIT_VERDICT_LINE_RE =
+  /^(?:[-*#>]+\s*)?(?:\*{0,2})(?:VERDICT|RESULT|Decision)\s*:\s*\*{0,2}\s*\b(PASS|BLOCKED|INCOMPLETE)\b\*{0,2}(?:\s*[-—:]\s*(.+))?$/i;
+
 export function parseReviewVerdictText(text: string): { verdict: "PASS" | "BLOCKED" | "INCOMPLETE" | null; reason: string } {
   const raw = String(text || "").trim();
   if (!raw) return { verdict: null, reason: "empty reviewer output" };
@@ -114,13 +144,31 @@ export function parseReviewVerdictText(text: string): { verdict: "PASS" | "BLOCK
       }
     }
   } catch {}
-  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const m = /^(?:[-*#>]+\s*)?(?:\*{0,2})(?:VERDICT|RESULT|Decision)?\s*:?\s*\*{0,2}\b(PASS|BLOCKED|INCOMPLETE)\b\*{0,2}(?:\s*[-—:]\s*(.+))?$/i.exec(lines[i]);
-    if (m) return { verdict: m[1].toUpperCase() as "PASS" | "BLOCKED" | "INCOMPLETE", reason: (m[2] || "").trim() };
+  const stripped = stripFencedCodeBlocks(raw);
+  const lines = stripped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return { verdict: null, reason: "empty reviewer output" };
+  const firstMatch = FIRST_LINE_VERDICT_RE.exec(lines[0]);
+  if (firstMatch) {
+    return {
+      verdict: firstMatch[1].toUpperCase() as "PASS" | "BLOCKED" | "INCOMPLETE",
+      reason: (firstMatch[2] || "").trim(),
+    };
   }
-  const matches = [...raw.matchAll(/\b(BLOCKED|INCOMPLETE|PASS)\b/g)];
-  if (matches.length) return { verdict: matches[matches.length - 1][1].toUpperCase() as "PASS" | "BLOCKED" | "INCOMPLETE", reason: lines[lines.length - 1] || "" };
+  let firstBlocked: { verdict: "BLOCKED"; reason: string } | null = null;
+  let firstIncomplete: { verdict: "INCOMPLETE"; reason: string } | null = null;
+  let firstPass: { verdict: "PASS"; reason: string } | null = null;
+  for (const line of lines) {
+    const m = EXPLICIT_VERDICT_LINE_RE.exec(line);
+    if (!m) continue;
+    const v = m[1].toUpperCase() as "PASS" | "BLOCKED" | "INCOMPLETE";
+    const reason = (m[2] || "").trim();
+    if (v === "BLOCKED" && !firstBlocked) firstBlocked = { verdict: v, reason };
+    else if (v === "INCOMPLETE" && !firstIncomplete) firstIncomplete = { verdict: v, reason };
+    else if (v === "PASS" && !firstPass) firstPass = { verdict: v, reason };
+  }
+  if (firstBlocked) return firstBlocked;
+  if (firstIncomplete) return firstIncomplete;
+  if (firstPass) return firstPass;
   return { verdict: null, reason: lines.slice(-3).join(" ").slice(0, 200) };
 }
 
