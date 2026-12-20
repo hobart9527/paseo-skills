@@ -1,4 +1,4 @@
-// Hard Bash PreToolUse guards: write-escape confinement, large file dump guard, and busy-wait block.
+// Hard Bash PreToolUse guards: write-escape confinement, slice merge bypass block, and busy-wait block.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,11 +12,6 @@ const MUT_CMD_RE = /(?:^|[;&|(\s])(?:sed\s+-[^\s]*i\b|perl\s+-[^\s]*i\b|tee\b|rm
 const PASEO_POLL_RE = /\bpaseo\b|\bget_agent_status\b|\bget_agent_activity\b|\.paseo\/(?:agents|worktrees)\b|\bagent\b/i;
 const LOCAL_READY_RE = /\b(?:curl|wget|nc|lsof|pg_isready|redis-cli)\b|localhost|127\.0\.0\.1|::1/i;
 const LOCAL_WATCH_RE = /\b(?:gh\s+(?:run|pr)|grep|rg|tail|head|test\s+-[efds]|stat)\b|\/tmp\/|\/private\/tmp\//i;
-const SED_READ_RE = /^(?:(?:\d+|\$|\/(?:\\.|[^/\\])*\/)(?:\s*,\s*(?:\d+|\$|\/(?:\\.|[^/\\])*\/))?\s*)?p$/;
-const SMALL_CAT_MAX_BYTES = 6144;
-const SMALL_CAT_MAX_LINES = 150;
-const BOUNDED_READ_MAX_LINES = 120;
-const BOUNDED_READ_MAX_BYTES = 8192;
 const SLICE_MERGE_OPTIONS_WITH_VALUE = new Set([
   '-m', '--message', '-F', '--file', '-s', '--strategy', '-X', '--strategy-option',
   '--into-name', '--cleanup', '--gpg-sign',
@@ -237,116 +232,6 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     if (violation) return violation;
   }
   return null;
-}
-
-function measureSmallCatFiles(files, hookCwd) {
-  if (!hookCwd || !files.length) return null;
-  let [totalBytes, totalLines] = [0, 0];
-  for (const f of files) {
-    const abs = path.isAbsolute(f) ? f : path.resolve(hookCwd, f);
-    let st;
-    try { st = fs.statSync(abs); } catch { return null; }
-    if (!st.isFile() || st.size > SMALL_CAT_MAX_BYTES) return null;
-    totalBytes += st.size;
-    if (totalBytes > SMALL_CAT_MAX_BYTES) return null;
-    try { totalLines += fs.readFileSync(abs, 'utf8').split(/\r?\n/).length; if (totalLines > SMALL_CAT_MAX_LINES) return null; } catch { return null; }
-  }
-  return { totalBytes, totalLines };
-}
-
-function parseHeadTailCap(tokens) {
-  const [cmd, ...args] = tokens;
-  if (cmd !== 'head' && cmd !== 'tail') return null;
-  const [files] = [[]];
-  let [expect, lines, bytes] = [null, 10, 0];
-  for (const a of args) {
-    if (expect) {
-      if (!/^[+-]?\d+$/.test(a)) return null;
-      if (expect === 'c') bytes = Math.abs(Number.parseInt(a, 10));
-      else lines = Math.abs(Number.parseInt(a, 10));
-      expect = null;
-      continue;
-    }
-    if (a === '--') continue;
-    if (a === '-n' || a === '-c') { expect = a[1]; continue; }
-    if (a.startsWith('-')) {
-      const m = a.match(/^-(?:([nc])(\d+)|(\d+))$/);
-      if (!m) return null;
-      if (m[1] === 'c') bytes = Number.parseInt(m[2], 10);
-      else lines = Number.parseInt(m[2] || m[3], 10);
-      continue;
-    }
-    files.push(a);
-  }
-  if (expect) return null;
-  return { cmd, lines, bytes, files };
-}
-
-function isBoundedTruncStage(tokens) {
-  const cap = parseHeadTailCap(tokens);
-  if (!cap || cap.files.length) return false;
-  if (cap.bytes > 0) return cap.bytes <= BOUNDED_READ_MAX_BYTES;
-  return cap.lines > 0 && cap.lines <= BOUNDED_READ_MAX_LINES;
-}
-
-function classifyReadSegment(tokens, hookCwd = null) {
-  const [cmd, ...args] = tokens;
-  const no = { read: false, allowed: false, largeDump: false, span: 0 };
-  if (!cmd || cmd === 'echo') return { read: false, allowed: true, largeDump: false, span: 0 };
-  if (cmd === 'cat') {
-    const files = [];
-    for (const a of args) { if (a === '--') continue; if (a === '-' || (a.startsWith('-') && !/^-[nbsvET]+$/.test(a))) return no; if (!a.startsWith('-')) files.push(a); }
-    const src = files.filter((f) => !isEphemeralPath(f, null, { allowLogs: true }));
-    if (src.length > 0 && hookCwd) { const small = measureSmallCatFiles(src, hookCwd); if (small) return { read: true, allowed: true, largeDump: false, span: small.totalLines }; }
-    return { read: files.length > 0, allowed: files.length > 0, largeDump: src.length > 0, span: src.length > 0 ? Infinity : 0 };
-  }
-  if (cmd === 'sed') {
-    const [flags, pos] = [args.filter((a) => a.startsWith('-')), args.filter((a) => !a.startsWith('-'))];
-    if (flags.some((a) => /i/.test(a) && a !== '--') || !flags.some((a) => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(a)) || flags.some((a) => !/^-[nEr]+$/.test(a)) || pos.length < 2 || !SED_READ_RE.test(pos[0].trim())) return no;
-    const m = pos[0].trim().match(/^(\d+)(?:\s*,\s*(\d+|\$))?p$/);
-    const linesPerFile = !m ? Infinity : (!m[2] ? 1 : (m[2] === '$' ? Infinity : Math.max(1, Number(m[2]) - Number(m[1]) + 1)));
-    const src = pos.slice(1).filter((f) => !isEphemeralPath(f, null, { allowLogs: true }));
-    const span = src.length > 0 ? linesPerFile * src.length : 0;
-    return { read: true, allowed: true, largeDump: span > 150, span };
-  }
-  if (cmd === 'head' || cmd === 'tail') {
-    const cap = parseHeadTailCap(tokens);
-    if (!cap || !cap.files.length) return no;
-    const { files, lines } = cap;
-    const bytes = cap.bytes;
-    const src = files.filter((f) => !isEphemeralPath(f, null, { allowLogs: true, allowJsonl: cmd === 'tail' }));
-    const totalLines = src.length * lines;
-    return { read: true, allowed: true, largeDump: src.length > 0 && (src.length * bytes > BOUNDED_READ_MAX_BYTES || (!bytes && totalLines > BOUNDED_READ_MAX_LINES)), span: totalLines };
-  }
-  return no;
-}
-
-export function assessBashFileRead(command, hookCwd = null) {
-  if (typeof command !== 'string' || !command.trim()) return null;
-  if (['off', '0', 'false'].includes(String(process.env.PIPELINE_BASH_READ_GUARD ?? '').trim().toLowerCase())) return null;
-  const unquoted = stripQuotedArgs(command).replace(/&&/g, '  ');
-  if (/[><`&]/.test(unquoted) || /\$\(/.test(unquoted)) return null;
-  if (unquoted.includes('|')) {
-    if (/[;\n]/.test(unquoted) || /\b&&\b/.test(command)) return null;
-    const stages = splitSegments(command, { splitAll: true });
-    const stageTokens = stages.map((s) => tokenize(s));
-    const first = stages.length >= 2 ? classifyReadSegment(stageTokens[0], hookCwd) : null;
-    const isTrunc = (t) => (t[0] === 'head' || t[0] === 'tail') && t.slice(1).every((a) => a === '--' || a.startsWith('-') || /^[+-]?\d+$/.test(a));
-    if (!first?.read || !first.allowed) return null;
-    if (isBoundedTruncStage(stageTokens.at(-1))) return null;
-    if (!first.largeDump || !stageTokens.slice(1).every((s) => isTrunc(s))) return null;
-    return { reasonCode: 'bash_file_read_use_native', reason: '[tool-guard] Use native Read(file_path, offset, limit) instead of piping large source files through Bash.' };
-  }
-  let [sawRead, sawLarge, totalSpan] = [false, false, 0];
-  for (const seg of splitSegments(command, { splitAll: false })) {
-    const v = classifyReadSegment(tokenize(seg), hookCwd);
-    if (!v.allowed) return null;
-    if (v.read) sawRead = true;
-    if (v.largeDump) sawLarge = true;
-    totalSpan += v.span;
-  }
-  if (!sawRead || (!sawLarge && totalSpan <= 150)) return null;
-  return { reasonCode: 'bash_file_read_use_native', reason: '[tool-guard] Use native Read(file_path, offset, limit) instead of dumping large source files with Bash `cat`/`sed -n`/`head`/`tail`.' };
 }
 
 function parseGitMergeRefs(segment) {

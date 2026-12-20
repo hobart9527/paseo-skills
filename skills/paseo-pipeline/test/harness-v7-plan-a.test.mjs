@@ -6,8 +6,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { markProviderUnhealthy } from '../lib/paseo.mjs';
-import { recommendedWorkerRole, workerBudgetForRole } from '../lib/roles.mjs';
-import { assessBashFileRead } from '../lib/bash-guard.mjs';
+import * as roles from '../lib/roles.mjs';
+import * as bashGuard from '../lib/bash-guard.mjs';
 import { evaluateInTurnReminders } from '../hooks/tool-output-hook.mjs';
 import { extractLineIndexedSymbols, summarizeScopeSymbols } from '../lib/code-context.mjs';
 import { dispatchSlice } from '../lib/slice-dispatch.mjs';
@@ -149,21 +149,17 @@ test('Plan A + Phase 1: unified tool-guard-hook enforces Write/Edit scope lock i
   assert.deepEqual(ok, {});
 });
 
-test('Plan A: Pareto role routing defaults to gongbu and keeps gaogong for escalation', () => {
-  assert.equal(recommendedWorkerRole({ est: 'L', scope: ['src/core.ts'], riskSurface: [] }), 'gongbu');
-  assert.equal(recommendedWorkerRole({ est: 'M', scope: ['a.ts', 'b.ts', 'c.ts', 'd.ts'], riskSurface: ['money'] }), 'gongbu');
-  assert.equal(recommendedWorkerRole({ est: 'L', scope: ['a.tsx', 'b.tsx', 'c.tsx', 'd.tsx'], riskSurface: [] }), 'jiangzuo');
-  assert.equal(recommendedWorkerRole({ est: 'M', scope: ['src/ui/Modal.tsx'], riskSurface: [] }), 'jiangzuo');
-  assert.ok(workerBudgetForRole('gaogong').hardSteps < workerBudgetForRole('gongbu').hardSteps);
-});
-
-test('Plan A: bash-guard allows cat on existing small files (<=6KB & <=150 lines) while denying large/missing files', (t) => {
-  const { repo } = makeGitRepo(t);
-  assert.equal(assessBashFileRead('cat package.json', repo), null);
-  assert.equal(assessBashFileRead('cat src/a.mjs src/b.mjs', repo), null);
-  assert.equal(assessBashFileRead('cat src/nonexistent.js', repo)?.reasonCode, 'bash_file_read_use_native');
-  fs.writeFileSync(path.join(repo, 'src', 'big.mjs'), Array.from({ length: 180 }, (_, i) => `export const x${i} = ${i};`).join('\n') + '\n');
-  assert.equal(assessBashFileRead('cat src/big.mjs', repo)?.reasonCode, 'bash_file_read_use_native');
+test('SCEN-HH-09: dead role routing/budget exports and assessBashFileRead are removed while live guards stay intact', () => {
+  for (const dead of ['WORKER_BUDGETS', 'workerBudgetForRole', 'recommendedWorkerRole', 'UI_SCOPE_RE']) {
+    assert.equal(dead in roles, false, `expected ${dead} to be removed from lib/roles.mjs`);
+  }
+  for (const live of ['ROLES', 'ROLE_NAMES', 'IMPLEMENTER_ROLES', 'WRITER_ROLES', 'profileIdOf', 'roleFallbackChain']) {
+    assert.equal(live in roles, true, `expected ${live} to remain exported from lib/roles.mjs`);
+  }
+  assert.equal('assessBashFileRead' in bashGuard, false, 'expected assessBashFileRead to be removed from lib/bash-guard.mjs');
+  for (const live of ['assessBashWriteEscape', 'assessSliceMergeBypass', 'isBusyWaitPolling']) {
+    assert.equal(typeof bashGuard[live], 'function', `expected ${live} to remain exported from lib/bash-guard.mjs`);
+  }
 });
 
 test('Plan A: tool-output-hook counts Edit and other tool calls toward one-shot soft and hard step budget brakes', (t) => {
@@ -223,7 +219,7 @@ test('Plan A: large files emit line-indexed symbol outline within 1400B budget a
   assert.match(res.data.prompt, /do NOT create a new OpenSpec change/);
 });
 
-test('Plan A: dispatchSlice emits micro-slice/monolith advisories and land-slice nextCommand', (t) => {
+test('Plan A + SCEN-HH-10: dispatchSlice emits micro-slice/monolith advisories, hard stop 120, and shift-left self-check', (t) => {
   const { repo } = makeGitRepo(t);
   fs.writeFileSync(path.join(repo, 'src', 'huge.ts'), Array.from({ length: 1600 }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n');
   const out = dispatchSlice({
@@ -235,4 +231,14 @@ test('Plan A: dispatchSlice emits micro-slice/monolith advisories and land-slice
   assert.match(out.nextCommand, /pipeline-run\.mjs" land-slice slice\/wide-slice --base main --cleanup --json/);
   assert.ok(out.advisories.some((a) => a.startsWith('ADVISORY_MICRO_SLICE_WIDE:')));
   assert.ok(out.advisories.some((a) => a.startsWith('ADVISORY_MONOLITH_FILE: src/huge.ts')));
+  const prompt = out.createAgentPayload.initialPrompt;
+  assert.match(prompt, /\(hard stop at 120\)/);
+  assert.doesNotMatch(prompt, /\(hard stop at 100\)/);
+  assert.doesNotMatch(prompt, /blocked by PreToolUse/);
+  assert.match(prompt, /SCEN-\*/);
+  assert.match(prompt, /data\/money integrity/);
+  assert.match(prompt, /auth\/security/);
+  assert.match(prompt, /crash\/recovery/);
+  assert.match(prompt, /concurrency/);
+  assert.match(prompt, /fail if production code is reverted/);
 });

@@ -179,3 +179,43 @@ test('archiveLocalWorkspaceForPath archives matching idle workspace without --fo
   assert.equal(off.reason, 'disabled');
   assert.equal(calls.length, 1);
 });
+
+test('SCEN-HH-08: featureOnly allows safe slice worktree cleanup without deleting branch and still refuses unsafe targets/overrides', async (t) => {
+  const { landSlice } = await import('../lib/slice-dispatch.mjs');
+  const { tmp, repo } = makeRepo(t);
+  const featWt = path.join(tmp, 'wt-feat-fo');
+  git(repo, 'worktree', 'add', '-q', '-b', 'feat/fo-track', featWt, 'main');
+
+  const d1 = run(featWt, ['dispatch-slice', 'fo-s1', '--goal', 'safe cleanup', '--scope', 'src/a.mjs,test/a.test.mjs', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
+  assert.equal(d1.status, 0, d1.stderr + d1.stdout);
+  const s1 = JSON.parse(d1.stdout);
+  write(s1.worktree, 'src/a.mjs', 'export const a = () => 7;\n');
+  write(s1.worktree, 'test/a.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; import { a } from "../src/a.mjs"; test("a", () => assert.equal(a(), 7));\n');
+  git(s1.worktree, 'add', '.');
+  git(s1.worktree, 'commit', '-qm', 'feat(fo-s1): return 7');
+
+  // Refusals remain enforced under featureOnly
+  const refDefault = await landSlice({ branch: 'slice/fo-s1', base: 'main', featureOnly: true, cleanup: true, cwd: featWt });
+  assert.equal(refDefault.ok, false);
+  assert.equal(refDefault.code, 43);
+  assert.equal(refDefault.stage, 'authorization');
+
+  const refSkip = await landSlice({ branch: 'slice/fo-s1', base: 'feat/fo-track', featureOnly: true, cleanup: true, skipScopeAudit: true, cwd: featWt });
+  assert.equal(refSkip.ok, false);
+  assert.equal(refSkip.code, 43);
+  assert.equal(refSkip.stage, 'authorization');
+
+  const refNonSlice = await landSlice({ branch: 'feat/fo-track', base: 'feat/fo-track', featureOnly: true, cleanup: true, cwd: featWt });
+  assert.equal(refNonSlice.ok, false);
+  assert.equal(refNonSlice.code, 43);
+  assert.equal(refNonSlice.stage, 'authorization');
+
+  // Allowed: slice/* into linked feature branch removes worktree, keeps branch, returns nextWave: null when unbound
+  const ok = await landSlice({ branch: 'slice/fo-s1', base: 'feat/fo-track', featureOnly: true, cleanup: true, cwd: featWt });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.nextWave, null);
+  assert.equal(ok.cleanup.removedWorktree, true);
+  assert.equal(ok.cleanup.deletedBranch, false);
+  assert.equal(fs.existsSync(s1.worktree), false);
+  assert.ok(git(repo, 'rev-parse', '--verify', 'refs/heads/slice/fo-s1'));
+});

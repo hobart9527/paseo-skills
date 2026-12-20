@@ -167,30 +167,31 @@ test('pre-dispatch 1+1 review budget denies 3rd anchasi dispatch after 2 BLOCKED
   assert.equal(resetOk.permissionDecision, 'allow');
 });
 
-test('SCEN-SDD-01: bash read guard allows bounded short pipelines and sed slices while blocking large dumps', (t) => {
-  const { wt } = makeWorktree(t);
+test('SCEN-HH-09: read-only Bash cat/sed -n/head/tail pass through while write-escape, slice-merge-bypass, and busy-wait stay denied', (t) => {
+  const { repo, wt, gitDir } = makeWorktree(t);
+  fs.writeFileSync(path.join(gitDir, 'paseo-task-guard.json'), JSON.stringify({ taskId: 'slice:s1', role: 'gongbu', scopes: ['src/allowed.ts'], immutablePaths: [] }));
   fs.writeFileSync(path.join(wt, 'src/big.txt'), Array.from({ length: 200 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n') + '\n');
 
   for (const command of [
-    'cat src/big.txt | head -n 80',
-    'cat src/big.txt | tail -n 80',
-    "sed -n '1,120p' src/big.txt",
-    'rg line src/big.txt | head -n 40',
-    'cat src/big.txt | head -n 80 | tail -n 20',
+    'cat src/big.txt',
+    'cat src/big.txt | head -n 300',
+    'cat src/big.txt | tail -n 300',
+    'head -n 300 src/big.txt',
+    'tail -n 300 src/big.txt',
+    "sed -n '1,500p' src/big.txt",
+    'cat src/missing.txt',
   ]) {
     assert.deepEqual(guard({ tool_name: 'Bash', cwd: wt, tool_input: { command } }), {}, command);
   }
-  for (const command of [
-    'cat src/big.txt',
-    'head -n 300 src/big.txt',
-    "sed -n '1,500p' src/big.txt",
-    'cat src/big.txt | head -n 300',
-    'cat src/big.txt | tail -n 300',
-  ]) {
-    const out = guard({ tool_name: 'Bash', cwd: wt, tool_input: { command } });
-    assert.equal(out.permissionDecision, 'deny', command);
-    assert.match(out.permissionDecisionReason, /native Read/, command);
-  }
+
+  const writeEscape = guard({ tool_name: 'Bash', cwd: wt, tool_input: { command: 'echo x > src/forbidden.ts' } });
+  assert.equal(writeEscape.permissionDecision, 'deny');
+  const mergeBypass = guard({ tool_name: 'Bash', cwd: repo, tool_input: { command: 'git merge slice/s1' } });
+  assert.equal(mergeBypass.permissionDecision, 'deny');
+  assert.match(mergeBypass.permissionDecisionReason, /land-slice slice\/s1/);
+  const busyWait = guard({ tool_name: 'Bash', cwd: wt, tool_input: { command: 'sleep 30' } });
+  assert.equal(busyWait.permissionDecision, 'deny');
+  assert.match(busyWait.permissionDecisionReason, /busy-wait/);
 });
 
 test('bare git merge of guarded slice branch is denied unless override or guard cleared', (t) => {

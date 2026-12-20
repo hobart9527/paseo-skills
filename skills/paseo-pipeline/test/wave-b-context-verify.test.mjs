@@ -8,6 +8,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { compactText, compactToolResponse } from '../hooks/tool-output-hook.mjs';
 import { extractFailureDigest, discoverIncrementalVerifyCommands } from '../lib/verify-runner.mjs';
+import {
+  walkRepoFiles, extractImportTargets, summarizeScopeSymbols, extractScopeReadDependencies, summarizeImportedSignatures,
+} from '../lib/code-context.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PIPELINE_DIR = path.resolve(HERE, '..');
@@ -160,4 +163,53 @@ test('4. tier2-verify: incremental working-tree & --fast skip receipt, while ful
   const failSum = JSON.parse(failRes.stdout).verifyResults[0]?.failureSummary || '';
   assert.ok(failSum.length > 0 && Buffer.byteLength(failSum, 'utf8') <= 2048);
   assert.match(failSum, /OVERSIZED_|Error:/);
+});
+
+test('5. SCEN-HH-02: explicit file/dir scopes bypass 250-file walkRepoFiles cap and resolve imports', (t) => {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'scen-hh-02-')));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const write = (rel, content) => {
+    const full = path.join(repo, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content);
+  };
+  for (let i = 0; i < 260; i += 1) {
+    write(`src/aaa/pad-${String(i).padStart(3, '0')}.mjs`, `export const pad${i} = ${i};\n`);
+  }
+  const helperSrc = 'export function lateHelper(v) { return v; }\n';
+  const entrySrc = 'import { lateHelper } from "../shared/helper.mjs";\nexport function lateEntry() { return lateHelper(1); }\n';
+  const barrelUseSrc = 'import { barrelOk } from "../barrel";\nexport function useBarrel() { return barrelOk; }\n';
+  write('src/zzz/shared/helper.mjs', helperSrc);
+  write('src/zzz/barrel/index.mjs', 'export const barrelOk = true;\n');
+  write('src/zzz/feature/entry.mjs', entrySrc);
+  write('src/zzz/feature/extra.mjs', 'export const lateExtra = 2;\n');
+  write('src/zzz/feature/use-barrel.mjs', barrelUseSrc);
+  write('src/zzz/feature/entry.test.mjs', 'export function shouldIgnoreTest() {}\n');
+
+  const preWalked = walkRepoFiles(repo, 250);
+  assert.equal(preWalked.length, 250);
+  assert.equal(preWalked.includes('src/zzz/feature/entry.mjs'), false);
+  assert.equal(preWalked.includes('src/zzz/shared/helper.mjs'), false);
+
+  const knownSet = new Set(preWalked);
+  assert.deepEqual(extractImportTargets(entrySrc, 'src/zzz/feature/entry.mjs', repo, knownSet), ['src/zzz/shared/helper.mjs']);
+  assert.deepEqual(extractImportTargets(barrelUseSrc, 'src/zzz/feature/use-barrel.mjs', repo, knownSet), ['src/zzz/barrel/index.mjs']);
+
+  assert.deepEqual(extractScopeReadDependencies(repo, ['src/zzz/feature/entry.mjs'], preWalked), ['src/zzz/shared/helper.mjs']);
+  assert.deepEqual(extractScopeReadDependencies(repo, ['src/zzz/feature'], preWalked), ['src/zzz/barrel/index.mjs', 'src/zzz/shared/helper.mjs']);
+
+  const fileSyms = summarizeScopeSymbols(repo, ['src/zzz/feature/entry.mjs'], 1800, preWalked);
+  assert.match(fileSyms, /export function lateEntry/);
+
+  const dirSyms = summarizeScopeSymbols(repo, ['src/zzz/feature'], 1800, preWalked);
+  assert.match(dirSyms, /export function lateEntry/);
+  assert.match(dirSyms, /export const lateExtra/);
+  assert.doesNotMatch(dirSyms, /shouldIgnoreTest/);
+
+  const impSyms = summarizeImportedSignatures(repo, ['src/zzz/feature/entry.mjs'], 1400, preWalked);
+  assert.match(impSyms, /export function lateHelper/);
+
+  const globSyms = summarizeScopeSymbols(repo, ['src/zzz/feature/ext*.mjs'], 1800, preWalked);
+  assert.match(globSyms, /export const lateExtra/);
+  assert.doesNotMatch(globSyms, /lateEntry/);
 });

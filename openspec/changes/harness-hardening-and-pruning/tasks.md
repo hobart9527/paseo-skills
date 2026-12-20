@@ -2,14 +2,14 @@
 
 ## 1. Wave 1 — Parallel Core & Plugin Foundations (Disjoint)
 
-- [ ] 1.1 T-01 Pre-verify drift sync in merge-ops to eliminate duplicate full Verify on parallel slices
+- [x] 1.1 T-01 Pre-verify drift sync in merge-ops to eliminate duplicate full Verify on parallel slices
   - Depends on: none
   - Write scope: skills/paseo-pipeline/lib/merge-ops.mjs, skills/paseo-pipeline/test/convergence.test.mjs
   - Entry: CLI `node skills/paseo-pipeline/pipeline-run.mjs tier2-ship`
   - Verify with: node --test skills/paseo-pipeline/test/convergence.test.mjs
   - Scenarios: SCEN-HH-01
 
-- [ ] 1.2 T-02 Fix explicit-scope 250-file truncation, isolate NODE_TEST_CONTEXT telemetry, and fix CLI provider-prefix cooldown
+- [x] 1.2 T-02 Fix explicit-scope 250-file truncation, isolate NODE_TEST_CONTEXT telemetry, and fix CLI provider-prefix cooldown
   - Depends on: none
   - Write scope: skills/paseo-pipeline/lib/code-context.mjs, skills/paseo-pipeline/lib/hook-core.mjs, skills/paseo-pipeline/lib/paseo.mjs, skills/paseo-pipeline/test/wave-b-context-verify.test.mjs, skills/paseo-pipeline/test/rw-scope-and-audit.test.mjs, skills/paseo-pipeline/test/tool-output-hook.test.mjs
   - Entry: Module exports in `lib/code-context.mjs`, `lib/hook-core.mjs`, `lib/paseo.mjs`
@@ -25,7 +25,7 @@
 
 ## 2. Wave 2 — Slice Dispatch Hardening & Bash Read Guard Pruning
 
-- [ ] 2.1 T-04 Fix boundNone inheritance, emit single-source nextWave + safe slice cleanup in land-slice, add shift-left SCEN self-check, and prune PreToolUse bash file-read deny & dead role exports
+- [x] 2.1 T-04 Fix boundNone inheritance, emit single-source nextWave + safe slice cleanup in land-slice, add shift-left SCEN self-check, and prune PreToolUse bash file-read deny & dead role exports
   - Depends on: T-01, T-02
   - Write scope: skills/paseo-pipeline/lib/slice-dispatch.mjs, skills/paseo-pipeline/lib/bash-guard.mjs, skills/paseo-pipeline/hooks/tool-guard-hook.mjs, skills/paseo-pipeline/lib/roles.mjs, skills/paseo-pipeline/test/tool-guard-hook.test.mjs, skills/paseo-pipeline/test/harness-v7-plan-a.test.mjs, skills/paseo-pipeline/test/openspec-sdd-ladder.test.mjs, skills/paseo-pipeline/test/pipeline-run.test.mjs
   - Entry: CLI `pipeline-run.mjs dispatch-slice` / `land-slice`, hook `hooks/tool-guard-hook.mjs`, and `lib/roles.mjs`

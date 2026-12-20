@@ -307,6 +307,14 @@ The system SHALL expose late behavior to the assigned task brief.
   assert.equal(landData.taskLedger?.changed, true);
   assert.equal(landData.taskLedger?.committed, true);
   assert.equal(landData.archive?.skippedReason, 'slice-to-feature');
+  assert.deepEqual(landData.nextWave, {
+    change: 'big-change',
+    allChecked: false,
+    ready: ['T-01'],
+    unchecked: ['T-01'],
+    closureOnly: false,
+    cue: 'Next ready tasks: T-01 — dispatch immediately via slice_dispatch without pausing for user input.',
+  });
   const tasksMd = fs.readFileSync(path.join(featWt, 'openspec/changes/big-change/tasks.md'), 'utf8');
   assert.match(tasksMd, /- \[x\] 1\.2 T-02 Late task/);
   assert.match(tasksMd, /- \[ \] 1\.1 T-01 Early task/);
@@ -433,6 +441,91 @@ test('bonus: risky slice into feature defers review to feature close, but defaul
   const mergeBlocked = run(featWt, ['tier2-merge', 'feat/risk', '--base', 'main', '--defer-review', '--json']);
   assert.notEqual(mergeBlocked.status, 0);
   assert.match(mergeBlocked.stderr, /review signoff/i);
+});
+
+test('SCEN-HH-10: bound none reason is inherited cleanly into child slice worktrees without boolean typo', (t) => {
+  const { tmp, repo } = makeRepo(t);
+  const featWt = addWorktree(t, repo, 'feat/none-inherit');
+  assert.equal(run(featWt, ['bind-change', '--none', 'mechanical docs cleanup only', '--json']).status, 0);
+  const d = run(featWt, [
+    'dispatch-slice', 'none-child', '--goal', 'inherit none binding', '--scope', 'src/b.mjs',
+    '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json',
+  ]);
+  assert.equal(d.status, 0, d.stderr + d.stdout);
+  const slice = JSON.parse(d.stdout);
+  const childBinding = readChangeBinding(gitDirOf(slice.worktree));
+  assert.deepEqual(childBinding, { mode: 'none', reason: 'mechanical docs cleanup only' });
+  const dispatchSrc = fs.readFileSync(fileURLToPath(new URL('../lib/slice-dispatch.mjs', import.meta.url)), 'utf8');
+  assert.equal(dispatchSrc.includes('boundNone.reason'), false);
+  assert.equal(dispatchSrc.includes('changeInfo.reason'), true);
+});
+
+test('SCEN-HH-08: landSlice nextWave handles ready, closureOnly, allChecked, and null when unbound', async (t) => {
+  const { landSlice } = await import('../lib/slice-dispatch.mjs');
+  const { tmp, repo } = makeRepo(t);
+  const featWt = addWorktree(t, repo, 'feat/next-wave');
+  write(featWt, 'openspec/changes/wave-change/.openspec.yaml', 'schema: paseo-tier2\ncreated: 2026-12-20\n');
+  write(featWt, 'openspec/changes/wave-change/specs/core/spec.md',
+    '## Purpose\n\nVerify nextWave progression from landSlice.\n\n## ADDED Requirements\n\n### Requirement: Wave\n\nThe system SHALL report next wave.\n\n#### Scenario: SCEN-NW-01 wave\n- **WHEN** a task lands\n- **THEN** nextWave is accurate\n');
+  write(featWt, 'openspec/changes/wave-change/tasks.md', `# Tier 2 Tasks
+
+- [ ] 1.1 T-01 First slice
+  - Depends on: none
+  - Write scope: src/a.mjs
+  - Entry: node src/a.mjs
+  - Verify with: node --test test/a.test.mjs
+  - Scenarios: SCEN-NW-01
+
+- [ ] 1.2 T-02 Final closure and independent review
+  - Depends on: T-01
+  - Write scope: src/b.mjs
+  - Entry: node src/b.mjs
+  - Verify with: node --test test/a.test.mjs
+  - Scenarios: SCEN-NW-01
+`);
+  git(featWt, 'add', 'openspec');
+  git(featWt, 'commit', '-qm', 'add wave change');
+  assert.equal(run(featWt, ['bind-change', 'wave-change', '--json']).status, 0);
+
+  const d1 = run(featWt, ['dispatch-slice', 'nw-t1', '--goal', 'first task', '--scope', 'src/a.mjs', '--task', 'T-01', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
+  assert.equal(d1.status, 0, d1.stderr + d1.stdout);
+  const s1 = JSON.parse(d1.stdout);
+  write(s1.worktree, 'src/a.mjs', 'export const a = () => 1;\n// t1\n');
+  git(s1.worktree, 'add', 'src/a.mjs');
+  git(s1.worktree, 'commit', '-qm', 'feat(nw-t1): update a');
+  const l1 = await landSlice({ branch: 'slice/nw-t1', base: 'feat/next-wave', featureOnly: true, cleanupSlice: true, cwd: featWt });
+  assert.equal(l1.ok, true);
+  assert.equal(l1.cleanup.removedWorktree, true);
+  assert.equal(l1.cleanup.deletedBranch, false);
+  assert.equal(fs.existsSync(s1.worktree), false);
+  assert.ok(git(repo, 'rev-parse', '--verify', 'refs/heads/slice/nw-t1'));
+  assert.deepEqual(l1.nextWave, {
+    change: 'wave-change',
+    allChecked: false,
+    ready: ['T-02'],
+    unchecked: ['T-02'],
+    closureOnly: true,
+    cue: 'Next: T-02 (closure) — proceed immediately to tier2-verify <default> --closure, risk-scan, and anchasi 1+1 review before reporting final result.',
+  });
+
+  const d2 = run(featWt, ['dispatch-slice', 'nw-t2', '--goal', 'closure task', '--scope', 'src/b.mjs', '--task', 'T-02', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
+  assert.equal(d2.status, 0, d2.stderr + d2.stdout);
+  const s2 = JSON.parse(d2.stdout);
+  write(s2.worktree, 'src/b.mjs', 'export const b = () => 22;\n');
+  git(s2.worktree, 'add', 'src/b.mjs');
+  git(s2.worktree, 'commit', '-qm', 'feat(nw-t2): update b');
+  const l2 = await landSlice({ branch: 'slice/nw-t2', base: 'feat/next-wave', featureOnly: true, cleanup: true, cwd: featWt });
+  assert.equal(l2.ok, true);
+  assert.equal(l2.cleanup.removedWorktree, true);
+  assert.equal(l2.cleanup.deletedBranch, false);
+  assert.deepEqual(l2.nextWave, {
+    change: 'wave-change',
+    allChecked: true,
+    ready: [],
+    unchecked: [],
+    closureOnly: false,
+    cue: 'All tasks checked — proceed immediately to tier2-verify <default> --closure, risk-scan, and anchasi 1+1 review before reporting final result.',
+  });
 });
 
 test('SCEN-SDD-03 regression: dispatch-slice --contract-none persists none binding into child slice for verify and land', (t) => {

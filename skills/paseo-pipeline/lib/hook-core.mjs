@@ -288,7 +288,9 @@ export function emitTelemetry(record) {
   try {
     if (['0', 'off', 'false'].includes(String(process.env.PIPELINE_TELEMETRY ?? '').trim().toLowerCase())) return;
     if (!record || typeof record !== 'object') return;
-    const file = process.env.PIPELINE_TELEMETRY_FILE || path.join(process.env.PASEO_HOME || path.join(os.homedir(), '.paseo'), 'harness-metrics.jsonl');
+    const explicitFile = String(process.env.PIPELINE_TELEMETRY_FILE || '').trim();
+    if (!explicitFile && process.env.NODE_TEST_CONTEXT) return;
+    const file = explicitFile || path.join(process.env.PASEO_HOME || path.join(os.homedir(), '.paseo'), 'harness-metrics.jsonl');
     const { cwd, ...rest } = record;
     let repo = rest.repo;
     if (!repo && typeof cwd === 'string' && cwd) {

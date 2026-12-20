@@ -165,9 +165,16 @@ export function readProviderHealth({ home = null } = {}) {
 }
 
 export function isProviderCoolingDown(pair, { home = null, now = Date.now() } = {}) {
-  if (!pair) return false;
-  const rec = readProviderHealth({ home })[pair];
-  return Boolean(rec && typeof rec.cooldownUntil === 'number' && rec.cooldownUntil > now);
+  const key = String(pair || '').trim();
+  if (!key) return false;
+  const health = readProviderHealth({ home });
+  const keys = [key];
+  const slashIdx = key.indexOf('/');
+  if (slashIdx > 0) keys.push(key.slice(0, slashIdx));
+  return keys.some((k) => {
+    const rec = health[k];
+    return Boolean(rec && typeof rec.cooldownUntil === 'number' && rec.cooldownUntil > now);
+  });
 }
 
 export function markProviderUnhealthy(pair, { reason = 'provider_fault', cooldownMs = null, home = null, now = Date.now() } = {}) {

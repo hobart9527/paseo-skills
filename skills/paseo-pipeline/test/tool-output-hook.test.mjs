@@ -320,3 +320,76 @@ test('emitTelemetry writes compact JSONL records and respects PIPELINE_TELEMETRY
   assert.equal(typeof lines[0].ts, 'number');
   assert.ok(lines[0].repo);
 });
+
+test('SCEN-HH-03: emitTelemetry skips default metrics file under NODE_TEST_CONTEXT unless PIPELINE_TELEMETRY_FILE is set', async (t) => {
+  const { root } = setup(t);
+  const { emitTelemetry } = await import('../lib/hook-core.mjs');
+  const fakeHome = path.join(root, 'fake-paseo-home');
+  const defaultFile = path.join(fakeHome, 'harness-metrics.jsonl');
+  const explicitFile = path.join(root, 'explicit-metrics.jsonl');
+  const saved = {
+    NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT,
+    PIPELINE_TELEMETRY_FILE: process.env.PIPELINE_TELEMETRY_FILE,
+    PIPELINE_TELEMETRY: process.env.PIPELINE_TELEMETRY,
+    PASEO_HOME: process.env.PASEO_HOME,
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  process.env.PASEO_HOME = fakeHome;
+  delete process.env.PIPELINE_TELEMETRY;
+  delete process.env.PIPELINE_TELEMETRY_FILE;
+  process.env.NODE_TEST_CONTEXT = 'child-v8';
+
+  emitTelemetry({ event: 'should_skip_default', ok: true, cwd: root });
+  process.env.PIPELINE_TELEMETRY_FILE = '   ';
+  emitTelemetry({ event: 'should_skip_blank', ok: true, cwd: root });
+  assert.equal(fs.existsSync(defaultFile), false);
+
+  process.env.PIPELINE_TELEMETRY_FILE = explicitFile;
+  emitTelemetry({ event: 'explicit_written', ok: true, cwd: root });
+  const explicitLines = fs.readFileSync(explicitFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(explicitLines.length, 1);
+  assert.equal(explicitLines[0].event, 'explicit_written');
+
+  delete process.env.PIPELINE_TELEMETRY_FILE;
+  delete process.env.NODE_TEST_CONTEXT;
+  emitTelemetry({ event: 'prod_written', ok: true, cwd: root });
+  const defaultLines = fs.readFileSync(defaultFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(defaultLines.length, 1);
+  assert.equal(defaultLines[0].event, 'prod_written');
+});
+
+test('SCEN-HH-04: isProviderCoolingDown matches exact pair and bare provider prefix', async (t) => {
+  const { root } = setup(t);
+  const { isProviderCoolingDown, markProviderUnhealthy, providerHealthPath } = await import('../lib/paseo.mjs');
+  const prevHealthEnv = process.env.PIPELINE_PROVIDER_HEALTH_FILE;
+  t.after(() => {
+    if (prevHealthEnv === undefined) delete process.env.PIPELINE_PROVIDER_HEALTH_FILE;
+    else process.env.PIPELINE_PROVIDER_HEALTH_FILE = prevHealthEnv;
+  });
+  delete process.env.PIPELINE_PROVIDER_HEALTH_FILE;
+
+  const fakeHome = path.join(root, 'paseo-health-home');
+  const now = 1_700_000_000_000;
+
+  markProviderUnhealthy('codex/gpt', { home: fakeHome, now, cooldownMs: 60_000, reason: '429 rate limit' });
+  assert.equal(isProviderCoolingDown('codex/gpt', { home: fakeHome, now }), true);
+  assert.equal(isProviderCoolingDown('codex/other', { home: fakeHome, now }), false);
+  assert.equal(isProviderCoolingDown('codex/gpt', { home: fakeHome, now: now + 60_001 }), false);
+
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.writeFileSync(providerHealthPath(fakeHome), JSON.stringify({
+    codex: { cooldownUntil: now + 120_000, reason: 'quota reached' },
+  }));
+  assert.equal(isProviderCoolingDown('codex/gpt', { home: fakeHome, now }), true);
+  assert.equal(isProviderCoolingDown('codex', { home: fakeHome, now }), true);
+  assert.equal(isProviderCoolingDown('claude/opus', { home: fakeHome, now }), false);
+  assert.equal(isProviderCoolingDown('codex/gpt', { home: fakeHome, now: now + 120_001 }), false);
+  assert.equal(isProviderCoolingDown('', { home: fakeHome, now }), false);
+  assert.equal(isProviderCoolingDown(null, { home: fakeHome, now }), false);
+});
