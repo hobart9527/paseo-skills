@@ -18,7 +18,7 @@
 
 ## 2. Wave 2 — Reviewer SDD Injection, Plugin Silent-Empty Breaker & ADR-0016 Docs
 
-- [ ] 2.1 T-03 Inject bound OpenSpec SCEN/Invariants into `brief.mjs tier2-review`, add silent-empty-exit cooldown & `contractNone`/`boundChange` to plugin, and record ADR-0016 + updated authority docs
+- [x] 2.1 T-03 Inject bound OpenSpec SCEN/Invariants into `brief.mjs tier2-review`, add silent-empty-exit cooldown & `contractNone`/`boundChange` to plugin, and record ADR-0016 + updated authority docs (`55533b0`)
   - Depends on: T-02
   - Write scope: skills/paseo-pipeline/brief.mjs, skills/paseo-pipeline/plugin/server/watchdog.ts, skills/paseo-pipeline/plugin/server/tools.ts, skills/paseo-pipeline/test/plugin-control-plane.test.mjs, skills/paseo-pipeline/test/convergence.test.mjs, docs/adr/0016-tier2-progressive-sdd-ladder-and-plugin-closure.md, docs/adr/README.md, docs/tier2-contract.md, docs/tier2-reviewer-brief.md, skills/paseo-pipeline/SKILL.md
   - Entry: CLI `node skills/paseo-pipeline/brief.mjs tier2-review` & Paseo plugin `skills/paseo-pipeline/plugin`
