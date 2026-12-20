@@ -1,6 +1,7 @@
 // Atomic 1-call Tier 2 micro-slice dispatch & landing (single default concurrent track).
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { runGit, repoTopLevel, primaryWorktree, defaultBranchOf, listWorktreesMaybe, gitDirOf, resolveCommit, detectWorktreeOverlaps } from './git.mjs';
 import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard, readTaskGuard, isPathWithinScopes, pathsOverlap, emitTelemetry } from './hook-core.mjs';
 import { IMPLEMENTER_ROLES } from './roles.mjs';
@@ -9,7 +10,7 @@ import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, extrac
 import { ensureLocalWorkspace, dispatchPaseoAgent, archiveLocalWorkspaceForPath } from './paseo.mjs';
 import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
 import { isTestPath, isDocPath, filterDirtyPorcelain } from './paths.mjs';
-import { findOpenSpecChange, validateOpenSpecChange, readOpenSpecContract, readChangeBinding, writeChangeBinding, checkContractStructure, markTaskCompleted, parseTier2Tasks, computeSpecHash, checkSpecIntegrity, scanScenarios } from './openspec.mjs';
+import { findOpenSpecChange, validateOpenSpecChange, readOpenSpecContract, readChangeBinding, writeChangeBinding, checkContractStructure, markTaskCompleted, parseTier2Tasks, computeSpecHash, checkSpecIntegrity, scanScenarios, readProjectConstitution } from './openspec.mjs';
 
 const VALID_ROLES = new Set([...IMPLEMENTER_ROLES, 'ceshi']);
 const VALID_SLUG = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
@@ -55,6 +56,7 @@ function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scop
   const preWalked = scopes.length ? walkRepoFiles(repoRoot, 250) : null;
   const scopeOutline = scopes.length ? summarizeScopeSymbols(repoRoot, scopes, 1400, preWalked) : '';
   const importedSigs = scopes.length ? summarizeImportedSignatures(repoRoot, scopes, 1200, preWalked) : '';
+  const constitution = readProjectConstitution(repoRoot, 2000);
   return [
     `# Tier 2 Slice: ${slug}`, '', `## Goal`, goal, '',
     `## Frozen Slice Contract`, `- Branch: \`${branch}\` (base: \`${baseBranch}\`)`,
@@ -73,6 +75,7 @@ function buildSliceBrief({ slug, goal, role = 'gongbu', branch, baseBranch, scop
     ...(repoMap ? ['', '## Living Repo Map', repoMap] : []),
     ...(scopeOutline ? ['', '## Scope Symbol Outline', scopeOutline] : []),
     ...(importedSigs ? ['', '## 1-Hop Imported Callee Signatures', importedSigs] : []),
+    ...(constitution ? ['', '## Project Domain Constitution', constitution] : []),
   ].join('\n');
 }
 
@@ -156,7 +159,10 @@ export function dispatchSlice({
     }
     const validated = validateOpenSpecChange({ cwd: root, name: changeInfo.name });
     if (!validated.ok) {
-      return { ok: false, code: 44, stage: 'openspec', error: `OpenSpec validate --strict failed for ${changeInfo.name}: ${validated.error}` };
+      const loose = spawnSync('openspec', ['validate', changeInfo.name], { cwd: root, encoding: 'utf8', timeout: 60_000 });
+      if (loose.error || loose.status !== 0) {
+        return { ok: false, code: 44, stage: 'openspec', error: `OpenSpec validate --strict failed for ${changeInfo.name}: ${validated.error}` };
+      }
     }
     const contract = readOpenSpecContract({ dir: changeInfo.dir, task: taskId });
     if (contract.error) return { ok: false, code: 2, stage: 'openspec', error: contract.error };

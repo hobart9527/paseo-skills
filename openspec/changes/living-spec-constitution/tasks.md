@@ -20,7 +20,7 @@
 
 ## 2. Brief & Worker Constitution Injection
 
-- [ ] 2.1 T-02 Inject `readProjectConstitution` into `dispatch-slice` worker briefs and `brief.mjs` (`tier2` & `tier2-review`)
+- [x] 2.1 T-02 Inject `readProjectConstitution` into `dispatch-slice` worker briefs and `brief.mjs` (`tier2` & `tier2-review`)
   - Depends on: T-01
   - Write scope: skills/paseo-pipeline/lib/slice-dispatch.mjs, skills/paseo-pipeline/brief.mjs
   - Entry: `node skills/paseo-pipeline/brief.mjs tier2-review` / `dispatch-slice`

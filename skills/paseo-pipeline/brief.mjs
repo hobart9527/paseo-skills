@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gitMaybe, gitDirOf, primaryWorktree } from './lib/git.mjs';
 import { argValue, positionalArgs, isMain } from './lib/cli.mjs';
-import { findOpenSpecChange, parseTier2Tasks, readOpenSpecContract } from './lib/openspec.mjs';
+import { findOpenSpecChange, parseTier2Tasks, readOpenSpecContract, readProjectConstitution } from './lib/openspec.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
@@ -185,6 +185,11 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
       ...(symMap ? ['', '### Cited File Symbol Index', symMap] : []),
       ...(diffStat ? ['', `### Branch Diff Stat (${base.slice(0, 7)})`, diffStat.split(/\r?\n/).slice(0, 25).join('\n')] : []),
     ]);
+  }
+
+  if (role === 'tier2' || role === 'tier2-review') {
+    const constitution = readProjectConstitution(repo, 2000) || (primaryRoot ? readProjectConstitution(primaryRoot, 2000) : '');
+    if (constitution) appendSection(['## Project Domain Constitution', constitution]);
   }
 
   if (MODEL_ID_RE.test(prompt)) return fail('[brief] refusing to emit a concrete model id; resolve profiles with list_profiles', 1);
