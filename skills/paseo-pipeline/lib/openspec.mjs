@@ -464,6 +464,124 @@ export function readOpenSpecContract({ dir, task = null, maxBytes = 8000 } = {})
   };
 }
 
+function capUtf8(text, maxBytes) {
+  const value = String(text ?? '');
+  if (!Number.isFinite(maxBytes) || maxBytes < 0) return value;
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+  let out = '';
+  let bytes = 0;
+  for (const ch of value) {
+    const n = Buffer.byteLength(ch, 'utf8');
+    if (bytes + n > maxBytes) break;
+    out += ch;
+    bytes += n;
+  }
+  return out.trimEnd();
+}
+
+function extractPurposeSummary(text) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    if (/^##\s+Purpose\b/i.test(lines[i])) {
+      const body = [];
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (/^#{1,2}\s/.test(lines[j])) break;
+        body.push(lines[j]);
+      }
+      const summary = body.join(' ').replace(/\s+/g, ' ').trim();
+      if (summary) return summary;
+    }
+  }
+  for (const line of lines) {
+    const m = line.match(/^\s*(?:[-*]\s*)?(?:\*\*)?Purpose(?:\*\*)?\s*:\s*(.+)$/i);
+    if (m && m[1].trim()) return m[1].trim();
+  }
+  return '';
+}
+
+export function listExistingCapabilities(repoRoot, { maxBytes = 2400 } = {}) {
+  const root = repoRoot || process.cwd();
+  const specsRoot = path.join(root, 'openspec', 'specs');
+  const files = walkMarkdown(specsRoot).filter((f) => path.basename(f) === 'spec.md');
+  const caps = [];
+  for (const file of files) {
+    const relDir = path.relative(specsRoot, path.dirname(file)).split(path.sep).join('/');
+    if (!relDir || relDir.startsWith('..')) continue;
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    caps.push({
+      id: relDir,
+      relPath: path.relative(root, file).split(path.sep).join('/'),
+      purpose: extractPurposeSummary(text),
+    });
+  }
+  caps.sort((a, b) => a.id.localeCompare(b.id));
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return caps;
+  if (Buffer.byteLength(JSON.stringify(caps), 'utf8') <= maxBytes) return caps;
+  const out = [];
+  let remaining = maxBytes - 2;
+  for (const cap of caps) {
+    const base = { ...cap, purpose: '' };
+    const baseBytes = Buffer.byteLength(JSON.stringify(base), 'utf8') + 1;
+    if (remaining < baseBytes) break;
+    remaining -= baseBytes;
+    const fullBytes = Buffer.byteLength(JSON.stringify(cap), 'utf8') - Buffer.byteLength(JSON.stringify(base), 'utf8');
+    if (fullBytes <= remaining) {
+      out.push(cap);
+      remaining -= fullBytes;
+      continue;
+    }
+    const encodedBase = Buffer.byteLength(JSON.stringify(base), 'utf8');
+    let trimmed = '';
+    let trimmedBytes = 0;
+    for (const ch of cap.purpose) {
+      const candidate = { ...cap, purpose: trimmed + ch };
+      const extra = Buffer.byteLength(JSON.stringify(candidate), 'utf8') - encodedBase;
+      if (extra > remaining) break;
+      trimmed += ch;
+      trimmedBytes = extra;
+    }
+    out.push({ ...cap, purpose: trimmed });
+    remaining -= trimmedBytes;
+  }
+  return out;
+}
+
+function extractYamlTopLevelSection(lines, key) {
+  const re = new RegExp(`^${key}\\s*:\\s*(.*)$`);
+  const blocks = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(re);
+    if (!m) continue;
+    const collected = [];
+    const inline = m[1].trim();
+    if (inline && !/^[|>][-+]?\d*$/.test(inline)) collected.push(inline);
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const line = lines[j];
+      if (/^[A-Za-z0-9_][A-Za-z0-9_.-]*\s*:/.test(line) || /^---\s*$/.test(line)) break;
+      collected.push(line);
+    }
+    let body = collected.join('\n').replace(/^\n+/, '').trimEnd();
+    if (!body.trim()) continue;
+    blocks.push(`${key}:\n${body}`);
+  }
+  return blocks.join('\n');
+}
+
+export function readProjectConstitution(repoRoot, maxBytes = 2000) {
+  const root = repoRoot || process.cwd();
+  let raw;
+  try { raw = fs.readFileSync(path.join(root, 'openspec', 'config.yaml'), 'utf8'); } catch { return ''; }
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  const sections = ['context', 'rules']
+    .map((key) => extractYamlTopLevelSection(lines, key))
+    .filter(Boolean);
+  const text = sections.join('\n').trim();
+  if (!text) return '';
+  const capped = capUtf8(text, maxBytes).trim();
+  return capped;
+}
+
 export function markTaskCompleted({ dir, task, sha = null } = {}) {
   if (!dir || !task) return { ok: false, changed: false, error: 'missing change dir or task id' };
   const tasksPath = path.join(dir, 'tasks.md');

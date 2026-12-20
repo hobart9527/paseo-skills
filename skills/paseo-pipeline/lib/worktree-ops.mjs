@@ -7,6 +7,7 @@ import { parseOptions, emitOut } from './cli.mjs';
 import { runGit, primaryWorktree, commonGitDir, repoTopLevel, defaultBranchOf, porcelainRaw } from './git.mjs';
 import { realOrResolved, existingAncestor, walkFiles } from './paths.mjs';
 import { loadHarnessConfig } from './harness-config.mjs';
+import { listExistingCapabilities, readProjectConstitution } from './openspec.mjs';
 
 export const HOME = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export class CliFail extends Error { constructor(m, code = 2) { super(m); this.code = code; } }
@@ -63,8 +64,10 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
   if (parsed.positional.length !== 1) fail('prepare-author needs <change-dir>');
   const schema = parsed.options.schema || 'paseo-tier2';
   if (schema !== 'paseo-tier2') fail(`prepare-author only supports lean schema "paseo-tier2", got "${schema}"`);
-  const [dir, change] = [path.resolve(parsed.positional[0]), path.basename(path.resolve(parsed.positional[0]))];
-  const root = repoTopLevel(parsed.options.repo ? path.resolve(parsed.options.repo) : existingAncestor(dir));
+  const repoArg = parsed.options.repo ? realOrResolved(path.resolve(parsed.options.repo)) : null;
+  const resolvedDir = path.resolve(repoArg || process.cwd(), parsed.positional[0]);
+  const [dir, change] = [realOrResolved(resolvedDir), path.basename(resolvedDir)];
+  const root = repoTopLevel(repoArg || existingAncestor(dir));
   if (!root) fail('prepare-author must run inside a git repository', 3);
 
   fs.mkdirSync(dir, { recursive: true });
@@ -105,12 +108,32 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
     }
   }
 
+  const existingCapabilities = listExistingCapabilities(root);
+  const constitution = readProjectConstitution(root, 2000);
   const factsPath = path.join(dir, 'baseline-facts.md');
   if (!fs.existsSync(factsPath)) {
-    fs.writeFileSync(factsPath, `# Baseline Facts\n\n- Generated: ${new Date().toISOString()} | Change: \`${change}\` | Branch: \`${branch}\` | HEAD: \`${head.slice(0, 12)}\` | Dirty: ${dirtyCount}\n\n## Verified Code Facts\n\n## Affected Existing Tests\n`);
+    const lines = [
+      '# Baseline Facts',
+      '',
+      `- Generated: ${new Date().toISOString()} | Change: \`${change}\` | Branch: \`${branch}\` | HEAD: \`${head.slice(0, 12)}\` | Dirty: ${dirtyCount}`,
+      '',
+      '## Existing Capabilities',
+      '',
+    ];
+    if (existingCapabilities.length) {
+      lines.push('Reuse existing capabilities via `MODIFIED` or `REMOVED` deltas instead of duplicating them.', '');
+      for (const cap of existingCapabilities) {
+        lines.push(`- \`${cap.id}\` (${cap.relPath}): ${cap.purpose || '(no purpose summary)'}`);
+      }
+    } else {
+      lines.push('- None found under `openspec/specs/`.');
+    }
+    lines.push('', '## Verified Code Facts', '', '## Affected Existing Tests');
+    if (constitution) lines.push('', '## Project Domain Constitution', '', constitution);
+    fs.writeFileSync(factsPath, `${lines.join('\n')}\n`);
   }
 
-  const payload = { change, changeDir: dir, schema, repo: root, head, branch, dirtyCount, base: baseCand, ...(hydration ? { hydration } : {}), baselineFactsPath: factsPath, ...(repoMapPath ? { repoMapPath } : {}), ...(scaffolded.length ? { scaffolded } : {}) };
+  const payload = { change, changeDir: dir, schema, repo: root, head, branch, dirtyCount, base: baseCand, ...(hydration ? { hydration } : {}), baselineFactsPath: factsPath, existingCapabilities, hasConstitution: Boolean(constitution), ...(repoMapPath ? { repoMapPath } : {}), ...(scaffolded.length ? { scaffolded } : {}) };
   if (!quiet) emitOut(parsed.options.json, payload, () => {
     console.log(`[prepare-author] ${change} (${schema}) @ ${head.slice(0, 7)} (${branch}, dirty=${dirtyCount})\n- baseline-facts: ${factsPath}`);
     if (scaffolded.length) console.log(`- scaffolded: ${scaffolded.join(', ')}`);
