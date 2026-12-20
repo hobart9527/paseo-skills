@@ -505,7 +505,7 @@ test('SCEN-SDD-08: silent empty exit fails slice, cools provider 5m, and notifie
   );
 
   assert.equal(enqueued, 0);
-  assert.deepEqual(timelineCalls, [{ direction: 'tail', limit: 6 }]);
+  assert.deepEqual(timelineCalls, [{ direction: 'tail', limit: 20 }]);
   const health = cfgMod.readProviderHealth(home);
   assert.equal(health['claude/flash'].reason, 'silent_empty_exit');
   const remaining = health['claude/flash'].cooldownUntil - Date.now();

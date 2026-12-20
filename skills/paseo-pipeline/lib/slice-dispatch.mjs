@@ -228,7 +228,7 @@ export function dispatchSlice({
   const childGitDir = gitDirOf(worktreePath);
   const baseWt = listWorktreesMaybe(originRoot).find((w) => !w.prunable && w.branch === baseBranch);
   const parentBinding = readChangeBinding(gitDirOf(root)) || (baseWt?.path ? readChangeBinding(gitDirOf(baseWt.path)) : null);
-  const bindingToInherit = parentBinding || (openSpec ? { mode: 'openspec', change: openSpec.name } : (boundNone ? { mode: 'none', reason: boundNone.reason } : null));
+  const bindingToInherit = parentBinding || (openSpec ? { mode: 'openspec', change: openSpec.name } : (contractNoneReason ? { mode: 'none', reason: contractNoneReason } : (boundNone ? { mode: 'none', reason: boundNone.reason } : null)));
   if (bindingToInherit) writeChangeBinding(childGitDir, bindingToInherit);
   const guardPath = writeTaskGuard(childGitDir, { taskId: `slice:${cleanSlug}`, role: chosenRole, task: taskId, change: openSpec?.name || (boundNone ? null : cleanSlug), scopes, readScopes, immutablePaths: [] });
   if (prepareOnly) {

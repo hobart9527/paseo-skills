@@ -286,7 +286,7 @@ The system SHALL satisfy ${name}.
 
   // Specs >8KB must not truncate late scenarios in reviewer brief
   const pad = 'Detailed behavioral rule context for reviewer audit.\n'.repeat(180);
-  fs.appendFileSync(path.join(wt, 'openspec/changes/demo/specs/demo/spec.md'), `\n${pad}\n#### Scenario: SCEN-DEMO-LATE late scenario\n- **WHEN** spec exceeds 8000 bytes\n- **THEN** full late scenario body remains intact without truncation\n`);
+  fs.appendFileSync(path.join(wt, 'openspec/changes/demo/specs/core/spec.md'), `\n${pad}\n#### Scenario: SCEN-DEMO-LATE late scenario\n- **WHEN** spec exceeds 8000 bytes\n- **THEN** full late scenario body remains intact without truncation\n`);
   git(wt, 'commit', '-qam', 'expand spec past 8KB');
   const large = runBrief();
   assert.equal(large.status, 0, large.stderr + large.stdout);
