@@ -177,13 +177,26 @@ export function evaluateWriteBoundary({
     return { reasonCode: 'hanlin_outside_openspec', reason: `${prefix} Author role (hanlin) may only edit under openspec/; blocked: ${rel}` };
   }
   const guard = readTaskGuard(gitDir);
-  if (!guard) return null;
+  if (!guard) {
+    if (gitDir) {
+      const binding = readJsonObject(path.join(gitDir, 'paseo-change-binding.json'));
+      const normRel = normalizeRelPath(rel);
+      if (binding?.mode === 'openspec' && normRel && normRel !== 'openspec' && !normRel.startsWith('openspec/')) {
+        return {
+          reasonCode: 'orchestrator_direct_code_edit',
+          reason: `${prefix} Orchestrator cannot directly edit non-spec path (${normRel}) on bound Tier 2-Spec feature worktree (${binding.change || 'openspec'}). Dispatch a slice via slice_dispatch (\`ceshi\` for tests, \`gongbu\`/\`gaogong\`/\`jiangzuo\` for implementation).`,
+        };
+      }
+    }
+    return null;
+  }
   if (guard.readOnly === true) {
     return { reasonCode: 'readonly_role_write', reason: `${prefix} Read-only guarded workspace (${guard.role || 'observer'}) cannot edit files: ${rel}` };
   }
   if (checkCallerInWt && typeof callerCwd === 'string' && callerCwd && !isInside(root, realOr(callerCwd))) return null;
-  if (Array.isArray(guard.immutablePaths) && guard.immutablePaths.includes(rel)) {
-    return { reasonCode: 'immutable_path_write', reason: `${prefix} Immutable test path cannot be edited: ${rel}` };
+  const normRel = normalizeRelPath(rel);
+  if (Array.isArray(guard.immutablePaths) && guard.immutablePaths.some((p) => pathsOverlap(normRel, p))) {
+    return { reasonCode: 'immutable_path_write', reason: `${prefix} Immutable test path cannot be edited: ${normRel}` };
   }
   if (guard.change && (rel === `openspec/changes/${guard.change}` || rel.startsWith(`openspec/changes/${guard.change}/`))) {
     return { reasonCode: 'frozen_contract_edit', reason: `${prefix} Frozen OpenSpec contract is read-only for worker ${guard.taskId || ''}: ${rel}` };

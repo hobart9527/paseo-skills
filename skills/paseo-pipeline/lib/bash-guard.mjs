@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { realOr, inspectWorktreeAt, primaryRootFromGitDir, readTaskGuard, detectPipelineAgentRole, evaluateWriteBoundary } from './hook-core.mjs';
+import { realOr, inspectWorktreeAt, primaryRootFromGitDir, readTaskGuard, readJsonObject, detectPipelineAgentRole, evaluateWriteBoundary } from './hook-core.mjs';
 
 const TMP_BASES = new Set([realOr(os.tmpdir()), '/tmp', '/private/tmp']);
 const DESTRUCTIVE_GIT_RE = /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|apply\b|checkout\s+--|restore\b)/;
@@ -187,9 +187,11 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
 
   const info = hookCwd ? inspectWorktreeAt(hookCwd) : null;
   const guard = info?.isLinked ? readTaskGuard(info.gitDir) : null;
+  const binding = info?.isLinked && !guard ? readJsonObject(path.join(info.gitDir, 'paseo-change-binding.json')) : null;
+  const isBoundSpecOrchestrator = Boolean(!guard && binding?.mode === 'openspec');
   const agentRole = detectPipelineAgentRole([primaryRootFromGitDir(info?.gitDir), hookCwd, info?.wtRoot]);
   const roRole = agentRole === 'anchasi' || agentRole === 'chanpin' ? agentRole : null;
-  if (!roRole && agentRole !== 'hanlin' && !guard) return null;
+  if (!roRole && agentRole !== 'hanlin' && !guard && !isBoundSpecOrchestrator) return null;
 
   const wtRoot = info?.wtRoot;
   if (guard?.readOnly === true || roRole) {
@@ -200,6 +202,9 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
   }
   if (agentRole === 'hanlin' && (DESTRUCTIVE_GIT_RE.test(unquoted) || /(?:^|[;&|(\s])(?:perl\s+-[^\s]*i\b|truncate\b|patch\b)/.test(unquoted))) {
     return { reasonCode: 'hanlin_outside_openspec', reason: '[tool-guard] Author role (hanlin) may only modify files under openspec/; mutating command blocked.' };
+  }
+  if (isBoundSpecOrchestrator && (DESTRUCTIVE_GIT_RE.test(unquoted) || /(?:^|[;&|(\s])(?:perl\s+-[^\s]*i\b|truncate\b|patch\b)/.test(unquoted))) {
+    return { reasonCode: 'orchestrator_direct_code_edit', reason: '[tool-guard] Orchestrator cannot run destructive or inline-mutating shell commands on a bound Tier 2-Spec feature worktree. Dispatch a slice via slice_dispatch.' };
   }
   if (guard && WORKER_DESTRUCTIVE_GIT_RE.test(unquoted)) {
     return { reasonCode: 'task_destructive_git', reason: `[tool-guard] Guarded task worker (${guard.taskId || 'task'}) cannot run destructive git push/reset/clean.` };
@@ -212,6 +217,7 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     const { hasOp, targets } = collectCommandTargets(seg, unqSeg);
     if (hasOp && !targets.length) {
       if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: '[tool-guard] Author role (hanlin) may only modify files under openspec/.' };
+      if (isBoundSpecOrchestrator) return { reasonCode: 'orchestrator_direct_code_edit', reason: '[tool-guard] Orchestrator cannot run unparsed mutating shell commands on a bound Tier 2-Spec feature worktree. Dispatch a slice via slice_dispatch.' };
       if (guard?.scopes?.length) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Unparsed mutating shell command blocked under ${guard.taskId || 'task'} Write scope guard.` };
     }
     for (const raw of targets) writeTargets.push({ raw, op: isPureRmSeg ? 'rm' : 'write' });
@@ -224,6 +230,7 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     const rel = path.relative(wtRoot, abs).split(path.sep).join('/');
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
       if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: `[tool-guard] Author role (hanlin) may only modify files under openspec/; blocked: ${raw}` };
+      if (isBoundSpecOrchestrator) return { reasonCode: 'orchestrator_direct_code_edit', reason: `[tool-guard] Orchestrator cannot modify paths outside openspec/ on a bound Tier 2-Spec feature worktree; blocked: ${raw}. Dispatch a slice via slice_dispatch.` };
       if (guard?.scopes?.length) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Shell write to ${raw} escapes ${guard.taskId || 'task'} worktree/Write scope` };
       continue;
     }
@@ -295,6 +302,20 @@ export function assessSliceMergeBypass(command, hookCwd = null) {
       return {
         reasonCode: 'slice_merge_bypass',
         reason: `[tool-guard] Bare \`git merge\` targeting guarded slice branch ${branch} bypasses slice landing gates. Use slice_land or run \`pipeline-run.mjs land-slice ${branch}\` instead.`,
+      };
+    }
+  }
+  return null;
+}
+
+export function assessAiHumanAccept(command) {
+  if (typeof command !== 'string' || !command.trim()) return null;
+  for (const seg of splitSegments(stripHeredocBodies(command), { splitAll: true })) {
+    if (!/\brecord-review\b/i.test(seg)) continue;
+    if (/(?:--verdict(?:=|\s+)|['"\s])HUMAN_ACCEPT\b/i.test(seg) || /\bhuman-accept\b/i.test(seg)) {
+      return {
+        reasonCode: 'ai_human_accept_forbidden',
+        reason: '[tool-guard] AI agents cannot self-sign HUMAN_ACCEPT review verdicts. Escalate unresolved blockers verbatim to the human to run record-review from an interactive terminal.',
       };
     }
   }

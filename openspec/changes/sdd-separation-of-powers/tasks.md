@@ -25,7 +25,7 @@
   - Verify with: `node --test skills/paseo-pipeline/test/sdd-separation-of-powers.test.mjs skills/paseo-pipeline/test/openspec-sdd-ladder.test.mjs skills/paseo-pipeline/test/rw-scope-and-audit.test.mjs`
   - Scenarios: SCEN-SOP-02, SCEN-SOP-03
 
-- [ ] 1.3 T-03 Enforce orchestrator direct-edit lock and block AI self-signed `HUMAN_ACCEPT`
+- [x] 1.3 T-03 Enforce orchestrator direct-edit lock and block AI self-signed `HUMAN_ACCEPT`
   - Depends on: T-01
   - Write scope: skills/paseo-pipeline/lib/review-record.mjs, skills/paseo-pipeline/lib/hook-core.mjs, skills/paseo-pipeline/lib/bash-guard.mjs, skills/paseo-pipeline/hooks/tool-guard-hook.mjs
   - Entry: `skills/paseo-pipeline/hooks/tool-guard-hook.mjs` / `pipeline-run.mjs record-review`
