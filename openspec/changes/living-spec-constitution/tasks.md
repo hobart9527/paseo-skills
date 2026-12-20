@@ -29,7 +29,7 @@
 
 ## 3. Schema/Template Guidance, Dogfood Constitution & Docs
 
-- [ ] 3.1 T-03 Update `paseo-tier2` schema/template, add `openspec/config.yaml`, and sync `docs/tier2-contract.md` and `SKILL.md`
+- [x] 3.1 T-03 Update `paseo-tier2` schema/template, add `openspec/config.yaml`, and sync `docs/tier2-contract.md` and `SKILL.md`
   - Depends on: T-01
   - Write scope: skills/paseo-pipeline/openspec-schema-tier2/schema.yaml, skills/paseo-pipeline/openspec-schema-tier2/templates/spec.md, openspec/config.yaml, docs/tier2-contract.md, skills/paseo-pipeline/SKILL.md
   - Entry: `openspec schema validate paseo-tier2`
