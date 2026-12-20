@@ -354,13 +354,23 @@ export function readTaskGuard(gitDir: string | null | undefined): TaskGuardData 
   return readJsonObject<TaskGuardData>(path.join(gitDir, "paseo-task-guard.json"));
 }
 
-export function readBoundChange(gitDir: string | null | undefined): { mode: "openspec" | "none"; change: string | null; reason: string } | null {
+export function readBoundChange(gitDir: string | null | undefined): {
+  mode: "openspec" | "none";
+  change: string | null;
+  reason: string;
+  specFrozen?: boolean;
+  immutableTests?: string[];
+} | null {
   if (!gitDir) return null;
   const parsed = readJsonObject<Record<string, unknown>>(path.join(gitDir, "paseo-change-binding.json"));
   if (!parsed) return null;
   if (parsed.mode === "none") return { mode: "none", change: null, reason: String(parsed.reason || "") };
   if (parsed.mode === "openspec" && typeof parsed.change === "string" && parsed.change.trim()) {
-    return { mode: "openspec", change: parsed.change.trim(), reason: "" };
+    const specFrozen = typeof parsed.specHash === "string" && parsed.specHash.trim().length > 0;
+    const immutableTests = Array.isArray(parsed.immutableTests)
+      ? parsed.immutableTests.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+      : [];
+    return { mode: "openspec", change: parsed.change.trim(), reason: "", specFrozen, immutableTests };
   }
   return null;
 }

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { findOpenSpecChange, readChangeBinding, visibleLines, scanScenarios, checkContractStructure } from '../lib/openspec.mjs';
+import { findOpenSpecChange, readChangeBinding, writeChangeBinding, visibleLines, scanScenarios, checkContractStructure } from '../lib/openspec.mjs';
 
 const script = fileURLToPath(new URL('../pipeline-run.mjs', import.meta.url));
 const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
@@ -86,15 +86,24 @@ test('SCEN-SDD-02: branch binding resolves ambiguous changes and inherits into c
   assert.equal(bind.status, 0, bind.stderr + bind.stdout);
   const bound = readChangeBinding(gitDirOf(featWt));
   assert.deepEqual({ mode: bound.mode, change: bound.change }, { mode: 'openspec', change: 'change-a' });
+  assert.match(bound.specHash, /^[a-f0-9]{64}$/);
+  assert.deepEqual(bound.immutableTests, []);
   const found = findOpenSpecChange({ cwd: featWt, base: 'main' });
   assert.equal(found.name, 'change-a');
   assert.equal(found.source, 'binding');
+
+  // Seed landed immutable Red test so implementer dispatch is unlocked
+  writeChangeBinding(gitDirOf(featWt), { ...bound, immutableTests: ['test/a.test.mjs'] });
 
   const d1 = run(featWt, ['dispatch-slice', 'bind-s1', '--goal', 'implement change-a', '--scope', 'src/a.mjs', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
   assert.equal(d1.status, 0, d1.stderr + d1.stdout);
   const slice1 = JSON.parse(d1.stdout);
   assert.equal(slice1.change, 'change-a');
-  assert.deepEqual(readChangeBinding(gitDirOf(slice1.worktree)), { mode: 'openspec', change: 'change-a' });
+  const childBound = readChangeBinding(gitDirOf(slice1.worktree));
+  assert.deepEqual(
+    { mode: childBound.mode, change: childBound.change, specHash: childBound.specHash, immutableTests: childBound.immutableTests },
+    { mode: 'openspec', change: 'change-a', specHash: bound.specHash, immutableTests: ['test/a.test.mjs'] },
+  );
 
   const override = findOpenSpecChange({ cwd: featWt, base: 'main', change: 'change-b' });
   assert.equal(override.name, 'change-b');
@@ -286,6 +295,8 @@ The system SHALL expose late behavior to the assigned task brief.
   git(featWt, 'add', 'openspec');
   git(featWt, 'commit', '-qm', 'add large contract');
   assert.equal(run(featWt, ['bind-change', 'big-change', '--json']).status, 0);
+  const bigBind = readChangeBinding(gitDirOf(featWt));
+  writeChangeBinding(gitDirOf(featWt), { ...bigBind, immutableTests: ['test/a.test.mjs'] });
 
   const d = run(featWt, ['dispatch-slice', 'big-t2', '--goal', 'implement T-02', '--scope', 'src/b.mjs', '--change', 'big-change', '--task', 'T-02', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
   assert.equal(d.status, 0, d.stderr + d.stdout);
@@ -367,10 +378,12 @@ The system SHALL check closure completeness.
   - Verify with: node --test
   - Scenarios: SCEN-CL-02
 `);
-  write(featWt, 'test/a.test.mjs', fs.readFileSync(path.join(featWt, 'test/a.test.mjs'), 'utf8') + '// SCEN-CL-01\n');
-  git(featWt, 'add', 'openspec', 'test');
+  git(featWt, 'add', 'openspec');
   git(featWt, 'commit', '-qm', 'add closure fixture');
   assert.equal(run(featWt, ['bind-change', 'closure-change', '--json']).status, 0);
+  write(featWt, 'test/a.test.mjs', fs.readFileSync(path.join(featWt, 'test/a.test.mjs'), 'utf8') + '// SCEN-CL-01\n');
+  git(featWt, 'add', 'test');
+  git(featWt, 'commit', '-qm', 'add partial SCEN trace');
 
   const v = run(featWt, ['tier2-verify', 'main', '--verify', 'node --test test/a.test.mjs', '--closure', '--json']);
   assert.equal(v.status, 1, v.stderr + v.stdout);
@@ -378,7 +391,9 @@ The system SHALL check closure completeness.
   assert.equal(vData.verdict, 'FAIL');
   assert.equal(vData.specClosure.ok, false);
   assert.deepEqual(vData.specClosure.uncheckedTasks, ['T-02']);
+  assert.deepEqual(vData.specClosure.untracedScenarios, ['SCEN-CL-02']);
   assert.match(vData.specClosure.error, /T-02/);
+  assert.match(vData.specClosure.error, /SCEN-CL-02/);
   assert.equal(fs.existsSync(path.join(gitDirOf(featWt), 'paseo-tier2-verify.json')), false, 'failed closure must not write merge-eligible receipt');
   const blockedMerge = run(featWt, ['tier2-merge', 'feat/closure', '--base', 'main', '--json']);
   assert.notEqual(blockedMerge.status, 0);
@@ -387,8 +402,7 @@ The system SHALL check closure completeness.
   const blockedDirect = run(featWt, ['tier2-merge', 'feat/closure', '--base', 'main', '--json']);
   assert.notEqual(blockedDirect.status, 0);
   assert.match(blockedDirect.stderr, /closure check failed/i);
-  assert.ok(vData.advisories.some((a) => a.includes('ADVISORY_SCEN_UNTRACED') && a.includes('SCEN-CL-02')));
-  assert.equal(vData.advisories.some((a) => a.includes('ADVISORY_SCEN_UNTRACED') && a.includes('SCEN-CL-01')), false);
+  assert.equal(vData.specClosure.untracedScenarios.includes('SCEN-CL-01'), false);
 
   const { tmp: tmp2, repo: repo2 } = makeRepo(t);
   const feat2 = addWorktree(t, repo2, 'feat/archive');
@@ -399,6 +413,9 @@ The system SHALL check closure completeness.
   git(feat2, 'add', 'openspec');
   git(feat2, 'commit', '-qm', 'add checked change');
   assert.equal(run(feat2, ['bind-change', 'archive-change', '--json']).status, 0);
+  write(feat2, 'test/a.test.mjs', fs.readFileSync(path.join(feat2, 'test/a.test.mjs'), 'utf8') + '// SCEN-ARCH-01\n');
+  git(feat2, 'add', 'test');
+  git(feat2, 'commit', '-qm', 'test: trace SCEN-ARCH-01');
   const verify = run(feat2, ['tier2-verify', 'main', '--verify', 'node --test test/a.test.mjs', '--json']);
   assert.equal(verify.status, 0, verify.stderr + verify.stdout);
   assert.equal(JSON.parse(verify.stdout).verdict, 'PASS');
@@ -486,6 +503,8 @@ test('SCEN-HH-08: landSlice nextWave handles ready, closureOnly, allChecked, and
   git(featWt, 'add', 'openspec');
   git(featWt, 'commit', '-qm', 'add wave change');
   assert.equal(run(featWt, ['bind-change', 'wave-change', '--json']).status, 0);
+  const waveBind = readChangeBinding(gitDirOf(featWt));
+  writeChangeBinding(gitDirOf(featWt), { ...waveBind, immutableTests: ['test/a.test.mjs'] });
 
   const d1 = run(featWt, ['dispatch-slice', 'nw-t1', '--goal', 'first task', '--scope', 'src/a.mjs', '--task', 'T-01', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
   assert.equal(d1.status, 0, d1.stderr + d1.stdout);

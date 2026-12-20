@@ -144,7 +144,7 @@ test('manual snapshot binds source budget and exact SHA; drift invalidates revie
   assert.equal(git(repo, 'rev-parse', 'HEAD'), base);
 });
 
-test('end-to-end: risky diff requires review signoff, enforces 1+1 budget, and drift-safe tier2-merge lands cleanly', (t) => {
+test('end-to-end: risky diff requires review signoff, enforces 1+1 budget, and drift-safe tier2-merge lands cleanly', async (t) => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'conv-e2e-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repo = path.join(tmp, 'repo');
@@ -193,8 +193,10 @@ test('end-to-end: risky diff requires review signoff, enforces 1+1 budget, and d
   assert.match(autoData.autoReview?.error || '', /1\+1 budget/);
   assert.equal(fs.existsSync(markerFile), false, 'auto-review must not dispatch reviewer after 1+1 budget exhaustion');
 
-  // 3) HUMAN_ACCEPT overrides exhausted budget -> tier2-verify PASS -> main drifts -> tier2-merge syncs drift, verifies, and --ff-only merges
-  assert.equal(runCli(wt, 'record-review', '--mode', 'tier2', '--verdict', 'HUMAN_ACCEPT', '--sha', tip2, '--reason', 'accepted').status, 0);
+  // 3) HUMAN_ACCEPT overrides exhausted budget (blocked in non-TTY CLI; allowed via human-only JS API fixture) -> tier2-verify PASS -> main drifts -> tier2-merge syncs drift, verifies, and --ff-only merges
+  assert.notEqual(runCli(wt, 'record-review', '--mode', 'tier2', '--verdict', 'HUMAN_ACCEPT', '--sha', tip2, '--reason', 'accepted').status, 0);
+  const { recordReview } = await import('../lib/review-record.mjs');
+  assert.equal(recordReview({ cwd: wt, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip2, reason: 'accepted', allowHumanAccept: true }).ok, true);
   const v2 = runCli(wt, 'tier2-verify', 'main', '--auto-verify', '--json');
   assert.equal(v2.status, 0, v2.stderr + v2.stdout);
   assert.equal(JSON.parse(v2.stdout).verdict, 'PASS');

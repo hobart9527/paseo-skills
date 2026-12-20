@@ -34,7 +34,7 @@
 
 ## 2. Plugin Control Plane, Test Alignment & SSOT Docs
 
-- [ ] 2.1 T-04 Expose `ceshi` in plugin `slice_dispatch`, `immutableTests` in `wave_status`, and align existing tests
+- [x] 2.1 T-04 Expose `ceshi` in plugin `slice_dispatch`, `immutableTests` in `wave_status`, and align existing tests
   - Depends on: T-02, T-03
   - Write scope: skills/paseo-pipeline/plugin/server/tools.ts, skills/paseo-pipeline/plugin/server/config.ts, skills/paseo-pipeline/test/openspec-sdd-ladder.test.mjs, skills/paseo-pipeline/test/plugin-control-plane.test.mjs
   - Entry: `skills/paseo-pipeline/plugin/server/tools.ts`

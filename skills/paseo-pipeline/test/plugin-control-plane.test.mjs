@@ -452,7 +452,11 @@ test('SCEN-SDD-08: slice_dispatch forwards contractNone and wave_status reports 
   assert.equal(bind.status, 0, bind.stderr + bind.stdout);
 
   const status = await call(wave, { cwd: worktrees.feature });
-  assert.deepEqual(status.structuredContent.boundChange, { mode: 'openspec', change: 'demo-sdd', reason: '' });
+  assert.equal(status.structuredContent.boundChange.mode, 'openspec');
+  assert.equal(status.structuredContent.boundChange.change, 'demo-sdd');
+  assert.equal(status.structuredContent.boundChange.reason, '');
+  assert.equal(status.structuredContent.boundChange.specFrozen, true);
+  assert.deepEqual(status.structuredContent.boundChange.immutableTests, []);
   assert.match(status.text, /boundChange=demo-sdd/);
 });
 
@@ -1453,6 +1457,10 @@ test('SCEN-HH-08: MergeTrain consumes land-slice nextWave cue, auto-cleans merge
   assert.equal(bind.status, 0, bind.stderr + bind.stdout);
   execFileSync('git', ['add', 'openspec'], { cwd: worktrees.feature, env: GIT_ENV });
   execFileSync('git', ['commit', '-qm', 'chore: add demo-hh08 openspec'], { cwd: worktrees.feature, env: GIT_ENV });
+  // Seed a landed immutable Red test on the bound Tier 2-Spec change so implementer dispatch is unlocked.
+  const bindPath = path.join(cfgMod.inspectWorktreeFast(worktrees.feature).gitDir, 'paseo-change-binding.json');
+  const existingBind = JSON.parse(fs.readFileSync(bindPath, 'utf8'));
+  fs.writeFileSync(bindPath, JSON.stringify({ ...existingBind, immutableTests: ['a.test.mjs'] }, null, 2) + '\n', 'utf8');
 
   let worker;
   ctx.paseo.workspaces = {

@@ -197,7 +197,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       slug: z.string().min(1).max(48).describe("Short kebab-case slice identifier"),
       goal: z.string().min(1).describe("Concrete objective for the worker"),
       scope: z.array(z.string().min(1)).min(1).describe("Frozen Write scope paths (relative to repo root)"),
-      role: z.enum(["gongbu", "gaogong", "jiangzuo"]).optional().describe("Implementer role (default: gongbu)"),
+      role: z.enum(["gongbu", "gaogong", "jiangzuo", "ceshi"]).optional().describe("Implementer or Red oracle role (default: gongbu; use ceshi for test-only Red slices)"),
       change: z.string().optional().describe("OpenSpec change name to bind and strictly validate; defaults to the unique active/branch change"),
       task: z.string().optional().describe("Task ID (e.g. T-01) inside the bound OpenSpec change to inline into the worker brief"),
       base: z.string().optional().describe("Base branch (default: current feature branch or default branch)"),
