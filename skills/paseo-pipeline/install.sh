@@ -60,6 +60,7 @@ task_guard_probe() {
 
 selftest() {
   local out
+  export PIPELINE_TELEMETRY=off
   out="$(printf '%s' '{"tool_name":"mcp__paseo__list_agents","tool_input":{"serverId":"self"}}' | node "$PIPELINE_HOME/hooks/tool-guard-hook.mjs" 2>/dev/null)" || return 1
   printf '%s' "$out" | grep -q '"permissionDecision":"allow"' || return 1
   printf '%s' "$out" | grep -q '"updatedInput":{}' || return 1

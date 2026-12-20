@@ -92,12 +92,12 @@ export function prepareReviewSnapshot(source, sha) {
   }
 }
 
-export function releaseReviewSnapshot(dir) {
+export function releaseReviewSnapshot(dir, { excludeAgentId = null } = {}) {
   const guard = readTaskGuard(gitDirOf(dir));
   if (!guard?.reviewSource || !guard.readOnly || guard.taskId !== `review:${guard.reviewSha}`) return false;
   try { checkReviewTree(dir, guard.reviewSha, null); } catch { return false; }
   const removed = runGit(guard.reviewSource, ['worktree', 'remove', dir]).status === 0;
-  if (removed) try { archiveLocalWorkspaceForPath(dir); } catch {}
+  if (removed) try { archiveLocalWorkspaceForPath(dir, { excludeAgentId }); } catch {}
   return removed;
 }
 
@@ -163,7 +163,7 @@ export function recordReview({
     }
   });
   if (!lockRes.acquired) throw new Error('Could not acquire review ledger lock; retry.');
-  const snapshotReleased = pinned && releaseReviewSnapshot(snapshot);
+  const snapshotReleased = pinned && releaseReviewSnapshot(snapshot, { excludeAgentId: cleanReviewer || null });
   const blockedRounds = existingBlocked + (normVerdict === 'BLOCKED' ? 1 : 0);
   emitTelemetry({ event: 'review_verdict', tier: rawMode === 'tier1' ? '1' : '2', verdict: normVerdict.toLowerCase(), blockedRounds, cwd: root });
   return { ok: true, ...(pinned ? { snapshotReleased } : {}), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha, ...(branch ? { branch } : {}), line, targets, blockedRounds, budgetExhausted: blockedRounds >= 2 };

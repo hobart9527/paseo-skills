@@ -178,6 +178,31 @@ test('archiveLocalWorkspaceForPath archives matching idle workspace without --fo
   assert.equal(off.skipped, true);
   assert.equal(off.reason, 'disabled');
   assert.equal(calls.length, 1);
+  if (prev === undefined) delete process.env.PIPELINE_ARCHIVE_WORKSPACES; else process.env.PIPELINE_ARCHIVE_WORKSPACES = prev;
+
+  // Exclude only the just-completed reviewer agent while still blocking if another active agent exists
+  const enc = wtDir.replace(/^\/+/, '').replace(/[\\/]+/g, '-');
+  const agentDir = path.join(tmp, 'agents', enc);
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.writeFileSync(path.join(agentDir, 'rev-done-1.json'), JSON.stringify({
+    id: 'rev-done-1', lastStatus: 'running', lastActivityAt: new Date().toISOString(), archivedAt: null,
+  }));
+  const blockedActive = archiveLocalWorkspaceForPath(wtDir, { home: tmp, runner });
+  assert.equal(blockedActive.skipped, true);
+  assert.equal(blockedActive.reason, 'active-agent');
+  assert.equal(calls.length, 1);
+
+  const allowedSelf = archiveLocalWorkspaceForPath(wtDir, { home: tmp, excludeAgentId: 'rev-done-1', runner });
+  assert.deepEqual(allowedSelf, { ok: true, archived: true, workspaceId: 'wks_demo_1' });
+  assert.equal(calls.length, 2);
+
+  fs.writeFileSync(path.join(agentDir, 'other-live-2.json'), JSON.stringify({
+    id: 'other-live-2', lastStatus: 'running', lastActivityAt: new Date().toISOString(), archivedAt: null,
+  }));
+  const stillBlockedOther = archiveLocalWorkspaceForPath(wtDir, { home: tmp, excludeAgentId: 'rev-done-1', runner });
+  assert.equal(stillBlockedOther.skipped, true);
+  assert.equal(stillBlockedOther.reason, 'active-agent');
+  assert.equal(calls.length, 2);
 });
 
 test('SCEN-HH-08: featureOnly allows safe slice worktree cleanup without deleting branch and still refuses unsafe targets/overrides', async (t) => {

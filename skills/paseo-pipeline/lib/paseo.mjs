@@ -92,7 +92,7 @@ export function ensureLocalWorkspace(dir, { title = null, background = true, tim
     : { ok: true, reused: false, workspaceId: r.data.workspaceId, cwd: realDir, workspace: r.data };
 }
 
-export function archiveLocalWorkspaceForPath(dir, { home = null, timeout = 10_000, runner = runPaseoJson } = {}) {
+export function archiveLocalWorkspaceForPath(dir, { home = null, excludeAgentId = null, timeout = 10_000, runner = runPaseoJson } = {}) {
   const flag = String(process.env.PIPELINE_ARCHIVE_WORKSPACES ?? '').trim().toLowerCase();
   if (flag === '0' || flag === 'off' || flag === 'false') return { ok: true, skipped: true, reason: 'disabled' };
   if (!dir) return { ok: true, skipped: true, reason: 'no-dir' };
@@ -112,7 +112,7 @@ export function archiveLocalWorkspaceForPath(dir, { home = null, timeout = 10_00
   if (!match) return { ok: true, skipped: true, reason: 'not-found' };
   const workspaceId = match.workspaceId.trim();
   try {
-    if (findActiveWorktreeAgents(realDir, { paseoHome: baseHome }).length > 0) {
+    if (findActiveWorktreeAgents(realDir, { paseoHome: baseHome, ...(excludeAgentId ? { excludeAgentId: String(excludeAgentId).trim() } : {}) }).length > 0) {
       return { ok: false, skipped: true, reason: 'active-agent', workspaceId };
     }
   } catch {}

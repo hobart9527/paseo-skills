@@ -47,8 +47,10 @@ test('install.sh writes PIPELINE_HOME, links paseo-tier2 schema, and self-tests 
   assert.match(degraded.stderr, /DEGRADED/);
   const plugin = { id: 'paseo-pipeline-control', enabled: true, status: 'running', path: path.join(path.dirname(install), 'plugin') };
   fs.writeFileSync(cli, `#!/bin/sh\nprintf '%s' '${JSON.stringify([plugin])}'\n`);
-  const check = spawnSync('bash', [install, '--check'], { env, encoding: 'utf8' });
+  const telFile = path.join(home, 'install-metrics.jsonl');
+  const check = spawnSync('bash', [install, '--check'], { env: { ...env, PIPELINE_TELEMETRY_FILE: telFile }, encoding: 'utf8' });
   assert.equal(check.status, 0, check.stderr);
+  assert.equal(fs.existsSync(telFile), false, 'install.sh --check selftest must not emit telemetry events');
 
   fs.writeFileSync(path.join(home, '.claude/settings.json'), '{}');
   assert.equal(spawnSync('bash', [install, '--check'], { env, encoding: 'utf8' }).status, 1);
