@@ -4,10 +4,11 @@ Pipeline Control provides a server-only daemon control plane for the Paseo singl
 
 ## What it does
 
-- Attaches 1-hop agent tools (`slice_dispatch`, `slice_land`, and `wave_status`) to interactive non-worker agents so slices are prepared, dispatched, and landed without two-hop copy-paste.
-- Enforces cross-provider dispatch invariants in `agent.create.before` across Claude, Codex, and Antigravity: same-worktree single-writer and writer/reviewer locks, per-repository concurrent writer caps, pre-dispatch 1+1 review budgets, and automatic provider cooldown failover.
-- Serializes slice landings per repository through an asynchronous merge train and reports completion or diff-scope audit failures back to the parent agent via queued messages.
-- Monitors active tracked agents for provider 429/503/quota failures and stalled independent reviewers, marking unhealthy providers in cooldown and notifying the parent agent.
+- Attaches 1-hop agent tools (`slice_dispatch`, `slice_review`, `slice_land`, and `wave_status`) to interactive non-worker agents so slices are prepared, dispatched, independently reviewed asynchronously, and landed without multi-hop copy-paste.
+- `slice_review` prepares a detached read-only review snapshot via `brief tier2-review --snapshot`, dispatches an external heterogeneous `anchasi` reviewer (honoring 1+1 budget and circuit-breaker failover), parses and records the verdict on `agent.turn.after`, releases clean snapshots, and notifies the parent (including repair guidance on `BLOCKED`).
+- Enforces cross-provider dispatch invariants in `agent.create.before` across Claude, Codex, and Antigravity: same-worktree single-writer and writer/reviewer locks, per-repository concurrent writer caps, pre-dispatch 1+1 review budgets, canonical + bare provider-prefix cooldown failover (`provider/model` and bare `provider` keys), and `shangshu` orchestrator classification as `"reader"`. Rolls back newly prepared slice worktrees and `paseo-task-guard.json` if `slice_dispatch` fails during agent creation.
+- Serializes slice landings per repository through an asynchronous merge train (`slice_land` is handoff-safe across compacted sessions for inactive prior-session slices in the same repo and target feature worktree), consumes single-source `nextWave` cues from `land-slice`, automatically cleans up ancestor-verified merged temporary `slice/*` worktrees (archiving idle local workspaces without deleting branches or touching the default branch), and reports completion or diff-scope audit failures back to the parent agent via queued messages.
+- Monitors active tracked agents for provider 429/503/quota failures, stalled independent reviewers, and stale `inTurn: true` writers (reconciling `inTurn: false` when Paseo reports `idle`, `closed`, `error`, or missing past staleness to prevent slot deadlocks), marking unhealthy providers in cooldown and notifying the parent agent.
 
 ## How it works
 
@@ -21,7 +22,7 @@ The plugin runs inside the Paseo daemon subprocess and coordinates with the loca
 
 ## Capabilities and limits
 
-- Only owned slices targeting linked non-default feature worktrees can land via plugin tools. Default merges, scope overrides and branch deletion require separate human approval outside the plugin.
+- Only owned slices (or inactive prior-session slices during session handoff in the same repo and target feature worktree) targeting linked non-default feature worktrees can land via plugin tools. Automatic post-land cleanup only removes ancestor-verified merged temporary `slice/*` worktrees and archives idle local workspaces; it never deletes branches or touches the default branch. Default merges, scope overrides and branch deletion require separate human approval outside the plugin.
 - Session opens check admission synchronously. Warm turns and nested creations have notification-only hooks: conflicting turns are interrupted after start, not prevented synchronously. A failed stop does not release the turn lock.
 - The watchdog checks timeline timestamps before stopping a reviewer; missing activity evidence does not trigger cancellation. Local Claude hooks retain dispatch checks if the plugin is unavailable.
 
