@@ -744,9 +744,11 @@ test('checkOrphanSlices nudges idle parent once after threshold, skips running p
   const idleKey = store.sliceKey(repo, 'slice/orphan-idle');
   const busyKey = store.sliceKey(repo, 'slice/orphan-busy');
   const freshKey = store.sliceKey(repo, 'slice/orphan-fresh');
+  const goneKey = store.sliceKey(repo, 'slice/orphan-gone');
   store.upsertSlice({ ...base, key: idleKey, slug: 'orphan-idle', branch: 'slice/orphan-idle', worktree: worktrees['slice/orphan-idle'], parentAgentId: 'p-idle', updatedAt: now - 120_000 });
   store.upsertSlice({ ...base, key: busyKey, slug: 'orphan-busy', branch: 'slice/orphan-busy', worktree: worktrees['slice/orphan-busy'], parentAgentId: 'p-busy', updatedAt: now - 120_000 });
   store.upsertSlice({ ...base, key: freshKey, slug: 'orphan-fresh', branch: 'slice/orphan-fresh', worktree: worktrees['slice/orphan-fresh'], parentAgentId: 'p-idle', updatedAt: now - 10_000 });
+  store.upsertSlice({ ...base, key: goneKey, slug: 'orphan-gone', branch: 'slice/orphan-gone', worktree: path.join(home, 'removed-worktree'), parentAgentId: 'p-idle', updatedAt: now - 120_000 });
 
   const sent = [];
   const fakePaseo = {
@@ -767,6 +769,7 @@ test('checkOrphanSlices nudges idle parent once after threshold, skips running p
   assert.ok(store.getSlice(idleKey).nudgeSentAt);
   assert.equal(store.getSlice(busyKey).nudgeSentAt ?? null, null);
   assert.equal(store.getSlice(freshKey).nudgeSentAt ?? null, null);
+  assert.equal(store.getSlice(goneKey).status, 'landed');
 
   // Calling again must not double-nudge
   await watchdogMod.checkOrphanSlices(store, fakePaseo, { idleThresholdMs: 90_000 });

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { execCommand, type PluginHookAgent, type PluginNotifications, type PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import {
@@ -224,6 +225,10 @@ export async function checkOrphanSlices(
   const now = Date.now();
   for (const slice of store.listSlices(null, false)) {
     if (slice.status !== "ready_to_land" || slice.nudgeSentAt || !slice.parentAgentId) continue;
+    if (!slice.worktree || !fs.existsSync(slice.worktree)) {
+      store.updateSlice(slice.key, { status: "landed", nudgeSentAt: now });
+      continue;
+    }
     const elapsedMs = now - slice.updatedAt;
     if (elapsedMs < idleThresholdMs) continue;
     try {
