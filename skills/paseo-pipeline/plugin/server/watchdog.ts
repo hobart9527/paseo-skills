@@ -217,6 +217,20 @@ export async function checkReviewers(store: ControlStateStore, notifications: Pl
   }
 }
 
+async function isSliceAlreadyLanded(slice: { worktree: string; repoRoot: string; branch: string; baseBranch: string }): Promise<boolean> {
+  if (!slice.worktree || !fs.existsSync(slice.worktree)) return true;
+  try {
+    const status = await execCommand("git", ["status", "--porcelain"], { cwd: slice.worktree, timeout: 5_000 });
+    if (status.stdout.trim().length > 0) return false;
+    const ahead = await execCommand("git", ["rev-list", "--count", `${slice.baseBranch}..${slice.branch}`], { cwd: slice.repoRoot, timeout: 5_000 });
+    if (Number(ahead.stdout.trim()) !== 0) return false;
+    await execCommand("git", ["merge-base", "--is-ancestor", slice.branch, slice.baseBranch], { cwd: slice.repoRoot, timeout: 5_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function checkOrphanSlices(
   store: ControlStateStore,
   paseo: PaseoApi,
@@ -225,7 +239,7 @@ export async function checkOrphanSlices(
   const now = Date.now();
   for (const slice of store.listSlices(null, false)) {
     if (slice.status !== "ready_to_land" || slice.nudgeSentAt || !slice.parentAgentId) continue;
-    if (!slice.worktree || !fs.existsSync(slice.worktree)) {
+    if (await isSliceAlreadyLanded(slice)) {
       store.updateSlice(slice.key, { status: "landed", nudgeSentAt: now });
       continue;
     }
@@ -234,14 +248,27 @@ export async function checkOrphanSlices(
     try {
       const status = (await paseo.agents.ref(slice.parentAgentId).refresh())?.agent?.status;
       if (status !== "idle") continue;
-      const elapsedSec = Math.floor(elapsedMs / 1000);
-      await notifyParentQueued(
-        paseo,
-        slice.parentAgentId,
-        `[pipeline-control] Reminder: slice \`${slice.branch}\` has been ready_to_land for ${elapsedSec}s while parent is idle. Run \`slice_land\` or inspect \`${slice.worktree}\`.`,
-      );
-      store.updateSlice(slice.key, { nudgeSentAt: Date.now() });
-      emitTelemetry({ event: "watchdog", action: "orphan_slice_parent_nudge", branch: slice.branch, cwd: slice.repoRoot });
+      // Re-read live slice state after async refresh to prevent stale-snapshot nudges racing with slice_land.
+      const latest = store.getSlice(slice.key);
+      if (!latest || latest.status !== "ready_to_land" || latest.nudgeSentAt || !latest.parentAgentId) continue;
+      if (store.findActiveInWorktree(latest.worktree).length > 0) continue;
+      if (await isSliceAlreadyLanded(latest)) {
+        store.updateSlice(latest.key, { status: "landed", nudgeSentAt: Date.now() });
+        continue;
+      }
+      store.updateSlice(latest.key, { nudgeSentAt: Date.now() });
+      const elapsedSec = Math.floor((Date.now() - latest.updatedAt) / 1000);
+      try {
+        await notifyParentQueued(
+          paseo,
+          latest.parentAgentId,
+          `[pipeline-control] Reminder: slice \`${latest.branch}\` has been ready_to_land for ${elapsedSec}s while parent is idle. Run \`slice_land\` or inspect \`${latest.worktree}\`.`,
+        );
+      } catch (sendErr) {
+        store.updateSlice(latest.key, { nudgeSentAt: null });
+        throw sendErr;
+      }
+      emitTelemetry({ event: "watchdog", action: "orphan_slice_parent_nudge", branch: latest.branch, cwd: latest.repoRoot });
     } catch (err) {
       console.error("[pipeline-control] orphan slice check unavailable", slice.branch, String(err));
     }

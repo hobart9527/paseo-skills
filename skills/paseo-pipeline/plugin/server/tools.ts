@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
@@ -8,27 +6,13 @@ import {
   isProviderCoolingDown,
   maxConcurrentWriters,
   profilePair,
+  readBoundChange,
   readProviderHealth,
   resolveHealthyFallback,
   resolveProfileForRole,
 } from "./config";
 import { runPipelineJson, type MergeTrain } from "./merge-train";
 import type { ControlStateStore } from "./state";
-
-function readBoundChange(gitDir: string | null | undefined): { mode: "openspec" | "none"; change: string | null; reason: string } | null {
-  if (!gitDir) return null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(gitDir, "paseo-change-binding.json"), "utf8"));
-    if (!parsed || typeof parsed !== "object") return null;
-    if (parsed.mode === "none") return { mode: "none", change: null, reason: String(parsed.reason || "") };
-    if (parsed.mode === "openspec" && typeof parsed.change === "string" && parsed.change.trim()) {
-      return { mode: "openspec", change: parsed.change.trim(), reason: "" };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
 
 export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeTrain): AgentToolDefinition[] {
   const sliceDispatchTool = defineAgentTool({

@@ -317,6 +317,17 @@ export function readTaskGuard(gitDir: string | null | undefined): TaskGuardData 
   return readJsonObject<TaskGuardData>(path.join(gitDir, "paseo-task-guard.json"));
 }
 
+export function readBoundChange(gitDir: string | null | undefined): { mode: "openspec" | "none"; change: string | null; reason: string } | null {
+  if (!gitDir) return null;
+  const parsed = readJsonObject<Record<string, unknown>>(path.join(gitDir, "paseo-change-binding.json"));
+  if (!parsed) return null;
+  if (parsed.mode === "none") return { mode: "none", change: null, reason: String(parsed.reason || "") };
+  if (parsed.mode === "openspec" && typeof parsed.change === "string" && parsed.change.trim()) {
+    return { mode: "openspec", change: parsed.change.trim(), reason: "" };
+  }
+  return null;
+}
+
 export function countActiveBlockedReviews(wt: WorktreeInspection, mode = "tier2"): number {
   const dirs = [...new Set([wt.commonDir, wt.gitDir].filter(Boolean))];
   const seen = new Set<string>();

@@ -160,13 +160,13 @@ export function dispatchSlice({
   const radar = detectWorktreeOverlaps({ cwd: originRoot, base: baseBranch, targetFiles: scopes, targetReadFiles: readScopes });
   if (radar.overlaps.length && !allowOverlap) {
     if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'overlap_blocked', tier: '2', ok: false, stage: 'radar', cwd: originRoot });
-    return { ok: false, code: 40, stage: 'radar', slug: cleanSlug, overlaps: radar.overlaps, error: `Write scope overlaps active sibling worktree(s): ${radar.overlaps.map((o) => `${o.branch} (${o.files.slice(0, 4).join(', ')})`).join('; ')}. Serialize onto the active branch or pass --allow-overlap to override.` };
+    return { ok: false, code: 40, stage: 'radar', slug: cleanSlug, overlaps: radar.overlaps, error: `Write scope overlaps active sibling worktree(s): ${radar.overlaps.map((o) => `${o.branch} (${o.files.slice(0, 4).join(', ')})`).join('; ')}. Do NOT bypass the pipeline with direct edits; check \`wave_status\` and wait for the active slice to land, pick a disjoint slice, or pass --allow-overlap only with explicit approval.` };
   }
   if (radar.rwDependencies?.length && !allowOverlap) {
     if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'rw_blocked', tier: '2', ok: false, stage: 'rw-radar', cwd: originRoot });
     return {
       ok: false, code: 41, stage: 'rw-radar', slug: cleanSlug, rwDependencies: radar.rwDependencies, readScopes,
-      error: `RW-Scope coupling with active sibling worktree(s): ${radar.rwDependencies.map((d) => `${d.branch} [${d.direction}] (${d.files.slice(0, 4).join(', ')})`).join('; ')}. Land the contract/interface slice first (Wave 0) or pass --allow-overlap to override.`,
+      error: `RW-Scope coupling with active sibling worktree(s): ${radar.rwDependencies.map((d) => `${d.branch} [${d.direction}] (${d.files.slice(0, 4).join(', ')})`).join('; ')}. Do NOT bypass the pipeline with direct edits; land the contract/interface slice first (Wave 0) or check \`wave_status\` and wait for the active slice.`,
     };
   }
 

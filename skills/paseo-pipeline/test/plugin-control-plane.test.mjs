@@ -24,6 +24,7 @@ let outDir;
 let cfgMod;
 let stateMod;
 let guardsMod;
+let mergeTrainMod;
 let watchdogMod;
 
 before(() => {
@@ -44,6 +45,7 @@ before(() => {
   cfgMod = load(path.join(outDir, 'server', 'config.js'));
   stateMod = load(path.join(outDir, 'server', 'state.js'));
   guardsMod = load(path.join(outDir, 'server', 'guards.js'));
+  mergeTrainMod = load(path.join(outDir, 'server', 'merge-train.js'));
   watchdogMod = load(path.join(outDir, 'server', 'watchdog.js'));
 });
 
@@ -717,7 +719,12 @@ test('slice_dispatch defaults autoLand to true on linked feature worktree and ho
 });
 
 test('checkOrphanSlices nudges idle parent once after threshold, skips running parent, and never double-nudges', async (t) => {
-  const { home, repo, worktrees } = makeRepoWithWorktrees(t, ['slice/orphan-idle', 'slice/orphan-busy', 'slice/orphan-fresh']);
+  const { home, repo, worktrees } = makeRepoWithWorktrees(t, ['slice/orphan-idle', 'slice/orphan-busy', 'slice/orphan-fresh', 'slice/orphan-merged', 'slice/orphan-race']);
+  for (const name of ['slice/orphan-idle', 'slice/orphan-busy', 'slice/orphan-fresh', 'slice/orphan-race']) {
+    const wt = worktrees[name];
+    fs.appendFileSync(path.join(wt, 'src/a.ts'), `// ${name}\n`);
+    execFileSync('git', ['commit', '-qam', `feat: ${name}`], { cwd: wt, env: GIT_ENV });
+  }
   const prev = {
     PASEO_HOME: process.env.PASEO_HOME,
     PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
@@ -745,16 +752,26 @@ test('checkOrphanSlices nudges idle parent once after threshold, skips running p
   const busyKey = store.sliceKey(repo, 'slice/orphan-busy');
   const freshKey = store.sliceKey(repo, 'slice/orphan-fresh');
   const goneKey = store.sliceKey(repo, 'slice/orphan-gone');
+  const mergedKey = store.sliceKey(repo, 'slice/orphan-merged');
+  const raceKey = store.sliceKey(repo, 'slice/orphan-race');
   store.upsertSlice({ ...base, key: idleKey, slug: 'orphan-idle', branch: 'slice/orphan-idle', worktree: worktrees['slice/orphan-idle'], parentAgentId: 'p-idle', updatedAt: now - 120_000 });
   store.upsertSlice({ ...base, key: busyKey, slug: 'orphan-busy', branch: 'slice/orphan-busy', worktree: worktrees['slice/orphan-busy'], parentAgentId: 'p-busy', updatedAt: now - 120_000 });
   store.upsertSlice({ ...base, key: freshKey, slug: 'orphan-fresh', branch: 'slice/orphan-fresh', worktree: worktrees['slice/orphan-fresh'], parentAgentId: 'p-idle', updatedAt: now - 10_000 });
   store.upsertSlice({ ...base, key: goneKey, slug: 'orphan-gone', branch: 'slice/orphan-gone', worktree: path.join(home, 'removed-worktree'), parentAgentId: 'p-idle', updatedAt: now - 120_000 });
+  store.upsertSlice({ ...base, key: mergedKey, slug: 'orphan-merged', branch: 'slice/orphan-merged', worktree: worktrees['slice/orphan-merged'], parentAgentId: 'p-idle', updatedAt: now - 120_000 });
+  store.upsertSlice({ ...base, key: raceKey, slug: 'orphan-race', branch: 'slice/orphan-race', worktree: worktrees['slice/orphan-race'], parentAgentId: 'p-race', updatedAt: now - 120_000 });
 
   const sent = [];
   const fakePaseo = {
     agents: {
       ref: (id) => ({
-        refresh: async () => ({ agent: { status: id === 'p-idle' ? 'idle' : 'running' } }),
+        refresh: async () => {
+          if (id === 'p-race') {
+            store.updateSlice(raceKey, { status: 'landed' });
+            return { agent: { status: 'idle' } };
+          }
+          return { agent: { status: id === 'p-idle' ? 'idle' : 'running' } };
+        },
         send: async (msg, opts) => { sent.push({ id, msg, opts }); },
       }),
     },
@@ -770,8 +787,44 @@ test('checkOrphanSlices nudges idle parent once after threshold, skips running p
   assert.equal(store.getSlice(busyKey).nudgeSentAt ?? null, null);
   assert.equal(store.getSlice(freshKey).nudgeSentAt ?? null, null);
   assert.equal(store.getSlice(goneKey).status, 'landed');
+  assert.equal(store.getSlice(mergedKey).status, 'landed');
+  assert.equal(store.getSlice(raceKey).nudgeSentAt ?? null, null);
 
   // Calling again must not double-nudge
   await watchdogMod.checkOrphanSlices(store, fakePaseo, { idleThresholdMs: 90_000 });
   assert.equal(sent.length, 1);
+});
+
+test('computeWaveNextCue reports ready tasks, closure task, and all-checked cue from bound OpenSpec', async (t) => {
+  const { repo, worktrees } = makeRepoWithWorktrees(t, ['feat/cue']);
+  const wt = worktrees['feat/cue'];
+  const changeDir = path.join(wt, 'openspec/changes/demo-cue');
+  fs.mkdirSync(changeDir, { recursive: true });
+  fs.writeFileSync(path.join(changeDir, '.openspec.yaml'), 'schema: paseo-tier2\ncreated: 2026-12-20\n');
+  const bind = spawnSync('node', [path.join(SKILL_ROOT, 'pipeline-run.mjs'), 'bind-change', 'demo-cue', '--json'], {
+    cwd: wt, encoding: 'utf8', env: { ...GIT_ENV, ...process.env },
+  });
+  assert.equal(bind.status, 0, bind.stderr + bind.stdout);
+
+  const tasksPath = path.join(changeDir, 'tasks.md');
+  fs.writeFileSync(tasksPath, `# Tier 2 Tasks
+- [x] 1.1 T-01 Wave 0
+  - Depends on: none
+- [ ] 1.2 T-02 Ready A
+  - Depends on: T-01
+- [ ] 1.3 T-03 Ready B
+  - Depends on: T-01
+- [ ] 2.1 T-04 Feature-level closure and independent review
+  - Depends on: T-02, T-03
+`);
+  const cue1 = await mergeTrainMod.computeWaveNextCue(repo, 'feat/cue');
+  assert.match(cue1, /Next ready tasks: T-02, T-03/);
+
+  fs.writeFileSync(tasksPath, fs.readFileSync(tasksPath, 'utf8').replace('- [ ] 1.2 T-02', '- [x] 1.2 T-02').replace('- [ ] 1.3 T-03', '- [x] 1.3 T-03'));
+  const cue2 = await mergeTrainMod.computeWaveNextCue(repo, 'feat/cue');
+  assert.match(cue2, /Next: T-04 \(closure\)/);
+
+  fs.writeFileSync(tasksPath, fs.readFileSync(tasksPath, 'utf8').replace('- [ ] 2.1 T-04', '- [x] 2.1 T-04'));
+  const cue3 = await mergeTrainMod.computeWaveNextCue(repo, 'feat/cue');
+  assert.match(cue3, /All tasks checked/);
 });
