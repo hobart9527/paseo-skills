@@ -5,7 +5,7 @@ import path from 'node:path';
 import { emitOut } from './lib/cli.mjs';
 
 const USAGE = {
-  'dispatch-slice': 'dispatch-slice <slug> --goal "<text>" --scope "<p1,p2>" [--role gongbu|gaogong|jiangzuo] [--change <openspec-change>] [--task <T-id>] [--contract-none "<reason>"] [--base main] [--verify <cmd>]... [--allow-overlap] [--prepare-only] [--dry-run] [--cli] [--worktree-root <dir>] [--cwd <dir>] [--json]',
+  'dispatch-slice': 'dispatch-slice <slug> --goal "<text>" --scope "<p1,p2>" [--role gongbu|gaogong|jiangzuo|ceshi] [--change <openspec-change>] [--task <T-id>] [--contract-none "<reason>"] [--base main] [--verify <cmd>]... [--allow-overlap] [--prepare-only] [--dry-run] [--cli] [--worktree-root <dir>] [--cwd <dir>] [--json]',
   'land-slice': 'land-slice <branch> [--base main] [--verify <cmd>]... [--auto-verify] [--auto-review] [--cleanup] [--no-archive] [--contract-none "<reason>"] [--skip-scope-audit] [--timeout ms] [--cwd <dir>] [--json]',
   'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
   'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--no-archive] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
@@ -87,9 +87,38 @@ async function dispatch() {
       const rootDir = g.repoTopLevel(targetCwd) || targetCwd;
       const found = os.findOpenSpecChange({ cwd: targetCwd, root: rootDir, change: name });
       if (found?.error) fail(found.error, 2);
-      const bindingPath = os.writeChangeBinding(gitDir, { mode: 'openspec', change: found.name });
+      const currentBranch = g.runGit(targetCwd, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
+      const defBranch = g.defaultBranchOf(rootDir) || 'main';
+      if (currentBranch && currentBranch !== defBranch) {
+        const preExisting = os.findPreExistingNonSpecChanges({ cwd: targetCwd, base: defBranch });
+        if (preExisting.length > 0) {
+          const errOut = {
+            ok: false,
+            code: 47,
+            stage: 'openspec',
+            reasonCode: 'SPEC_AFTER_CODE',
+            change: found.name,
+            base: defBranch,
+            files: preExisting,
+            error: `SPEC_AFTER_CODE: refusing to bind ${found.name} on ${currentBranch}; non-openspec file(s) already changed ahead of ${defBranch}: ${preExisting.slice(0, 8).join(', ')}`,
+          };
+          emitOut(parsed.options.json, errOut, () => console.error(`[bind-change] FAIL (${errOut.reasonCode}): ${errOut.error}`));
+          return 47;
+        }
+      }
+      const existing = os.readChangeBinding(gitDir);
+      const existingImmutableTests = existing?.mode === 'openspec' && existing.change === found.name && Array.isArray(existing.immutableTests)
+        ? existing.immutableTests
+        : [];
+      const specHash = os.computeSpecHash(found.dir);
+      const bindingPath = os.writeChangeBinding(gitDir, {
+        mode: 'openspec',
+        change: found.name,
+        specHash,
+        immutableTests: existingImmutableTests,
+      });
       if (!bindingPath) fail('failed to write change binding', 1);
-      out = { ok: true, mode: 'openspec', change: found.name, bindingPath, binding: os.readChangeBinding(gitDir) };
+      out = { ok: true, mode: 'openspec', change: found.name, specHash, immutableTests: existingImmutableTests, bindingPath, binding: os.readChangeBinding(gitDir) };
     }
     emitOut(parsed.options.json, out, () => console.log(out.mode === 'cleared' ? `[bind-change] cleared (${gitDir})` : out.mode === 'none' ? `[bind-change] none: ${out.reason}` : `[bind-change] openspec: ${out.change} (${out.bindingPath})`));
     return 0;

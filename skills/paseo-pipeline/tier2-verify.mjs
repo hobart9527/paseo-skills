@@ -12,7 +12,7 @@ import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews, releaseReviewSnapshot } from './lib/review-record.mjs';
 import { emitTelemetry } from './lib/hook-core.mjs';
-import { findOpenSpecChange, validateOpenSpecChange, checkContractStructure, findStaleChanges, checkSpecClosure } from './lib/openspec.mjs';
+import { findOpenSpecChange, validateOpenSpecChange, checkContractStructure, findStaleChanges, checkSpecClosure, readChangeBinding, checkSpecIntegrity } from './lib/openspec.mjs';
 
 const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none <reason>] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 const SCHEMA = {
@@ -140,11 +140,29 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
       return { status: 45, data: gateReport, stderr: '' };
     }
   }
+  const gDir = gitDirOf(cwd);
+  const activeBinding = gDir ? readChangeBinding(gDir) : null;
   let [currentChangeName, openSpecStrictExit, openSpecStrictError] = [null, null, null];
   let structure = null;
   if (changeDir) {
     if (!fs.existsSync(changeDir)) return failUsage(`[tier2-verify] missing change directory: ${changeDir}`);
     currentChangeName = path.basename(changeDir);
+    const integrity = checkSpecIntegrity({ dir: changeDir, binding: activeBinding, changeName: currentChangeName });
+    if (!integrity.ok) {
+      const driftReport = {
+        verdict: 'FAIL', code: 47, stage: 'openspec', reasonCode: 'SPEC_DRIFT', error: integrity.error,
+        verifyLayer, mode: workingTreeMode ? 'working_tree' : 'committed', repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base, tip,
+        contractChecked: true, openSpecChange: currentChangeName, openSpecChangeSource, verifyCached: false, advisories, autoDiscoveredVerify: [], unprovableVerify: [], verifyResults: [],
+        autoReview: null, worktreeOverlaps: [], reviewSignoff: null, risk: null, nextActions: [],
+      };
+      if (!quiet) emitOut(parsed.options.json, driftReport, () => {
+        console.log(`[tier2-verify] ${ctx.branch || 'detached'} @ ${tip.slice(0, 7)} (base ${base.slice(0, 7)})`);
+        console.error(`FAIL: ${integrity.error}`);
+        console.log('RESULT tier2-verify: FAIL');
+      });
+      emitTelemetry({ event: 'tier2_verify', verdict: 'FAIL', tier: '2', gate: 'spec-drift', ok: false, riskClasses: [], cwd: ctx.root });
+      return { status: 47, data: driftReport, stderr: '' };
+    }
     const osCheck = validateOpenSpecChange({ cwd, name: currentChangeName });
     openSpecStrictExit = osCheck.status;
     openSpecStrictError = osCheck.error || null;
@@ -197,9 +215,25 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const ordered = provable.map((cmd, idx) => ({ cmd, idx, rank: fastRank(cmd) })).sort((a, b) => a.rank - b.rank || a.idx - b.idx).map((i) => i.cmd);
 
   const closureRequested = Boolean(parsed.options.closure) || ['main', 'master'].includes(base) || base === defaultBranchOf(ctx.root);
+  const boundImmutableTests = (closureRequested && changeDir && activeBinding?.mode === 'openspec' && activeBinding.change === currentChangeName && Array.isArray(activeBinding.immutableTests))
+    ? activeBinding.immutableTests
+    : [];
+  for (const rel of boundImmutableTests) {
+    if (!fs.existsSync(path.join(cwd, rel))) continue;
+    const covered = ordered.some((cmd) => cmd.includes(rel) || isBroadVerifyCommand(cmd));
+    if (!covered && /\.(?:m?js|cjs)$/i.test(rel)) {
+      const cmd = `node --test ${rel}`;
+      const p = proveVerifyCommand(cmd);
+      if (p.ok) {
+        ordered.push(p.command);
+        verifyCommands.push(p.command);
+        autoDiscoveredVerify.push(p.command);
+      }
+    }
+  }
   let specClosure = null;
   if (closureRequested && changeDir) {
-    specClosure = checkSpecClosure({ cwd, base: risk.base || base, head: tip, dir: changeDir });
+    specClosure = checkSpecClosure({ cwd, base: risk.base || base, head: tip, dir: changeDir, binding: activeBinding });
     for (const adv of specClosure.advisories || []) if (!advisories.includes(adv)) advisories.push(adv);
   }
   const closureOk = !specClosure || specClosure.ok;
@@ -209,7 +243,6 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const contractDigest = computeContractDigest(changeDir);
   const treeRes = runGit(cwd, ['rev-parse', '--verify', 'HEAD^{tree}']);
   const treeSha = treeRes.status === 0 ? treeRes.stdout.trim() : null;
-  const gDir = gitDirOf(cwd);
   const rFile = (workingTreeMode || verifyLayer === 'incremental' || !gDir) ? null : path.join(gDir, 'paseo-tier2-verify.json');
 
   if (prechecksOk) {

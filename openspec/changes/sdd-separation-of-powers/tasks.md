@@ -11,7 +11,7 @@
 
 ## 1. Core Spec Freeze, Closure & Red/Immutable-Test Gates
 
-- [ ] 1.1 T-01 Enforce Spec-Before-Code, frozen `specHash` binding, and hard SCEN closure
+- [x] 1.1 T-01 Enforce Spec-Before-Code, frozen `specHash` binding, and hard SCEN closure
   - Depends on: T-00
   - Write scope: skills/paseo-pipeline/lib/openspec.mjs, skills/paseo-pipeline/pipeline-run.mjs, skills/paseo-pipeline/tier2-verify.mjs
   - Entry: `node skills/paseo-pipeline/pipeline-run.mjs bind-change` / `tier2-verify --closure`

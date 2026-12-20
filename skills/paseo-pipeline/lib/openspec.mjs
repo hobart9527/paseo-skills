@@ -1,9 +1,10 @@
 // OpenSpec strict-contract discovery, validation, static contract checks, and slice context extraction.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { runGit, repoTopLevel, gitDirOf, listWorktreesMaybe } from './git.mjs';
-import { normalizeRelPath, isTestPath, isDocPath, pathsOverlap } from './paths.mjs';
+import { normalizeRelPath, isTestPath, isDocPath, pathsOverlap, isEphemeralScratch } from './paths.mjs';
 
 export const OPENSPEC_MIN_VERSION = '2.4.1';
 const BINDING_FILE = 'paseo-change-binding.json';
@@ -15,6 +16,8 @@ function cleanChangeName(raw) {
   return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(clean) ? clean : null;
 }
 
+const normalizePathList = (list) => [...new Set((Array.isArray(list) ? list : []).map((p) => normalizeRelPath(p)).filter(Boolean))].sort();
+
 export function readChangeBinding(gitDir) {
   if (!gitDir) return null;
   try {
@@ -23,7 +26,16 @@ export function readChangeBinding(gitDir) {
     if (parsed.mode === 'none') return { mode: 'none', reason: String(parsed.reason || '') };
     if (parsed.mode === 'openspec') {
       const change = cleanChangeName(parsed.change);
-      return change ? { mode: 'openspec', change } : null;
+      if (!change) return null;
+      const specHash = typeof parsed.specHash === 'string' && parsed.specHash.trim() ? parsed.specHash.trim() : null;
+      const immutableTests = normalizePathList(parsed.immutableTests);
+      return {
+        mode: 'openspec',
+        change,
+        ...(specHash ? { specHash } : {}),
+        immutableTests,
+        ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {}),
+      };
     }
     return null;
   } catch { return null; }
@@ -31,15 +43,88 @@ export function readChangeBinding(gitDir) {
 
 export function writeChangeBinding(gitDir, binding) {
   if (!gitDir) return null;
-  const entry = binding?.mode === 'none'
-    ? { mode: 'none', reason: String(binding.reason || '').trim() }
-    : { mode: 'openspec', change: cleanChangeName(binding?.change) };
-  if (entry.mode === 'none' && !entry.reason) return null;
-  if (entry.mode === 'openspec' && !entry.change) return null;
+  let entry;
+  if (binding?.mode === 'none') {
+    entry = { mode: 'none', reason: String(binding.reason || '').trim() };
+    if (!entry.reason) return null;
+  } else {
+    const change = cleanChangeName(binding?.change);
+    if (!change) return null;
+    const specHash = typeof binding?.specHash === 'string' && binding.specHash.trim() ? binding.specHash.trim() : null;
+    entry = {
+      mode: 'openspec',
+      change,
+      ...(specHash ? { specHash } : {}),
+      immutableTests: normalizePathList(binding?.immutableTests),
+    };
+  }
   fs.mkdirSync(gitDir, { recursive: true });
   const filePath = path.join(gitDir, BINDING_FILE);
   fs.writeFileSync(filePath, `${JSON.stringify({ ...entry, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8');
   return filePath;
+}
+
+export function computeSpecHash(dir) {
+  if (!dir || !fs.existsSync(dir)) return null;
+  const specFiles = walkMarkdown(path.join(dir, 'specs')).map((full) => ({
+    rel: path.relative(dir, full).replace(/\\/g, '/'),
+    content: fs.readFileSync(full, 'utf8').replace(/\r\n/g, '\n'),
+  }));
+  const tasksPath = path.join(dir, 'tasks.md');
+  if (fs.existsSync(tasksPath)) {
+    const normalizedTasks = fs.readFileSync(tasksPath, 'utf8')
+      .replace(/\r\n/g, '\n')
+      .replace(/^\s*-\s*\[[ xX]\]/gm, '- [ ]');
+    specFiles.push({ rel: 'tasks.md', content: normalizedTasks });
+  }
+  specFiles.sort((a, b) => a.rel.localeCompare(b.rel));
+  const hash = crypto.createHash('sha256');
+  for (const { rel, content } of specFiles) {
+    hash.update(`${rel}\0`).update(content, 'utf8').update('\0');
+  }
+  return hash.digest('hex');
+}
+
+export function checkSpecIntegrity({ dir, binding = null, changeName = null } = {}) {
+  const targetName = changeName || (dir ? path.basename(dir) : null);
+  if (!binding || binding.mode !== 'openspec' || !binding.specHash || (targetName && binding.change !== targetName)) {
+    return { ok: true, checked: false };
+  }
+  const actual = computeSpecHash(dir);
+  if (!actual || actual !== binding.specHash) {
+    return {
+      ok: false,
+      checked: true,
+      code: 47,
+      reasonCode: 'SPEC_DRIFT',
+      expected: binding.specHash,
+      actual,
+      error: `SPEC_DRIFT: frozen specHash (${binding.specHash.slice(0, 12)}) diverges from live ${targetName} (${actual ? actual.slice(0, 12) : 'missing'}); restore specs/tasks or explicitly re-bind.`,
+    };
+  }
+  return { ok: true, checked: true, specHash: actual };
+}
+
+export function findPreExistingNonSpecChanges({ cwd, base } = {}) {
+  const files = new Set();
+  const add = (out) => {
+    for (const raw of String(out || '').split('\0')) {
+      const rel = normalizeRelPath(raw);
+      if (!rel || rel === 'openspec' || rel.startsWith('openspec/') || isEphemeralScratch(rel)) continue;
+      files.add(rel);
+    }
+  };
+  const cmds = [
+    ...(base ? [['diff', '--no-renames', '--name-only', '-z', `${base}...HEAD`]] : []),
+    ['diff', '--no-renames', '--name-only', '-z'],
+    ['diff', '--cached', '--no-renames', '--name-only', '-z'],
+    ['ls-files', '--others', '--exclude-standard', '-z'],
+  ];
+  for (const args of cmds) {
+    const res = runGit(cwd, args);
+    if (res.status === 0) add(res.stdout);
+  }
+  return [...files].sort();
 }
 
 export function clearChangeBinding(gitDir) {
@@ -400,10 +485,12 @@ export function markTaskCompleted({ dir, task, sha = null } = {}) {
   return { ok: true, changed: true, task: wanted, ...(sha ? { sha } : {}) };
 }
 
-export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir = null } = {}) {
+export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir = null, binding = null } = {}) {
   if (!dir || !fs.existsSync(dir)) {
-    return { ok: true, skipped: true, reason: 'no-change', uncheckedTasks: [], untracedScenarios: [], declaredScenarios: [], tracedScenarios: [], advisories: [] };
+    return { ok: true, skipped: true, reason: 'no-change', uncheckedTasks: [], untracedScenarios: [], declaredScenarios: [], tracedScenarios: [], missingImmutableTests: [], specHashValid: true, advisories: [] };
   }
+  const changeName = path.basename(dir);
+  const effectiveBinding = binding || readChangeBinding(gitDirOf(cwd));
   const declaredScenarios = [...new Set(walkMarkdown(path.join(dir, 'specs')).flatMap((f) => scanScenarios(fs.readFileSync(f, 'utf8'))))].sort();
   const tasksPath = path.join(dir, 'tasks.md');
   const tasks = fs.existsSync(tasksPath) ? parseTier2Tasks(fs.readFileSync(tasksPath, 'utf8')) : [];
@@ -424,10 +511,29 @@ export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir
   }
   const traced = new Set(scanScenarios(traceText.join('\n')));
   const untracedScenarios = declaredScenarios.filter((id) => !traced.has(id));
-  const advisories = untracedScenarios.length ? [`ADVISORY_SCEN_UNTRACED: ${untracedScenarios.join(', ')}`] : [];
-  const ok = uncheckedTasks.length === 0;
+  const integrity = checkSpecIntegrity({ dir, binding: effectiveBinding, changeName });
+  const specHashValid = integrity.ok;
+  const boundImmutable = effectiveBinding?.mode === 'openspec' && effectiveBinding.change === changeName && Array.isArray(effectiveBinding.immutableTests)
+    ? effectiveBinding.immutableTests
+    : [];
+  const missingImmutableTests = boundImmutable.filter((rel) => !fs.existsSync(path.join(cwd, rel)));
+  const errors = [];
+  if (!specHashValid) errors.push(integrity.error);
+  if (uncheckedTasks.length) errors.push(`unchecked non-deferred task(s): ${uncheckedTasks.join(', ')}`);
+  if (untracedScenarios.length) errors.push(`untraced SCEN ID(s): ${untracedScenarios.join(', ')}`);
+  if (missingImmutableTests.length) errors.push(`missing immutable test file(s): ${missingImmutableTests.join(', ')}`);
+  const ok = errors.length === 0;
   return {
-    ok, skipped: false, uncheckedTasks, untracedScenarios, declaredScenarios, tracedScenarios: [...traced].sort(), advisories,
-    ...(ok ? {} : { error: `spec closure failed: unchecked non-deferred task(s): ${uncheckedTasks.join(', ')}` }),
+    ok,
+    skipped: false,
+    uncheckedTasks,
+    untracedScenarios,
+    declaredScenarios,
+    tracedScenarios: [...traced].sort(),
+    missingImmutableTests,
+    specHashValid,
+    advisories: [],
+    ...(!specHashValid ? { code: 47, reasonCode: 'SPEC_DRIFT' } : {}),
+    ...(ok ? {} : { error: `spec closure failed: ${errors.join('; ')}` }),
   };
 }
