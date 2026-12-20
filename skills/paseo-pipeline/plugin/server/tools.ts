@@ -187,6 +187,7 @@ function resolveRoleDispatchProfile(role: string, fallbackPair: string): {
 }
 
 export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeTrain): AgentToolDefinition[] {
+  const inFlightReviews = new Set<string>();
   const sliceDispatchTool = defineAgentTool({
     name: "slice_dispatch",
     title: "Dispatch Tier 2 Micro-Slice",
@@ -453,6 +454,42 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       const initialWt = inspectWorktreeFast(targetCwd);
       if (!initialWt) return { isError: true, text: `Not a git repository: ${targetCwd}` };
 
+      const targetBranch = input.branch || initialWt.branch;
+      if (!targetBranch) {
+        return {
+          isError: true,
+          text: `Review snapshot requires a committed named branch (HEAD is detached in ${initialWt.wtRoot}).`,
+          structuredContent: { ok: false, stage: "validate" },
+        };
+      }
+
+      const branchReservationKey = store.sliceKey(initialWt.primaryRoot, targetBranch);
+      if (inFlightReviews.has(branchReservationKey)) {
+        return {
+          isError: true,
+          text: `A review dispatch is already in progress for \`${targetBranch}\`. Wait for it to finish before retrying slice_review.`,
+          structuredContent: { ok: false, stage: "review-in-progress", branch: targetBranch },
+        };
+      }
+      const existingActiveReview = store
+        .listReviews(initialWt.primaryRoot, false)
+        .find((r) => r.status === "running" && r.branch === targetBranch);
+      if (existingActiveReview) {
+        return {
+          isError: true,
+          text: `A review is already running for \`${targetBranch}\` @ \`${existingActiveReview.sha.slice(0, 7)}\` (agentId=${existingActiveReview.agentId ?? "unknown"}). Wait for it to finish or cancel it before retrying slice_review.`,
+          structuredContent: {
+            ok: false,
+            stage: "review-in-progress",
+            agentId: existingActiveReview.agentId,
+            sha: existingActiveReview.sha,
+            reviewWorktree: existingActiveReview.reviewWorktree,
+          },
+        };
+      }
+
+      inFlightReviews.add(branchReservationKey);
+      try {
       let sourceWt = initialWt;
       if (input.branch && initialWt.branch !== input.branch) {
         const matchPath = await findWorktreeForBranch(initialWt.primaryRoot, input.branch);
@@ -467,14 +504,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         sourceWt = matchWt;
       }
 
-      const branchName = input.branch || sourceWt.branch;
-      if (!branchName) {
-        return {
-          isError: true,
-          text: `Review snapshot requires a committed named branch (HEAD is detached in ${sourceWt.wtRoot}).`,
-          structuredContent: { ok: false, stage: "validate" },
-        };
-      }
+      const branchName = targetBranch;
 
       let statusOut = "";
       try {
@@ -709,6 +739,9 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           provider: pair,
         },
       };
+      } finally {
+        inFlightReviews.delete(branchReservationKey);
+      }
     },
   });
 

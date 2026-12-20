@@ -1632,6 +1632,53 @@ test('R1 Blocker 2: repeated slice_review rejects while first review is still ru
   assert.equal(kept.reviewWorktree, first.structuredContent.reviewWorktree);
 });
 
+test('R2 Blocker 2: concurrent Promise.all slice_review calls on same branch reserve synchronously and dispatch only once', async (t) => {
+  const { open, ctx, repo, home, worktrees, hooks } = runtime(t);
+  const caller = { id: 'caller', cwd: worktrees.feature };
+  const { tools } = await open(caller);
+  const reviewTool = tools.find((tool) => tool.name === 'slice_review');
+  const call = (input) => reviewTool.execute(reviewTool.input.parse(input), { ...ctx, agent: caller, signal: new AbortController().signal });
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
+
+  fs.appendFileSync(path.join(worktrees.feature, 'src/a.ts'), '// r2 concurrent blocker 2\n');
+  git(worktrees.feature, 'commit', '-qam', 'feat: r2 concurrent blocker 2');
+
+  const wtCountBefore = git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
+  let createCalls = 0;
+  ctx.paseo.workspaces = {
+    open: async (directory) => {
+      await new Promise((r) => setTimeout(r, 25));
+      return {
+        id: `ws-r2-${createCalls + 1}`, directory,
+        agents: {
+          create: async (req) => {
+            createCalls += 1;
+            const created = { ...req, id: `rev-conc-${createCalls}`, cwd: directory };
+            await hooks['agent.create.after']({ agent: created });
+            return created;
+          },
+        },
+      };
+    },
+  };
+
+  const [res1, res2] = await Promise.all([call({ base: 'main' }), call({ base: 'main' })]);
+  const okList = [res1, res2].filter((r) => !r.isError);
+  const errList = [res1, res2].filter((r) => r.isError);
+  assert.equal(okList.length, 1, 'exactly one concurrent slice_review should succeed');
+  assert.equal(errList.length, 1, 'second concurrent slice_review must be rejected');
+  assert.equal(errList[0].structuredContent.stage, 'review-in-progress');
+  assert.equal(createCalls, 1, 'must dispatch exactly one reviewer');
+
+  const wtCountAfter = git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
+  assert.equal(wtCountAfter, wtCountBefore + 1, 'only one review snapshot worktree should be created');
+
+  const store = new stateMod.ControlStateStore(home);
+  const kept = store.findReviewByAgent('rev-conc-1');
+  assert.ok(kept);
+  assert.equal(kept.status, 'running');
+});
+
 test('R1 Blocker 3: slice_review enforces heterogeneous reviewer selection and fails closed when only implementer fallback remains', async (t) => {
   // Backward-compatibility check for single-string excludePair
   const { home: bcHome } = makeRepoWithWorktrees(t, []);
