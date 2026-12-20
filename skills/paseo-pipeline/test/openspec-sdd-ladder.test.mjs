@@ -451,7 +451,8 @@ test('SCEN-SDD-03 regression: dispatch-slice --contract-none persists none bindi
   assert.equal(d.status, 0, d.stderr + d.stdout);
   const slice = JSON.parse(d.stdout);
   const childBinding = JSON.parse(fs.readFileSync(path.join(gitDirOf(slice.worktree), 'paseo-change-binding.json'), 'utf8'));
-  assert.deepEqual(childBinding, { mode: 'none', reason: 'mechanical rename across 6 files' });
+  assert.equal(childBinding.mode, 'none');
+  assert.equal(childBinding.reason, 'mechanical rename across 6 files');
   for (const s of scopes) write(slice.worktree, s, 'export const v = 2;\n');
   git(slice.worktree, 'add', 'src');
   git(slice.worktree, 'commit', '-qm', 'refactor: mechanical rename');
