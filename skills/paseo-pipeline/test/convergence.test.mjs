@@ -210,3 +210,77 @@ test('end-to-end: risky diff requires review signoff, enforces 1+1 budget, and d
   assert.equal(mData.driftVerified, true);
   assert.equal(git(repo, 'rev-parse', 'main'), mData.mergedSha);
 });
+
+test('SCEN-SDD-07: tier2-review brief injects bound OpenSpec purpose, invariants, scenarios, and task status', (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'conv-sdd07-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, 'repo'), wt = path.join(tmp, 'wt-review');
+  fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'src/a.mjs'), 'export const a = 1;\n');
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'init');
+  git(repo, 'worktree', 'add', '-qb', 'feature', wt, 'main');
+
+  const writeChange = (name, scen, then) => {
+    const dir = path.join(wt, 'openspec/changes', name);
+    fs.mkdirSync(path.join(dir, 'specs/core'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.openspec.yaml'), 'schema: paseo-tier2\ncreated: 2026-12-20\n');
+    fs.writeFileSync(path.join(dir, 'specs/core/spec.md'), `## Purpose
+
+${then} contract purpose.
+
+**Invariants & Non-Goals:**
+- Preserve deterministic ${name} behavior.
+
+## ADDED Requirements
+
+### Requirement: ${name} behavior
+
+The system SHALL satisfy ${name}.
+
+#### Scenario: ${scen} works
+- **WHEN** ${name} runs
+- **THEN** ${then}
+`);
+    fs.writeFileSync(path.join(dir, 'tasks.md'), `# Tier 2 Tasks
+
+- [x] 1.1 T-01 Done task for ${name}
+  - Depends on: none
+  - Write scope: src/a.mjs
+  - Scenarios: ${scen}
+
+- [ ] 1.2 T-02 Pending task for ${name}
+  - Depends on: none
+  - Write scope: src/a.mjs
+  - Scenarios: ${scen}
+`);
+  };
+  writeChange('demo', 'SCEN-DEMO-07', 'demo review');
+  writeChange('other', 'SCEN-OTHER-01', 'other review');
+  git(wt, 'add', 'openspec');
+  git(wt, 'commit', '-qm', 'add contracts');
+  assert.equal(runCli(wt, 'bind-change', 'demo', '--json').status, 0);
+
+  const briefScript = path.join(PIPELINE_DIR, 'brief.mjs');
+  const runBrief = (...extra) => spawnSync('node', [briefScript, 'tier2-review', '--repo', wt, '--base', 'main', ...extra, '--json'], { cwd: wt, encoding: 'utf8', env });
+
+  const bound = runBrief();
+  assert.equal(bound.status, 0, bound.stderr + bound.stdout);
+  const prompt = JSON.parse(bound.stdout).prompt;
+  assert.match(prompt, /## Spec Contract & Scenarios/);
+  assert.match(prompt, /OpenSpec change: `demo` \(source: binding\)/);
+  assert.match(prompt, /demo review contract purpose/);
+  assert.match(prompt, /Invariants & Non-Goals/);
+  assert.match(prompt, /Preserve deterministic demo behavior/);
+  assert.match(prompt, /Declared SCEN IDs: SCEN-DEMO-07/);
+  assert.match(prompt, /- \[x\] T-01: 1\.1 T-01 Done task for demo/);
+  assert.match(prompt, /- \[ \] T-02: 1\.2 T-02 Pending task for demo/);
+
+  const explicit = runBrief('--change', 'other');
+  assert.equal(explicit.status, 0, explicit.stderr + explicit.stdout);
+  const explicitPrompt = JSON.parse(explicit.stdout).prompt;
+  assert.match(explicitPrompt, /OpenSpec change: `other` \(source: explicit\)/);
+  assert.match(explicitPrompt, /SCEN-OTHER-01/);
+  assert.doesNotMatch(explicitPrompt, /SCEN-DEMO-07/);
+});

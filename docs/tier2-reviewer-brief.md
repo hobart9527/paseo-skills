@@ -21,6 +21,7 @@ Tier 2 delivery gate (applies to delegated `/tier2-handoff` and main-session-in-
 ## Review Craft & Scope
 Read-only: leave files, commits, and workspace state untouched (report any external write; it never voids verdict).
 **Strict 1+1 budget per delivery:** 1 initial verdict + at most 1 delta recheck (earlier blockers and fix-diff regressions only).
+When the target branch binds or contains an OpenSpec change, `brief.mjs tier2-review` appends `## Spec Contract & Scenarios` (change name, shared Purpose/Invariants, declared `SCEN-*`, and `tasks.md` checklist). Audit **Spec-Conformance** against those scenarios/invariants alongside safety and the fixed standards below; report mismatches as blockers at `path:line`.
 
 **Fast Risk-First Audit & Adversarial Falsification:**
 1. Start from JIT-inlined `Diff summary` and `Deterministic risk-scan summary` — skip rerunning supplied machine checks absent concrete suspicion.

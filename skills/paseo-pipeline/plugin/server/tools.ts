@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
@@ -12,6 +14,21 @@ import {
 } from "./config";
 import { runPipelineJson, type MergeTrain } from "./merge-train";
 import type { ControlStateStore } from "./state";
+
+function readBoundChange(gitDir: string | null | undefined): { mode: "openspec" | "none"; change: string | null; reason: string } | null {
+  if (!gitDir) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(gitDir, "paseo-change-binding.json"), "utf8"));
+    if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.mode === "none") return { mode: "none", change: null, reason: String(parsed.reason || "") };
+    if (parsed.mode === "openspec" && typeof parsed.change === "string" && parsed.change.trim()) {
+      return { mode: "openspec", change: parsed.change.trim(), reason: "" };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeTrain): AgentToolDefinition[] {
   const sliceDispatchTool = defineAgentTool({
@@ -28,6 +45,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       task: z.string().optional().describe("Task ID (e.g. T-01) inside the bound OpenSpec change to inline into the worker brief"),
       base: z.string().optional().describe("Base branch (default: current feature branch or default branch)"),
       verify: z.array(z.string().min(1)).optional().describe("Explicit verify command(s)"),
+      contractNone: z.string().min(1).optional().describe("Explicit reason to bypass the Tier 2-Spec contract gate for mechanical/refactor slices"),
       autoLand: z.boolean().optional().describe("Automatically enqueue onto the repo Merge Train when worker finishes with clean commits"),
       cwd: z.string().optional().describe("Repository or worktree directory (default: caller agent cwd)"),
     }),
@@ -56,6 +74,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       if (input.base) args.push("--base", input.base);
       if (input.change) args.push("--change", input.change);
       if (input.task) args.push("--task", input.task);
+      if (input.contractNone) args.push("--contract-none", input.contractNone);
       if (input.autoLand) args.push("--feature-only");
       for (const v of input.verify ?? []) args.push("--verify", v);
 
@@ -261,9 +280,11 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       const coolingDown = Object.entries(readProviderHealth())
         .filter(([, v]) => typeof v.cooldownUntil === "number" && v.cooldownUntil > now)
         .map(([pair, v]) => ({ pair, remainingSec: Math.ceil((v.cooldownUntil - now) / 1000), reason: v.reason || "" }));
+      const boundChange = wt?.gitDir ? readBoundChange(wt.gitDir) : null;
 
       const summary = {
         repoRoot,
+        boundChange,
         concurrency: { activeWriters: activeWriters.length, maxConcurrentWriters: cap },
         mergeTrainPending: repoRoot ? mergeTrain.queueDepth(repoRoot) : 0,
         slices: slices.map((s) => ({
@@ -290,8 +311,9 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         coolingDownProviders: coolingDown,
       };
 
+      const boundLabel = boundChange ? (boundChange.mode === "openspec" ? boundChange.change : "none") : "unbound";
       return {
-        text: `Wave status (${repoRoot || "global"}): writers ${activeWriters.length}/${cap}, mergeQueue=${summary.mergeTrainPending}, trackedSlices=${slices.length}, coolingDown=${coolingDown.length}.`,
+        text: `Wave status (${repoRoot || "global"}): writers ${activeWriters.length}/${cap}, mergeQueue=${summary.mergeTrainPending}, trackedSlices=${slices.length}, coolingDown=${coolingDown.length}, boundChange=${boundLabel}.`,
         structuredContent: summary,
       };
     },

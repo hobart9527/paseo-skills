@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gitMaybe, gitDirOf, primaryWorktree } from './lib/git.mjs';
 import { argValue, positionalArgs, isMain } from './lib/cli.mjs';
+import { findOpenSpecChange, parseTier2Tasks, readOpenSpecContract } from './lib/openspec.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
@@ -118,6 +119,20 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
           ...scan.hits.slice(0, 20).map((h) => `- [${h.class}] ${h.file}: ${h.reason}`),
           ...scan.testMutations.slice(0, 20).map((m) => `- [test-oracle] ${m.file}: ${m.reason}`),
           ...(scan.caveatRemovals || []).slice(0, 20).map((c) => `- [doc-caveat] ${c.file}: ${c.reason}`)]);
+      }
+    } catch {}
+    try {
+      const found = findOpenSpecChange({ cwd: repo, base, change });
+      if (found?.dir && found.mode !== 'none') {
+        const contract = readOpenSpecContract({ dir: found.dir });
+        let tasks = [];
+        try { tasks = parseTier2Tasks(fs.readFileSync(path.join(found.dir, 'tasks.md'), 'utf8')); } catch {}
+        const allScenarios = contract.allScenarios?.length ? contract.allScenarios : contract.scenarios || [];
+        const lines = ['## Spec Contract & Scenarios', `- OpenSpec change: \`${found.name}\` (source: ${found.source || 'auto'})`];
+        if (contract.specs?.trim()) lines.push('', '### Purpose, Invariants & Declared Scenarios', contract.specs.trim());
+        if (allScenarios.length) lines.push('', `- Declared SCEN IDs: ${allScenarios.join(', ')}`);
+        if (tasks.length) lines.push('', '### Tasks Checklist', ...tasks.map((t) => `- [${t.checked ? 'x' : ' '}] ${t.id}: ${t.title}`));
+        appendSection(lines);
       }
     } catch {}
   }

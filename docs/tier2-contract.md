@@ -2,9 +2,11 @@
 
 Requires OpenSpec CLI **>= 2.4.1** (`openspec --version`; install with `npm install -g @fission-ai/openspec@2.4.1`) and the `paseo-tier2` schema linked by `skills/paseo-pipeline/install.sh`.
 
-Lean native OpenSpec (`paseo-tier2`: `specs/` + `tasks.md`), written before first source edit when a change alters caller/user-observable behavior. Mechanical edits or isolated fixes write `Contract: none — <reason>` and close via `tier2-verify.mjs <base> --auto-verify`.
+Lean native OpenSpec (`paseo-tier2`: `specs/` + `tasks.md`), written before first source edit when a change alters caller/user-observable behavior. Mechanical edits or isolated fixes use the **Tier 2-Lite** lane by recording an explicit opt-out reason (`bind-change --none "<reason>"` or `--contract-none "<reason>"`; plugin `slice_dispatch.contractNone`). `>=2` slices, `>5` changed source files, `docs/specs/` edits, or external behavior/data-model/state-machine/cross-layer changes require **Tier 2-Spec** (a bound `paseo-tier2` change before code; prose-only `docs/specs/*.md` never replaces it).
 
-`tier2-verify`, `tier2-ship`, `tier2-merge`, and `land-slice` auto-detect and strictly validate the active/change-in-diff OpenSpec change even when `--change-dir` is omitted. `dispatch-slice` / plugin `slice_dispatch` validate the bound change before creating the slice worktree and inline its specs/task/SCEN context into the worker brief (`--change <name> --task <T-id>`; unique active change auto-binds).
+Branch-level binding lives in `<gitDir>/paseo-change-binding.json` (`bind-change <name>` / `--none "<reason>"` / `--clear`) and overrides ambiguous unarchived `openspec/changes/` directories; slice worktrees inherit it. Static R0 `contract-check` runs comments/fences-safe SCEN coverage checks, sizing/Wave-0 advisories, and stale-change warnings in `<500ms`.
+
+`tier2-verify`, `tier2-ship`, `tier2-merge`, and `land-slice` auto-detect and strictly validate the bound/active/in-diff OpenSpec change even when `--change-dir` is omitted. `dispatch-slice` / plugin `slice_dispatch` validate the bound change before creating the slice worktree and inline shared Purpose/Invariants plus the task's `SCEN-*` context into the worker brief (`--change <name> --task <T-id>`; unique active change auto-binds). `land-slice` marks the completed task `[x]`; closure checks unchecked non-deferred tasks and SCEN test traceability, and bound merge archives + clears the binding.
 
 ```text
 openspec/changes/<name>/

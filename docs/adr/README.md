@@ -49,6 +49,7 @@ flowchart TB
 | [ADR-0013](0013-fast-feedback-living-specs-and-emergent-slices.md) | Fast Feedback Loops, Living Specs & Emergent Slice Delivery | Accepted | Active (`harness-config`, `slice-dispatch`, `bash-guard`, incremental verify, auto-archive) |
 | [ADR-0014](0014-tier3-v2-fast-flow-architecture.md) | Tier 3 v2 Fast-Flow Architecture | Partially Superseded | Provider circuit breaker & ephemeral scratch kept; `v2` schema/`adversarial`/`executor` retired |
 | [ADR-0015](0015-single-micro-slice-track-and-pruning-discipline.md) | Single Micro-Slice Track, Pruning Discipline & Host Plugin Direction | Accepted | Active baseline (`<=4,000` LOC, 2 hard hooks, lean telemetry, Phase 2-Lite plugin target) |
+| [ADR-0016](0016-tier2-progressive-sdd-ladder-and-plugin-closure.md) | Tier 2 Progressive SDD Ladder & Plugin Closure | Accepted | Active (Tier 2-Lite/2-Spec ladder, branch binding, R0 `contract-check`, reviewer spec injection, plugin silent-exit/wakeup closure) |
 
 ## 5-Question Fitness Gate (Before Any New Rule, Hook, or Script)
 

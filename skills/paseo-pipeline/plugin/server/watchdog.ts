@@ -11,12 +11,37 @@ import {
 import { notifyParentQueued, type MergeTrain } from "./merge-train";
 import type { ControlStateStore, TrackedAgentRecord } from "./state";
 
-async function hasCleanCommitsAhead(worktree: string, baseBranch: string): Promise<boolean> {
+async function inspectSliceCommits(worktree: string, baseBranch: string): Promise<{ clean: boolean; ahead: number }> {
   try {
     const status = await execCommand("git", ["status", "--porcelain"], { cwd: worktree, timeout: 5_000 });
-    if (status.stdout.trim().length > 0) return false;
     const rev = await execCommand("git", ["rev-list", "--count", `${baseBranch}..HEAD`], { cwd: worktree, timeout: 5_000 });
-    return Number(rev.stdout.trim()) > 0;
+    const ahead = Number(rev.stdout.trim());
+    return { clean: status.stdout.trim().length === 0, ahead: Number.isFinite(ahead) ? ahead : 0 };
+  } catch {
+    return { clean: false, ahead: 0 };
+  }
+}
+
+function timelineItemOf(entry: unknown): Record<string, unknown> | null {
+  if (!entry || typeof entry !== "object") return null;
+  const rec = entry as Record<string, unknown>;
+  return rec.item && typeof rec.item === "object" ? (rec.item as Record<string, unknown>) : rec;
+}
+
+async function isSilentEmptyExit(paseo: PaseoApi, agentId: string): Promise<boolean> {
+  try {
+    const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 6 });
+    if (page?.error) return false;
+    const entries = Array.isArray(page?.entries) ? page.entries : [];
+    let sawToolCall = false;
+    let sawAssistantText = false;
+    for (const entry of entries) {
+      const item = timelineItemOf(entry);
+      if (!item) continue;
+      if (item.type === "tool_call") sawToolCall = true;
+      if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim().length > 0) sawAssistantText = true;
+    }
+    return !sawToolCall && !sawAssistantText;
   } catch {
     return false;
   }
@@ -59,10 +84,27 @@ export async function handleTurnAfter(
   const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
   if (!slice || slice.status === "landed" || slice.status === "landing") return;
 
+  const commits = await inspectSliceCommits(slice.worktree, slice.baseBranch);
+  if (commits.clean && commits.ahead === 0 && await isSilentEmptyExit(paseo, agent.id)) {
+    const pair = tracked?.providerPair || agent.provider;
+    if (pair) {
+      markProviderUnhealthy(pair, { reason: "silent_empty_exit", cooldownMs: 5 * 60_000 });
+      emitTelemetry({ event: "provider_circuit_breaker", action: "trip", pair, reason: "silent_empty_exit", cwd: agent.cwd });
+    }
+    store.updateSlice(slice.key, { status: "failed", lastError: "silent_empty_exit" });
+    const role = tracked?.role || slice.role || "gongbu";
+    const fb = pair ? resolveHealthyFallback(role, pair) : null;
+    await notifyParentQueued(
+      paseo,
+      slice.parentAgentId || tracked?.parentAgentId || agent.parentAgentId,
+      `[pipeline-control] Slice \`${slice.branch}\` exited silently (0 commits, 0 tool calls, empty assistant output). Marked slice failed; provider \`${pair || "unknown"}\` cooling down 5m${fb ? `; next dispatch for \`${role}\` will fail over to \`${fb.pair}\`` : ""}.`,
+    );
+    return;
+  }
+
   store.updateSlice(slice.key, { status: "ready_to_land" });
   if (slice.autoLand) {
-    const ready = await hasCleanCommitsAhead(slice.worktree, slice.baseBranch);
-    if (ready) {
+    if (commits.clean && commits.ahead > 0) {
       mergeTrain.enqueue(
         {
           repoRoot: slice.repoRoot,
@@ -81,6 +123,12 @@ export async function handleTurnAfter(
         `[pipeline-control] Slice \`${slice.branch}\` finished turn without clean commits ahead of \`${slice.baseBranch}\`; skipped auto-land. Inspect worktree \`${slice.worktree}\`.`,
       );
     }
+  } else {
+    await notifyParentQueued(
+      paseo,
+      slice.parentAgentId || tracked?.parentAgentId || agent.parentAgentId,
+      `[pipeline-control] Slice \`${slice.branch}\` completed turn (${commits.ahead} commit(s) ahead of \`${slice.baseBranch}\`, ${commits.clean ? "clean" : "dirty"}). Review diff/verify and call slice_land.`,
+    );
   }
 }
 
