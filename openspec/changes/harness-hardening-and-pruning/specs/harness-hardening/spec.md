@@ -24,8 +24,8 @@ Scope dependency analysis, JIT symbol context, CLI provider health checks, and t
 - **THEN** no record is appended to `~/.paseo/harness-metrics.jsonl`, while explicit `PIPELINE_TELEMETRY_FILE` invocations still write normally
 
 #### Scenario: SCEN-HH-04 Provider circuit breaker matches both canonical pair and bare provider cooldowns
-- **WHEN** a provider cooldown entry is stored under a canonical `provider/model` key or a bare `provider` prefix key (such as `"codex"`)
-- **THEN** `isProviderCoolingDown("codex/gpt")` returns true in both CLI (`lib/paseo.mjs`) and plugin (`plugin/server/config.ts`), and `recordTrackedAgent` / `guards.ts` preserve full `provider/model` pairs whenever profile metadata is available
+- **WHEN** a provider cooldown entry is stored under a canonical `provider/model` key or a bare `provider` prefix key (such as `"prov-a"`)
+- **THEN** `isProviderCoolingDown("prov-a/model-x")` returns true in both CLI (`lib/paseo.mjs`) and plugin (`plugin/server/config.ts`), and `recordTrackedAgent` / `guards.ts` preserve full `provider/model` pairs whenever profile metadata is available
 
 ### Requirement: Control-Plane Liveness, Role Hygiene & Session-Handoff Continuity
 The Paseo daemon plugin SHALL prevent permanent concurrency-slot deadlocks, misclassified orchestrator roles, and cross-session landing lockouts.
