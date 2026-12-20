@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { proveVerifyCommand, discoverPackageVerifyCommands } from '../lib/verify-runner.mjs';
+import { runTier2Ship } from '../lib/merge-ops.mjs';
 
 const PIPELINE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PIPELINE_RUN = path.join(PIPELINE_DIR, 'pipeline-run.mjs');
@@ -294,4 +295,103 @@ The system SHALL satisfy ${name}.
   assert.match(largePrompt, /SCEN-DEMO-LATE/);
   assert.match(largePrompt, /full late scenario body remains intact without truncation/);
   assert.doesNotMatch(largePrompt, /\.\.\. \[truncated\]\n\n- Declared SCEN IDs/);
+});
+
+test('SCEN-HH-01: runTier2Ship pre-syncs drifted feature base before verify, aborts conflicts cleanly, and preserves pre-sync PASS invalidation', async (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'conv-hh01-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, 'repo');
+  const featWt = path.join(tmp, 'wt-feat');
+  const counterFile = path.join(tmp, 'verify-count.log');
+
+  fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'src/shared.txt'), 'line-1\n');
+  fs.writeFileSync(
+    path.join(repo, 'count.test.mjs'),
+    `import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+test('counts verify runs on synced tree', () => {
+  fs.appendFileSync(${JSON.stringify(counterFile)}, 'run\\n');
+  if (fs.existsSync(new URL('./src/slice-work.txt', import.meta.url))) {
+    assert.equal(fs.existsSync(new URL('./src/base-drift.txt', import.meta.url)), true);
+  }
+});
+`
+  );
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'init');
+
+  git(repo, 'worktree', 'add', '-q', '-b', 'feat/demo', featWt, 'main');
+
+  const sliceOkWt = path.join(tmp, 'wt-slice-ok');
+  const sliceConflictWt = path.join(tmp, 'wt-slice-conflict');
+  const sliceReviewedWt = path.join(tmp, 'wt-slice-reviewed');
+  git(featWt, 'worktree', 'add', '-q', '-b', 'slice/hh-01-ok', sliceOkWt, 'feat/demo');
+  git(featWt, 'worktree', 'add', '-q', '-b', 'slice/hh-01-conflict', sliceConflictWt, 'feat/demo');
+  git(featWt, 'worktree', 'add', '-q', '-b', 'slice/hh-01-reviewed', sliceReviewedWt, 'feat/demo');
+
+  // Slice commits created before feature branch drifts
+  fs.writeFileSync(path.join(sliceOkWt, 'src/slice-work.txt'), 'ok\n');
+  git(sliceOkWt, 'add', 'src/slice-work.txt');
+  git(sliceOkWt, 'commit', '-qm', 'feat(slice): add slice-work');
+  const origOkTip = git(sliceOkWt, 'rev-parse', 'HEAD');
+
+  fs.writeFileSync(path.join(sliceConflictWt, 'src/shared.txt'), 'slice-edit\n');
+  git(sliceConflictWt, 'add', 'src/shared.txt');
+  git(sliceConflictWt, 'commit', '-qm', 'feat(slice): conflicting edit');
+  const origConflictTip = git(sliceConflictWt, 'rev-parse', 'HEAD');
+
+  fs.writeFileSync(path.join(sliceReviewedWt, 'src/reviewed-work.txt'), 'reviewed\n');
+  git(sliceReviewedWt, 'add', 'src/reviewed-work.txt');
+  git(sliceReviewedWt, 'commit', '-qm', 'feat(slice): reviewed work');
+  const origReviewedTip = git(sliceReviewedWt, 'rev-parse', 'HEAD');
+  const rec = runCli(sliceReviewedWt, 'record-review', '--mode', 'tier2', '--verdict', 'PASS', '--reviewer', 'anchasi-hh01', '--sha', origReviewedTip);
+  assert.equal(rec.status, 0, rec.stderr + rec.stdout);
+
+  // Advance feature base so all three slices are drifted
+  fs.writeFileSync(path.join(featWt, 'src/base-drift.txt'), 'drift\n');
+  fs.writeFileSync(path.join(featWt, 'src/shared.txt'), 'base-edit\n');
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'feat(base): drift feature branch');
+  const driftedBaseSha = git(featWt, 'rev-parse', 'HEAD');
+
+  // 1) Merge conflict aborts cleanly without leaving MERGE_HEAD or running verify
+  const conflictRes = await runTier2Ship(['feat/demo', '--branch', 'slice/hh-01-conflict', '--verify', 'node --test', '--cwd', sliceConflictWt, '--json'], { cwd: sliceConflictWt, quiet: true });
+  assert.equal(conflictRes.status, 10);
+  assert.equal(conflictRes.data.ok, false);
+  assert.equal(conflictRes.data.stage, 'tier2-merge');
+  assert.match(conflictRes.data.error, /conflicts/i);
+  assert.equal(git(sliceConflictWt, 'rev-parse', 'HEAD'), origConflictTip);
+  assert.equal(git(sliceConflictWt, 'status', '--porcelain'), '');
+  assert.equal(fs.existsSync(path.join(git(sliceConflictWt, 'rev-parse', '--git-dir'), 'MERGE_HEAD')), false);
+  assert.equal(git(featWt, 'rev-parse', 'HEAD'), driftedBaseSha);
+  assert.equal(fs.existsSync(counterFile), false);
+
+  // 2) Clean unreviewed slice/* pre-syncs drifted base, verifies ONCE on synced tip, and fast-forwards
+  const okRes = await runTier2Ship(['feat/demo', '--branch', 'slice/hh-01-ok', '--verify', 'node --test', '--cwd', sliceOkWt, '--json'], { cwd: sliceOkWt, quiet: true });
+  assert.equal(okRes.status, 0, JSON.stringify(okRes.data));
+  assert.equal(okRes.data.ok, true);
+  assert.equal(okRes.data.stage, 'shipped');
+  assert.equal(okRes.data.preSyncedDrift, true);
+  assert.equal(okRes.data.merge.driftedSynced, false);
+  assert.equal(okRes.data.merge.driftVerified, false);
+  assert.deepEqual(okRes.data.merge.driftVerifyResults, []);
+  const runs = fs.readFileSync(counterFile, 'utf8').trim().split('\n');
+  assert.equal(runs.length, 1, `expected single verify run, got ${runs.length}`);
+  assert.equal(okRes.data.verify.tip, okRes.data.merge.mergedSha);
+  assert.equal(git(featWt, 'rev-parse', 'HEAD'), okRes.data.merge.mergedSha);
+  assert.equal(git(featWt, 'rev-list', '--parents', '-1', okRes.data.merge.mergedSha), `${okRes.data.merge.mergedSha} ${origOkTip} ${driftedBaseSha}`);
+  assert.equal(fs.existsSync(path.join(featWt, 'src/base-drift.txt')), true);
+  assert.equal(fs.existsSync(path.join(featWt, 'src/slice-work.txt')), true);
+
+  // 3) Pre-sync PASS signoff still refuses drift merge instead of silently bypassing invalidation
+  const featAfterOk = git(featWt, 'rev-parse', 'HEAD');
+  const reviewedRes = await runTier2Ship(['feat/demo', '--branch', 'slice/hh-01-reviewed', '--verify', 'node --test', '--cwd', sliceReviewedWt, '--json'], { cwd: sliceReviewedWt, quiet: true });
+  assert.equal(reviewedRes.status, 3);
+  assert.equal(reviewedRes.data.ok, false);
+  assert.equal(reviewedRes.data.stage, 'tier2-merge');
+  assert.match(reviewedRes.data.error, /Drift changed reviewed SHA/i);
+  assert.equal(git(featWt, 'rev-parse', 'HEAD'), featAfterOk);
 });
