@@ -63,7 +63,10 @@ export function extractImportTargets(sourceText, relFile, repoRoot, knownFiles =
   }
   const exts = ['', '.mjs', '.js', '.ts', '.tsx', '.jsx', '.cjs', '.py', '/index.mjs', '/index.js', '/index.ts', '/index.tsx'];
   const baseDir = path.posix.dirname(String(relFile).replace(/\\/g, '/'));
-  const fileExists = (rel) => (knownFiles ? knownFiles.has(rel) : fs.existsSync(path.join(repoRoot, rel)));
+  const fileExists = (rel) => {
+    if (knownFiles && knownFiles.has(rel)) return true;
+    try { return fs.statSync(path.join(repoRoot, rel)).isFile(); } catch { return false; }
+  };
   const targets = [];
   for (const spec of rawSpecs) {
     const joined = path.posix.normalize(path.posix.join(baseDir, spec));
@@ -76,17 +79,74 @@ export function extractImportTargets(sourceText, relFile, repoRoot, knownFiles =
   return targets;
 }
 
+const isScopeCodeFile = (rel) => !isTestPath(rel) && CODE_EXTS.has(path.extname(rel).toLowerCase());
+
 function matchedScopeCodeFiles(repoRoot, scopePaths, preWalked = null) {
   if (!repoRoot || !fs.existsSync(repoRoot)) return { matched: [], rawSet: new Set() };
-  const rawWalk = preWalked || walkRepoFiles(repoRoot, 250);
-  const allFiles = rawWalk.filter((f) => !isTestPath(f) && CODE_EXTS.has(path.extname(f).toLowerCase()));
   const matched = [];
-  for (const scope of scopePaths || []) {
-    const norm = String(scope || '').replace(/\\/g, '/').replace(/\*+.*$/, '').replace(/\/+$/, '');
+  const seen = new Set();
+  const rawSet = new Set(preWalked || []);
+  const addMatch = (rel) => {
+    if (rel && !seen.has(rel) && isScopeCodeFile(rel)) {
+      seen.add(rel);
+      matched.push(rel);
+    }
+  };
+  let fallbackWalk = null;
+  const getFallbackFiles = () => {
+    if (!fallbackWalk) {
+      const raw = preWalked || walkRepoFiles(repoRoot, 250);
+      for (const f of raw) rawSet.add(f);
+      fallbackWalk = raw.filter(isScopeCodeFile);
+    }
+    return fallbackWalk;
+  };
+  for (const rawScope of scopePaths || []) {
+    const scopeStr = String(rawScope || '').replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '');
+    const hasGlob = scopeStr.includes('*');
+    const norm = scopeStr.replace(/\*+.*$/, '').replace(/\/+$/, '');
     if (!norm) continue;
-    for (const f of allFiles) if ((f === norm || f.startsWith(`${norm}/`) || f.startsWith(norm)) && !matched.includes(f)) matched.push(f);
+    const normPosix = path.posix.normalize(norm);
+    if (normPosix.startsWith('..') || path.isAbsolute(normPosix)) continue;
+    const cleanNorm = normPosix === '.' ? '' : normPosix;
+    if (!hasGlob) {
+      const abs = cleanNorm ? path.join(repoRoot, cleanNorm) : repoRoot;
+      let st = null;
+      try { st = fs.statSync(abs); } catch {}
+      if (st?.isFile()) {
+        rawSet.add(cleanNorm);
+        addMatch(cleanNorm);
+        continue;
+      }
+      if (st?.isDirectory()) {
+        for (const sub of walkFiles(abs, { skipDirs: IGNORE_DIRS, skipHidden: true, sort: true })) {
+          const rel = cleanNorm ? `${cleanNorm}/${sub}` : sub;
+          rawSet.add(rel);
+          addMatch(rel);
+        }
+        continue;
+      }
+    }
+    if (hasGlob && cleanNorm) {
+      const parentRel = scopeStr.replace(/\*+.*$/, '').endsWith('/') ? cleanNorm : path.posix.dirname(cleanNorm);
+      const parentClean = parentRel === '.' ? '' : parentRel;
+      const parentAbs = parentClean ? path.join(repoRoot, parentClean) : repoRoot;
+      let parentSt = null;
+      try { parentSt = fs.statSync(parentAbs); } catch {}
+      if (parentSt?.isDirectory()) {
+        for (const sub of walkFiles(parentAbs, { skipDirs: IGNORE_DIRS, skipHidden: true, sort: true })) {
+          const rel = parentClean ? `${parentClean}/${sub}` : sub;
+          rawSet.add(rel);
+          if (rel === cleanNorm || rel.startsWith(`${cleanNorm}/`) || rel.startsWith(cleanNorm)) addMatch(rel);
+        }
+        continue;
+      }
+    }
+    for (const f of getFallbackFiles()) {
+      if (!cleanNorm || f === cleanNorm || f.startsWith(`${cleanNorm}/`) || f.startsWith(cleanNorm)) addMatch(f);
+    }
   }
-  return { matched, rawSet: new Set(rawWalk) };
+  return { matched, rawSet };
 }
 
 function renderSignatureChunks(repoRoot, relFiles, maxTotalChars, sigLimit, textCache = null) {
