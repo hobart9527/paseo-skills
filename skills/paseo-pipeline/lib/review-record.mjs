@@ -102,19 +102,19 @@ export function releaseReviewSnapshot(dir, { excludeAgentId = null } = {}) {
 }
 
 export function recordReview({
-  cwd = process.cwd(), mode = 'tier2', verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false, allowHumanAccept = false,
+  cwd = process.cwd(), mode = 'tier2', verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false,
 } = {}) {
   const rawMode = String(mode || '').trim().toLowerCase();
   const normVerdict = String(verdict || '').trim().toUpperCase();
   if (!REVIEW_MODES.includes(rawMode)) throw new Error(`--mode must be one of ${REVIEW_MODES.join(', ')}, got "${mode || ''}"`);
   if (!REVIEW_VERDICTS.includes(normVerdict)) throw new Error(`--verdict must be one of ${REVIEW_VERDICTS.join(', ')}, got "${verdict || ''}"`);
   if (normVerdict === 'HUMAN_ACCEPT') {
-    const isHumanTty = Boolean(process.stdin.isTTY)
+    const isHumanTty = Boolean(process.stdin?.isTTY)
       && !process.env.PASEO_AGENT_ID
       && !process.env.CLAUDECODE
       && !process.env.CODEX_THREAD_ID
       && !process.env.ANTIGRAVITY_CONVERSATION_ID;
-    if (allowHumanAccept !== true && !isHumanTty) {
+    if (!isHumanTty) {
       throw new Error('HUMAN_ACCEPT may only be recorded from an interactive human terminal without AI agent runtime markers.');
     }
   }

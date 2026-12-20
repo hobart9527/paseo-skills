@@ -193,10 +193,24 @@ test('end-to-end: risky diff requires review signoff, enforces 1+1 budget, and d
   assert.match(autoData.autoReview?.error || '', /1\+1 budget/);
   assert.equal(fs.existsSync(markerFile), false, 'auto-review must not dispatch reviewer after 1+1 budget exhaustion');
 
-  // 3) HUMAN_ACCEPT overrides exhausted budget (blocked in non-TTY CLI; allowed via human-only JS API fixture) -> tier2-verify PASS -> main drifts -> tier2-merge syncs drift, verifies, and --ff-only merges
+  // 3) HUMAN_ACCEPT overrides exhausted budget (blocked in non-TTY CLI; allowed only in interactive human TTY without agent markers) -> tier2-verify PASS -> main drifts -> tier2-merge syncs drift, verifies, and --ff-only merges
   assert.notEqual(runCli(wt, 'record-review', '--mode', 'tier2', '--verdict', 'HUMAN_ACCEPT', '--sha', tip2, '--reason', 'accepted').status, 0);
   const { recordReview } = await import('../lib/review-record.mjs');
-  assert.equal(recordReview({ cwd: wt, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip2, reason: 'accepted', allowHumanAccept: true }).ok, true);
+  const markers = ['PASEO_AGENT_ID', 'CLAUDECODE', 'CODEX_THREAD_ID', 'ANTIGRAVITY_CONVERSATION_ID'];
+  const savedEnv = Object.fromEntries(markers.map((k) => [k, process.env[k]]));
+  const origIsTty = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  try {
+    for (const k of markers) delete process.env[k];
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+    assert.equal(recordReview({ cwd: wt, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip2, reason: 'accepted' }).ok, true);
+  } finally {
+    if (origIsTty) Object.defineProperty(process.stdin, 'isTTY', origIsTty);
+    else delete process.stdin.isTTY;
+    for (const k of markers) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
   const v2 = runCli(wt, 'tier2-verify', 'main', '--auto-verify', '--json');
   assert.equal(v2.status, 0, v2.stderr + v2.stdout);
   assert.equal(JSON.parse(v2.stdout).verdict, 'PASS');

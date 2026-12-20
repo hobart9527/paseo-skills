@@ -215,30 +215,55 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const ordered = provable.map((cmd, idx) => ({ cmd, idx, rank: fastRank(cmd) })).sort((a, b) => a.rank - b.rank || a.idx - b.idx).map((i) => i.cmd);
 
   const closureRequested = Boolean(parsed.options.closure) || ['main', 'master'].includes(base) || base === defaultBranchOf(ctx.root);
+  const UNSCOPED_FULL_SUITE_RE = /^(?:(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*)(?:(?:bash|sh)\s+\S*run-all\.sh|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test|(?:pytest(?:\s+-q)?)|go\s+test\s+\.\/\.\.\.|cargo\s+test|make\s+test)$/i;
+  const commandCoversImmutable = (cmd, rel) => {
+    const trimmed = String(cmd || '').trim();
+    if (UNSCOPED_FULL_SUITE_RE.test(trimmed)) return true;
+    const esc = rel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:^|[\\s"']|\\./)${esc}(?:$|[\\s"'])`).test(trimmed);
+  };
   const boundImmutableTests = (closureRequested && changeDir && activeBinding?.mode === 'openspec' && activeBinding.change === currentChangeName && Array.isArray(activeBinding.immutableTests))
     ? activeBinding.immutableTests
     : [];
+  const unverifiedImmutableTests = [];
   for (const rel of boundImmutableTests) {
     if (!fs.existsSync(path.join(cwd, rel))) continue;
-    const covered = ordered.some((cmd) => cmd.includes(rel) || isBroadVerifyCommand(cmd));
-    if (!covered && /\.(?:m?js|cjs)$/i.test(rel)) {
-      const cmd = `node --test ${rel}`;
-      const p = proveVerifyCommand(cmd);
-      if (p.ok) {
+    if (ordered.some((cmd) => commandCoversImmutable(cmd, rel))) continue;
+    const inc = discoverIncrementalVerifyCommands(cwd, base, { files: [rel] });
+    const candidates = (!inc.fallbackToFull && inc.matchedTests?.length)
+      ? inc.commands
+      : (/\.(?:m?js|cjs)$/i.test(rel) ? [`node --test ${rel}`] : []);
+    let appended = false;
+    for (const rawCmd of candidates) {
+      const p = proveVerifyCommand(rawCmd);
+      if (!p.ok) continue;
+      if (!ordered.includes(p.command)) {
         ordered.push(p.command);
         verifyCommands.push(p.command);
         autoDiscoveredVerify.push(p.command);
       }
+      appended = true;
     }
+    if (!appended) unverifiedImmutableTests.push(rel);
   }
   let specClosure = null;
   if (closureRequested && changeDir) {
     specClosure = checkSpecClosure({ cwd, base: risk.base || base, head: tip, dir: changeDir, binding: activeBinding });
+    if (unverifiedImmutableTests.length > 0) {
+      const msg = `IMMUTABLE_TEST_UNVERIFIED: no provable verify command covers immutable test(s): ${unverifiedImmutableTests.join(', ')}`;
+      specClosure = {
+        ...specClosure,
+        ok: false,
+        unverifiedImmutableTests,
+        reasonCode: specClosure.reasonCode || 'IMMUTABLE_TEST_UNVERIFIED',
+        error: specClosure.error ? `${specClosure.error}; ${msg}` : `spec closure failed: ${msg}`,
+      };
+    }
     for (const adv of specClosure.advisories || []) if (!advisories.includes(adv)) advisories.push(adv);
   }
   const closureOk = !specClosure || specClosure.ok;
   const contractOk = !changeDir || (!openSpecStrictError && openSpecStrictExit === 0 && !(structure && !structure.ok));
-  const prechecksOk = isolatedWorktree && (workingTreeMode || !dirty) && contractOk && verifyCommands.length > 0 && !unprovableVerify.length;
+  const prechecksOk = isolatedWorktree && (workingTreeMode || !dirty) && contractOk && verifyCommands.length > 0 && !unprovableVerify.length && unverifiedImmutableTests.length === 0;
   let [verifyResults, allVerifyPassed, verifyCached] = [[], prechecksOk, false];
   const contractDigest = computeContractDigest(changeDir);
   const treeRes = runGit(cwd, ['rev-parse', '--verify', 'HEAD^{tree}']);

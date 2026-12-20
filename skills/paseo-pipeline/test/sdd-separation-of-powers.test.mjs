@@ -60,6 +60,24 @@ function runHook(payload, extraEnv = {}) {
   return { status: r.status, raw: text, stderr: r.stderr || '', parsed: text ? JSON.parse(text) : null };
 }
 
+function withSimulatedHumanTty(fn) {
+  const markers = ['PASEO_AGENT_ID', 'CLAUDECODE', 'CODEX_THREAD_ID', 'ANTIGRAVITY_CONVERSATION_ID'];
+  const savedEnv = Object.fromEntries(markers.map((k) => [k, process.env[k]]));
+  const origIsTty = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  try {
+    for (const k of markers) delete process.env[k];
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+    return fn();
+  } finally {
+    if (origIsTty) Object.defineProperty(process.stdin, 'isTTY', origIsTty);
+    else delete process.stdin.isTTY;
+    for (const k of markers) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+}
+
 const gitDirOf = (cwd) => git(cwd, 'rev-parse', '--path-format=absolute', '--git-dir');
 
 function makeRepo(t) {
@@ -231,9 +249,24 @@ test('SCEN-SOP-02: ceshi rejects non-test scope, rejects premature exit 0, and r
   assert.equal(fakeLand.ok, false);
   assert.match(fakeLand.error, /RED_TEST_PASSED_PREMATURELY/);
 
+  // Broken-import / SyntaxError before assertions execute MUST be rejected with RED_TEST_EXECUTION_FAULT
+  write(redSlice.worktree, 'test/multiply.test.mjs',
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { multiply } from "../src/calc.mjs";\ntest("SCEN-DEMO-01 broken import", () => assert.equal(multiply(2, 3), 6));\n');
+  git(redSlice.worktree, 'add', 'test/multiply.test.mjs');
+  git(redSlice.worktree, 'commit', '--amend', '-qm', 'test: broken named import syntax error');
+
+  const syntaxLand = await landSlice({
+    branch: redSlice.branch, base: 'feat/sop-02',
+    verify: ['node --test test/multiply.test.mjs'], cwd: featWt,
+  });
+  assert.equal(syntaxLand.ok, false);
+  assert.equal(syntaxLand.code, 48);
+  assert.equal(syntaxLand.reasonCode, 'RED_TEST_EXECUTION_FAULT');
+  assert.match(syntaxLand.error, /RED_TEST_EXECUTION_FAULT/);
+
   // Real failing Red test tracing SCEN-DEMO-01 lands cleanly and populates immutableTests
   write(redSlice.worktree, 'test/multiply.test.mjs',
-    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { multiply } from "../src/calc.mjs";\ntest("SCEN-DEMO-01 multiplies integers", () => assert.equal(multiply(2, 3), 6));\n');
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport * as calc from "../src/calc.mjs";\ntest("SCEN-DEMO-01 multiplies integers", () => { assert.equal(typeof calc.multiply, "function"); assert.equal(calc.multiply(2, 3), 6); });\n');
   git(redSlice.worktree, 'add', 'test/multiply.test.mjs');
   git(redSlice.worktree, 'commit', '--amend', '-qm', 'test(T-00): real failing red oracle');
 
@@ -271,7 +304,7 @@ test('SCEN-SOP-03: implementers blocked before Red oracle, locked out of immutab
   });
   assert.equal(red.ok, true, red.error);
   write(red.worktree, 'test/multiply.test.mjs',
-    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { multiply } from "../src/calc.mjs";\ntest("SCEN-DEMO-01", () => assert.equal(multiply(2, 3), 6));\n');
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport * as calc from "../src/calc.mjs";\ntest("SCEN-DEMO-01", () => { assert.equal(typeof calc.multiply, "function"); assert.equal(calc.multiply(2, 3), 6); });\n');
   git(red.worktree, 'add', 'test/multiply.test.mjs');
   git(red.worktree, 'commit', '-qm', 'test: red');
   const redLand = await landSlice({
@@ -366,7 +399,7 @@ test('SCEN-SOP-04: closure hard-fails untraced SCEN IDs, deleted immutableTests,
   });
   assert.equal(red.ok, true, red.error);
   write(red.worktree, 'test/multiply.test.mjs',
-    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { multiply } from "../src/calc.mjs";\ntest("SCEN-CL-01", () => assert.equal(multiply(2, 3), 6));\n');
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport * as calc from "../src/calc.mjs";\ntest("SCEN-CL-01", () => { assert.equal(typeof calc.multiply, "function"); assert.equal(calc.multiply(2, 3), 6); });\n');
   git(red.worktree, 'add', 'test/multiply.test.mjs');
   git(red.worktree, 'commit', '-qm', 'test: partial scen');
   const redLand = await landSlice({
@@ -411,9 +444,10 @@ test('SCEN-SOP-04: closure hard-fails untraced SCEN IDs, deleted immutableTests,
 
   // Restoring immutable test while drifting specHash must also fail closure (code 47, SPEC_DRIFT)
   write(featWt, 'test/multiply.test.mjs',
-    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { multiply } from "../src/calc.mjs";\ntest("SCEN-CL-01", () => assert.equal(multiply(2, 3), 6));\n');
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport * as calc from "../src/calc.mjs";\ntest("SCEN-CL-01", () => { assert.equal(typeof calc.multiply, "function"); assert.equal(calc.multiply(2, 3), 6); });\n');
   const specPath = path.join(featWt, 'openspec/changes/sop-close/specs/core/spec.md');
-  fs.writeFileSync(specPath, fs.readFileSync(specPath, 'utf8') + '\nSilent post-freeze edit.\n', 'utf8');
+  const origSpec = fs.readFileSync(specPath, 'utf8');
+  fs.writeFileSync(specPath, origSpec + '\nSilent post-freeze edit.\n', 'utf8');
   git(featWt, 'add', '-A');
   git(featWt, 'commit', '-qm', 'docs: drift spec during closure');
 
@@ -421,6 +455,37 @@ test('SCEN-SOP-04: closure hard-fails untraced SCEN IDs, deleted immutableTests,
   assert.equal(vDrift.status, 47, vDrift.stderr + vDrift.stdout);
   assert.equal(JSON.parse(vDrift.stdout).verdict, 'FAIL');
   assert.match(vDrift.stdout, /SPEC_DRIFT/);
+
+  // Restore clean specHash and make multiply fail again; a narrowed `npm test -- test/other.test.mjs` MUST still run locked immutableTests
+  fs.writeFileSync(specPath, origSpec, 'utf8');
+  write(featWt, 'src/calc.mjs', 'export const add = (a, b) => a + b;\n');
+  write(featWt, 'test/other.test.mjs', 'import test from "node:test"; test("other passes", () => {});\n');
+  git(featWt, 'add', '-A');
+  git(featWt, 'commit', '-qm', 'test: narrowed verify regression fixture');
+
+  const vNarrow = runCli(featWt, ['tier2-verify', 'main', '--closure', '--verify', 'npm test -- test/other.test.mjs', '--json']);
+  assert.notEqual(vNarrow.status, 0);
+  const narrowData = JSON.parse(vNarrow.stdout);
+  assert.equal(narrowData.verdict, 'FAIL');
+  assert.ok(
+    narrowData.verifyResults.some((r) => r.command.includes('test/multiply.test.mjs') && r.ok === false),
+    `expected locked immutable test to execute and fail under narrowed verify command, got: ${JSON.stringify(narrowData.verifyResults)}`,
+  );
+
+  // Uncovered unsupported-extension immutableTests file MUST fail closure with IMMUTABLE_TEST_UNVERIFIED
+  write(featWt, 'test/custom.oracle', 'SCEN-CL-01 SCEN-CL-02\n');
+  write(featWt, 'src/calc.mjs', 'export const add = (a, b) => a + b;\nexport const multiply = (a, b) => a * b;\n');
+  const curBind = openspec.readChangeBinding(gitDirOf(featWt));
+  openspec.writeChangeBinding(gitDirOf(featWt), { ...curBind, immutableTests: ['test/multiply.test.mjs', 'test/custom.oracle'] });
+  git(featWt, 'add', '-A');
+  git(featWt, 'commit', '-qm', 'test: unsupported extension immutable oracle');
+
+  const vUnverified = runCli(featWt, ['tier2-verify', 'main', '--closure', '--verify', 'node --test test/multiply.test.mjs', '--json']);
+  assert.notEqual(vUnverified.status, 0);
+  const unvData = JSON.parse(vUnverified.stdout);
+  assert.equal(unvData.verdict, 'FAIL');
+  assert.match(JSON.stringify(unvData.specClosure), /IMMUTABLE_TEST_UNVERIFIED/);
+  assert.match(JSON.stringify(unvData.specClosure), /custom\.oracle/);
 });
 
 test('SCEN-SOP-05: orchestrator direct edits outside openspec/ denied on bound feature worktree only', (t) => {
@@ -496,9 +561,13 @@ test('SCEN-SOP-06: AI agents cannot self-sign HUMAN_ACCEPT in hook or review-rec
   assert.equal(denyHook.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
   assert.match(denyHook.parsed?.hookSpecificOutput?.permissionDecisionReason || '', /HUMAN_ACCEPT/);
 
-  // Direct JS call without TTY / allowHumanAccept MUST throw and NOT write ledger
+  // Direct JS call without interactive human TTY MUST throw even if caller passes allowHumanAccept: true (zero production bypass)
   assert.throws(
     () => recordReview({ cwd: repo, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip, reason: 'fake' }),
+    /human terminal|interactive/i,
+  );
+  assert.throws(
+    () => recordReview({ cwd: repo, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip, reason: 'bypass-attempt', allowHumanAccept: true }),
     /human terminal|interactive/i,
   );
   const ledgerPath = path.join(gitDirOf(repo), 'paseo-reviews.jsonl');
@@ -522,8 +591,10 @@ test('SCEN-SOP-06: AI agents cannot self-sign HUMAN_ACCEPT in hook or review-rec
   assert.equal(pass.verdict, 'PASS');
   assert.equal(fs.existsSync(ledgerPath), true);
 
-  // JS API allowHumanAccept: true works for unit test fixtures
-  const accepted = recordReview({ cwd: repo, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip, allowHumanAccept: true });
+  // Simulated genuine interactive human terminal (isTTY=true, no agent markers) succeeds
+  const accepted = withSimulatedHumanTty(() =>
+    recordReview({ cwd: repo, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip })
+  );
   assert.equal(accepted.ok, true);
   assert.equal(accepted.verdict, 'HUMAN_ACCEPT');
 });

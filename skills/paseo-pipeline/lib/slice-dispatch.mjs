@@ -413,8 +413,22 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
       if (res.missingDependency) {
         return { ok: false, code: 1, stage: 'red-oracle', reasonCode: 'MISSING_DEPENDENCY', error: `Red verify command failed due to missing dependency (env fault, not a valid Red failure): ${proved.command}` };
       }
+      if (res.timedOut || res.signal || res.overflow || res.error || res.status === null) {
+        return {
+          ok: false, code: 48, stage: 'red-oracle', reasonCode: 'RED_TEST_EXECUTION_FAULT',
+          error: `RED_TEST_EXECUTION_FAULT: Red verify command failed with execution fault (${proved.command}; timedOut=${Boolean(res.timedOut)} signal=${res.signal || 'none'} overflow=${Boolean(res.overflow)} error=${res.error || 'none'}).`,
+        };
+      }
       if (res.ok || res.status === 0) {
         return { ok: false, code: 48, stage: 'red-oracle', reasonCode: 'RED_TEST_PASSED_PREMATURELY', error: `RED_TEST_PASSED_PREMATURELY: Red verify command exited 0 (${proved.command}); ceshi acceptance tests must fail genuinely before implementation.` };
+      }
+      const hasSyntaxOrLinkage = /\b(?:SyntaxError|ERR_INVALID_MODULE_SPECIFIER|IndentationError|ParseError|CompileError)\b/.test(String(res.output || ''));
+      const hasNoExecutedFailure = Boolean(res.testSummary && (res.testSummary.empty || res.testSummary.failed === 0));
+      if (hasSyntaxOrLinkage || hasNoExecutedFailure) {
+        return {
+          ok: false, code: 48, stage: 'red-oracle', reasonCode: 'RED_TEST_EXECUTION_FAULT',
+          error: `RED_TEST_EXECUTION_FAULT: Red verify command did not fail on real test assertions (${proved.command}${hasSyntaxOrLinkage ? '; syntax/parse/module-linkage error detected' : '; 0 failed assertions in test summary'}).`,
+        };
       }
       redVerifyResults.push({ command: proved.command, status: res.status, ok: false, redConfirmed: true, durationMs: res.durationMs });
     }
