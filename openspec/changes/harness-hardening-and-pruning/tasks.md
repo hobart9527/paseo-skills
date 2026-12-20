@@ -34,7 +34,7 @@
 
 ## 3. Wave 3 — Plugin 1-Hop Review/Cleanup & Docs/ADR-0017 Sync (Parallel)
 
-- [ ] 3.1 T-05 Add 1-hop async slice_review tool, handoff-safe slice_land, failed-dispatch rollback, and MergeTrain auto-cleanup consuming land-slice nextWave
+- [x] 3.1 T-05 Add 1-hop async slice_review tool, handoff-safe slice_land, failed-dispatch rollback, and MergeTrain auto-cleanup consuming land-slice nextWave
   - Depends on: T-03, T-04
   - Write scope: skills/paseo-pipeline/plugin/index.server.ts, skills/paseo-pipeline/plugin/server/tools.ts, skills/paseo-pipeline/plugin/server/merge-train.ts, skills/paseo-pipeline/test/plugin-control-plane.test.mjs
   - Entry: Plugin tools `slice_dispatch`, `slice_land`, `slice_review`, `wave_status` and `MergeTrain`
