@@ -14,6 +14,7 @@ const FAILURE_DIGEST_RE = /(?:✖|✗|\bFAIL(?:ED)?\b|AssertionError|TypeError|R
 const VERIFY_ENTRY_RE = /^(?:(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*)(?:(?:npx|pnpx|bunx)\s+(?:--\S+(?:=\S+)?\s+)*)?(?:(?:npm|pnpm|yarn|bun)\s+(?:--\S+(?:=\S+)?\s+)*(?:test|run(?:-script)?\s+\S*(?:test|check|verify|lint|typecheck|build|spec|e2e)\S*|exec\s+\S*(?:vitest|jest|mocha|tsc|eslint|playwright|cypress)\S*)|node\s+(?:[^\n;&|]*?(?:--test\b|--check\b)|[^\n;&|]*?(?:test|spec|check|verify|audit|lint|pipeline-run|tier2-verify)\S*\.m?js\b)|(?:vitest|jest|mocha|ava|tap|uvu|playwright|cypress|tsc|eslint|biome|oxlint|ruff|mypy|flake8|pytest|unittest|go\s+(?:test|vet|build)|cargo\s+(?:test|check|clippy)|make\s+(?:test|check|verify|lint)|python3?\s+-m\s+(?:pytest|unittest|mypy|ruff|py_compile)|(?:bash|sh)\s+\S*(?:run-all|test|verify|check|install)\S*\.sh|(?:\.\/|\S+\/)\S*(?:test|spec|verify|check)\S*))\b/i;
 const UNSAFE_CHAIN_RE = /[\r\n;]|\|\||(?<![&>])&(?![&>])/;
 const BROAD_VERIFY_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\s|$)|(?:bash|sh)\s+\S*run-all\.sh(?:\s|$)|pytest(?:\s+-q)?$|go\s+test\s+\.\/\.\.\.$|cargo\s+test$|make\s+test$)/i;
+const STATIC_VERIFY_RE = /(?:^|\s)(?:npm|pnpm|yarn|bun)\s+(?:--prefix\s+\S+\s+)?(?:run\s+)?(?:typecheck|lint|check)\b|(?:^|\s)(?:tsc\s+--noEmit|eslint|biome|oxlint|ruff\s+check|mypy|flake8|node\s+--check|go\s+vet)\b/i;
 
 export function proveVerifyCommand(raw) {
   const command = String(raw || '').replace(/^`(.+)`$/, '$1').trim();
@@ -27,6 +28,7 @@ export function proveVerifyCommand(raw) {
 }
 
 export const isBroadVerifyCommand = (command) => BROAD_VERIFY_RE.test(String(command || '').trim());
+export const isStaticVerifyCommand = (command) => STATIC_VERIFY_RE.test(String(command || '').trim());
 
 export function worktreeFingerprint(cwd, { ephemeralPaths = [] } = {}) {
   const res = runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']);

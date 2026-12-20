@@ -4,7 +4,7 @@ import path from 'node:path';
 import { runGit, repoTopLevel, primaryWorktree, defaultBranchOf, listWorktreesMaybe, gitDirOf, resolveCommit, detectWorktreeOverlaps } from './git.mjs';
 import { normalizeRelPath, readWorktreeBranch, writeTaskGuard, clearTaskGuard, readTaskGuard, isPathWithinScopes, pathsOverlap, emitTelemetry } from './hook-core.mjs';
 import { IMPLEMENTER_ROLES } from './roles.mjs';
-import { discoverIncrementalVerifyCommands, proveVerifyCommand, runVerifyCommand } from './verify-runner.mjs';
+import { discoverIncrementalVerifyCommands, isStaticVerifyCommand, proveVerifyCommand, runVerifyCommand } from './verify-runner.mjs';
 import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, extractScopeReadDependencies, walkRepoFiles } from './code-context.mjs';
 import { ensureLocalWorkspace, dispatchPaseoAgent, archiveLocalWorkspaceForPath } from './paseo.mjs';
 import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
@@ -404,7 +404,8 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
     }
     let verifyList = (Array.isArray(verify) ? verify : [verify]).filter(Boolean);
     if (!verifyList.length) verifyList = discoverIncrementalVerifyCommands(wtCwd, baseBranch, { files: changed }).commands || [];
-    if (!verifyList.length) return { ok: false, code: 2, stage: 'red-oracle', error: 'ceshi land-slice requires at least one Red verify command' };
+    verifyList = verifyList.filter((cmd) => !isStaticVerifyCommand(cmd));
+    if (!verifyList.length) return { ok: false, code: 2, stage: 'red-oracle', error: 'ceshi land-slice requires at least one non-static Red test verify command' };
     const redVerifyResults = [];
     for (const cmd of verifyList) {
       const proved = proveVerifyCommand(cmd);

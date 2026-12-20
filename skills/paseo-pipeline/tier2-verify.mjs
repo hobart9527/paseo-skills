@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { parseOptions, isMain, emitOut } from './lib/cli.mjs';
 import { runGit, repoContext, gitDirOf, resolveCommit, detectWorktreeOverlaps, defaultBranchOf } from './lib/git.mjs';
 import { filterDirtyPorcelain, walkFiles, isTestPath, isDocPath } from './lib/paths.mjs';
-import { proveVerifyCommand, isBroadVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest } from './lib/verify-runner.mjs';
+import { proveVerifyCommand, isBroadVerifyCommand, isStaticVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest } from './lib/verify-runner.mjs';
 import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews, releaseReviewSnapshot } from './lib/review-record.mjs';
@@ -215,10 +215,8 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const ordered = provable.map((cmd, idx) => ({ cmd, idx, rank: fastRank(cmd) })).sort((a, b) => a.rank - b.rank || a.idx - b.idx).map((i) => i.cmd);
 
   const closureRequested = Boolean(parsed.options.closure) || ['main', 'master'].includes(base) || base === defaultBranchOf(ctx.root);
-  const UNSCOPED_FULL_SUITE_RE = /^(?:(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*)(?:(?:bash|sh)\s+\S*run-all\.sh|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test|(?:pytest(?:\s+-q)?)|go\s+test\s+\.\/\.\.\.|cargo\s+test|make\s+test)$/i;
   const commandCoversImmutable = (cmd, rel) => {
     const trimmed = String(cmd || '').trim();
-    if (UNSCOPED_FULL_SUITE_RE.test(trimmed)) return true;
     const esc = rel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return new RegExp(`(?:^|[\\s"']|\\./)${esc}(?:$|[\\s"'])`).test(trimmed);
   };
@@ -230,8 +228,11 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
     if (!fs.existsSync(path.join(cwd, rel))) continue;
     if (ordered.some((cmd) => commandCoversImmutable(cmd, rel))) continue;
     const inc = discoverIncrementalVerifyCommands(cwd, base, { files: [rel] });
-    const candidates = (!inc.fallbackToFull && inc.matchedTests?.length)
-      ? inc.commands
+    const discovered = (!inc.fallbackToFull && inc.matchedTests?.length)
+      ? inc.commands.filter((cmd) => !isStaticVerifyCommand(cmd))
+      : [];
+    const candidates = discovered.length > 0
+      ? discovered
       : (/\.(?:m?js|cjs)$/i.test(rel) ? [`node --test ${rel}`] : []);
     let appended = false;
     for (const rawCmd of candidates) {

@@ -278,6 +278,44 @@ test('SCEN-SOP-02: ceshi rejects non-test scope, rejects premature exit 0, and r
   const updatedBinding = openspec.readChangeBinding(gitDirOf(featWt));
   assert.deepEqual(updatedBinding.immutableTests, ['test/multiply.test.mjs']);
   assert.match(fs.readFileSync(path.join(featWt, 'openspec/changes/sop-red/tasks.md'), 'utf8'), /- \[x\] 0\.1 T-00/);
+
+  // Auto-discovery with a TS package containing a passing `typecheck` script MUST ignore static checks and land the real Red test
+  const tsRepo = makeRepo(t);
+  write(tsRepo.repo, 'package.json', JSON.stringify({
+    name: 'sop-ts-demo',
+    type: 'module',
+    scripts: {
+      test: 'node --test test/calc.test.mjs',
+      typecheck: 'node -e "process.exit(0)"',
+    },
+  }));
+  write(tsRepo.repo, 'tsconfig.json', JSON.stringify({ compilerOptions: { noEmit: true } }));
+  git(tsRepo.repo, 'add', 'package.json', 'tsconfig.json');
+  git(tsRepo.repo, 'commit', '-qm', 'chore: add typecheck script and tsconfig');
+  const tsFeat = addFeatureWorktree(tsRepo.repo, 'feat/sop-02-ts');
+  writeSpecChange(tsFeat, 'sop-red-ts');
+  git(tsFeat, 'add', 'openspec');
+  git(tsFeat, 'commit', '-qm', 'docs(openspec): freeze sop-red-ts');
+  assert.equal(runCli(tsFeat, ['bind-change', 'sop-red-ts', '--json']).status, 0);
+
+  const tsRedSlice = dispatchSlice({
+    slug: 'ceshi-ts-auto', goal: 'write failing red test with typecheck present', scope: ['test/multiply.test.mjs'],
+    role: 'ceshi', task: 'T-00', cwd: tsFeat, worktreeRoot: tsRepo.slices, prepareOnly: true,
+  });
+  assert.equal(tsRedSlice.ok, true, tsRedSlice.error);
+  write(tsRedSlice.worktree, 'test/multiply.test.mjs',
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport * as calc from "../src/calc.mjs";\ntest("SCEN-DEMO-01 ts red", () => { assert.equal(typeof calc.multiply, "function"); assert.equal(calc.multiply(2, 3), 6); });\n');
+  git(tsRedSlice.worktree, 'add', 'test/multiply.test.mjs');
+  git(tsRedSlice.worktree, 'commit', '-qm', 'test(T-00): real failing red oracle');
+
+  const autoLand = await landSlice({
+    branch: tsRedSlice.branch, base: 'feat/sop-02-ts',
+    verify: [], cleanup: true, cwd: tsFeat,
+  });
+  assert.equal(autoLand.ok, true, autoLand.error);
+  assert.ok(autoLand.redVerifyResults.length >= 1);
+  assert.equal(autoLand.redVerifyResults.some((r) => /typecheck/i.test(r.command)), false);
+  assert.deepEqual(openspec.readChangeBinding(gitDirOf(tsFeat)).immutableTests, ['test/multiply.test.mjs']);
 });
 
 test('SCEN-SOP-03: implementers blocked before Red oracle, locked out of immutableTests, while ceshi and Tier 2-Lite remain unaffected', async (t) => {
@@ -470,6 +508,16 @@ test('SCEN-SOP-04: closure hard-fails untraced SCEN IDs, deleted immutableTests,
   assert.ok(
     narrowData.verifyResults.some((r) => r.command.includes('test/multiply.test.mjs') && r.ok === false),
     `expected locked immutable test to execute and fail under narrowed verify command, got: ${JSON.stringify(narrowData.verifyResults)}`,
+  );
+
+  // Bare `npm test` (where package.json "test" only runs test/calc.test.mjs) MUST also still run locked immutableTests
+  const vBare = runCli(featWt, ['tier2-verify', 'main', '--closure', '--verify', 'npm test', '--json']);
+  assert.notEqual(vBare.status, 0);
+  const bareData = JSON.parse(vBare.stdout);
+  assert.equal(bareData.verdict, 'FAIL');
+  assert.ok(
+    bareData.verifyResults.some((r) => r.command.includes('test/multiply.test.mjs') && r.ok === false),
+    `expected locked immutable test to execute and fail under bare npm test, got: ${JSON.stringify(bareData.verifyResults)}`,
   );
 
   // Uncovered unsupported-extension immutableTests file MUST fail closure with IMMUTABLE_TEST_UNVERIFIED
