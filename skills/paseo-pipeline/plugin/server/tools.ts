@@ -1,6 +1,10 @@
-import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
+import fs from "node:fs";
+import path from "node:path";
+import { defineAgentTool, execCommand, type AgentToolDefinition, type PluginHookAgent } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  TASK_BRANCH_RE,
+  countActiveBlockedReviews,
   emitTelemetry,
   inspectWorktreeFast,
   isProviderCoolingDown,
@@ -8,11 +12,139 @@ import {
   profilePair,
   readBoundChange,
   readProviderHealth,
+  realOr,
   resolveHealthyFallback,
   resolveProfileForRole,
+  type WorktreeInspection,
 } from "./config";
 import { runPipelineJson, type MergeTrain } from "./merge-train";
-import type { ControlStateStore } from "./state";
+import type { ControlStateStore, TrackedSliceRecord } from "./state";
+
+const DEFAULT_BRANCHES = new Set(["main", "master"]);
+
+async function rollbackPreparedSlice(
+  repoRoot: string,
+  prep: { worktree: string; branch: string; guardPath?: string; createdWorktree?: boolean; createdBranch?: boolean },
+): Promise<{ clearedGuard: boolean; removedWorktree: boolean; deletedBranch: boolean }> {
+  let clearedGuard = false;
+  let removedWorktree = false;
+  let deletedBranch = false;
+  const guardCandidates = new Set<string>();
+  if (prep.guardPath) guardCandidates.add(prep.guardPath);
+  const wt = inspectWorktreeFast(prep.worktree);
+  if (wt?.gitDir) guardCandidates.add(path.join(wt.gitDir, "paseo-task-guard.json"));
+  for (const file of guardCandidates) {
+    try {
+      if (fs.existsSync(file)) {
+        fs.unlinkSync(file);
+        clearedGuard = true;
+      }
+    } catch {}
+  }
+  if (prep.createdWorktree) {
+    try {
+      await execCommand("git", ["worktree", "remove", "--force", prep.worktree], { cwd: repoRoot, timeout: 10_000 });
+      removedWorktree = true;
+    } catch {}
+  }
+  if (prep.createdBranch) {
+    try {
+      await execCommand("git", ["branch", "-D", prep.branch], { cwd: repoRoot, timeout: 10_000 });
+      deletedBranch = true;
+    } catch {}
+  }
+  return { clearedGuard, removedWorktree, deletedBranch };
+}
+
+async function releaseSnapshotWorktree(sourceRoot: string, reviewWorktree: string): Promise<boolean> {
+  try {
+    await execCommand("git", ["worktree", "remove", reviewWorktree], { cwd: sourceRoot, timeout: 10_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function findWorktreeForBranch(repoRoot: string, branch: string): Promise<string | null> {
+  try {
+    const { stdout } = await execCommand("git", ["worktree", "list", "--porcelain"], { cwd: repoRoot, timeout: 5_000 });
+    let curPath: string | null = null;
+    for (const line of stdout.split(/\r?\n/)) {
+      if (line.startsWith("worktree ")) curPath = line.slice(9).trim();
+      else if (line === `branch refs/heads/${branch}` && curPath) return curPath;
+      else if (!line.trim()) curPath = null;
+    }
+  } catch {}
+  return null;
+}
+
+async function resolveDefaultBaseBranch(repoRoot: string): Promise<string | null> {
+  try {
+    const { stdout } = await execCommand("git", ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], {
+      cwd: repoRoot,
+      timeout: 5_000,
+    });
+    const ref = stdout.trim().replace(/^origin\//, "");
+    if (ref) return ref;
+  } catch {}
+  for (const candidate of ["main", "master"]) {
+    try {
+      await execCommand("git", ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`], {
+        cwd: repoRoot,
+        timeout: 5_000,
+      });
+      return candidate;
+    } catch {}
+  }
+  return null;
+}
+
+function canHandoffLandSlice(agent: PluginHookAgent, wt: WorktreeInspection, slice: TrackedSliceRecord, store: ControlStateStore): boolean {
+  if (slice.parentAgentId === agent.id) return true;
+  if (agent.background) return false;
+  const callerLabels = (agent as { labels?: Record<string, string> }).labels;
+  if (callerLabels?.["pipeline.slice"]) return false;
+  const callerCtrl =
+    agent.metadata && typeof agent.metadata["pipeline.control"] === "object" && agent.metadata["pipeline.control"]
+      ? (agent.metadata["pipeline.control"] as Record<string, unknown>)
+      : null;
+  const callerTracked = store.getAgent(agent.id);
+  const callerIsWorker =
+    (Boolean(callerTracked?.sliceKey) && !callerTracked?.isOrchestrator) ||
+    (Boolean(callerCtrl?.sliceKey) && callerCtrl?.isOrchestrator !== true);
+  if (callerIsWorker) return false;
+  const callerWt = agent.cwd ? inspectWorktreeFast(agent.cwd) : null;
+  if (!callerWt) return false;
+  if (callerWt.branch && TASK_BRANCH_RE.test(callerWt.branch)) return false;
+  if (wt.branch && TASK_BRANCH_RE.test(wt.branch)) return false;
+  if (realOr(callerWt.primaryRoot) !== realOr(slice.repoRoot) || realOr(wt.primaryRoot) !== realOr(slice.repoRoot)) return false;
+  return Boolean(
+    wt.isLinked &&
+      wt.branch === slice.baseBranch &&
+      !DEFAULT_BRANCHES.has(slice.baseBranch) &&
+      !TASK_BRANCH_RE.test(slice.baseBranch),
+  );
+}
+
+function resolveRoleDispatchProfile(role: string, fallbackPair: string): {
+  pair: string;
+  modeId?: string;
+  thinkingOptionId?: string;
+} {
+  const prof = resolveProfileForRole(role);
+  let pair = profilePair(prof) || fallbackPair;
+  let modeId = prof?.modeId;
+  let thinkingOptionId = prof?.thinkingOptionId;
+  if (isProviderCoolingDown(pair)) {
+    const fb = resolveHealthyFallback(role, pair);
+    if (fb) {
+      pair = fb.pair;
+      modeId = fb.profile?.modeId ?? modeId;
+      thinkingOptionId = fb.profile?.thinkingOptionId ?? thinkingOptionId;
+    }
+  }
+  return { pair, modeId, thinkingOptionId };
+}
 
 export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeTrain): AgentToolDefinition[] {
   const sliceDispatchTool = defineAgentTool({
@@ -89,18 +221,14 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         labels?: Record<string, string>;
       };
 
-      const prof = resolveProfileForRole(role);
-      let pair = profilePair(prof) || "claude/flash";
-      let modeId = prof?.modeId;
-      let thinkingOptionId = prof?.thinkingOptionId;
-      if (isProviderCoolingDown(pair)) {
-        const fb = resolveHealthyFallback(role, pair);
-        if (fb) {
-          pair = fb.pair;
-          modeId = fb.profile?.modeId ?? modeId;
-          thinkingOptionId = fb.profile?.thinkingOptionId ?? thinkingOptionId;
-        }
-      }
+      const { pair, modeId, thinkingOptionId } = resolveRoleDispatchProfile(role, "claude/flash");
+      const prepRollbackInfo = {
+        worktree: worktreePath,
+        branch,
+        guardPath: typeof prep.guardPath === "string" ? prep.guardPath : undefined,
+        createdWorktree: prep.createdWorktree === true,
+        createdBranch: prep.createdBranch === true,
+      };
 
       let workspaceId: string | null = null;
       let ws;
@@ -108,41 +236,53 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         ws = await paseo.workspaces.open(worktreePath);
         workspaceId = ws.id;
       } catch (err) {
+        const rollback = await rollbackPreparedSlice(wt.primaryRoot, prepRollbackInfo);
         return {
           isError: true,
           text: `Failed to open Paseo workspace for ${worktreePath}: ${err instanceof Error ? err.message : String(err)}`,
-          structuredContent: { ok: false, stage: "workspace-open" },
+          structuredContent: { ok: false, stage: "workspace-open", rollback },
         };
       }
 
       const sliceKey = store.sliceKey(wt.primaryRoot, branch);
-      const created = await ws.agents.create({
-        config: {
-          provider: pair,
-          ...(modeId ? { modeId } : {}),
-          ...(thinkingOptionId ? { thinkingOptionId } : {}),
-        },
-        parent: agent.id,
-        title: payload.title || `[Slice] ${role} ${input.slug}`,
-        prompt: payload.initialPrompt || input.goal,
-        labels: {
-          ...(payload.labels || {}),
-          "pipeline.slice": input.slug,
-          "pipeline.role": role,
-        },
-        metadata: {
-          "pipeline.control": {
-            via: "slice_dispatch",
-            role,
-            access: "writer",
-            isOrchestrator: false,
-            repoRoot: wt.primaryRoot,
-            wtRoot: worktreePath,
-            branch,
-            sliceKey,
+      let created;
+      try {
+        created = await ws.agents.create({
+          config: {
+            provider: pair,
+            ...(modeId ? { modeId } : {}),
+            ...(thinkingOptionId ? { thinkingOptionId } : {}),
           },
-        },
-      });
+          parent: agent.id,
+          title: payload.title || `[Slice] ${role} ${input.slug}`,
+          prompt: payload.initialPrompt || input.goal,
+          labels: {
+            ...(payload.labels || {}),
+            "pipeline.slice": input.slug,
+            "pipeline.role": role,
+          },
+          metadata: {
+            "pipeline.control": {
+              via: "slice_dispatch",
+              role,
+              access: "writer",
+              isOrchestrator: false,
+              providerPair: pair,
+              repoRoot: wt.primaryRoot,
+              wtRoot: worktreePath,
+              branch,
+              sliceKey,
+            },
+          },
+        });
+      } catch (err) {
+        const rollback = await rollbackPreparedSlice(wt.primaryRoot, prepRollbackInfo);
+        return {
+          isError: true,
+          text: `Failed to create slice worker agent for ${branch}: ${err instanceof Error ? err.message : String(err)}`,
+          structuredContent: { ok: false, stage: "agent-create", rollback },
+        };
+      }
 
       const now = Date.now();
       store.upsertSlice({
@@ -213,9 +353,14 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
 
       const sliceKey = store.sliceKey(wt.primaryRoot, input.branch);
       const slice = store.getSlice(sliceKey);
-      if (!slice || slice.parentAgentId !== agent.id || (input.base && input.base !== slice.baseBranch) ||
-          !["ready_to_land", "failed"].includes(slice.status) || store.findActiveInWorktree(slice.worktree).length) {
-        return { isError: true, text: "Only inactive, owned slices may land into their recorded feature base." };
+      if (
+        !slice ||
+        !canHandoffLandSlice(agent, wt, slice, store) ||
+        (input.base && input.base !== slice.baseBranch) ||
+        !["ready_to_land", "failed"].includes(slice.status) ||
+        store.findActiveInWorktree(slice.worktree).length
+      ) {
+        return { isError: true, text: "Only inactive, owned or handoff-eligible slices may land into their recorded feature base." };
       }
       const { position, promise } = mergeTrain.enqueue(
         {
@@ -247,6 +392,244 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           ? `Landed \`${res.branch}\` -> \`${res.base || "base"}\` @ \`${res.mergedSha?.slice(0, 7) || "HEAD"}\`${res.cleanup?.removedWorktree ? " (cleaned up)" : ""}.`
           : `Failed landing \`${res.branch}\` (${res.stage || "land-slice"}, code ${res.code}): ${res.error}`,
         structuredContent: res,
+      };
+    },
+  });
+
+  const sliceReviewTool = defineAgentTool({
+    name: "slice_review",
+    title: "Dispatch Async Tier 2 Review",
+    description:
+      "Prepare a read-only detached review snapshot and dispatch an independent anchasi reviewer in 1 hop. Enforces clean committed HEAD and the 1+1 review budget before snapshot creation; auto-records verdict and notifies caller on completion.",
+    input: z.strictObject({
+      branch: z.string().min(1).optional().describe("Source branch to review (default: target worktree branch)"),
+      base: z.string().min(1).optional().describe("Base branch or commit ref (default: repo default branch)"),
+      sha: z.string().min(1).optional().describe("Commit SHA to review (default: clean HEAD)"),
+      change: z.string().min(1).optional().describe("OpenSpec change name for spec/scenario verification"),
+      cwd: z.string().min(1).optional().describe("Repository or worktree directory (default: caller agent cwd)"),
+    }),
+    async execute(input, { agent, paseo, signal }) {
+      const targetCwd = input.cwd || agent.cwd;
+      const initialWt = inspectWorktreeFast(targetCwd);
+      if (!initialWt) return { isError: true, text: `Not a git repository: ${targetCwd}` };
+
+      let sourceWt = initialWt;
+      if (input.branch && initialWt.branch !== input.branch) {
+        const matchPath = await findWorktreeForBranch(initialWt.primaryRoot, input.branch);
+        const matchWt = matchPath ? inspectWorktreeFast(matchPath) : null;
+        if (!matchWt) {
+          return {
+            isError: true,
+            text: `Branch \`${input.branch}\` is not checked out in any worktree of ${initialWt.primaryRoot}.`,
+            structuredContent: { ok: false, stage: "validate" },
+          };
+        }
+        sourceWt = matchWt;
+      }
+
+      const branchName = input.branch || sourceWt.branch;
+      if (!branchName) {
+        return {
+          isError: true,
+          text: `Review snapshot requires a committed named branch (HEAD is detached in ${sourceWt.wtRoot}).`,
+          structuredContent: { ok: false, stage: "validate" },
+        };
+      }
+
+      let statusOut = "";
+      try {
+        statusOut = (
+          await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], {
+            cwd: sourceWt.wtRoot,
+            timeout: 5_000,
+          })
+        ).stdout;
+      } catch (err) {
+        return {
+          isError: true,
+          text: `Failed to inspect git status in ${sourceWt.wtRoot}: ${err instanceof Error ? err.message : String(err)}`,
+          structuredContent: { ok: false, stage: "validate" },
+        };
+      }
+      if (statusOut.trim().length > 0) {
+        return {
+          isError: true,
+          text: `Worktree ${sourceWt.wtRoot} is dirty. Commit or clean changes before dispatching slice_review.`,
+          structuredContent: { ok: false, stage: "dirty-worktree" },
+        };
+      }
+
+      let headSha = "";
+      let tip = "";
+      try {
+        headSha = (await execCommand("git", ["rev-parse", "--verify", "HEAD^{commit}"], { cwd: sourceWt.wtRoot, timeout: 5_000 })).stdout.trim();
+        tip = input.sha
+          ? (await execCommand("git", ["rev-parse", "--verify", `${input.sha}^{commit}`], { cwd: sourceWt.wtRoot, timeout: 5_000 })).stdout.trim()
+          : headSha;
+      } catch (err) {
+        return {
+          isError: true,
+          text: `Cannot resolve review commit ${input.sha || "HEAD"} in ${sourceWt.wtRoot}: ${err instanceof Error ? err.message : String(err)}`,
+          structuredContent: { ok: false, stage: "validate" },
+        };
+      }
+      if (tip !== headSha) {
+        return {
+          isError: true,
+          text: `Review snapshot requires HEAD (${headSha.slice(0, 7)}) to match requested sha (${tip.slice(0, 7)}) on \`${branchName}\`.`,
+          structuredContent: { ok: false, stage: "sha-mismatch", headSha, sha: tip },
+        };
+      }
+
+      const baseRef = input.base || (await resolveDefaultBaseBranch(sourceWt.primaryRoot));
+      if (!baseRef) {
+        return {
+          isError: true,
+          text: `Cannot determine default base branch for ${sourceWt.primaryRoot}; pass \`base\` explicitly.`,
+          structuredContent: { ok: false, stage: "validate" },
+        };
+      }
+      try {
+        await execCommand("git", ["rev-parse", "--verify", `${baseRef}^{commit}`], { cwd: sourceWt.wtRoot, timeout: 5_000 });
+      } catch {
+        return {
+          isError: true,
+          text: `Cannot resolve base ref \`${baseRef}\` in ${sourceWt.wtRoot}.`,
+          structuredContent: { ok: false, stage: "validate" },
+        };
+      }
+
+      const blockedRounds = countActiveBlockedReviews({ ...sourceWt, branch: branchName }, "tier2");
+      if (blockedRounds >= 2) {
+        return {
+          isError: true,
+          text: `Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on \`${branchName}\` (${blockedRounds} recorded BLOCKED verdicts). Escalate unresolved blockers verbatim to the user for HUMAN_ACCEPT or fix/abort.`,
+          structuredContent: { ok: false, stage: "review-budget", branch: branchName, blockedRounds },
+        };
+      }
+
+      const bound = readBoundChange(sourceWt.gitDir);
+      const effectiveChange = input.change || (bound?.mode === "openspec" ? bound.change : null);
+      const briefArgs = [
+        "brief",
+        "tier2-review",
+        "--snapshot",
+        "--sha",
+        tip,
+        "--base",
+        baseRef,
+        "--repo",
+        sourceWt.wtRoot,
+        ...(effectiveChange ? ["--change", effectiveChange] : []),
+        "--json",
+      ];
+      const briefRes = await runPipelineJson(briefArgs, { cwd: sourceWt.wtRoot, timeout: 60_000, signal });
+      const briefData = briefRes.data || {};
+      const reviewWorktree = typeof briefData.reviewWorktree === "string" ? briefData.reviewWorktree : "";
+      const prompt = typeof briefData.prompt === "string" ? briefData.prompt : "";
+      const resolvedTip = typeof briefData.tip === "string" && briefData.tip ? briefData.tip : tip;
+      if (briefRes.status !== 0 || !reviewWorktree || !prompt) {
+        if (reviewWorktree) await releaseSnapshotWorktree(sourceWt.wtRoot, reviewWorktree);
+        return {
+          isError: true,
+          text: briefRes.stderr.trim() || "Failed to prepare tier2-review snapshot brief.",
+          structuredContent: { ok: false, stage: "snapshot-brief", code: briefRes.status },
+        };
+      }
+
+      const { pair, modeId, thinkingOptionId } = resolveRoleDispatchProfile("anchasi", "codex/gpt-5");
+      let workspaceId: string | null = null;
+      let ws;
+      try {
+        ws = await paseo.workspaces.open(reviewWorktree);
+        workspaceId = ws.id;
+      } catch (err) {
+        const releasedSnapshot = await releaseSnapshotWorktree(sourceWt.wtRoot, reviewWorktree);
+        return {
+          isError: true,
+          text: `Failed to open Paseo workspace for review snapshot ${reviewWorktree}: ${err instanceof Error ? err.message : String(err)}`,
+          structuredContent: { ok: false, stage: "workspace-open", releasedSnapshot },
+        };
+      }
+
+      const reviewKey = store.reviewKey(sourceWt.primaryRoot, branchName, resolvedTip);
+      let created;
+      try {
+        created = await ws.agents.create({
+          config: {
+            provider: pair,
+            ...(modeId ? { modeId } : {}),
+            ...(thinkingOptionId ? { thinkingOptionId } : {}),
+          },
+          parent: agent.id,
+          title: `[Review] anchasi ${branchName} @ ${resolvedTip.slice(0, 7)}`.slice(0, 60),
+          prompt,
+          labels: {
+            "pipeline.role": "anchasi",
+            "pipeline.review": resolvedTip.slice(0, 7),
+            ...(effectiveChange ? { "openspec.change": effectiveChange } : {}),
+          },
+          metadata: {
+            "pipeline.control": {
+              via: "slice_review",
+              role: "anchasi",
+              access: "reviewer",
+              isOrchestrator: false,
+              providerPair: pair,
+              repoRoot: sourceWt.primaryRoot,
+              wtRoot: reviewWorktree,
+              branch: branchName,
+              reviewKey,
+              sha: resolvedTip,
+            },
+          },
+        });
+      } catch (err) {
+        const releasedSnapshot = await releaseSnapshotWorktree(sourceWt.wtRoot, reviewWorktree);
+        return {
+          isError: true,
+          text: `Failed to dispatch anchasi reviewer for \`${branchName}\` @ \`${resolvedTip.slice(0, 7)}\`: ${err instanceof Error ? err.message : String(err)}`,
+          structuredContent: { ok: false, stage: "agent-create", releasedSnapshot },
+        };
+      }
+
+      const now = Date.now();
+      store.upsertReview({
+        key: reviewKey,
+        repoRoot: sourceWt.primaryRoot,
+        sourceWorktree: sourceWt.wtRoot,
+        reviewWorktree,
+        workspaceId: workspaceId || created.workspaceId,
+        branch: branchName,
+        baseBranch: baseRef,
+        sha: resolvedTip,
+        change: effectiveChange,
+        agentId: created.id,
+        parentAgentId: agent.id,
+        providerPair: pair,
+        status: "running",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      emitTelemetry({ event: "slice_review", verdict: "plugin_1hop_dispatched", tier: "2", ok: true, cwd: sourceWt.primaryRoot });
+
+      return {
+        text: `Dispatched async review for \`${branchName}\` @ \`${resolvedTip.slice(0, 7)}\` (base \`${baseRef}\`) to anchasi (${pair}), agentId=${created.id}. Caller will be notified via queued message on completion.`,
+        structuredContent: {
+          ok: true,
+          reviewKey,
+          branch: branchName,
+          base: baseRef,
+          baseSha: typeof briefData.base === "string" ? briefData.base : null,
+          sha: resolvedTip,
+          change: effectiveChange,
+          sourceWorktree: sourceWt.wtRoot,
+          reviewWorktree,
+          workspaceId: workspaceId || created.workspaceId,
+          agentId: created.id,
+          provider: pair,
+        },
       };
     },
   });
@@ -311,5 +694,5 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
     },
   });
 
-  return [sliceDispatchTool, sliceLandTool, waveStatusTool];
+  return [sliceDispatchTool, sliceLandTool, sliceReviewTool, waveStatusTool];
 }

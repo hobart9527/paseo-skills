@@ -1,76 +1,21 @@
-import fs from "node:fs";
 import path from "node:path";
 import { execCommand, type PluginNotifications } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
-import { emitTelemetry, inspectWorktreeFast, readBoundChange, realOr, resolvePipelineHome } from "./config";
+import { emitTelemetry, realOr, resolvePipelineHome } from "./config";
 import type { ControlStateStore } from "./state";
 
-const TASK_HEADER_RE = /^\s*[-*]\s*\[([ xX])\]\s+(?:\d+(?:\.\d+)*\s+)?([A-Za-z][A-Za-z0-9]*-\d+)(?::\s*|\s+)(.*)$/;
-const CLOSURE_TASK_RE = /\b(?:closure|independent review|tier2-verify[^\n]*--closure)\b/i;
-
-function findWorktreeForBranch(repoRoot: string, branch: string): Promise<string | null> {
-  return execCommand("git", ["worktree", "list", "--porcelain"], { cwd: repoRoot, timeout: 5_000 })
-    .then(({ stdout }) => {
-      let curPath: string | null = null;
-      for (const line of stdout.split(/\r?\n/)) {
-        if (line.startsWith("worktree ")) curPath = line.slice(9).trim();
-        else if (line === `branch refs/heads/${branch}` && curPath) return curPath;
-        else if (!line.trim()) curPath = null;
-      }
-      return null;
-    })
-    .catch(() => null);
+export interface NextWaveInfo {
+  change?: string | null;
+  allChecked?: boolean;
+  ready?: string[];
+  unchecked?: string[];
+  closureOnly?: boolean;
+  cue?: string;
 }
 
-export async function computeWaveNextCue(repoRoot: string, baseBranch: string | undefined): Promise<string> {
-  if (!baseBranch) return "";
-  const wtPath = await findWorktreeForBranch(repoRoot, baseBranch);
-  if (!wtPath) return "";
-  const wt = inspectWorktreeFast(wtPath);
-  const bound = readBoundChange(wt?.gitDir);
-  if (!bound || bound.mode !== "openspec" || !bound.change) return "";
-  const tasksPath = path.join(wtPath, "openspec", "changes", bound.change, "tasks.md");
-  let raw = "";
-  try { raw = fs.readFileSync(tasksPath, "utf8"); } catch { return ""; }
-
-  const tasks: Array<{ id: string; title: string; checked: boolean; deferred: boolean; deps: string[] }> = [];
-  let cur: { id: string; title: string; checked: boolean; deferred: boolean; deps: string[] } | null = null;
-  for (const line of raw.split(/\r?\n/)) {
-    const m = line.match(TASK_HEADER_RE);
-    if (m) {
-      cur = {
-        id: m[2].toUpperCase(),
-        title: m[3].trim(),
-        checked: m[1].toLowerCase() === "x",
-        deferred: /\(deferred\)|\[deferred/i.test(m[3]),
-        deps: [],
-      };
-      tasks.push(cur);
-      continue;
-    }
-    if (!cur) continue;
-    const dm = line.match(/^\s*[-*]\s+Depends on:\s*(.*)$/i);
-    if (dm) {
-      const deps = dm[1].split(",").map((s) => s.trim().toUpperCase()).filter((s) => s && s !== "NONE");
-      cur.deps.push(...deps);
-    } else if (/^\s*[-*]\s+Deferred:/i.test(line)) {
-      cur.deferred = true;
-    }
-  }
-  if (!tasks.length) return "";
-  const checkedSet = new Set(tasks.filter((t) => t.checked || t.deferred).map((t) => t.id));
-  const unchecked = tasks.filter((t) => !t.checked && !t.deferred);
-  if (!unchecked.length) {
-    return " All tasks checked — proceed immediately to tier2-verify <default> --closure, risk-scan, and anchasi 1+1 review before reporting final result.";
-  }
-  const ready = unchecked.filter((t) => t.deps.every((d) => checkedSet.has(d)));
-  if (ready.length === 1 && CLOSURE_TASK_RE.test(ready[0].title)) {
-    return ` Next: ${ready[0].id} (closure) — proceed immediately to tier2-verify <default> --closure, risk-scan, and anchasi 1+1 review before reporting final result.`;
-  }
-  if (ready.length > 0) {
-    return ` Next ready tasks: ${ready.map((t) => t.id).join(", ")} — dispatch immediately via slice_dispatch without pausing for user input.`;
-  }
-  return ` Remaining blocked tasks: ${unchecked.map((t) => t.id).join(", ")} — inspect tasks.md dependencies and continue.`;
+export function computeWaveNextCue(nextWave: NextWaveInfo | null | undefined): string {
+  const cue = typeof nextWave?.cue === "string" ? nextWave.cue.trim() : "";
+  return cue ? ` ${cue}` : "";
 }
 
 export interface MergeTrainJob {
@@ -95,6 +40,7 @@ export interface MergeTrainResult {
   mergedSha?: string | null;
   escapedFiles?: string[];
   cleanup?: { removedWorktree?: boolean; deletedBranch?: boolean } | null;
+  nextWave?: NextWaveInfo | null;
   error?: string;
   raw?: Record<string, unknown>;
 }
@@ -189,7 +135,7 @@ export class MergeTrain {
     const sliceKey = job.sliceKey || this.store.sliceKey(job.repoRoot, job.branch);
     this.store.updateSlice(sliceKey, { status: "landing", lastError: null });
 
-    const args = ["land-slice", job.branch, "--feature-only"];
+    const args = ["land-slice", job.branch, "--feature-only", "--cleanup"];
     if (job.baseBranch) args.push("--base", job.baseBranch);
     for (const v of job.verify ?? []) args.push("--verify", v);
     if (job.autoVerify === false) args.push("--no-auto-verify");
@@ -200,6 +146,8 @@ export class MergeTrain {
     const res = await runPipelineJson(args, { cwd: job.repoRoot, timeout: job.timeoutMs ?? 300_000, signal });
     const data = res.data || {};
     const ok = res.status === 0 && data.ok === true;
+    const nextWave =
+      data.nextWave && typeof data.nextWave === "object" ? (data.nextWave as NextWaveInfo) : null;
 
     const result: MergeTrainResult = {
       ok,
@@ -210,6 +158,7 @@ export class MergeTrain {
       mergedSha: typeof data.mergedSha === "string" ? data.mergedSha : null,
       escapedFiles: Array.isArray(data.escapedFiles) ? (data.escapedFiles as string[]) : undefined,
       cleanup: (data.cleanup as MergeTrainResult["cleanup"]) ?? null,
+      nextWave,
       error: ok ? undefined : (typeof data.error === "string" ? data.error : res.stderr.trim() || "land-slice failed"),
       raw: data,
     };
@@ -219,7 +168,7 @@ export class MergeTrain {
       const remainingWriters = this.store.countActiveWritersForRepo(job.repoRoot).length;
       const remainingQueue = Math.max(0, this.queueDepth(job.repoRoot) - 1);
       const isWaveComplete = remainingWriters === 0 && remainingQueue === 0;
-      const nextCue = isWaveComplete ? await computeWaveNextCue(job.repoRoot, result.base) : "";
+      const nextCue = isWaveComplete ? computeWaveNextCue(nextWave) : "";
       const waveSuffix = isWaveComplete ? ` [wave complete: 0 active writers, 0 queued]${nextCue}` : "";
       emitTelemetry({ event: "merge_train", verdict: "landed", branch: job.branch, cwd: job.repoRoot, ok: true });
       await notifyParentQueued(

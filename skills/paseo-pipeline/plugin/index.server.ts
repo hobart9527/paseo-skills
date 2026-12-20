@@ -1,7 +1,14 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
 import { execCommand } from "@getpaseo/plugin/server";
-import { TASK_BRANCH_RE, emitTelemetry, inspectWorktreeFast, isPluginBypassed } from "./server/config";
+import {
+  ORCHESTRATOR_TITLE_RE,
+  TASK_BRANCH_RE,
+  emitTelemetry,
+  inspectWorktreeFast,
+  isPluginBypassed,
+  resolveProviderPair,
+} from "./server/config";
 import { checkAdmission, evaluateAgentCreateBefore, evaluateAgentOpenBefore } from "./server/guards";
 import { MergeTrain, notifyParentQueued } from "./server/merge-train";
 import { ControlStateStore, type AgentAccess } from "./server/state";
@@ -15,8 +22,19 @@ function recordTrackedAgent(agent: PluginHookAgent, store: ControlStateStore): v
       : null;
   const wt = agent.cwd ? inspectWorktreeFast(agent.cwd) : null;
   const now = Date.now();
-  const access: AgentAccess =
-    ctrl?.access === "reviewer" || ctrl?.access === "reader" || ctrl?.access === "writer" ? ctrl.access : "writer";
+  const role = typeof ctrl?.role === "string" ? ctrl.role.trim().toLowerCase() || null : null;
+  const title = typeof agent.title === "string" ? agent.title : "";
+  const isOrchestrator = ctrl?.isOrchestrator === true || role === "shangshu" || ORCHESTRATOR_TITLE_RE.test(title);
+  const access: AgentAccess = isOrchestrator
+    ? "reader"
+    : ctrl?.access === "reviewer" || ctrl?.access === "reader" || ctrl?.access === "writer"
+      ? ctrl.access
+      : "writer";
+  const rawPair =
+    typeof ctrl?.providerPair === "string" && ctrl.providerPair.trim()
+      ? ctrl.providerPair.trim()
+      : agent.provider || null;
+  const providerPair = rawPair ? resolveProviderPair(rawPair, null, role) || rawPair : null;
 
   store.upsertAgent({
     agentId: agent.id,
@@ -26,10 +44,10 @@ function recordTrackedAgent(agent: PluginHookAgent, store: ControlStateStore): v
     repoRoot: (typeof ctrl?.repoRoot === "string" ? ctrl.repoRoot : null) || wt?.primaryRoot || null,
     wtRoot: (typeof ctrl?.wtRoot === "string" ? ctrl.wtRoot : null) || wt?.wtRoot || null,
     branch: (typeof ctrl?.branch === "string" ? ctrl.branch : null) || wt?.branch || null,
-    role: typeof ctrl?.role === "string" ? ctrl.role : null,
+    role,
     access,
-    isOrchestrator: ctrl?.isOrchestrator === true,
-    providerPair: typeof ctrl?.providerPair === "string" ? ctrl.providerPair : agent.provider || null,
+    isOrchestrator,
+    providerPair,
     title: agent.title,
     sliceKey: typeof ctrl?.sliceKey === "string" ? ctrl.sliceKey : null,
     startedAt: now,

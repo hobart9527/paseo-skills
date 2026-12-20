@@ -238,8 +238,11 @@ test('registered dispatch and land tools run real CLI, refuse overrides and defa
   assert.equal(git('rev-parse', 'main'), main);
   const result2 = await call(land, { branch, verify: ['node --test'], noArchive: true });
   assert.equal(result2.isError, false, JSON.stringify(result2.structuredContent));
-  assert.equal(git('rev-parse', 'feature'), git('rev-parse', branch));
-  assert.ok(fs.existsSync(worker.cwd));
+  assert.equal(result2.structuredContent.cleanup?.removedWorktree, true);
+  assert.equal(result2.structuredContent.cleanup?.deletedBranch, false);
+  const repoGit = (...args) => execFileSync('git', args, { cwd: repo, env: GIT_ENV, encoding: 'utf8' }).trim();
+  assert.equal(repoGit('rev-parse', 'feature'), repoGit('rev-parse', branch));
+  assert.equal(fs.existsSync(worker.cwd), false);
   assert.ok(fs.existsSync(repo));
 });
 
@@ -795,38 +798,16 @@ test('checkOrphanSlices nudges idle parent once after threshold, skips running p
   assert.equal(sent.length, 1);
 });
 
-test('computeWaveNextCue reports ready tasks, closure task, and all-checked cue from bound OpenSpec', async (t) => {
-  const { repo, worktrees } = makeRepoWithWorktrees(t, ['feat/cue']);
-  const wt = worktrees['feat/cue'];
-  const changeDir = path.join(wt, 'openspec/changes/demo-cue');
-  fs.mkdirSync(changeDir, { recursive: true });
-  fs.writeFileSync(path.join(changeDir, '.openspec.yaml'), 'schema: paseo-tier2\ncreated: 2026-12-20\n');
-  const bind = spawnSync('node', [path.join(SKILL_ROOT, 'pipeline-run.mjs'), 'bind-change', 'demo-cue', '--json'], {
-    cwd: wt, encoding: 'utf8', env: { ...GIT_ENV, ...process.env },
-  });
-  assert.equal(bind.status, 0, bind.stderr + bind.stdout);
-
-  const tasksPath = path.join(changeDir, 'tasks.md');
-  fs.writeFileSync(tasksPath, `# Tier 2 Tasks
-- [x] 1.1 T-01 Wave 0
-  - Depends on: none
-- [ ] 1.2 T-02 Ready A
-  - Depends on: T-01
-- [ ] 1.3 T-03 Ready B
-  - Depends on: T-01
-- [ ] 2.1 T-04 Feature-level closure and independent review
-  - Depends on: T-02, T-03
-`);
-  const cue1 = await mergeTrainMod.computeWaveNextCue(repo, 'feat/cue');
-  assert.match(cue1, /Next ready tasks: T-02, T-03/);
-
-  fs.writeFileSync(tasksPath, fs.readFileSync(tasksPath, 'utf8').replace('- [ ] 1.2 T-02', '- [x] 1.2 T-02').replace('- [ ] 1.3 T-03', '- [x] 1.3 T-03'));
-  const cue2 = await mergeTrainMod.computeWaveNextCue(repo, 'feat/cue');
-  assert.match(cue2, /Next: T-04 \(closure\)/);
-
-  fs.writeFileSync(tasksPath, fs.readFileSync(tasksPath, 'utf8').replace('- [ ] 2.1 T-04', '- [x] 2.1 T-04'));
-  const cue3 = await mergeTrainMod.computeWaveNextCue(repo, 'feat/cue');
-  assert.match(cue3, /All tasks checked/);
+test('SCEN-HH-08: computeWaveNextCue formats structured nextWave cue from land-slice without regex parsing', () => {
+  assert.equal(mergeTrainMod.computeWaveNextCue(null), '');
+  assert.equal(mergeTrainMod.computeWaveNextCue(undefined), '');
+  assert.equal(mergeTrainMod.computeWaveNextCue({}), '');
+  assert.equal(mergeTrainMod.computeWaveNextCue({ cue: 'Next ready tasks: T-02, T-03 — dispatch immediately.' }), ' Next ready tasks: T-02, T-03 — dispatch immediately.');
+  assert.equal(mergeTrainMod.computeWaveNextCue({ cue: '  Next: T-04 (closure)  ' }), ' Next: T-04 (closure)');
+  // Confirm duplicate tasks.md regex parser is removed from merge-train.ts
+  const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', 'merge-train.ts'), 'utf8');
+  assert.doesNotMatch(src, /TASK_HEADER_RE|CLOSURE_TASK_RE|tasks\.md/);
+  assert.match(src, /"--feature-only",\s*"--cleanup"/);
 });
 
 test('SCEN-HH-03: emitTelemetry skips default file under NODE_TEST_CONTEXT unless PIPELINE_TELEMETRY_FILE is set', (t) => {
@@ -1172,4 +1153,349 @@ test('SCEN-HH-07: state store review CRUD/pruning and handleTurnAfter async revi
   }
   store.removeReview(rKey1);
   assert.equal(store.getReview(rKey1), null);
+});
+
+test('SCEN-HH-04/05/07: index.server resolves providerPair, forces shangshu reader access, and attaches all 4 tools', async (t) => {
+  const { hooks, open, worktrees, state } = runtime(t);
+
+  // agent.create.after with bare "codex" + role anchasi resolves to "codex/gpt-5"
+  await hooks['agent.create.after']({
+    agent: {
+      id: 'bare-rev', parentAgentId: 'caller', workspaceId: 'ws-r', provider: 'codex',
+      cwd: worktrees.feature, title: '[Review] bare', background: false,
+      metadata: { 'pipeline.control': { role: 'anchasi', access: 'reviewer' } },
+    },
+  });
+  assert.equal(state().agents['bare-rev'].providerPair, 'codex/gpt-5');
+
+  // shangshu / isOrchestrator MUST record access: "reader" even if metadata claims "writer"
+  await hooks['agent.create.after']({
+    agent: {
+      id: 'orch-1', parentAgentId: null, workspaceId: 'ws-o', provider: 'claude',
+      cwd: worktrees.feature, title: 'Main', background: false,
+      metadata: { 'pipeline.control': { role: 'shangshu', access: 'writer', isOrchestrator: true } },
+    },
+  });
+  assert.equal(state().agents['orch-1'].isOrchestrator, true);
+  assert.equal(state().agents['orch-1'].access, 'reader');
+
+  await hooks['agent.create.after']({
+    agent: {
+      id: 'orch-title', parentAgentId: null, workspaceId: 'ws-o2', provider: 'claude',
+      cwd: worktrees.feature, title: 'Shangshu orchestrator session', background: false,
+      metadata: { 'pipeline.control': { access: 'writer' } },
+    },
+  });
+  assert.equal(state().agents['orch-title'].isOrchestrator, true);
+  assert.equal(state().agents['orch-title'].access, 'reader');
+
+  // Interactive non-worker receives all 4 plugin tools including slice_review
+  const { tools } = await open({ id: 'orch-1', cwd: worktrees.feature });
+  assert.deepEqual(
+    tools.map((tool) => tool.name).sort(),
+    ['slice_dispatch', 'slice_land', 'slice_review', 'wave_status'],
+  );
+});
+
+test('SCEN-HH-06: handoff-safe slice_land allows new orchestrator on feature base and blocks workers/wrong context', async (t) => {
+  const { open, ctx, repo, worktrees, hooks } = runtime(t);
+  const originalCaller = { id: 'old-orch', cwd: worktrees.feature, background: false, metadata: {} };
+  const { tools } = await open(originalCaller);
+  const dispatch = tools.find((tool) => tool.name === 'slice_dispatch');
+  const land = tools.find((tool) => tool.name === 'slice_land');
+  const callAs = (agent, tool, input) => tool.execute(tool.input.parse(input), { ...ctx, agent, signal: new AbortController().signal });
+
+  let worker;
+  ctx.paseo.workspaces = {
+    open: async (directory) => ({
+      id: 'ws-h', directory,
+      agents: { create: async (req) => (worker = { ...req, cwd: directory, id: 'worker-h' }) },
+    }),
+  };
+
+  const dispatched = await callAs(originalCaller, dispatch, {
+    slug: 'handoff', goal: 'handoff update', scope: ['src/a.ts'], contractNone: 'handoff test', autoLand: false,
+  });
+  assert.equal(dispatched.structuredContent.ok, true, dispatched.text);
+  const branch = dispatched.structuredContent.branch;
+  fs.appendFileSync(path.join(worker.cwd, 'src/a.ts'), '// handoff\n');
+  execFileSync('git', ['commit', '-qam', 'feat: handoff'], { cwd: worker.cwd, env: GIT_ENV });
+  await hooks['agent.turn.after']({ agent: worker, outcome: { kind: 'completed' } });
+
+  // Rejected: worker on slice/* branch
+  const workerAttempt = await callAs({ id: 'other-worker', cwd: worktrees['slice/s2'], background: false, metadata: {} }, land, {
+    branch, cwd: worktrees.feature, verify: ['node --test'], noArchive: true,
+  });
+  assert.equal(workerAttempt.isError, true);
+
+  // Rejected: agent with pipeline.slice label
+  const labeledAttempt = await callAs({ id: 'labeled-worker', cwd: worktrees.feature, background: false, labels: { 'pipeline.slice': 's2' }, metadata: {} }, land, {
+    branch, cwd: worktrees.feature, verify: ['node --test'], noArchive: true,
+  });
+  assert.equal(labeledAttempt.isError, true);
+
+  // Rejected: background agent
+  const bgAttempt = await callAs({ id: 'bg-agent', cwd: worktrees.feature, background: true, metadata: {} }, land, {
+    branch, cwd: worktrees.feature, verify: ['node --test'], noArchive: true,
+  });
+  assert.equal(bgAttempt.isError, true);
+
+  // Rejected: new orchestrator targeting primary checkout (main) instead of linked feature base
+  const mainAttempt = await callAs({ id: 'new-orch', cwd: repo, background: false, metadata: {} }, land, {
+    branch, cwd: repo, verify: ['node --test'], noArchive: true,
+  });
+  assert.equal(mainAttempt.isError, true);
+
+  // Rejected: new orchestrator from unrelated repo
+  const otherTmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'plg-other-')));
+  t.after(() => fs.rmSync(otherTmp, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: otherTmp, env: GIT_ENV });
+  const otherRepoAttempt = await callAs({ id: 'new-orch', cwd: otherTmp, background: false, metadata: {} }, land, {
+    branch, cwd: worktrees.feature, verify: ['node --test'], noArchive: true,
+  });
+  assert.equal(otherRepoAttempt.isError, true);
+
+  // Allowed: new interactive non-worker orchestrator in same repo on recorded feature base worktree
+  const newOrch = { id: 'new-orch', cwd: worktrees.feature, background: false, metadata: {} };
+  const landed = await callAs(newOrch, land, { branch, verify: ['node --test'], noArchive: true });
+  assert.equal(landed.isError, false, JSON.stringify(landed.structuredContent));
+  assert.equal(landed.structuredContent.ok, true);
+  assert.equal(landed.structuredContent.cleanup?.removedWorktree, true);
+  assert.equal(landed.structuredContent.cleanup?.deletedBranch, false);
+  assert.equal(fs.existsSync(worker.cwd), false);
+});
+
+test('SCEN-HH-06: failed slice_dispatch rolls back guard, newly created worktree, and branch', async (t) => {
+  const { open, ctx, repo, home, worktrees, state } = runtime(t);
+  const stateFile = path.join(home, 'state.json');
+  const caller = { id: 'caller', cwd: worktrees.feature };
+  const { tools } = await open(caller);
+  const dispatch = tools.find((tool) => tool.name === 'slice_dispatch');
+  const call = (input) => dispatch.execute(dispatch.input.parse(input), { ...ctx, agent: caller, signal: new AbortController().signal });
+  const git = (...args) => execFileSync('git', args, { cwd: repo, env: GIT_ENV, encoding: 'utf8' }).trim();
+
+  // 1) workspace.open throws -> rollback guard, worktree, branch
+  ctx.paseo.workspaces = {
+    open: async () => { throw new Error('workspace open exploded'); },
+  };
+  const failOpen = await call({ slug: 'rb-open', goal: 'fail open', scope: ['src/a.ts'], contractNone: 'rollback test' });
+  assert.equal(failOpen.isError, true);
+  assert.equal(failOpen.structuredContent.stage, 'workspace-open');
+  assert.equal(failOpen.structuredContent.rollback.removedWorktree, true);
+  assert.equal(failOpen.structuredContent.rollback.deletedBranch, true);
+  assert.equal(failOpen.structuredContent.rollback.clearedGuard, true);
+  assert.equal(git('branch', '--list', 'slice/rb-open'), '');
+  assert.equal(fs.existsSync(stateFile) ? state().slices?.[`${repo}::slice/rb-open`] : undefined, undefined);
+
+  // 2) agents.create throws -> rollback guard, worktree, branch
+  ctx.paseo.workspaces = {
+    open: async (directory) => ({
+      id: 'ws-rb', directory,
+      agents: { create: async () => { throw new Error('agent create exploded'); } },
+    }),
+  };
+  const failCreate = await call({ slug: 'rb-create', goal: 'fail create', scope: ['src/a.ts'], contractNone: 'rollback test' });
+  assert.equal(failCreate.isError, true);
+  assert.equal(failCreate.structuredContent.stage, 'agent-create');
+  assert.equal(failCreate.structuredContent.rollback.removedWorktree, true);
+  assert.equal(failCreate.structuredContent.rollback.deletedBranch, true);
+  assert.equal(failCreate.structuredContent.rollback.clearedGuard, true);
+  assert.equal(git('branch', '--list', 'slice/rb-create'), '');
+  assert.equal(fs.existsSync(stateFile) ? state().slices?.[`${repo}::slice/rb-create`] : undefined, undefined);
+
+  // No orphaned radar lock: subsequent dispatch on the exact same scope succeeds!
+  let created;
+  ctx.paseo.workspaces = {
+    open: async (directory) => ({
+      id: 'ws-ok', directory,
+      agents: { create: async (req) => (created = { ...req, cwd: directory, id: 'worker-ok' }) },
+    }),
+  };
+  const okAfter = await call({ slug: 'rb-retry', goal: 'succeed after rollback', scope: ['src/a.ts'], contractNone: 'rollback test' });
+  assert.equal(okAfter.isError, undefined, okAfter.text);
+  assert.equal(okAfter.structuredContent.ok, true);
+  assert.ok(created?.id);
+});
+
+test('SCEN-HH-07: slice_review dispatches 1-hop anchasi, enforces budget before snapshot, fails over, cleans up on error, and completes via handleTurnAfter', async (t) => {
+  const { open, ctx, repo, home, worktrees, hooks, state, notices } = runtime(t);
+  const caller = { id: 'caller', cwd: worktrees.feature };
+  const { tools } = await open(caller);
+  const reviewTool = tools.find((tool) => tool.name === 'slice_review');
+  assert.ok(reviewTool);
+  assert.equal(reviewTool.input.safeParse({ extra: true }).success, false);
+  const call = (input) => reviewTool.execute(reviewTool.input.parse(input), { ...ctx, agent: caller, signal: new AbortController().signal });
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
+
+  // Add one commit on feature branch so base main differs from tip
+  fs.appendFileSync(path.join(worktrees.feature, 'src/a.ts'), '// feature change\n');
+  git(worktrees.feature, 'commit', '-qam', 'feat: review target');
+  const tip = git(worktrees.feature, 'rev-parse', 'HEAD');
+
+  // Dirty worktree rejected before snapshot creation
+  const dirtyFile = path.join(worktrees.feature, 'dirty.tmp');
+  fs.writeFileSync(dirtyFile, 'uncommitted');
+  const dirtyRes = await call({ base: 'main' });
+  assert.equal(dirtyRes.isError, true);
+  assert.equal(dirtyRes.structuredContent.stage, 'dirty-worktree');
+  fs.unlinkSync(dirtyFile);
+
+  // sha mismatch against HEAD rejected before snapshot creation
+  const mainSha = git(repo, 'rev-parse', 'main');
+  const mismatchRes = await call({ base: 'main', sha: mainSha });
+  assert.equal(mismatchRes.isError, true);
+  assert.equal(mismatchRes.structuredContent.stage, 'sha-mismatch');
+
+  // Failed workspaces.open cleans up snapshot worktree
+  let leakedSnap = null;
+  ctx.paseo.workspaces = {
+    open: async (directory) => { leakedSnap = directory; throw new Error('open failed'); },
+  };
+  const openFail = await call({ base: 'main' });
+  assert.equal(openFail.isError, true);
+  assert.equal(openFail.structuredContent.stage, 'workspace-open');
+  assert.equal(openFail.structuredContent.releasedSnapshot, true);
+  assert.ok(leakedSnap);
+  assert.equal(fs.existsSync(leakedSnap), false);
+
+  // Failed agents.create cleans up snapshot worktree
+  let leakedSnap2 = null;
+  ctx.paseo.workspaces = {
+    open: async (directory) => {
+      leakedSnap2 = directory;
+      return { id: 'ws-rf', directory, agents: { create: async () => { throw new Error('create failed'); } } };
+    },
+  };
+  const createFail = await call({ base: 'main' });
+  assert.equal(createFail.isError, true);
+  assert.equal(createFail.structuredContent.stage, 'agent-create');
+  assert.equal(createFail.structuredContent.releasedSnapshot, true);
+  assert.ok(leakedSnap2);
+  assert.equal(fs.existsSync(leakedSnap2), false);
+
+  // Healthy 1-hop dispatch + failover when codex/gpt-5 is cooling down
+  cfgMod.markProviderUnhealthy('codex/gpt-5', { reason: '429 Too Many Requests', home });
+  let createdReq = null;
+  ctx.paseo.workspaces = {
+    open: async (directory) => ({
+      id: 'ws-rev-ok', directory,
+      agents: {
+        create: async (req) => {
+          createdReq = { ...req, id: 'rev-1hop', cwd: directory };
+          await hooks['agent.create.after']({ agent: createdReq });
+          return createdReq;
+        },
+      },
+    }),
+  };
+  const okRes = await call({ base: 'main' });
+  assert.equal(okRes.isError, undefined, okRes.text);
+  assert.equal(okRes.structuredContent.ok, true);
+  assert.equal(okRes.structuredContent.sha, tip);
+  assert.equal(okRes.structuredContent.branch, 'feature');
+  const expectedFallback = ROLES.anchasi.fallbacks[0];
+  assert.equal(okRes.structuredContent.provider, expectedFallback);
+  assert.equal(createdReq.metadata['pipeline.control'].role, 'anchasi');
+  assert.equal(createdReq.metadata['pipeline.control'].access, 'reviewer');
+  assert.equal(createdReq.metadata['pipeline.control'].providerPair, expectedFallback);
+  const snapDir = okRes.structuredContent.reviewWorktree;
+  assert.ok(fs.existsSync(snapDir));
+  const reviewKey = okRes.structuredContent.reviewKey;
+  assert.equal(state().reviews[reviewKey].status, 'running');
+  assert.equal(state().reviews[reviewKey].agentId, 'rev-1hop');
+
+  // Complete review via registered agent.turn.after -> records PASS, releases snapshot, notifies parent
+  ctx.paseo.agents.ref = () => ({
+    send: async (msg) => notices.push(msg),
+    timeline: {
+      refetch: async () => ({
+        entries: [{ timestamp: new Date(Date.now() + 50).toISOString(), item: { type: 'assistant_message', text: 'Verified.\n**VERDICT: PASS**' } }],
+      }),
+    },
+  });
+  await hooks['agent.turn.after']({ agent: createdReq, outcome: { kind: 'completed' } });
+  assert.equal(state().reviews[reviewKey].status, 'completed');
+  assert.equal(state().reviews[reviewKey].verdict, 'PASS');
+  assert.equal(fs.existsSync(snapDir), false);
+  assert.match(notices.at(-1), /Async review PASS/);
+
+  // Budget enforcement BEFORE snapshot creation (2 BLOCKED verdicts on feature)
+  const wtCountBefore = git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
+  const ledger = path.join(repo, '.git', 'paseo-reviews.jsonl');
+  fs.appendFileSync(ledger, [
+    JSON.stringify({ ts: Date.now() + 100, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'r1', sha: tip, branch: 'feature' }),
+    JSON.stringify({ ts: Date.now() + 200, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'r2', sha: tip, branch: 'feature' }),
+  ].join('\n') + '\n');
+  const budgetRes = await call({ base: 'main' });
+  assert.equal(budgetRes.isError, true);
+  assert.equal(budgetRes.structuredContent.stage, 'review-budget');
+  const wtCountAfter = git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
+  assert.equal(wtCountAfter, wtCountBefore);
+});
+
+test('SCEN-HH-08: MergeTrain consumes land-slice nextWave cue, auto-cleans merged slice worktree, and preserves branch', async (t) => {
+  const { open, ctx, repo, home, worktrees, hooks } = runtime(t);
+  const caller = { id: 'caller', cwd: worktrees.feature };
+  const { tools } = await open(caller);
+  const dispatch = tools.find((tool) => tool.name === 'slice_dispatch');
+  const call = (tool, input) => tool.execute(tool.input.parse(input), { ...ctx, agent: caller, signal: new AbortController().signal });
+
+  // Bind OpenSpec change with T-01 (in progress) and T-02 (depends on T-01)
+  const changeDir = path.join(worktrees.feature, 'openspec', 'changes', 'demo-hh08');
+  fs.mkdirSync(path.join(changeDir, 'specs', 'demo'), { recursive: true });
+  fs.writeFileSync(path.join(changeDir, '.openspec.yaml'), 'schema: paseo-tier2\ncreated: 2026-12-20\n');
+  fs.writeFileSync(path.join(changeDir, 'proposal.md'), '# Demo HH08\n\n## Why\nTest nextWave.\n\n## What Changes\n- Update src/a.ts for demo\n\n## Scope\n- src/a.ts\n');
+  fs.writeFileSync(path.join(changeDir, 'specs', 'demo', 'spec.md'), '## Purpose\nDemo spec for nextWave cue testing.\n\n## ADDED Requirements\n\n### Requirement: Demo\nThe system SHALL report next ready tasks after landing a slice.\n\n#### Scenario: SCEN-DEMO-01\n- **WHEN** a slice lands\n- **THEN** nextWave reports T-02 ready\n');
+  fs.writeFileSync(path.join(changeDir, 'tasks.md'), `# Tier 2 Tasks\n\n- [ ] 1.1 T-01 Update a\n  - Depends on: none\n  - Scenarios: SCEN-DEMO-01\n  - Write scope: \`src/a.ts\`\n- [ ] 1.2 T-02 Follow-up task\n  - Depends on: T-01\n  - Scenarios: SCEN-DEMO-01\n  - Write scope: \`src/b.ts\`\n`);
+  const bind = spawnSync('node', [path.join(SKILL_ROOT, 'pipeline-run.mjs'), 'bind-change', 'demo-hh08', '--json'], {
+    cwd: worktrees.feature, encoding: 'utf8', env: { ...GIT_ENV, ...process.env },
+  });
+  assert.equal(bind.status, 0, bind.stderr + bind.stdout);
+  execFileSync('git', ['add', 'openspec'], { cwd: worktrees.feature, env: GIT_ENV });
+  execFileSync('git', ['commit', '-qm', 'chore: add demo-hh08 openspec'], { cwd: worktrees.feature, env: GIT_ENV });
+
+  let worker;
+  ctx.paseo.workspaces = {
+    open: async (directory) => ({
+      id: 'ws-hh08', directory,
+      agents: { create: async (req) => (worker = { ...req, cwd: directory, id: 'worker-hh08' }) },
+    }),
+  };
+
+  const dispatched = await call(dispatch, {
+    slug: 'hh08-t01', goal: 'update a for T-01', scope: ['src/a.ts'], change: 'demo-hh08', task: 'T-01', autoLand: false,
+  });
+  assert.equal(dispatched.structuredContent.ok, true, dispatched.text);
+  const branch = dispatched.structuredContent.branch;
+  fs.appendFileSync(path.join(worker.cwd, 'src/a.ts'), '// hh08\n');
+  execFileSync('git', ['commit', '-qam', 'feat: hh08 t01'], { cwd: worker.cwd, env: GIT_ENV });
+  await hooks['agent.turn.after']({ agent: worker, outcome: { kind: 'completed' } });
+
+  const sent = [];
+  const store = new stateMod.ControlStateStore(home);
+  const train = new mergeTrainMod.MergeTrain(store, { send: async () => {} });
+  const fakePaseo = { agents: { ref: (id) => ({ send: async (msg, opts) => sent.push({ id, msg, opts }) }) } };
+  const res = await train.enqueue(
+    { repoRoot: repo, branch, baseBranch: 'feature', verify: ['node --test'], noArchive: true, parentAgentId: 'caller' },
+    fakePaseo,
+  ).promise;
+
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.cleanup?.removedWorktree, true);
+  assert.equal(res.cleanup?.deletedBranch, false);
+  assert.equal(fs.existsSync(worker.cwd), false);
+  assert.equal(res.nextWave?.change, 'demo-hh08');
+  assert.deepEqual(res.nextWave?.ready, ['T-02']);
+  assert.match(res.nextWave?.cue || '', /T-02/);
+  // Branch ref still preserved and merged into feature
+  const repoGit = (...args) => execFileSync('git', args, { cwd: repo, env: GIT_ENV, encoding: 'utf8' }).trim();
+  assert.equal(repoGit('branch', '--list', branch), branch);
+  assert.equal(repoGit('merge-base', '--is-ancestor', branch, 'feature'), '');
+  // Queued parent notification includes both cleanup status and nextWave cue from land-slice
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, 'caller');
+  assert.equal(sent[0].opts.activeTurnBehavior, 'queue');
+  assert.match(sent[0].msg, /\(worktree cleaned\)/);
+  assert.match(sent[0].msg, /\[wave complete: 0 active writers, 0 queued\]/);
+  assert.match(sent[0].msg, /Next ready tasks: T-02/);
 });
