@@ -2,7 +2,7 @@
 
 ## 0. Immutable Red Oracle (`ceshi`)
 
-- [ ] 0.1 T-00 Write failing Red acceptance tests covering SCEN-LSC-01 through SCEN-LSC-04
+- [x] 0.1 T-00 Write failing Red acceptance tests covering SCEN-LSC-01 through SCEN-LSC-04
   - Depends on: none
   - Write scope: skills/paseo-pipeline/test/living-spec-constitution.test.mjs
   - Entry: `node --test skills/paseo-pipeline/test/living-spec-constitution.test.mjs`
