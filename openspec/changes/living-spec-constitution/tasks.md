@@ -11,7 +11,7 @@
 
 ## 1. Living Spec Helpers & Authoring Inventory
 
-- [ ] 1.1 T-01 Add `listExistingCapabilities` and `readProjectConstitution` in `lib/openspec.mjs` and integrate into `prepare-author`
+- [x] 1.1 T-01 Add `listExistingCapabilities` and `readProjectConstitution` in `lib/openspec.mjs` and integrate into `prepare-author`
   - Depends on: T-00
   - Write scope: skills/paseo-pipeline/lib/openspec.mjs, skills/paseo-pipeline/lib/worktree-ops.mjs
   - Entry: `node skills/paseo-pipeline/pipeline-run.mjs prepare-author`
