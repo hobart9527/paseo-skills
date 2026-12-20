@@ -6,7 +6,7 @@ import { parseTimeout, emitOut } from './cli.mjs';
 import { runGit, worktreeForBranch, primaryWorktree, gitDirOf, commonGitDir, repoTopLevel, repoContext, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw } from './git.mjs';
 import { realOrResolved, filterDirtyPorcelain } from './paths.mjs';
 import { CliFail, fail, parseOrFail, relInside, shaOf, headBranchOf, hydrateWorktree } from './worktree-ops.mjs';
-import { findOpenSpecChange, validateOpenSpecChange, clearChangeBinding } from './openspec.mjs';
+import { findOpenSpecChange, validateOpenSpecChange, clearChangeBinding, checkSpecClosure } from './openspec.mjs';
 
 function resolveTargetBaseWt({ root, baseBranch, commandName }) {
   const raw = worktreeForBranch(root, baseBranch) || (runGit(root, ['symbolic-ref', '--short', 'HEAD']).stdout.trim() === baseBranch ? root : null);
@@ -75,7 +75,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   const rFile = branchWt && gitDirOf(branchWt) ? path.join(gitDirOf(branchWt), 'paseo-tier2-verify.json') : null;
   let receipt = null;
   if (rFile && fs.existsSync(rFile)) try { receipt = JSON.parse(fs.readFileSync(rFile, 'utf8')); } catch {}
-  const shaOk = (s, sha) => Boolean(s && s.allVerifyPassed === true && s.tip && (s.tip === sha || isSignoffOnlyDescendant(checkCwd, s.tip, sha, changeName)));
+  const shaOk = (s, sha) => Boolean(s && s.allVerifyPassed === true && s.closureOk !== false && s.tip && (s.tip === sha || isSignoffOnlyDescendant(checkCwd, s.tip, sha, changeName)));
   let validVerify = shaOk(receipt, branchTip);
   let verifiedPreSyncSha = validVerify ? receipt.tip : null;
   if (!validVerify && driftMarker?.verifiedPreSyncSha && runGit(root, ['merge-base', '--is-ancestor', driftMarker.verifiedPreSyncSha, branchTip]).status === 0 && shaOk(receipt, driftMarker.verifiedPreSyncSha)) { validVerify = true; verifiedPreSyncSha = driftMarker.verifiedPreSyncSha; }
@@ -97,6 +97,10 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   if (activeChange?.name) {
     const validated = validateOpenSpecChange({ cwd: checkCwd, name: activeChange.name });
     if (!validated.ok) fail(`refusing tier2-merge: OpenSpec strict validation failed for ${activeChange.name}: ${validated.error}`, 3);
+    if (!nonDefaultBase && activeChange.dir) {
+      const closure = checkSpecClosure({ cwd: checkCwd, base: baseBranch, head: branchTip, dir: activeChange.dir });
+      if (!closure.ok) fail(`refusing tier2-merge: OpenSpec closure check failed for ${activeChange.name}: ${closure.error}`, 3);
+    }
   }
 
   let mergeTip = branchTip;

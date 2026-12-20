@@ -124,7 +124,7 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
     try {
       const found = findOpenSpecChange({ cwd: repo, base, change });
       if (found?.dir && found.mode !== 'none') {
-        const contract = readOpenSpecContract({ dir: found.dir });
+        const contract = readOpenSpecContract({ dir: found.dir, maxBytes: Infinity });
         let tasks = [];
         try { tasks = parseTier2Tasks(fs.readFileSync(path.join(found.dir, 'tasks.md'), 'utf8')); } catch {}
         const allScenarios = contract.allScenarios?.length ? contract.allScenarios : contract.scenarios || [];

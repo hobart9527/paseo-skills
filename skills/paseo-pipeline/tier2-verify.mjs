@@ -218,7 +218,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
       try {
         const saved = JSON.parse(fs.readFileSync(rFile, 'utf8'));
         const tipMatches = saved && (saved.tip === tip || (Boolean(treeSha) && saved.treeSha === treeSha) || isSignoffOnlyDescendant(ctx.root, saved.tip, tip, currentChangeName));
-        if (tipMatches && saved.contractDigest === contractDigest && JSON.stringify(saved.commands) === JSON.stringify(ordered) && saved.allVerifyPassed === true && saved.verifyResults?.length === ordered.length) cachedHit = saved;
+        if (tipMatches && saved.contractDigest === contractDigest && JSON.stringify(saved.commands) === JSON.stringify(ordered) && saved.allVerifyPassed === true && (!closureRequested || saved.closureOk === true) && saved.verifyResults?.length === ordered.length) cachedHit = saved;
       } catch {}
     }
     if (cachedHit) {
@@ -234,8 +234,8 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         verifyResults.push({ command: cmd, ok: effectiveOk, status: res.status, dirtyChanged: res.dirtyChanged, durationMs: res.durationMs, missingDependency: res.missingDependency, cached: false, ...(failureSummary ? { failureSummary } : {}), ...(ts ? { testSummary: ts } : {}) });
         if (!effectiveOk) { allVerifyPassed = false; if (!parsed.options['no-fail-fast']) break; }
       }
-      if (allVerifyPassed && rFile && !workingTreeMode && filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText === '') {
-        try { fs.writeFileSync(rFile, JSON.stringify({ tip, ...(treeSha ? { treeSha } : {}), contractDigest, commands: ordered, allVerifyPassed: true, verifyResults, at: Date.now() })); } catch {}
+      if (allVerifyPassed && closureOk && rFile && !workingTreeMode && filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText === '') {
+        try { fs.writeFileSync(rFile, JSON.stringify({ tip, ...(treeSha ? { treeSha } : {}), contractDigest, commands: ordered, allVerifyPassed: true, closureOk, verifyResults, at: Date.now() })); } catch {}
       }
     }
   }

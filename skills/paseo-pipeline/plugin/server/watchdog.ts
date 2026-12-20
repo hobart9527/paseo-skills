@@ -28,14 +28,41 @@ function timelineItemOf(entry: unknown): Record<string, unknown> | null {
   return rec.item && typeof rec.item === "object" ? (rec.item as Record<string, unknown>) : rec;
 }
 
-async function isSilentEmptyExit(paseo: PaseoApi, agentId: string): Promise<boolean> {
+function entryTimestampMs(entry: unknown): number | null {
+  if (!entry || typeof entry !== "object") return null;
+  const raw = (entry as Record<string, unknown>).timestamp;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function isTurnBoundaryItem(item: Record<string, unknown>): boolean {
+  const t = String(item.type || "");
+  if (t === "user_message" || t === "turn_start") return true;
+  if (t === "tool_call" && item.agentMessage && typeof item.agentMessage === "object") return true;
+  return false;
+}
+
+async function isSilentEmptyExit(paseo: PaseoApi, agentId: string, turnStartedAt: number | null = null): Promise<boolean> {
   try {
-    const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 6 });
+    const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 20 });
     if (page?.error) return false;
     const entries = Array.isArray(page?.entries) ? page.entries : [];
+    const turnEntries: unknown[] = [];
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      const ts = entryTimestampMs(entry);
+      if (turnStartedAt !== null && ts !== null && ts < turnStartedAt) break;
+      const item = timelineItemOf(entry);
+      if (item && isTurnBoundaryItem(item)) break;
+      turnEntries.push(entry);
+    }
     let sawToolCall = false;
     let sawAssistantText = false;
-    for (const entry of entries) {
+    for (const entry of turnEntries) {
       const item = timelineItemOf(entry);
       if (!item) continue;
       if (item.type === "tool_call") sawToolCall = true;
@@ -54,6 +81,8 @@ export async function handleTurnAfter(
   mergeTrain: MergeTrain,
 ): Promise<void> {
   if (isPluginBypassed()) return;
+  const existing = store.getAgent(agent.id);
+  const turnStartedAt = existing?.lastActivityAt ?? existing?.startedAt ?? null;
   const tracked = store.touchAgent(agent.id, { inTurn: false });
 
   if (outcome.kind === "failed") {
@@ -85,7 +114,7 @@ export async function handleTurnAfter(
   if (!slice || slice.status === "landed" || slice.status === "landing") return;
 
   const commits = await inspectSliceCommits(slice.worktree, slice.baseBranch);
-  if (commits.clean && commits.ahead === 0 && await isSilentEmptyExit(paseo, agent.id)) {
+  if (commits.clean && commits.ahead === 0 && await isSilentEmptyExit(paseo, agent.id, turnStartedAt)) {
     const pair = tracked?.providerPair || agent.provider;
     if (pair) {
       markProviderUnhealthy(pair, { reason: "silent_empty_exit", cooldownMs: 5 * 60_000 });

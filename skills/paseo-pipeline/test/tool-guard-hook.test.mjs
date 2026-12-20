@@ -167,7 +167,7 @@ test('pre-dispatch 1+1 review budget denies 3rd anchasi dispatch after 2 BLOCKED
   assert.equal(resetOk.permissionDecision, 'allow');
 });
 
-test('bash read guard allows bounded short pipelines and sed slices while blocking large dumps', (t) => {
+test('SCEN-SDD-01: bash read guard allows bounded short pipelines and sed slices while blocking large dumps', (t) => {
   const { wt } = makeWorktree(t);
   fs.writeFileSync(path.join(wt, 'src/big.txt'), Array.from({ length: 200 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n') + '\n');
 

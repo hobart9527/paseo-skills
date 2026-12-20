@@ -371,6 +371,14 @@ The system SHALL check closure completeness.
   assert.equal(vData.specClosure.ok, false);
   assert.deepEqual(vData.specClosure.uncheckedTasks, ['T-02']);
   assert.match(vData.specClosure.error, /T-02/);
+  assert.equal(fs.existsSync(path.join(gitDirOf(featWt), 'paseo-tier2-verify.json')), false, 'failed closure must not write merge-eligible receipt');
+  const blockedMerge = run(featWt, ['tier2-merge', 'feat/closure', '--base', 'main', '--json']);
+  assert.notEqual(blockedMerge.status, 0);
+  // Even if a stale non-closure receipt existed, default-branch tier2-merge must refuse failed closure
+  fs.writeFileSync(path.join(gitDirOf(featWt), 'paseo-tier2-verify.json'), JSON.stringify({ tip: git(featWt, 'rev-parse', 'HEAD'), allVerifyPassed: true, commands: ['node --test test/a.test.mjs'], verifyResults: [{ command: 'node --test test/a.test.mjs', ok: true }], at: Date.now() }));
+  const blockedDirect = run(featWt, ['tier2-merge', 'feat/closure', '--base', 'main', '--json']);
+  assert.notEqual(blockedDirect.status, 0);
+  assert.match(blockedDirect.stderr, /closure check failed/i);
   assert.ok(vData.advisories.some((a) => a.includes('ADVISORY_SCEN_UNTRACED') && a.includes('SCEN-CL-02')));
   assert.equal(vData.advisories.some((a) => a.includes('ADVISORY_SCEN_UNTRACED') && a.includes('SCEN-CL-01')), false);
 
@@ -425,4 +433,29 @@ test('bonus: risky slice into feature defers review to feature close, but defaul
   const mergeBlocked = run(featWt, ['tier2-merge', 'feat/risk', '--base', 'main', '--defer-review', '--json']);
   assert.notEqual(mergeBlocked.status, 0);
   assert.match(mergeBlocked.stderr, /review signoff/i);
+});
+
+test('SCEN-SDD-03 regression: dispatch-slice --contract-none persists none binding into child slice for verify and land', (t) => {
+  const { tmp, repo } = makeRepo(t);
+  const featWt = addWorktree(t, repo, 'feat/mech');
+  const scopes = Array.from({ length: 6 }, (_, i) => `src/m${i}.mjs`);
+  for (const s of scopes) write(featWt, s, 'export const v = 1;\n');
+  git(featWt, 'add', 'src');
+  git(featWt, 'commit', '-qm', 'seed mechanical files');
+
+  const d = run(featWt, [
+    'dispatch-slice', 'mech-rename', '--goal', 'mechanical rename', '--scope', scopes.join(','),
+    '--contract-none', 'mechanical rename across 6 files', '--prepare-only',
+    '--worktree-root', path.join(tmp, 'slices'), '--json',
+  ]);
+  assert.equal(d.status, 0, d.stderr + d.stdout);
+  const slice = JSON.parse(d.stdout);
+  const childBinding = JSON.parse(fs.readFileSync(path.join(gitDirOf(slice.worktree), 'paseo-change-binding.json'), 'utf8'));
+  assert.deepEqual(childBinding, { mode: 'none', reason: 'mechanical rename across 6 files' });
+  for (const s of scopes) write(slice.worktree, s, 'export const v = 2;\n');
+  git(slice.worktree, 'add', 'src');
+  git(slice.worktree, 'commit', '-qm', 'refactor: mechanical rename');
+  const verify = run(slice.worktree, ['tier2-verify', 'feat/mech', '--verify', 'node --test test/a.test.mjs', '--json']);
+  assert.equal(verify.status, 0, verify.stderr + verify.stdout);
+  assert.equal(JSON.parse(verify.stdout).verdict, 'PASS');
 });

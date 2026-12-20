@@ -583,3 +583,71 @@ test('SCEN-SDD-08: completed non-autoLand slice wakes parent with completion sum
   assert.match(sent[0].msg, /1 commit\(s\) ahead of `main`/);
   assert.match(sent[0].msg, /slice_land/);
 });
+
+test('SCEN-SDD-08 regression: silent empty exit scopes to current turn and ignores prior turn history', async (t) => {
+  const { home, repo, worktrees } = makeRepoWithWorktrees(t, ['slice/empty-turn2']);
+  const healthFile = path.join(home, 'provider-health.json');
+  const prev = {
+    PASEO_HOME: process.env.PASEO_HOME,
+    PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
+    PIPELINE_PROVIDER_HEALTH_FILE: process.env.PIPELINE_PROVIDER_HEALTH_FILE,
+    PIPELINE_TELEMETRY: process.env.PIPELINE_TELEMETRY,
+    PIPELINE_PLUGIN_BYPASS: process.env.PIPELINE_PLUGIN_BYPASS,
+  };
+  Object.assign(process.env, {
+    PASEO_HOME: home,
+    PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json'),
+    PIPELINE_PROVIDER_HEALTH_FILE: healthFile,
+    PIPELINE_TELEMETRY: 'off',
+    PIPELINE_PLUGIN_BYPASS: '0',
+  });
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+
+  const store = new stateMod.ControlStateStore(home);
+  const sliceKey = store.sliceKey(repo, 'slice/empty-turn2');
+  const turn2Start = Date.now();
+  store.upsertSlice({
+    key: sliceKey, slug: 'empty-turn2', repoRoot: repo, branch: 'slice/empty-turn2', baseBranch: 'main',
+    worktree: worktrees['slice/empty-turn2'], workspaceId: 'ws-e2', role: 'gongbu', scopes: ['src/a.ts'], readScopes: [],
+    agentId: 'worker-e2', parentAgentId: 'parent-1', status: 'running', autoLand: false, verify: [],
+    createdAt: turn2Start - 60_000, updatedAt: turn2Start,
+  });
+  store.upsertAgent({
+    agentId: 'worker-e2', parentAgentId: 'parent-1', workspaceId: 'ws-e2', cwd: worktrees['slice/empty-turn2'],
+    repoRoot: repo, wtRoot: worktrees['slice/empty-turn2'], branch: 'slice/empty-turn2', role: 'gongbu', access: 'writer',
+    isOrchestrator: false, providerPair: 'claude/flash', title: '[Slice] gongbu empty-turn2', sliceKey,
+    startedAt: turn2Start - 60_000, lastActivityAt: turn2Start, inTurn: true, stallHandled: false,
+  });
+
+  const sent = [];
+  const ref = {
+    refresh: async () => ({ agent: { status: 'idle' } }),
+    send: async (msg, opts) => sent.push({ msg, opts }),
+    timeline: {
+      refetch: async () => ({
+        entries: [
+          { timestamp: new Date(turn2Start - 30_000).toISOString(), item: { type: 'tool_call', name: 'Read' } },
+          { timestamp: new Date(turn2Start - 20_000).toISOString(), item: { type: 'assistant_message', text: 'earlier turn output' } },
+          { timestamp: new Date(turn2Start + 100).toISOString(), item: { type: 'user_message', text: 'retry now' } },
+          { timestamp: new Date(turn2Start + 500).toISOString(), item: { type: 'assistant_message', text: '   ' } },
+        ],
+      }),
+    },
+  };
+  await watchdogMod.handleTurnAfter(
+    { agent: { id: 'worker-e2', parentAgentId: 'parent-1', provider: 'claude/flash', cwd: worktrees['slice/empty-turn2'], metadata: {} }, outcome: { kind: 'completed' } },
+    { agents: { ref: () => ref } },
+    store,
+    { enqueue: () => assert.fail('silent empty exit must not enqueue') },
+  );
+
+  assert.equal(store.getSlice(sliceKey).status, 'failed');
+  assert.equal(store.getSlice(sliceKey).lastError, 'silent_empty_exit');
+  assert.ok(fs.existsSync(healthFile));
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].msg, /exited silently/);
+});

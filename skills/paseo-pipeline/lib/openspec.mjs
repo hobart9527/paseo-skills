@@ -348,7 +348,7 @@ export function readOpenSpecContract({ dir, task = null, maxBytes = 8000 } = {})
   const fullSpecs = specFiles.map((f) => `### ${f.rel}\n${f.text.trim()}`).join('\n\n');
   if (!task) {
     let specs = fullSpecs;
-    if (Buffer.byteLength(specs, 'utf8') > maxBytes) specs = `${specs.slice(0, maxBytes)}\n... [truncated]`;
+    if (Number.isFinite(maxBytes) && maxBytes > 0 && Buffer.byteLength(specs, 'utf8') > maxBytes) specs = `${specs.slice(0, maxBytes)}\n... [truncated]`;
     return { specs, taskBlock: '', scenarios: allScenarios, allScenarios, error: null };
   }
   const wanted = String(task).trim().toUpperCase();
