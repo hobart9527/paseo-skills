@@ -41,7 +41,7 @@
   - Verify with: `bash skills/paseo-pipeline/test/run-all.sh`
   - Scenarios: SCEN-SOP-02, SCEN-SOP-04, SCEN-SOP-07
 
-- [ ] 2.2 T-05 Record ADR-0018 and sync runtime docs and `paseo-tier2` schema
+- [x] 2.2 T-05 Record ADR-0018 and sync runtime docs and `paseo-tier2` schema
   - Depends on: T-04
   - Write scope: skills/paseo-pipeline/SKILL.md, skills/paseo-pipeline/openspec-schema-tier2/schema.yaml, docs/tier2-contract.md, docs/ARCHITECTURE.md, docs/adr/0018-sdd-separation-of-powers-and-immutable-red-oracle.md, docs/adr/README.md
   - Entry: `docs/ARCHITECTURE.md` / `skills/paseo-pipeline/SKILL.md`
