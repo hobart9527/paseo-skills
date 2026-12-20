@@ -2,14 +2,14 @@
 
 ## 1. Wave 1 — Local Edge Guard Calibration & SDD Contract Kernel (Parallel)
 
-- [ ] 1.1 T-01 Calibrate Bash file-read guard, block bare `git merge slice/*` bypasses, and upgrade worker step budget to 60/90/120 tiers
+- [x] 1.1 T-01 Calibrate Bash file-read guard, block bare `git merge slice/*` bypasses, and upgrade worker step budget to 60/90/120 tiers (`9178509`)
   - Depends on: none
   - Write scope: skills/paseo-pipeline/lib/bash-guard.mjs, skills/paseo-pipeline/hooks/tool-guard-hook.mjs, skills/paseo-pipeline/hooks/tool-output-hook.mjs, skills/paseo-pipeline/test/tool-guard-hook.test.mjs, skills/paseo-pipeline/test/tool-output-hook.test.mjs
   - Entry: Hook `node skills/paseo-pipeline/hooks/tool-guard-hook.mjs` & `node skills/paseo-pipeline/hooks/tool-output-hook.mjs`
   - Verify with: node --test skills/paseo-pipeline/test/tool-guard-hook.test.mjs skills/paseo-pipeline/test/tool-output-hook.test.mjs
   - Scenarios: SCEN-SDD-01
 
-- [ ] 1.2 T-02 Implement branch-level contract binding, Tier 2-Spec mandatory gate, deterministic static R0 contract-check, targeted SCEN extraction, auto-checked tasks.md on land-slice, and Spec Closure gate
+- [x] 1.2 T-02 Implement branch-level contract binding, Tier 2-Spec mandatory gate, deterministic static R0 contract-check, targeted SCEN extraction, auto-checked tasks.md on land-slice, and Spec Closure gate (`6486364`)
   - Depends on: none
   - Write scope: skills/paseo-pipeline/lib/openspec.mjs, skills/paseo-pipeline/lib/slice-dispatch.mjs, skills/paseo-pipeline/tier2-verify.mjs, skills/paseo-pipeline/lib/merge-ops.mjs, skills/paseo-pipeline/pipeline-run.mjs, skills/paseo-pipeline/test/openspec-sdd-ladder.test.mjs
   - Entry: CLI `node skills/paseo-pipeline/pipeline-run.mjs` (`bind-change`, `contract-check`, `dispatch-slice`, `land-slice`, `tier2-verify`, `tier2-merge`)
