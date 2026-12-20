@@ -1,0 +1,567 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import * as openspec from '../lib/openspec.mjs';
+import { dispatchSlice, landSlice } from '../lib/slice-dispatch.mjs';
+import { recordReview } from '../lib/review-record.mjs';
+import { readTaskGuard } from '../lib/hook-core.mjs';
+
+const SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PIPELINE_CLI = path.join(SKILL_ROOT, 'pipeline-run.mjs');
+const HOOK_SCRIPT = path.join(SKILL_ROOT, 'hooks', 'tool-guard-hook.mjs');
+const PLUGIN_DIR = path.join(SKILL_ROOT, 'plugin');
+
+const BASE_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_AUTHOR_NAME: 'test',
+  GIT_AUTHOR_EMAIL: 'test@example.com',
+  GIT_COMMITTER_NAME: 'test',
+  GIT_COMMITTER_EMAIL: 'test@example.com',
+};
+delete BASE_ENV.NODE_TEST_CONTEXT;
+delete BASE_ENV.PASEO_AGENT_ID;
+delete BASE_ENV.CLAUDECODE;
+delete BASE_ENV.CODEX_THREAD_ID;
+delete BASE_ENV.ANTIGRAVITY_CONVERSATION_ID;
+
+function git(cwd, ...args) {
+  const r = spawnSync('git', args, { cwd, env: BASE_ENV, encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr || r.stdout}`);
+  return r.stdout.trim();
+}
+
+function write(cwd, rel, content) {
+  const p = path.join(cwd, rel);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, content, 'utf8');
+}
+
+function runCli(cwd, args, extraEnv = {}) {
+  return spawnSync('node', [PIPELINE_CLI, ...args], {
+    cwd,
+    env: { ...BASE_ENV, ...extraEnv },
+    encoding: 'utf8',
+  });
+}
+
+function runHook(payload, extraEnv = {}) {
+  const r = spawnSync('node', [HOOK_SCRIPT], {
+    input: JSON.stringify(payload),
+    env: { ...BASE_ENV, ...extraEnv },
+    encoding: 'utf8',
+  });
+  const text = (r.stdout || '').trim();
+  return { status: r.status, raw: text, stderr: r.stderr || '', parsed: text ? JSON.parse(text) : null };
+}
+
+const gitDirOf = (cwd) => git(cwd, 'rev-parse', '--path-format=absolute', '--git-dir');
+
+function makeRepo(t) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sdd-sop-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, 'repo');
+  const slices = path.join(tmp, 'slices');
+  fs.mkdirSync(repo, { recursive: true });
+  write(repo, 'package.json', JSON.stringify({ name: 'sop-demo', type: 'module', scripts: { test: 'node --test test/calc.test.mjs' } }));
+  write(repo, 'src/calc.mjs', 'export const add = (a, b) => a + b;\n');
+  write(repo, 'src/other.mjs', 'export const id = (x) => x;\n');
+  write(repo, 'test/calc.test.mjs', 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { add } from "../src/calc.mjs";\ntest("add", () => assert.equal(add(1, 2), 3));\n');
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'init');
+  return { tmp, repo, slices };
+}
+
+function addFeatureWorktree(repo, branch) {
+  const dir = path.join(path.dirname(repo), `wt-${branch.replace(/\W+/g, '-')}`);
+  git(repo, 'worktree', 'add', '-q', '-b', branch, dir, 'main');
+  return fs.realpathSync(dir);
+}
+
+function writeSpecChange(cwd, name, {
+  scenarios = [
+    { id: 'SCEN-DEMO-01', title: 'multiplies integers', when: 'multiply(2, 3) is called', then: 'it returns 6' },
+  ],
+  tasks = null,
+} = {}) {
+  write(cwd, `openspec/changes/${name}/.openspec.yaml`, 'schema: paseo-tier2\ncreated: 2026-12-20\n');
+  const scenBlocks = scenarios.map((s) =>
+    `#### Scenario: ${s.id} ${s.title}\n\n- **WHEN** ${s.when}\n- **THEN** ${s.then}\n`
+  ).join('\n');
+  write(cwd, `openspec/changes/${name}/specs/core/spec.md`,
+    `## Purpose\n\nEnsure separation of powers test fixture validates real behavior.\n\n## ADDED Requirements\n\n### Requirement: Multiply Behavior\n\nThe system SHALL multiply two numbers accurately.\n\n${scenBlocks}`);
+  const scenIds = scenarios.map((s) => s.id).join(', ');
+  write(cwd, `openspec/changes/${name}/tasks.md`, tasks ?? `# Tier 2 Tasks\n\n- [ ] 0.1 T-00 Write failing Red acceptance tests\n  - Depends on: none\n  - Write scope: test/multiply.test.mjs\n  - Entry: \`node --test test/multiply.test.mjs\`\n  - Verify with: \`node --test test/multiply.test.mjs\`\n  - Scenarios: ${scenIds}\n\n- [ ] 1.1 T-01 Implement multiply\n  - Depends on: T-00\n  - Write scope: src/calc.mjs\n  - Entry: src/calc.mjs\n  - Verify with: \`node --test test/multiply.test.mjs\`\n  - Scenarios: ${scenIds}\n`);
+}
+
+function transpilePluginModules(t) {
+  const req = createRequire(path.join(PLUGIN_DIR, 'package.json'));
+  const ts = req('typescript');
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdd-sop-plugin-'));
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+  fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
+  fs.mkdirSync(path.join(outDir, 'server'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
+  for (const name of ['config', 'state', 'guards', 'merge-train', 'watchdog', 'tools']) {
+    const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
+    const out = ts.transpileModule(src, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    });
+    fs.writeFileSync(path.join(outDir, 'server', `${name}.js`), out.outputText, 'utf8');
+  }
+  return {
+    cfg: req(path.join(outDir, 'server', 'config.js')),
+    state: req(path.join(outDir, 'server', 'state.js')),
+    mergeTrain: req(path.join(outDir, 'server', 'merge-train.js')),
+    tools: req(path.join(outDir, 'server', 'tools.js')),
+  };
+}
+
+test('SCEN-SOP-01: post-hoc spec binding and silent spec drift are blocked while checkbox ticks preserve specHash', (t) => {
+  const { repo, slices } = makeRepo(t);
+
+  // Part A: feature branch with pre-existing non-openspec/ source edit MUST fail bind-change (code 47, SPEC_AFTER_CODE)
+  const lateWt = addFeatureWorktree(repo, 'feat/spec-after-code');
+  writeSpecChange(lateWt, 'sop-late');
+  write(lateWt, 'src/calc.mjs', 'export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n');
+  git(lateWt, 'add', '.');
+  git(lateWt, 'commit', '-qm', 'feat: code before spec');
+
+  const lateBind = runCli(lateWt, ['bind-change', 'sop-late', '--json']);
+  assert.equal(lateBind.status, 47, lateBind.stderr + lateBind.stdout);
+  assert.match(lateBind.stdout + lateBind.stderr, /SPEC_AFTER_CODE/);
+
+  // Part B: dirty non-openspec/ edit also blocks bind-change
+  const dirtyWt = addFeatureWorktree(repo, 'feat/spec-dirty-code');
+  writeSpecChange(dirtyWt, 'sop-dirty');
+  git(dirtyWt, 'add', 'openspec');
+  git(dirtyWt, 'commit', '-qm', 'spec only');
+  write(dirtyWt, 'src/other.mjs', 'export const id = (x) => x + 1;\n');
+  const dirtyBind = runCli(dirtyWt, ['bind-change', 'sop-dirty', '--json']);
+  assert.equal(dirtyBind.status, 47, dirtyBind.stderr + dirtyBind.stdout);
+  assert.match(dirtyBind.stdout + dirtyBind.stderr, /SPEC_AFTER_CODE/);
+
+  // Part C: clean spec-first binding persists deterministic checkbox-normalized specHash
+  const featWt = addFeatureWorktree(repo, 'feat/sop-01');
+  writeSpecChange(featWt, 'sop-clean');
+  git(featWt, 'add', 'openspec');
+  git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-clean');
+
+  assert.equal(typeof openspec.computeSpecHash, 'function', 'computeSpecHash must be exported');
+  const hashBefore = openspec.computeSpecHash(path.join(featWt, 'openspec/changes/sop-clean'));
+  assert.match(hashBefore, /^[a-f0-9]{64}$/);
+
+  const cleanBind = runCli(featWt, ['bind-change', 'sop-clean', '--json']);
+  assert.equal(cleanBind.status, 0, cleanBind.stderr + cleanBind.stdout);
+  const binding = openspec.readChangeBinding(gitDirOf(featWt));
+  assert.equal(binding.mode, 'openspec');
+  assert.equal(binding.change, 'sop-clean');
+  assert.equal(binding.specHash, hashBefore);
+  assert.deepEqual(binding.immutableTests, []);
+
+  // Ticking checkbox [ ] -> [x] preserves specHash
+  const tasksPath = path.join(featWt, 'openspec/changes/sop-clean/tasks.md');
+  const origTasks = fs.readFileSync(tasksPath, 'utf8');
+  fs.writeFileSync(tasksPath, origTasks.replace('- [ ] 0.1 T-00', '- [x] 0.1 T-00'), 'utf8');
+  assert.equal(openspec.computeSpecHash(path.join(featWt, 'openspec/changes/sop-clean')), hashBefore);
+  git(featWt, 'add', 'openspec');
+  git(featWt, 'commit', '-qm', 'chore(openspec): tick T-00');
+
+  // Editing spec.md invalidates specHash -> dispatch-slice and tier2-verify fail code 47 SPEC_DRIFT
+  const specPath = path.join(featWt, 'openspec/changes/sop-clean/specs/core/spec.md');
+  fs.writeFileSync(specPath, fs.readFileSync(specPath, 'utf8') + '\n<!-- drifted -->\nExtra unapproved clause.\n', 'utf8');
+  git(featWt, 'add', 'openspec');
+  git(featWt, 'commit', '-qm', 'docs: silent spec drift');
+
+  assert.notEqual(openspec.computeSpecHash(path.join(featWt, 'openspec/changes/sop-clean')), hashBefore);
+
+  const driftedDispatch = dispatchSlice({
+    slug: 'after-drift', goal: 'write red test', scope: ['test/multiply.test.mjs'],
+    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
+  });
+  assert.equal(driftedDispatch.ok, false);
+  assert.equal(driftedDispatch.code, 47);
+  assert.match(driftedDispatch.error, /SPEC_DRIFT/);
+
+  const driftedVerify = runCli(featWt, ['tier2-verify', 'main', '--verify', 'node --test test/calc.test.mjs', '--json']);
+  assert.equal(driftedVerify.status, 47, driftedVerify.stderr + driftedVerify.stdout);
+  assert.match(driftedVerify.stdout + driftedVerify.stderr, /SPEC_DRIFT/);
+});
+
+test('SCEN-SOP-02: ceshi rejects non-test scope, rejects premature exit 0, and records landed Red tests in immutableTests', async (t) => {
+  const { repo, slices } = makeRepo(t);
+  const featWt = addFeatureWorktree(repo, 'feat/sop-02');
+  writeSpecChange(featWt, 'sop-red');
+  git(featWt, 'add', 'openspec');
+  git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-red');
+  assert.equal(runCli(featWt, ['bind-change', 'sop-red', '--json']).status, 0);
+
+  // Non-test file in ceshi scope MUST be rejected with code 2
+  const badScope = dispatchSlice({
+    slug: 'ceshi-bad-scope', goal: 'sneak prod edit', scope: ['src/calc.mjs'],
+    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
+  });
+  assert.equal(badScope.ok, false);
+  assert.equal(badScope.code, 2);
+
+  // Dispatch valid test-only ceshi slice
+  const redSlice = dispatchSlice({
+    slug: 'ceshi-red', goal: 'write failing red tests', scope: ['test/multiply.test.mjs'],
+    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
+  });
+  assert.equal(redSlice.ok, true, redSlice.error);
+  assert.equal(redSlice.role, 'ceshi');
+
+  // Prematurely passing test (exit 0) MUST be rejected with RED_TEST_PASSED_PREMATURELY
+  write(redSlice.worktree, 'test/multiply.test.mjs',
+    'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("SCEN-DEMO-01 fake pass", () => assert.equal(1, 1));\n');
+  git(redSlice.worktree, 'add', 'test/multiply.test.mjs');
+  git(redSlice.worktree, 'commit', '-qm', 'test: fake passing red test');
+
+  const fakeLand = await landSlice({
+    branch: redSlice.branch, base: 'feat/sop-02',
+    verify: ['node --test test/multiply.test.mjs'], cwd: featWt,
+  });
+  assert.equal(fakeLand.ok, false);
+  assert.match(fakeLand.error, /RED_TEST_PASSED_PREMATURELY/);
+
+  // Real failing Red test tracing SCEN-DEMO-01 lands cleanly and populates immutableTests
+  write(redSlice.worktree, 'test/multiply.test.mjs',
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { multiply } from "../src/calc.mjs";\ntest("SCEN-DEMO-01 multiplies integers", () => assert.equal(multiply(2, 3), 6));\n');
+  git(redSlice.worktree, 'add', 'test/multiply.test.mjs');
+  git(redSlice.worktree, 'commit', '--amend', '-qm', 'test(T-00): real failing red oracle');
+
+  const realLand = await landSlice({
+    branch: redSlice.branch, base: 'feat/sop-02',
+    verify: ['node --test test/multiply.test.mjs'], cleanup: true, cwd: featWt,
+  });
+  assert.equal(realLand.ok, true, realLand.error);
+  const updatedBinding = openspec.readChangeBinding(gitDirOf(featWt));
+  assert.deepEqual(updatedBinding.immutableTests, ['test/multiply.test.mjs']);
+  assert.match(fs.readFileSync(path.join(featWt, 'openspec/changes/sop-red/tasks.md'), 'utf8'), /- \[x\] 0\.1 T-00/);
+});
+
+test('SCEN-SOP-03: implementers blocked before Red oracle, locked out of immutableTests, while ceshi and Tier 2-Lite remain unaffected', async (t) => {
+  const { repo, slices } = makeRepo(t);
+  const featWt = addFeatureWorktree(repo, 'feat/sop-03');
+  writeSpecChange(featWt, 'sop-lock');
+  git(featWt, 'add', 'openspec');
+  git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-lock');
+  assert.equal(runCli(featWt, ['bind-change', 'sop-lock', '--json']).status, 0);
+
+  // Before Red tests land, gongbu MUST fail code 48 RED_ORACLE_REQUIRED
+  const preRed = dispatchSlice({
+    slug: 'impl-early', goal: 'implement before red', scope: ['src/calc.mjs'],
+    role: 'gongbu', task: 'T-01', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
+  });
+  assert.equal(preRed.ok, false);
+  assert.equal(preRed.code, 48);
+  assert.match(preRed.error, /RED_ORACLE_REQUIRED/);
+
+  // Land Red test via ceshi
+  const red = dispatchSlice({
+    slug: 'ceshi-lock', goal: 'red oracle', scope: ['test/multiply.test.mjs'],
+    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
+  });
+  assert.equal(red.ok, true, red.error);
+  write(red.worktree, 'test/multiply.test.mjs',
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { multiply } from "../src/calc.mjs";\ntest("SCEN-DEMO-01", () => assert.equal(multiply(2, 3), 6));\n');
+  git(red.worktree, 'add', 'test/multiply.test.mjs');
+  git(red.worktree, 'commit', '-qm', 'test: red');
+  const redLand = await landSlice({
+    branch: red.branch, base: 'feat/sop-03',
+    verify: ['node --test test/multiply.test.mjs'], cleanup: true, cwd: featWt,
+  });
+  assert.equal(redLand.ok, true, redLand.error);
+
+  // Implementer requesting immutableTests file in --scope MUST fail code 48 IMMUTABLE_TEST_IN_SCOPE
+  const overlap = dispatchSlice({
+    slug: 'impl-overlap', goal: 'tamper test', scope: ['src/calc.mjs', 'test/multiply.test.mjs'],
+    role: 'gongbu', task: 'T-01', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
+  });
+  assert.equal(overlap.ok, false);
+  assert.equal(overlap.code, 48);
+  assert.match(overlap.error, /IMMUTABLE_TEST_IN_SCOPE/);
+
+  // Valid implementer dispatch locks immutablePaths in paseo-task-guard.json
+  const impl = dispatchSlice({
+    slug: 'impl-ok', goal: 'implement multiply', scope: ['src/calc.mjs'],
+    role: 'gongbu', task: 'T-01', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
+  });
+  assert.equal(impl.ok, true, impl.error);
+  const guard = readTaskGuard(gitDirOf(impl.worktree));
+  assert.deepEqual(guard.immutablePaths, ['test/multiply.test.mjs']);
+
+  // Out-of-band edit to immutable test file is rejected at land-slice (code 42)
+  write(impl.worktree, 'src/calc.mjs', 'export const add = (a, b) => a + b;\nexport const multiply = (a, b) => a * b;\n');
+  write(impl.worktree, 'test/multiply.test.mjs', 'import test from "node:test"; test("SCEN-DEMO-01 weakened", () => {});\n');
+  git(impl.worktree, 'add', '.');
+  git(impl.worktree, 'commit', '-qm', 'feat: tamper immutable test');
+
+  const tamperLand = await landSlice({
+    branch: impl.branch, base: 'feat/sop-03',
+    verify: ['node --test test/multiply.test.mjs'], cwd: featWt,
+  });
+  assert.equal(tamperLand.ok, false);
+  assert.equal(tamperLand.code, 42);
+
+  // ceshi remains permitted to amend immutable test files
+  git(repo, 'worktree', 'remove', '--force', impl.worktree);
+  git(repo, 'branch', '-D', impl.branch);
+  const amendRed = dispatchSlice({
+    slug: 'ceshi-amend', goal: 'refine red oracle', scope: ['test/multiply.test.mjs'],
+    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
+  });
+  assert.equal(amendRed.ok, true, amendRed.error);
+
+  // Tier 2-Lite (mode === 'none') remains zero-friction without Red oracle
+  const liteWt = addFeatureWorktree(repo, 'feat/sop-lite');
+  assert.equal(runCli(liteWt, ['bind-change', '--none', 'mechanical refactor', '--json']).status, 0);
+  const liteImpl = dispatchSlice({
+    slug: 'lite-ok', goal: 'mechanical refactor', scope: ['src/other.mjs'],
+    role: 'gongbu', cwd: liteWt, worktreeRoot: slices, prepareOnly: true,
+  });
+  assert.equal(liteImpl.ok, true, liteImpl.error);
+});
+
+test('SCEN-SOP-04: closure hard-fails untraced SCEN IDs, deleted immutableTests, and drifted specHash', async (t) => {
+  const { repo, slices } = makeRepo(t);
+  const featWt = addFeatureWorktree(repo, 'feat/sop-04');
+  writeSpecChange(featWt, 'sop-close', {
+    scenarios: [
+      { id: 'SCEN-CL-01', title: 'first scenario', when: 'a runs', then: 'ok' },
+      { id: 'SCEN-CL-02', title: 'second scenario', when: 'b runs', then: 'ok' },
+    ],
+    tasks: `# Tier 2 Tasks
+
+- [ ] 0.1 T-00 Write failing Red acceptance tests
+  - Depends on: none
+  - Write scope: test/multiply.test.mjs
+  - Entry: \`node --test test/multiply.test.mjs\`
+  - Verify with: \`node --test test/multiply.test.mjs\`
+  - Scenarios: SCEN-CL-01
+
+- [ ] 1.1 T-01 Implement multiply
+  - Depends on: T-00
+  - Write scope: src/calc.mjs
+  - Entry: src/calc.mjs
+  - Verify with: \`node --test test/multiply.test.mjs\`
+  - Scenarios: SCEN-CL-01, SCEN-CL-02
+`,
+  });
+  git(featWt, 'add', 'openspec');
+  git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-close');
+  assert.equal(runCli(featWt, ['bind-change', 'sop-close', '--json']).status, 0);
+
+  // Land Red test that ONLY traces SCEN-CL-01 (misses SCEN-CL-02)
+  const red = dispatchSlice({
+    slug: 'ceshi-c', goal: 'red test', scope: ['test/multiply.test.mjs'],
+    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
+  });
+  assert.equal(red.ok, true, red.error);
+  write(red.worktree, 'test/multiply.test.mjs',
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { multiply } from "../src/calc.mjs";\ntest("SCEN-CL-01", () => assert.equal(multiply(2, 3), 6));\n');
+  git(red.worktree, 'add', 'test/multiply.test.mjs');
+  git(red.worktree, 'commit', '-qm', 'test: partial scen');
+  const redLand = await landSlice({
+    branch: red.branch, base: 'feat/sop-04',
+    verify: ['node --test test/multiply.test.mjs'], cleanup: true, cwd: featWt,
+  });
+  assert.equal(redLand.ok, true, redLand.error);
+
+  // Force all tasks checked to isolate SCEN traceability gate
+  const tasksPath = path.join(featWt, 'openspec/changes/sop-close/tasks.md');
+  fs.writeFileSync(tasksPath, fs.readFileSync(tasksPath, 'utf8').replace(/- \[ \]/g, '- [x]'), 'utf8');
+  write(featWt, 'src/calc.mjs', 'export const add = (a, b) => a + b;\nexport const multiply = (a, b) => a * b;\n');
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'feat: implement multiply and check tasks');
+
+  const untracedClosure = openspec.checkSpecClosure({
+    cwd: featWt, base: 'main', head: 'HEAD', dir: path.join(featWt, 'openspec/changes/sop-close'),
+  });
+  assert.equal(untracedClosure.ok, false);
+  assert.deepEqual(untracedClosure.untracedScenarios, ['SCEN-CL-02']);
+  assert.match(untracedClosure.error, /SCEN-CL-02/);
+
+  const vUntraced = runCli(featWt, ['tier2-verify', 'main', '--closure', '--verify', 'node --test test/multiply.test.mjs', '--json']);
+  assert.notEqual(vUntraced.status, 0);
+  assert.equal(JSON.parse(vUntraced.stdout).verdict, 'FAIL');
+  assert.match(vUntraced.stdout, /SCEN-CL-02/);
+
+  // Now trace SCEN-CL-02 in a different non-immutable test file and delete immutable test
+  const binding = openspec.readChangeBinding(gitDirOf(featWt));
+  if (!binding.immutableTests.includes('test/multiply.test.mjs')) {
+    openspec.writeChangeBinding(gitDirOf(featWt), { ...binding, immutableTests: ['test/multiply.test.mjs'] });
+  }
+  write(featWt, 'test/extra.test.mjs', 'import test from "node:test"; test("SCEN-CL-01 SCEN-CL-02", () => {});\n');
+  fs.rmSync(path.join(featWt, 'test/multiply.test.mjs'));
+  git(featWt, 'add', '-A');
+  git(featWt, 'commit', '-qm', 'test: delete immutable test');
+
+  const vMissing = runCli(featWt, ['tier2-verify', 'main', '--closure', '--verify', 'node --test test/extra.test.mjs', '--json']);
+  assert.notEqual(vMissing.status, 0);
+  assert.equal(JSON.parse(vMissing.stdout).verdict, 'FAIL');
+  assert.match(vMissing.stdout, /multiply\.test\.mjs/);
+
+  // Restoring immutable test while drifting specHash must also fail closure (code 47, SPEC_DRIFT)
+  write(featWt, 'test/multiply.test.mjs',
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { multiply } from "../src/calc.mjs";\ntest("SCEN-CL-01", () => assert.equal(multiply(2, 3), 6));\n');
+  const specPath = path.join(featWt, 'openspec/changes/sop-close/specs/core/spec.md');
+  fs.writeFileSync(specPath, fs.readFileSync(specPath, 'utf8') + '\nSilent post-freeze edit.\n', 'utf8');
+  git(featWt, 'add', '-A');
+  git(featWt, 'commit', '-qm', 'docs: drift spec during closure');
+
+  const vDrift = runCli(featWt, ['tier2-verify', 'main', '--closure', '--verify', 'node --test test/extra.test.mjs', '--json']);
+  assert.equal(vDrift.status, 47, vDrift.stderr + vDrift.stdout);
+  assert.equal(JSON.parse(vDrift.stdout).verdict, 'FAIL');
+  assert.match(vDrift.stdout, /SPEC_DRIFT/);
+});
+
+test('SCEN-SOP-05: orchestrator direct edits outside openspec/ denied on bound feature worktree only', (t) => {
+  const { repo } = makeRepo(t);
+  const featWt = addFeatureWorktree(repo, 'feat/sop-05');
+  writeSpecChange(featWt, 'sop-guard');
+  git(featWt, 'add', 'openspec');
+  git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-guard');
+  assert.equal(runCli(featWt, ['bind-change', 'sop-guard', '--json']).status, 0);
+
+  // Write tool targeting src/ outside openspec/ -> denied with orchestrator_direct_code_edit
+  const denyWrite = runHook({
+    tool_name: 'Write',
+    cwd: featWt,
+    tool_input: { file_path: path.join(featWt, 'src/calc.mjs'), content: 'bad' },
+  });
+  assert.equal(denyWrite.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(denyWrite.parsed?.hookSpecificOutput?.permissionDecisionReason || '', /slice_dispatch/);
+
+  // Edit tool targeting test/ outside openspec/ -> denied
+  const denyEdit = runHook({
+    tool_name: 'Edit',
+    cwd: featWt,
+    tool_input: { file_path: path.join(featWt, 'test/calc.test.mjs'), old_string: '1', new_string: '2' },
+  });
+  assert.equal(denyEdit.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // Mutating Bash targeting src/ outside openspec/ -> denied
+  const denyBash = runHook({
+    tool_name: 'Bash',
+    cwd: featWt,
+    tool_input: { command: 'echo "x" > src/calc.mjs' },
+  });
+  assert.equal(denyBash.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // Write inside openspec/ -> allowed
+  const allowSpec = runHook({
+    tool_name: 'Write',
+    cwd: featWt,
+    tool_input: { file_path: path.join(featWt, 'openspec/changes/sop-guard/notes.md'), content: 'ok' },
+  });
+  assert.notEqual(allowSpec.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // Primary checkout -> unrestricted
+  const allowPrimary = runHook({
+    tool_name: 'Write',
+    cwd: repo,
+    tool_input: { file_path: path.join(repo, 'src/calc.mjs'), content: 'ok' },
+  });
+  assert.notEqual(allowPrimary.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // Tier 2-Lite (mode: none) linked worktree -> unrestricted
+  const liteWt = addFeatureWorktree(repo, 'feat/sop-05-lite');
+  assert.equal(runCli(liteWt, ['bind-change', '--none', 'mechanical cleanup', '--json']).status, 0);
+  const allowLite = runHook({
+    tool_name: 'Write',
+    cwd: liteWt,
+    tool_input: { file_path: path.join(liteWt, 'src/calc.mjs'), content: 'ok' },
+  });
+  assert.notEqual(allowLite.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+});
+
+test('SCEN-SOP-06: AI agents cannot self-sign HUMAN_ACCEPT in hook or review-record, while PASS/BLOCKED/INCOMPLETE still work', (t) => {
+  const { repo } = makeRepo(t);
+  const tip = git(repo, 'rev-parse', 'HEAD');
+
+  // Hook denies Bash invoking record-review with HUMAN_ACCEPT
+  const denyHook = runHook({
+    tool_name: 'Bash',
+    cwd: repo,
+    tool_input: { command: `node pipeline-run.mjs record-review --mode tier2 --verdict HUMAN_ACCEPT --sha ${tip}` },
+  });
+  assert.equal(denyHook.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(denyHook.parsed?.hookSpecificOutput?.permissionDecisionReason || '', /HUMAN_ACCEPT/);
+
+  // Direct JS call without TTY / allowHumanAccept MUST throw and NOT write ledger
+  assert.throws(
+    () => recordReview({ cwd: repo, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip, reason: 'fake' }),
+    /human terminal|interactive/i,
+  );
+  const ledgerPath = path.join(gitDirOf(repo), 'paseo-reviews.jsonl');
+  assert.equal(fs.existsSync(ledgerPath), false);
+
+  // CLI in non-TTY / agent env MUST exit non-zero and NOT write ledger
+  const cliBlocked = runCli(repo, ['record-review', '--mode', 'tier2', '--verdict', 'HUMAN_ACCEPT', '--sha', tip, '--json'], {
+    PASEO_AGENT_ID: 'agent-123',
+  });
+  assert.notEqual(cliBlocked.status, 0);
+  assert.equal(fs.existsSync(ledgerPath), false);
+
+  // No --allow-human-accept CLI flag exists
+  const flagAttempt = runCli(repo, ['record-review', '--mode', 'tier2', '--verdict', 'HUMAN_ACCEPT', '--sha', tip, '--allow-human-accept', '--json']);
+  assert.notEqual(flagAttempt.status, 0);
+  assert.equal(fs.existsSync(ledgerPath), false);
+
+  // PASS / BLOCKED / INCOMPLETE recording continues working unchanged
+  const pass = recordReview({ cwd: repo, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-1', sha: tip });
+  assert.equal(pass.ok, true);
+  assert.equal(pass.verdict, 'PASS');
+  assert.equal(fs.existsSync(ledgerPath), true);
+
+  // JS API allowHumanAccept: true works for unit test fixtures
+  const accepted = recordReview({ cwd: repo, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip, allowHumanAccept: true });
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.verdict, 'HUMAN_ACCEPT');
+});
+
+test('SCEN-SOP-07: plugin slice_dispatch accepts role ceshi and wave_status exposes specFrozen and immutableTests', async (t) => {
+  const { repo } = makeRepo(t);
+  const featWt = addFeatureWorktree(repo, 'feat/sop-07');
+  writeSpecChange(featWt, 'sop-plugin');
+  git(featWt, 'add', 'openspec');
+  git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-plugin');
+  assert.equal(runCli(featWt, ['bind-change', 'sop-plugin', '--json']).status, 0);
+
+  const { cfg, state, mergeTrain, tools } = transpilePluginModules(t);
+  const stateFile = path.join(path.dirname(repo), 'control-state.json');
+  const store = new state.ControlStateStore(stateFile);
+  const mt = new mergeTrain.MergeTrain(store);
+  const toolList = tools.createPipelineTools(store, mt);
+  const dispatchTool = toolList.find((x) => x.name === 'slice_dispatch');
+  const waveTool = toolList.find((x) => x.name === 'wave_status');
+
+  // slice_dispatch Zod schema accepts role: "ceshi"
+  const parsedCeshi = dispatchTool.input.safeParse({
+    slug: 'red-oracle', goal: 'write failing tests', scope: ['test/multiply.test.mjs'], role: 'ceshi', task: 'T-00', cwd: featWt,
+  });
+  assert.equal(parsedCeshi.success, true, 'slice_dispatch must accept role: "ceshi"');
+
+  // wave_status exposes specFrozen and immutableTests under boundChange
+  const status = await waveTool.execute(
+    waveTool.input.parse({ cwd: featWt }),
+    { agent: { id: 'orch', cwd: featWt }, paseo: {}, signal: new AbortController().signal },
+  );
+  assert.equal(status.structuredContent.boundChange.mode, 'openspec');
+  assert.equal(status.structuredContent.boundChange.change, 'sop-plugin');
+  assert.equal(status.structuredContent.boundChange.specFrozen, true);
+  assert.deepEqual(status.structuredContent.boundChange.immutableTests, []);
+
+  // readBoundChange reflects updated immutableTests
+  const bound = cfg.readBoundChange(gitDirOf(featWt));
+  assert.equal(bound.specFrozen, true);
+  assert.deepEqual(bound.immutableTests, []);
+});

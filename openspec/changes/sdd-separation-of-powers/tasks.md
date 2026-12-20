@@ -2,7 +2,7 @@
 
 ## 0. Immutable Red Oracle (`ceshi`)
 
-- [ ] 0.1 T-00 Write failing Red acceptance tests covering SCEN-SOP-01 through SCEN-SOP-07
+- [x] 0.1 T-00 Write failing Red acceptance tests covering SCEN-SOP-01 through SCEN-SOP-07
   - Depends on: none
   - Write scope: skills/paseo-pipeline/test/sdd-separation-of-powers.test.mjs
   - Entry: `node --test skills/paseo-pipeline/test/sdd-separation-of-powers.test.mjs`
