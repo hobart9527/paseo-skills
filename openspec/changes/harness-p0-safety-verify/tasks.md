@@ -24,7 +24,7 @@
 
 ## 2. Verify Integrity & Multi-Slice Deadlock
 
-- [ ] 2.1 T-03 Fix `verify-runner.mjs` value-taking flags & subpackage cwd, tighten `tier2-verify.mjs` closure `immutableTests` checks, and replace `computeContractDigest` with `computeSpecHash`
+- [x] 2.1 T-03 Fix `verify-runner.mjs` value-taking flags & subpackage cwd, tighten `tier2-verify.mjs` closure `immutableTests` checks, and replace `computeContractDigest` with `computeSpecHash`
   - Depends on: none
   - Write scope: skills/paseo-pipeline/lib/verify-runner.mjs, skills/paseo-pipeline/tier2-verify.mjs
   - Entry: `skills/paseo-pipeline/tier2-verify.mjs`
