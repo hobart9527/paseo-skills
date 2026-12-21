@@ -147,7 +147,7 @@ test('ADR-0019: plugin checkAdmission admits disjoint same-worktree file leases 
     else process.env.PIPELINE_CONTROL_STATE_FILE = prevState;
   });
   const { ControlStateStore } = req(path.join(outDir, 'server', 'state.js'));
-  const { checkAdmission } = req(path.join(outDir, 'server', 'guards.js'));
+  const { checkAdmission, isSliceWorkerOpen, evaluateAgentOpenBefore } = req(path.join(outDir, 'server', 'guards.js'));
   const { PolicyError } = req(path.join(outDir, 'server', 'config.js'));
   const store = new ControlStateStore(tmp);
   const wt = fs.realpathSync(featWt);
@@ -170,4 +170,19 @@ test('ADR-0019: plugin checkAdmission admits disjoint same-worktree file leases 
     () => checkAdmission(wt, { access: 'writer', isOrchestrator: false, writeScope: [] }, store, 'w2'),
     (err) => err instanceof PolicyError && err.code === 'worktree_concurrency_conflict',
   );
+  // Shared-worktree file-lease writer on feat/* is classified as worker (gets guardrail reminder, no orchestrator tools)
+  const openReq = {
+    purpose: 'interactive',
+    background: false,
+    cwd: wt,
+    labels: {},
+    metadata: { 'pipeline.control': { access: 'writer', isOrchestrator: false, writeScope: ['src/b.mjs'] } },
+    capabilities: { appendSystemPrompt: true, tools: true, disabledTools: [] },
+    appendSystemPrompt: [],
+    tools: [],
+  };
+  assert.equal(isSliceWorkerOpen(openReq).isWorker, true);
+  const openRes = evaluateAgentOpenBefore(openReq, [{ name: 'slice_dispatch' }]);
+  assert.ok(openRes.appendSystemPrompt.some((s) => /Shared-worktree file lease: src\/b\.mjs/.test(s) && /Do NOT run git commit/.test(s)));
+  assert.equal(openRes.tools.length, 0);
 });

@@ -66,7 +66,9 @@ function recordTrackedAgent(
       : agent.provider || null;
   const providerPair = rawPair ? resolveProviderPair(rawPair, null, role) || rawPair : null;
 
-  const writeScope = normalizeLeaseScope(ctrl?.writeScope);
+  const prev = store.getAgent(agent.id);
+  const parsedLease = normalizeLeaseScope(ctrl?.writeScope);
+  const writeScope = parsedLease.length ? parsedLease : (prev?.writeScope ?? []);
   store.upsertAgent({
     agentId: agent.id,
     parentAgentId: agent.parentAgentId,

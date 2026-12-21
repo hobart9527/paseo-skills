@@ -386,6 +386,11 @@ export function evaluateAgentCreateBefore(
 }
 
 export function isSliceWorkerOpen(request: PluginSessionOpenRequest): { isWorker: boolean; scopes: string[] } {
+  const ctrl =
+    request.metadata && typeof request.metadata["pipeline.control"] === "object" && request.metadata["pipeline.control"]
+      ? (request.metadata["pipeline.control"] as Record<string, unknown>)
+      : null;
+  const leaseScopes = normalizeLeaseScope(ctrl?.writeScope);
   if (request.labels?.["pipeline.slice"]) {
     const wt = request.cwd ? inspectWorktreeFast(request.cwd) : null;
     const guard = readTaskGuard(wt?.gitDir);
@@ -395,6 +400,10 @@ export function isSliceWorkerOpen(request: PluginSessionOpenRequest): { isWorker
   if (wt?.isLinked && TASK_BRANCH_RE.test(wt.branch || "")) {
     const guard = readTaskGuard(wt.gitDir);
     return { isWorker: true, scopes: Array.isArray(guard?.scopes) ? guard.scopes : [] };
+  }
+  // ADR-0019: Shared-worktree file-lease writers on feat/* must receive worker guardrails and NOT orchestrator tools.
+  if (leaseScopes.length > 0 && ctrl?.isOrchestrator !== true && ctrl?.access !== "reader" && ctrl?.access !== "reviewer") {
+    return { isWorker: true, scopes: [] };
   }
   return { isWorker: false, scopes: [] };
 }

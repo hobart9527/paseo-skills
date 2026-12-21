@@ -807,9 +807,14 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         coolingDownProviders: coolingDown,
       };
 
-      const boundLabel = boundChange ? (boundChange.mode === "openspec" ? boundChange.change : "none") : "unbound";
+      const boundLabel = boundChange
+        ? boundChange.mode === "openspec"
+          ? `${boundChange.change}${boundChange.strictTdd ? "[strict-tdd]" : ""}${boundChange.amendmentCount ? `(amend:${boundChange.amendmentCount})` : ""}`
+          : "none"
+        : "unbound";
+      const activeLeases = activeAgents.filter((a) => Array.isArray(a.writeScope) && a.writeScope.length > 0).length;
       return {
-        text: `Wave status (${repoRoot || "global"}): writers ${activeWriters.length}/${cap}, mergeQueue=${summary.mergeTrainPending}, trackedSlices=${slices.length}, coolingDown=${coolingDown.length}, boundChange=${boundLabel}.`,
+        text: `Wave status (${repoRoot || "global"}): writers ${activeWriters.length}/${cap}, activeLeases=${activeLeases}, mergeQueue=${summary.mergeTrainPending}, trackedSlices=${slices.length}, coolingDown=${coolingDown.length}, boundChange=${boundLabel}.`,
         structuredContent: summary,
       };
     },
