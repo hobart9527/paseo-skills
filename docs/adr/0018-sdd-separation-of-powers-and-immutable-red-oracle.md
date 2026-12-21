@@ -28,10 +28,11 @@ Enforce strict **Separation of Powers** inside the existing single micro-slice t
    - `checkSpecClosure` and `tier2-verify --closure` hard-fail on any untraced `SCEN-*`, any deleted `immutableTests` file, or any drifted `specHash`, and ensure immutable tests run GREEN.
 4. **Orchestrator Direct-Edit Lock & `HUMAN_ACCEPT` Guard (`lib/hook-core.mjs`, `lib/bash-guard.mjs`, `hooks/tool-guard-hook.mjs`, `lib/review-record.mjs`):**
    - On linked feature worktrees with `mode: "openspec"` and no active slice guard, edits/mutating Bash outside `openspec/` are denied (`orchestrator_direct_code_edit`). Primary checkouts, guarded slice worktrees, and `Tier 2-Lite` (`mode: "none"`) remain unrestricted.
-   - `tool-guard-hook.mjs` denies Bash `record-review ... HUMAN_ACCEPT` (`ai_human_accept_forbidden`), and `recordReview({ verdict: "HUMAN_ACCEPT" })` throws unless invoked from an interactive human TTY without agent runtime markers (`PASEO_AGENT_ID`, `CLAUDECODE`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`).
+   - `tool-guard-hook.mjs` denies `record-review ... HUMAN_ACCEPT` (`ai_human_accept_unconfirmed`) when `--reason` is missing, `<10` chars, or a bare continuation word (`继续`/`ok`/`continue`/`accepted`), and `recordReview({ verdict: "HUMAN_ACCEPT" })` enforces the same rule cross-provider. No terminal-switching `isTTY` lock: after the user explicitly chooses Accept in chat, the agent can record `HUMAN_ACCEPT` with `--reason` quoting that decision.
+   - When the default `1+1` budget (2 `BLOCKED` verdicts) is exhausted, `slice_review` (`extraRound: true`) / `brief.mjs --snapshot --extra-round` / `record-review --extra-round` allow **1 user-approved extra delta review round** strictly on a new commit SHA distinct from prior `BLOCKED` commits (hard cap: max 3 `BLOCKED` rounds).
 
 ## Consequences
 
 - Closes spec-to-delivery drift cross-provider inside shared `lib/` and plugin layers without adding new ceremony to `Tier 2-Lite` (`--contract-none` / `bind-change --none`).
 - Plugin `wave_status` exposes `boundChange.specFrozen` and `boundChange.immutableTests` directly to orchestrators.
-- **30-Day Kill Criterion:** Track `SPEC_AFTER_CODE`, `SPEC_DRIFT`, `RED_ORACLE_REQUIRED`, `RED_TEST_PASSED_PREMATURELY`, `orchestrator_direct_code_edit`, and `ai_human_accept_forbidden` outcomes; prune or simplify any rule with `>20%` override rate or zero true positives over 30 active days.
+- **30-Day Kill Criterion:** Track `SPEC_AFTER_CODE`, `SPEC_DRIFT`, `RED_ORACLE_REQUIRED`, `RED_TEST_PASSED_PREMATURELY`, `orchestrator_direct_code_edit`, and `ai_human_accept_unconfirmed` outcomes; prune or simplify any rule with `>20%` override rate or zero true positives over 30 active days.

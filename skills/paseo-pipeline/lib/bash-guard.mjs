@@ -308,15 +308,26 @@ export function assessSliceMergeBypass(command, hookCwd = null) {
   return null;
 }
 
+const BARE_ACCEPT_REASON_RE = /^(?:继续|continue|ok|okay|yes|proceed|go|done|好|好的|可以|行|同意|确认|接受|human[ _-]?accept|accepted|lgtm|approved?)[.。!！\s]*$/i;
+
+function extractReasonArg(seg) {
+  const m = seg.match(/--reason(?:=|\s+)(?:"([^"]*)"|'([^']*)'|(\S+))/i);
+  if (!m) return '';
+  return (m[1] ?? m[2] ?? m[3] ?? '').replace(/\r?\n+/g, ' ').trim();
+}
+
 export function assessAiHumanAccept(command) {
   if (typeof command !== 'string' || !command.trim()) return null;
   for (const seg of splitSegments(stripHeredocBodies(command), { splitAll: true })) {
     if (!/\brecord-review\b/i.test(seg)) continue;
     if (/(?:--verdict(?:=|\s+)|['"\s])HUMAN_ACCEPT\b/i.test(seg) || /\bhuman-accept\b/i.test(seg)) {
-      return {
-        reasonCode: 'ai_human_accept_forbidden',
-        reason: '[tool-guard] AI agents cannot self-sign HUMAN_ACCEPT review verdicts. Escalate unresolved blockers verbatim to the human to run record-review from an interactive terminal.',
-      };
+      const reason = extractReasonArg(seg);
+      if (reason.length < 10 || BARE_ACCEPT_REASON_RE.test(reason)) {
+        return {
+          reasonCode: 'ai_human_accept_unconfirmed',
+          reason: '[tool-guard] HUMAN_ACCEPT requires explicit --reason (>=10 chars) quoting the user\'s explicit acceptance decision. Never infer acceptance from bare "继续"/"ok"; ask the user to choose Accept, +1 extra review round (--extra-round), or Abort.',
+        };
+      }
     }
   }
   return null;

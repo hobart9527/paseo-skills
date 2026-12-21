@@ -64,6 +64,7 @@ export interface TrackedReviewRecord {
   providerPair: string | null;
   status: ReviewStatus;
   verdict?: string | null;
+  extraRound?: boolean;
   createdAt: number;
   updatedAt: number;
 }

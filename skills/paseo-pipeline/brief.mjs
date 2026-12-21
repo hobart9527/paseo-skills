@@ -39,7 +39,7 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
     if (!tip || !base) return fail('Snapshot requires resolvable --base and tip');
     let reviewWorktree;
     try {
-      reviewWorktree = prepareReviewSnapshot(repo, tip);
+      reviewWorktree = prepareReviewSnapshot(repo, tip, { extraRound: args.includes('--extra-round') });
       const result = await runBrief(['tier2-review', '--repo', reviewWorktree, '--base', base,
         ...(change ? ['--change', change] : [])], { quiet: true });
       if (result.status !== 0) throw new Error(result.stderr);

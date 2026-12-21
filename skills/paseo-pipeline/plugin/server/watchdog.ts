@@ -195,6 +195,7 @@ async function handleReviewTurnCompleted(
     "--verdict", verdict,
   ];
   if (reason) args.push("--reason", reason);
+  if (review.extraRound === true) args.push("--extra-round");
   if (review.change && fs.existsSync(path.join(review.sourceWorktree, "openspec", "changes", review.change))) {
     args.push("--change-dir", `openspec/changes/${review.change}`);
   }
