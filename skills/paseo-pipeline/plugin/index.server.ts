@@ -87,18 +87,16 @@ export default function contribute(server: PluginServerContext) {
         const meta = request.metadata?.["pipeline.control"] as
           | Partial<{ access: AgentAccess; isOrchestrator: boolean; role: string | null; sliceKey: string | null }>
           | undefined;
-        if (tracked || meta) {
-          const intent = tracked ?? {
-            access: meta?.access ?? "writer",
-            isOrchestrator: meta?.isOrchestrator === true,
-            role: typeof meta?.role === "string" ? meta.role : null,
-            sliceKey: typeof meta?.sliceKey === "string" ? meta.sliceKey : null,
-            managed:
-              managedFromControlMeta(meta as Record<string, unknown> | undefined, request.title) ||
-              Boolean(request.labels?.["pipeline.slice"] || request.labels?.["pipeline.role"]),
-          };
-          checkAdmission(request.cwd, intent, store, request.agentId);
-        }
+        const intent = tracked ?? {
+          access: meta?.access ?? "writer",
+          isOrchestrator: meta?.isOrchestrator === true,
+          role: typeof meta?.role === "string" ? meta.role : null,
+          sliceKey: typeof meta?.sliceKey === "string" ? meta.sliceKey : null,
+          managed:
+            managedFromControlMeta(meta as Record<string, unknown> | undefined, request.title) ||
+            Boolean(request.labels?.["pipeline.slice"] || request.labels?.["pipeline.role"]),
+        };
+        checkAdmission(request.cwd, intent, store, request.agentId);
       }
       return evaluateAgentOpenBefore(request, tools);
     }),
