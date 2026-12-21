@@ -48,6 +48,7 @@ export interface AdmissionIntent {
   sliceKey?: string | null;
   parentAgentId?: string | null;
   title?: string | null;
+  via?: string | null;
 }
 
 export interface AdmissionWarning {
@@ -62,6 +63,70 @@ export interface AdmissionOptions {
 
 const PIPELINE_TITLE_ROLE_RE = /^\[(?:Pipeline|Slice)\]\s+([a-z]+)\b/i;
 
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function cleanRole(value: unknown): string | null {
+  const role = nonEmptyString(value);
+  return role ? role.toLowerCase() : null;
+}
+
+function roleFromPipelineTitle(title: string): string | null {
+  return title.match(PIPELINE_TITLE_ROLE_RE)?.[1]?.toLowerCase() ?? null;
+}
+
+export function hasWorkerControlLabels(labels: Readonly<Record<string, string>> | null | undefined): boolean {
+  return Boolean(labels?.["pipeline.slice"] || labels?.["pipeline.role"]);
+}
+
+export interface RecoveredSessionIntent {
+  role: string | null;
+  access: AgentAccess;
+  isOrchestrator: boolean;
+}
+
+export function recoverSessionIntent(signals: {
+  title?: string | null;
+  role?: unknown;
+  access?: unknown;
+  isOrchestrator?: unknown;
+  labels?: Readonly<Record<string, string>> | null;
+  modeId?: string | null;
+}): RecoveredSessionIntent {
+  const title = typeof signals.title === "string" ? signals.title.trim() : "";
+  const role = cleanRole(signals.role) || cleanRole(signals.labels?.["pipeline.role"]) || roleFromPipelineTitle(title);
+  const isOrchestrator =
+    signals.isOrchestrator === true || role === "shangshu" || ORCHESTRATOR_TITLE_RE.test(title);
+  const metaAccess =
+    signals.access === "reviewer" || signals.access === "reader" || signals.access === "writer"
+      ? signals.access
+      : null;
+  const modeId = String(signals.modeId ?? "").trim().toLowerCase();
+
+  let access: AgentAccess;
+  if (isOrchestrator || role === "chanpin") {
+    access = "reader";
+  } else if (role === "anchasi") {
+    access = "reviewer";
+  } else if (role && ROLE_META[role]?.isWriter) {
+    access = "writer";
+  } else if (metaAccess) {
+    access = metaAccess;
+  } else if (STRICT_READ_ONLY_MODES.has(modeId)) {
+    access = "reader";
+  } else if (REVIEW_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title)) {
+    access = "reviewer";
+  } else if (READ_ONLY_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title)) {
+    access = "reader";
+  } else if (WRITE_MODES.has(modeId)) {
+    access = "writer";
+  } else {
+    access = "writer";
+  }
+  return { role, access, isOrchestrator };
+}
+
 export function managedFromControlMeta(
   meta: Record<string, unknown> | null | undefined,
   title?: string | null,
@@ -69,20 +134,21 @@ export function managedFromControlMeta(
   const titleManaged = Boolean(title && PIPELINE_TITLE_ROLE_RE.test(title));
   if (!meta) return titleManaged;
   if (typeof meta.managed === "boolean") return meta.managed || titleManaged;
-  const role = typeof meta.role === "string" && meta.role.trim() ? meta.role.trim().toLowerCase() : null;
-  const sliceKey = typeof meta.sliceKey === "string" && meta.sliceKey.trim() ? meta.sliceKey.trim() : null;
-  return Boolean(role || sliceKey || meta.via === "slice_dispatch" || titleManaged);
+  // Legacy records carry a plugin-inferred role with no assignment provenance; role alone is ordinary.
+  const sliceKey = nonEmptyString(meta.sliceKey);
+  const via = nonEmptyString(meta.via);
+  const parent = nonEmptyString(meta.parentAgentId);
+  return Boolean(sliceKey || via || parent || titleManaged);
 }
 
 // Explicit provenance wins; legacy records without it fall back to assignment signals.
 export function isManagedProvenance(
-  rec: Pick<AdmissionIntent, "managed" | "role" | "sliceKey" | "parentAgentId" | "title">,
+  rec: Pick<AdmissionIntent, "managed" | "role" | "sliceKey" | "parentAgentId" | "title" | "via">,
 ): boolean {
   if (typeof rec.managed === "boolean") return rec.managed;
-  const role = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim().toLowerCase() : null;
-  const sliceKey = typeof rec.sliceKey === "string" && rec.sliceKey.trim() ? rec.sliceKey.trim() : null;
+  const sliceKey = nonEmptyString(rec.sliceKey);
   const titleManaged = Boolean(rec.title && PIPELINE_TITLE_ROLE_RE.test(rec.title));
-  return Boolean(role || sliceKey || rec.parentAgentId || titleManaged);
+  return Boolean(sliceKey || nonEmptyString(rec.parentAgentId) || nonEmptyString(rec.via) || titleManaged);
 }
 
 function isManagedTargetWorktree(wt: WorktreeInspection | null, guard: unknown): boolean {
@@ -103,37 +169,17 @@ export function classifyCreateIntent(
   const profiles = loadProfiles(home);
   const matchedProf = pair ? profiles.find((p) => profilePair(p) === pair) : null;
 
-  const metaRole = typeof metaControl?.role === "string" ? metaControl.role.trim().toLowerCase() : null;
+  const metaRole = cleanRole(metaControl?.role);
   const title = typeof cfg.title === "string" ? cfg.title.trim() : "";
-  const titleRoleMatch = title.match(PIPELINE_TITLE_ROLE_RE);
-  const role = metaRole || titleRoleMatch?.[1]?.toLowerCase() || roleForProfile(matchedProf) || null;
+  const role = metaRole || roleFromPipelineTitle(title) || roleForProfile(matchedProf) || null;
   const managed = managedFromControlMeta(metaControl, title);
   const resolvedPair = resolveProviderPair(cfg.provider, cfg.model, role, home);
-
-  const isOrchestrator =
-    role === "shangshu" ||
-    ORCHESTRATOR_TITLE_RE.test(title) ||
-    metaControl?.isOrchestrator === true;
-
-  let access: AgentAccess = "writer";
-  if (isOrchestrator || role === "chanpin") {
-    access = "reader";
-  } else if (role === "anchasi") {
-    access = "reviewer";
-  } else if (role && ROLE_META[role]?.isWriter) {
-    access = "writer";
-  } else {
-    const modeId = String(cfg.modeId ?? "").trim().toLowerCase();
-    if (STRICT_READ_ONLY_MODES.has(modeId)) {
-      access = "reader";
-    } else if (REVIEW_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title)) {
-      access = "reviewer";
-    } else if (READ_ONLY_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title)) {
-      access = "reader";
-    } else if (WRITE_MODES.has(modeId)) {
-      access = "writer";
-    }
-  }
+  const { access, isOrchestrator } = recoverSessionIntent({
+    title,
+    role,
+    isOrchestrator: metaControl?.isOrchestrator === true,
+    modeId: cfg.modeId,
+  });
 
   return { role, access, isOrchestrator, managed, providerPair: resolvedPair };
 }

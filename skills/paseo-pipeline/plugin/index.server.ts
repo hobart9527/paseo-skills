@@ -2,7 +2,6 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
 import { execCommand } from "@getpaseo/plugin/server";
 import {
-  ORCHESTRATOR_TITLE_RE,
   TASK_BRANCH_RE,
   emitTelemetry,
   inspectWorktreeFast,
@@ -13,10 +12,13 @@ import {
   checkAdmission,
   evaluateAgentCreateBefore,
   evaluateAgentOpenBefore,
+  hasWorkerControlLabels,
+  isManagedProvenance,
   managedFromControlMeta,
+  recoverSessionIntent,
 } from "./server/guards";
 import { MergeTrain, notifyParentQueued } from "./server/merge-train";
-import { ControlStateStore, type AgentAccess } from "./server/state";
+import { ControlStateStore } from "./server/state";
 import { createPipelineTools } from "./server/tools";
 import { handleTurnAfter, startWatchdog, stopAndConfirm } from "./server/watchdog";
 
@@ -27,15 +29,17 @@ function recordTrackedAgent(agent: PluginHookAgent, store: ControlStateStore): v
       : null;
   const wt = agent.cwd ? inspectWorktreeFast(agent.cwd) : null;
   const now = Date.now();
-  const role = typeof ctrl?.role === "string" ? ctrl.role.trim().toLowerCase() || null : null;
   const title = typeof agent.title === "string" ? agent.title : "";
-  const isOrchestrator = ctrl?.isOrchestrator === true || role === "shangshu" || ORCHESTRATOR_TITLE_RE.test(title);
-  const managed = managedFromControlMeta(ctrl, title);
-  const access: AgentAccess = isOrchestrator
-    ? "reader"
-    : ctrl?.access === "reviewer" || ctrl?.access === "reader" || ctrl?.access === "writer"
-      ? ctrl.access
-      : "writer";
+  const labels = (agent as { labels?: Readonly<Record<string, string>> }).labels;
+  const { role, access, isOrchestrator } = recoverSessionIntent({
+    title,
+    role: ctrl?.role,
+    access: ctrl?.access,
+    isOrchestrator: ctrl?.isOrchestrator,
+    labels,
+  });
+  const managed =
+    managedFromControlMeta(ctrl, title) || Boolean(agent.parentAgentId) || hasWorkerControlLabels(labels);
   const rawPair =
     typeof ctrl?.providerPair === "string" && ctrl.providerPair.trim()
       ? ctrl.providerPair.trim()
@@ -84,18 +88,32 @@ export default function contribute(server: PluginServerContext) {
       lastPaseo = ctx.paseo;
       if (!isPluginBypassed() && request.purpose === "interactive") {
         const tracked = store.getAgent(request.agentId);
-        const meta = request.metadata?.["pipeline.control"] as
-          | Partial<{ access: AgentAccess; isOrchestrator: boolean; role: string | null; sliceKey: string | null }>
-          | undefined;
-        const intent = tracked ?? {
-          access: meta?.access ?? "writer",
-          isOrchestrator: meta?.isOrchestrator === true,
-          role: typeof meta?.role === "string" ? meta.role : null,
-          sliceKey: typeof meta?.sliceKey === "string" ? meta.sliceKey : null,
-          managed:
-            managedFromControlMeta(meta as Record<string, unknown> | undefined, request.title) ||
-            Boolean(request.labels?.["pipeline.slice"] || request.labels?.["pipeline.role"]),
-        };
+        const meta = request.metadata?.["pipeline.control"];
+        const metaControl =
+          meta && typeof meta === "object" ? (meta as Record<string, unknown>) : undefined;
+        const labelManaged = hasWorkerControlLabels(request.labels);
+        const intent = tracked
+          ? {
+              ...tracked,
+              managed:
+                (typeof tracked.managed === "boolean" ? tracked.managed : isManagedProvenance(tracked)) ||
+                managedFromControlMeta(metaControl, request.title) ||
+                labelManaged,
+            }
+          : {
+              ...recoverSessionIntent({
+                title: request.title,
+                role: metaControl?.role,
+                access: metaControl?.access,
+                isOrchestrator: metaControl?.isOrchestrator,
+                labels: request.labels,
+              }),
+              managed: managedFromControlMeta(metaControl, request.title) || labelManaged,
+              sliceKey: typeof metaControl?.sliceKey === "string" ? metaControl.sliceKey : null,
+              parentAgentId: typeof metaControl?.parentAgentId === "string" ? metaControl.parentAgentId : null,
+              via: typeof metaControl?.via === "string" ? metaControl.via : null,
+              title: request.title,
+            };
         checkAdmission(request.cwd, intent, store, request.agentId);
       }
       return evaluateAgentOpenBefore(request, tools);
