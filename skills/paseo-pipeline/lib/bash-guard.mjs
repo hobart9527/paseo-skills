@@ -3,11 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { realOr, inspectWorktreeAt, primaryRootFromGitDir, readTaskGuard, readJsonObject, detectPipelineAgentRole, evaluateWriteBoundary } from './hook-core.mjs';
+import { realOr, inspectWorktreeAt, primaryRootFromGitDir, readTaskGuard, readJsonObject, detectPipelineAgentRole, evaluateWriteBoundary, pathsOverlap } from './hook-core.mjs';
 
 const TMP_BASES = new Set([realOr(os.tmpdir()), '/tmp', '/private/tmp']);
 const DESTRUCTIVE_GIT_RE = /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|apply\b|checkout\s+--|restore\b)/;
-const WORKER_DESTRUCTIVE_GIT_RE = /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b)))/;
+const ORCHESTRATOR_DESTRUCTIVE_GIT_RE = /\bgit\s+(?:reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|apply\b)/;
+const INLINE_MUTATE_RE = /(?:^|[;&|(\s])(?:perl\s+-[^\s]*i\b|truncate(?:\s|$)|patch(?:\s|$))/;
+const WORKER_BLOCKED_GIT_RE = /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|apply\b|checkout\s+--|restore\b)/;
+const WORKER_INLINE_MUTATE_RE = /(?:^|[;&|(\s])(?:patch(?:\s|$)|perl\s+-[^\s]*i\b|truncate(?:\s|$))/;
 const MUT_CMD_RE = /(?:^|[;&|(\s])(?:sed\s+-[^\s]*i\b|perl\s+-[^\s]*i\b|tee\b|rm\b|mv\b|cp\b|truncate\b|patch\b|git\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|commit\b|add\b|apply\b|checkout\s+--|restore\b))/;
 const PASEO_POLL_RE = /\bpaseo\b|\bget_agent_status\b|\bget_agent_activity\b|\.paseo\/(?:agents|worktrees)\b|\bagent\b/i;
 const LOCAL_READY_RE = /\b(?:curl|wget|nc|lsof|pg_isready|redis-cli)\b|localhost|127\.0\.0\.1|::1/i;
@@ -97,7 +100,7 @@ const tokenize = (text) => [...String(text || '').matchAll(/"([^"]*)"|'([^']*)'|
 
 function isEphemeralPath(p, wtRoot = null, { allowLogs = false, allowJsonl = false } = {}) {
   const norm = String(p || '').trim().replace(/\\/g, '/');
-  if (!norm || norm.startsWith('$') || norm.startsWith('&') || norm === '/dev/null') return true;
+  if (!norm || norm === '/dev/null' || norm.startsWith('&')) return true;
   if ((allowLogs && /\.log(?:\.\d+)?$/i.test(norm)) || (allowJsonl && /\.jsonl$/i.test(norm))) return true;
   if (!path.isAbsolute(norm)) return false;
   const abs = realOr(norm);
@@ -168,6 +171,49 @@ function collectCommandTargets(seg, unqSeg) {
     if (op === 'cp') { if (args.length) targets.push(/(?:^|\s)-[a-zA-Z]*t\b/.test(m[1]) ? args[0] : args.at(-1)); }
     else targets.push(...args);
   }
+  const collectPos = (argsText, valueOpts, skipScriptAfterE) => {
+    const out = [];
+    let [dd, expectScript, expectVal] = [false, false, false];
+    for (const tok of tokenize(argsText)) {
+      if (expectScript) { expectScript = false; continue; }
+      if (expectVal) { expectVal = false; continue; }
+      if (!dd && tok === '--') { dd = true; continue; }
+      if (!dd && tok.startsWith('-') && tok !== '-') {
+        if (skipScriptAfterE && /^-[^-]*e$/.test(tok)) expectScript = true;
+        else if (valueOpts.has(tok)) expectVal = true;
+        continue;
+      }
+      if (tok === '-') continue;
+      out.push(tok);
+    }
+    return out;
+  };
+  const perlM = /\bperl\s+-[^\s]*i\b/.test(unqSeg) ? seg.match(/(?:^|\s)perl\s+(.+?)\s*$/) : null;
+  if (perlM) {
+    hasOp = true;
+    targets.push(...collectPos(perlM[1], new Set(['-I', '-M', '-m', '-x']), true));
+  }
+  const truncateM = /(?:^|\s)truncate\b/.test(unqSeg) ? seg.match(/(?:^|\s)truncate\s+(.+?)\s*$/) : null;
+  if (truncateM) {
+    hasOp = true;
+    targets.push(...collectPos(truncateM[1], new Set(['-s', '--size', '-r', '--reference']), false));
+  }
+  const patchM = /(?:^|\s)patch\b/.test(unqSeg) ? seg.match(/(?:^|\s)patch\s+(.+?)\s*$/) : null;
+  if (patchM) {
+    hasOp = true;
+    targets.push(...collectPos(patchM[1], new Set(['-i', '--input', '-p', '--strip', '-d', '--directory', '-b', '--backup-prefix', '-B', '--prefix', '-z', '--suffix', '-F', '--fuzz', '-V', '--version-control', '-r', '--reject-file', '-o', '--output']), false));
+  }
+  const gitRestoreM = /(?:^|\s)git\s+restore\b/.test(unqSeg) ? seg.match(/(?:^|\s)git\s+restore\s+(.+?)\s*$/) : null;
+  if (gitRestoreM) {
+    hasOp = true;
+    targets.push(...collectPos(gitRestoreM[1], new Set(['-s', '--source', '--conflict', '--pathspec-from-file']), false));
+  }
+  const gitCheckoutPathsM = /(?:^|\s)git\s+checkout\s+--\s+(.+?)\s*$/.test(unqSeg) ? seg.match(/(?:^|\s)git\s+checkout\s+--\s+(.+?)\s*$/) : null;
+  if (gitCheckoutPathsM) {
+    hasOp = true;
+    targets.push(...tokenize(gitCheckoutPathsM[1]));
+  }
+  if (/(?:^|\s)git\s+apply\b/.test(unqSeg)) hasOp = true;
   return { hasOp, targets };
 }
 
@@ -200,14 +246,14 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     }
     return null;
   }
-  if (agentRole === 'hanlin' && (DESTRUCTIVE_GIT_RE.test(unquoted) || /(?:^|[;&|(\s])(?:perl\s+-[^\s]*i\b|truncate\b|patch\b)/.test(unquoted))) {
+  if (agentRole === 'hanlin' && (DESTRUCTIVE_GIT_RE.test(unquoted) || INLINE_MUTATE_RE.test(unquoted))) {
     return { reasonCode: 'hanlin_outside_openspec', reason: '[tool-guard] Author role (hanlin) may only modify files under openspec/; mutating command blocked.' };
   }
-  if (isBoundSpecOrchestrator && (DESTRUCTIVE_GIT_RE.test(unquoted) || /(?:^|[;&|(\s])(?:perl\s+-[^\s]*i\b|truncate\b|patch\b)/.test(unquoted))) {
+  if (isBoundSpecOrchestrator && (ORCHESTRATOR_DESTRUCTIVE_GIT_RE.test(unquoted) || INLINE_MUTATE_RE.test(unquoted))) {
     return { reasonCode: 'orchestrator_direct_code_edit', reason: '[tool-guard] Orchestrator cannot run destructive or inline-mutating shell commands on a bound Tier 2-Spec feature worktree. Dispatch a slice via slice_dispatch.' };
   }
-  if (guard && WORKER_DESTRUCTIVE_GIT_RE.test(unquoted)) {
-    return { reasonCode: 'task_destructive_git', reason: `[tool-guard] Guarded task worker (${guard.taskId || 'task'}) cannot run destructive git push/reset/clean.` };
+  if (guard && (WORKER_BLOCKED_GIT_RE.test(unquoted) || WORKER_INLINE_MUTATE_RE.test(unquoted))) {
+    return { reasonCode: 'task_destructive_git', reason: `[tool-guard] Guarded task worker (${guard.taskId || 'task'}) cannot run destructive git or inline-mutating shell commands (patch/perl -i/truncate/git push/apply/checkout --/restore/reset/clean).` };
   }
 
   const writeTargets = [...extractRedirTargets(command).map((raw) => ({ raw, op: 'redir' }))];
@@ -226,15 +272,18 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
 
   for (const { raw, op } of writeTargets) {
     if (isEphemeralPath(raw, wtRoot)) continue;
+    if (/(?:\$(?:\{?[A-Za-z_]\w*|\(|[0-9@*#?$!-])?|`)/.test(raw)) {
+      if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: `[tool-guard] Author role (hanlin) may only modify files under openspec/; blocked unexpanded shell target: ${raw}` };
+      if (guard?.scopes?.length || guard?.readOnly) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Shell write to unexpanded variable/substitution target (${raw}) blocked under ${guard.taskId || 'task'} guard.` };
+    }
     const abs = path.isAbsolute(raw) ? realOr(raw) : realOr(path.resolve(hookCwd || wtRoot, raw));
     const rel = path.relative(wtRoot, abs).split(path.sep).join('/');
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
       if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: `[tool-guard] Author role (hanlin) may only modify files under openspec/; blocked: ${raw}` };
-      if (isBoundSpecOrchestrator) return { reasonCode: 'orchestrator_direct_code_edit', reason: `[tool-guard] Orchestrator cannot modify paths outside openspec/ on a bound Tier 2-Spec feature worktree; blocked: ${raw}. Dispatch a slice via slice_dispatch.` };
       if (guard?.scopes?.length) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Shell write to ${raw} escapes ${guard.taskId || 'task'} worktree/Write scope` };
       continue;
     }
-    if (op === 'rm' && guard && !guard.readOnly && agentRole !== 'hanlin' && !(Array.isArray(guard.immutablePaths) && guard.immutablePaths.includes(rel)) && isStrictlyUntrackedInWorktree(wtRoot, rel)) continue;
+    if (op === 'rm' && guard && !guard.readOnly && agentRole !== 'hanlin' && !(Array.isArray(guard.immutablePaths) && guard.immutablePaths.some((p) => pathsOverlap(rel, p))) && isStrictlyUntrackedInWorktree(wtRoot, rel)) continue;
     const violation = evaluateWriteBoundary({ root: wtRoot, rel, gitDir: info?.isLinked ? info.gitDir : null, callerCwd: hookCwd, checkCallerInWt: false, prefix: '[tool-guard]', scopeCode: 'task_bash_scope_escape', isShell: true });
     if (violation) return violation;
   }

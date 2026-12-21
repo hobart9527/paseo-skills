@@ -56,7 +56,7 @@ function tryArchiveOpenSpecChange(targetBaseWt, changeName, { skipArchive = fals
   return cm.status !== 0 ? { attempted: true, ok: false, change: changeName, error: `git commit archive failed: ${cm.stderr.trim()}` } : { attempted: true, ok: true, change: changeName, committed: true, archiveSha: shaOf(targetBaseWt, 'HEAD') };
 }
 
-export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), quiet = false, precomputedRisk = null } = {}) {
+export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), quiet = false, precomputedRisk = null, precomputedVerify = null } = {}) {
   const parsed = parseOrFail({ base: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'no-archive': 'boolean', 'defer-review': 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', json: 'boolean' }, argv);
   if (parsed.positional.length !== 1) fail('tier2-merge needs <branch>');
   const branch = parsed.positional[0];
@@ -89,6 +89,10 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   if (rFile && fs.existsSync(rFile)) try { receipt = JSON.parse(fs.readFileSync(rFile, 'utf8')); } catch {}
   const shaOk = (s, sha) => Boolean(s && s.allVerifyPassed === true && s.closureOk !== false && s.tip && (s.tip === sha || isSignoffOnlyDescendant(checkCwd, s.tip, sha, changeName)));
   let validVerify = shaOk(receipt, branchTip);
+  if (!validVerify && isSliceOntoFeature && precomputedVerify?.verdict === 'PASS' && precomputedVerify.tip === branchTip) {
+    receipt = { tip: branchTip, allVerifyPassed: true, closureOk: true, commands: (precomputedVerify.verifyResults || []).map((r) => r.command) };
+    validVerify = true;
+  }
   let verifiedPreSyncSha = validVerify ? receipt.tip : null;
   if (!validVerify && driftMarker?.verifiedPreSyncSha && runGit(root, ['merge-base', '--is-ancestor', driftMarker.verifiedPreSyncSha, branchTip]).status === 0 && shaOk(receipt, driftMarker.verifiedPreSyncSha)) { validVerify = true; verifiedPreSyncSha = driftMarker.verifiedPreSyncSha; }
   if (!validVerify) fail(`refusing tier2-merge: missing or stale tier2-verify PASS receipt for ${branch} @ ${branchTip.slice(0, 7)}; run \`pipeline-run.mjs tier2-verify ${baseBranch}\` in its worktree first`, 3);
@@ -167,7 +171,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
 }
 
 export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quiet = false } = {}) {
-  const parsed = parseOrFail({ base: 'value', branch: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'no-fail-fast': 'boolean', 'auto-review': 'boolean', 'no-archive': 'boolean', 'defer-review': 'boolean', 'contract-none': 'value', closure: 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', 'no-cache': 'boolean', json: 'boolean' }, argv);
+  const parsed = parseOrFail({ base: 'value', branch: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'no-fail-fast': 'boolean', 'auto-review': 'boolean', 'no-archive': 'boolean', 'defer-review': 'boolean', 'contract-none': 'value', closure: 'boolean', fast: 'boolean', incremental: 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', 'no-cache': 'boolean', json: 'boolean' }, argv);
   if (parsed.positional.length > 1) fail('Usage: pipeline-run.mjs tier2-ship [<base>] [options]');
   const root = repoTopLevel(path.resolve(defaultCwd, parsed.options.cwd || '.'));
   if (!root) fail(`not a git repository: ${parsed.options.cwd || defaultCwd}`, 3);
@@ -224,6 +228,8 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
   const verifyOnly = [
     ...(parsed.options['contract-none'] !== undefined ? ['--contract-none', String(parsed.options['contract-none'])] : []),
     ...(parsed.options.closure ? ['--closure'] : []),
+    ...(parsed.options.fast ? ['--fast'] : []),
+    ...(parsed.options.incremental ? ['--incremental'] : []),
     ...(parsed.options['defer-review'] ? ['--defer-review'] : []),
   ];
   const verifyArgs = [baseBranch, ...shared, ...verifyOnly, ...['no-fail-fast', 'auto-review', 'no-cache'].filter((f) => parsed.options[f]).map((f) => `--${f}`), '--cwd', wtCwd, '--json'];
@@ -235,7 +241,7 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
     return { status: verifyRes.status || 1, data: out };
   }
   try {
-    const mergeRes = await runTier2Merge([branch, '--base', baseBranch, ...shared, ...(parsed.options['skip-drift-verify'] ? ['--skip-drift-verify'] : []), ...(parsed.options['no-archive'] ? ['--no-archive'] : []), ...(parsed.options['defer-review'] ? ['--defer-review'] : []), '--cwd', wtCwd, '--json'], { cwd: wtCwd, quiet: true, precomputedRisk: verifyData.risk || null });
+    const mergeRes = await runTier2Merge([branch, '--base', baseBranch, ...shared, ...(parsed.options['skip-drift-verify'] ? ['--skip-drift-verify'] : []), ...(parsed.options['no-archive'] ? ['--no-archive'] : []), ...(parsed.options['defer-review'] ? ['--defer-review'] : []), '--cwd', wtCwd, '--json'], { cwd: wtCwd, quiet: true, precomputedRisk: verifyData.risk || null, precomputedVerify: verifyData });
     const out = { ok: true, stage: 'shipped', branch, base: baseBranch, ...(preSyncedDrift ? { preSyncedDrift: true } : {}), verify: verifyData, merge: mergeRes.data };
     if (!quiet) emitOut(parsed.options.json, out, () => console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict})`));
     return { status: 0, data: out };

@@ -173,7 +173,7 @@ function loadTranscriptCalls(file, targetToolName) {
 }
 
 function applyProviderCircuitBreaker(updated, targetProf, deps) {
-  const { roleOf, paseoHomeFn, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls } = deps;
+  const { ROLES, roleOf, paseoHomeFn, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls } = deps;
   const [home, now] = [paseoHomeFn(), Date.now()];
   const currentHealth = readProviderHealth({ home });
   for (const c of transcriptCalls || []) {
@@ -195,7 +195,13 @@ function applyProviderCircuitBreaker(updated, targetProf, deps) {
   if (!healthy?.profile || !healthy.failedOver || healthy.allCoolingDown || !healthy.pair) return null;
   const { next, nextSettings } = foldSettings(updated, isPlainObject(updated.settings) ? updated.settings : null);
   next.provider = healthy.pair;
-  if (typeof healthy.profile.modeId === 'string' && healthy.profile.modeId) nextSettings.modeId = healthy.profile.modeId;
+  const originalMode = String(nextSettings.modeId ?? next.modeId ?? '').trim().toLowerCase();
+  const readOnlyFailover = !ROLES?.[roleName]?.isWriter || STRICT_READ_ONLY_MODES.has(originalMode);
+  if (readOnlyFailover) {
+    if (!STRICT_READ_ONLY_MODES.has(originalMode)) nextSettings.modeId = 'read-only';
+  } else if (typeof healthy.profile.modeId === 'string' && healthy.profile.modeId) {
+    nextSettings.modeId = healthy.profile.modeId;
+  }
   if (typeof healthy.profile.thinkingOptionId === 'string' && healthy.profile.thinkingOptionId) nextSettings.thinkingOptionId = healthy.profile.thinkingOptionId;
   else delete nextSettings.thinkingOptionId;
   const hf = profileFeaturesOf(healthy.profile);
@@ -279,7 +285,7 @@ async function main() {
       }
 
       const targetProf = pinnedProfile || profiles.find((p) => profilePair(p) === updated.provider) || null;
-      const cb = applyProviderCircuitBreaker(updated, targetProf, { roleOf, paseoHomeFn: paseoHome, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls: getTranscriptCalls() });
+      const cb = applyProviderCircuitBreaker(updated, targetProf, { ROLES, roleOf, paseoHomeFn: paseoHome, isProviderCoolingDown, resolveHealthyProfileForRole, resolveProfileForRole, readProviderHealth, markProviderUnhealthy, isProviderFaultText, profilePair, transcriptCalls: getTranscriptCalls() });
       if (cb) { apply(cb.updated, 'provider_failover'); extraContext = `[tool-guard] Provider ${cb.fromPair} is in cooldown; failed over ${cb.fromRole} -> ${cb.toRole} (${cb.toPair}).`; }
       if ((/^\[(?:Pipeline|Slice)\]/i.test(String(updated.title || '').trim()) || updated.labels?.['pipeline.slice']) && updated.notifyOnFinish === false) {
         apply({ ...updated, notifyOnFinish: true }, 'notify_enforced');
