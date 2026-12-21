@@ -7,7 +7,7 @@ import { parseOptions, emitOut } from './cli.mjs';
 import { runGit, primaryWorktree, commonGitDir, repoTopLevel, defaultBranchOf, porcelainRaw } from './git.mjs';
 import { realOrResolved, existingAncestor, walkFiles } from './paths.mjs';
 import { loadHarnessConfig } from './harness-config.mjs';
-import { listExistingCapabilities, readProjectConstitution } from './openspec.mjs';
+import { listExistingCapabilities, matchCapabilitiesForQuery, readProjectConstitution } from './openspec.mjs';
 
 export const HOME = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export class CliFail extends Error { constructor(m, code = 2) { super(m); this.code = code; } }
@@ -33,14 +33,18 @@ function truncateUtf8Bytes(text, maxBytes) {
   return out;
 }
 
-function renderExistingCapabilitiesSection(existingCapabilities, maxBytes = CAPABILITY_SECTION_MAX_BYTES) {
+function renderExistingCapabilitiesSection(existingCapabilities, maxBytes = CAPABILITY_SECTION_MAX_BYTES, { matchedIds = new Set() } = {}) {
   const lines = ['## Existing Capabilities', ''];
   if (!existingCapabilities.length) return [...lines, '- None found under `openspec/specs/`.'];
   lines.push('Reuse existing capabilities via `MODIFIED` or `REMOVED` deltas instead of duplicating them.', '');
-  const items = existingCapabilities.map((cap) => `- \`${cap.id}\` (${cap.relPath}): ${cap.purpose || '(no purpose summary)'}`);
+  const detailed = existingCapabilities.filter((c) => !matchedIds.size || matchedIds.has(c.id));
+  const compactOnly = matchedIds.size ? existingCapabilities.filter((c) => !matchedIds.has(c.id)) : [];
+  const compactLine = compactOnly.length ? `- All other IDs: ${compactOnly.map((c) => `\`${c.id}\``).join(', ')}` : '';
+  const items = detailed.map((cap) => `- \`${cap.id}\` (${cap.relPath}): ${cap.purpose || '(no purpose summary)'}`);
+  const reserveForCompact = compactLine ? Math.min(Buffer.byteLength(compactLine, 'utf8') + 1, Math.floor(maxBytes / 2)) : 0;
   let used = Buffer.byteLength(lines.join('\n'), 'utf8');
   for (let i = 0; i < items.length; i++) {
-    const avail = maxBytes - used - 1; // 1 byte for the joining newline
+    const avail = maxBytes - reserveForCompact - used - 1;
     if (avail <= 0) break;
     const full = items[i];
     const fullBytes = Buffer.byteLength(full, 'utf8');
@@ -58,8 +62,14 @@ function renderExistingCapabilitiesSection(existingCapabilities, maxBytes = CAPA
     }
     break;
   }
+  if (compactLine) {
+    const avail = maxBytes - Buffer.byteLength(lines.join('\n'), 'utf8') - 1;
+    if (avail > 8) {
+      if (Buffer.byteLength(compactLine, 'utf8') <= avail) lines.push(compactLine);
+      else lines.push(`${truncateUtf8Bytes(compactLine, avail - 3).replace(/[\s,`]+$/, '')}...`);
+    }
+  }
   if (Buffer.byteLength(lines.join('\n'), 'utf8') > maxBytes) {
-    // Defensive guard: shrink the final line to the hard byte ceiling.
     while (lines.length && Buffer.byteLength(lines.join('\n'), 'utf8') > maxBytes) {
       lines[lines.length - 1] = truncateUtf8Bytes(lines[lines.length - 1], Math.max(0, Buffer.byteLength(lines[lines.length - 1], 'utf8') - 1));
       if (!lines[lines.length - 1]) lines.pop();
@@ -102,9 +112,9 @@ function joinSections(preamble, sections) {
   return `${parts.join('\n\n')}\n`;
 }
 
-function upsertGeneratedBaselineSections(factsPath, { existingCapabilities, constitution }) {
+function upsertGeneratedBaselineSections(factsPath, { existingCapabilities, constitution, matchedIds }) {
   const { preamble, sections } = splitH2Sections(fs.readFileSync(factsPath, 'utf8'));
-  const capLines = renderExistingCapabilitiesSection(existingCapabilities);
+  const capLines = renderExistingCapabilitiesSection(existingCapabilities, CAPABILITY_SECTION_MAX_BYTES, { matchedIds });
   const capIdx = sections.findIndex((s) => s.heading === 'Existing Capabilities');
   if (capIdx >= 0) sections[capIdx] = { heading: 'Existing Capabilities', lines: capLines };
   else sections.unshift({ heading: 'Existing Capabilities', lines: capLines });
@@ -184,6 +194,10 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
     if (rm?.markdown) { repoMapPath = path.join(root, 'openspec', 'repo-map.md'); fs.mkdirSync(path.dirname(repoMapPath), { recursive: true }); fs.writeFileSync(repoMapPath, rm.markdown, 'utf8'); }
   } catch {}
 
+  const existingCapabilities = listExistingCapabilities(root, { maxBytes: 0, query: change });
+  const matchedCapabilities = matchCapabilitiesForQuery(existingCapabilities, change);
+  const strongMatches = matchedCapabilities.filter((m) => m.score >= 6).map((m) => m.cap.id);
+  const matchedIds = new Set(matchedCapabilities.slice(0, 6).map((m) => m.cap.id));
   const scaffolded = [];
   if (parsed.options.scaffold) {
     const capSlug = String(parsed.options.capability || change).trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'core';
@@ -199,7 +213,8 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
     const specsDir = path.join(dir, 'specs');
     const specFiles = walkFiles(specsDir, { match: (n) => n === 'spec.md' });
     const specTarget = path.join(specsDir, capSlug, 'spec.md');
-    if (!fs.existsSync(specTarget) && (parsed.options.capability || !specFiles.length)) {
+    const shouldSkipNewSpec = !parsed.options.capability && !specFiles.length && strongMatches.length > 0;
+    if (!fs.existsSync(specTarget) && (parsed.options.capability || !specFiles.length) && !shouldSkipNewSpec) {
       writeTpl('spec.md', specTarget, [[/SCEN-<CAP>-01/g, s1], [/SCEN-<CAP>-02/g, s2]]);
       scaffolded.push(path.relative(dir, specTarget).split(path.sep).join('/'));
     }
@@ -210,7 +225,6 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
     }
   }
 
-  const existingCapabilities = listExistingCapabilities(root);
   const constitution = readProjectConstitution(root, 2000);
   const factsPath = path.join(dir, 'baseline-facts.md');
   if (!fs.existsSync(factsPath)) {
@@ -219,7 +233,7 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
       '',
       `- Generated: ${new Date().toISOString()} | Change: \`${change}\` | Branch: \`${branch}\` | HEAD: \`${head.slice(0, 12)}\` | Dirty: ${dirtyCount}`,
       '',
-      ...renderExistingCapabilitiesSection(existingCapabilities),
+      ...renderExistingCapabilitiesSection(existingCapabilities, CAPABILITY_SECTION_MAX_BYTES, { matchedIds }),
       '',
       '## Verified Code Facts',
       '',
@@ -228,12 +242,13 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
     if (constitution) lines.push('', '## Project Domain Constitution', '', constitution);
     fs.writeFileSync(factsPath, `${lines.join('\n')}\n`);
   } else {
-    upsertGeneratedBaselineSections(factsPath, { existingCapabilities, constitution });
+    upsertGeneratedBaselineSections(factsPath, { existingCapabilities, constitution, matchedIds });
   }
 
-  const payload = { change, changeDir: dir, schema, repo: root, head, branch, dirtyCount, base: baseCand, ...(hydration ? { hydration } : {}), baselineFactsPath: factsPath, existingCapabilities, hasConstitution: Boolean(constitution), ...(repoMapPath ? { repoMapPath } : {}), ...(scaffolded.length ? { scaffolded } : {}) };
+  const payload = { change, changeDir: dir, schema, repo: root, head, branch, dirtyCount, base: baseCand, ...(hydration ? { hydration } : {}), baselineFactsPath: factsPath, existingCapabilities, ...(strongMatches.length ? { matchedCapabilities: strongMatches } : {}), hasConstitution: Boolean(constitution), ...(repoMapPath ? { repoMapPath } : {}), ...(scaffolded.length ? { scaffolded } : {}) };
   if (!quiet) emitOut(parsed.options.json, payload, () => {
     console.log(`[prepare-author] ${change} (${schema}) @ ${head.slice(0, 7)} (${branch}, dirty=${dirtyCount})\n- baseline-facts: ${factsPath}`);
+    if (strongMatches.length && !parsed.options.capability) console.log(`- reuse hint: strong matching existing capability detected (${strongMatches.join(', ')}); skipped creating new specs/${change}/spec.md — evolve via MODIFIED/REMOVED instead.`);
     if (scaffolded.length) console.log(`- scaffolded: ${scaffolded.join(', ')}`);
   });
   return { status: 0, data: payload };

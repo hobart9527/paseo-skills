@@ -7,7 +7,7 @@ import { readJsonObject } from './hook-core.mjs';
 
 const IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.turbo', '__pycache__', '.venv', 'venv', 'target']);
 const CODE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.go', '.rs']);
-const JS_SIG_RE = /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?\s+[A-Za-z_$][\w$]*\s*\([^)]*\)|class\s+[A-Za-z_$][\w$]*|const\s+[A-Za-z_$][\w$]*(?:\s*:\s*[^=]+)?\s*=|type\s+[A-Za-z_$][\w$]*|interface\s+[A-Za-z_$][\w$]*|enum\s+[A-Za-z_$][\w$]*)/;
+const JS_SIG_RE = /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?\s+[A-Za-z_$][\w$]*(?:\s*<[^>]*>)?\s*\(|class\s+[A-Za-z_$][\w$]*|const\s+[A-Za-z_$][\w$]*(?:\s*:\s*[^=]+)?\s*=|type\s+[A-Za-z_$][\w$]*|interface\s+[A-Za-z_$][\w$]*|enum\s+[A-Za-z_$][\w$]*)/;
 const SIG_BY_EXT = {
   '.py': /^(?:async\s+)?def\s+[A-Za-z_]\w*\s*\([^)]*\)|^class\s+[A-Za-z_]\w*/,
   '.go': /^(?:func\s+(?:\([^)]+\)\s*)?[A-Z]\w*\s*\([^)]*\)|type\s+[A-Z]\w*\s+(?:struct|interface))/,
@@ -15,7 +15,7 @@ const SIG_BY_EXT = {
 };
 
 const LARGE_FILE_LINES = 400;
-const JS_INDEXED_SYM_RE = /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\*?\s+[A-Za-z_$][\w$]*\s*\([^)]*\)|class\s+[A-Za-z_$][\w$]*|(?:const|let)\s+(?:[A-Z][A-Za-z0-9_$]*|use[A-Z][A-Za-z0-9_$]*|handle[A-Z][A-Za-z0-9_$]*|[a-z_$][\w$]*)\s*(?::\s*[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|type\s+[A-Za-z_$][\w$]*|interface\s+[A-Za-z_$][\w$]*|enum\s+[A-Za-z_$][\w$]*)/;
+const JS_INDEXED_SYM_RE = /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\*?\s+[A-Za-z_$][\w$]*(?:\s*<[^>]*>)?\s*\(|class\s+[A-Za-z_$][\w$]*|(?:const|let)\s+[A-Za-z_$][\w$]*\s*(?::\s*[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)(?:\s*:\s*[^=]+)?\s*=>|type\s+[A-Za-z_$][\w$]*|interface\s+[A-Za-z_$][\w$]*|enum\s+[A-Za-z_$][\w$]*)/;
 
 export function extractLineIndexedSymbols(sourceText, ext = '.js', maxLines = 30) {
   if (typeof sourceText !== 'string' || !sourceText.trim()) return '';
@@ -23,16 +23,18 @@ export function extractLineIndexedSymbols(sourceText, ext = '.js', maxLines = 30
   const sigRe = SIG_BY_EXT[lowExt] || JS_INDEXED_SYM_RE;
   const lines = sourceText.split(/\r?\n/);
   const out = [];
+  let truncated = false;
   for (let i = 0; i < lines.length; i += 1) {
     const rawLine = lines[i];
     if (/^\s{5,}/.test(rawLine)) continue;
     const trimmed = rawLine.trimEnd();
     if (!sigRe.test(trimmed)) continue;
+    if (out.length >= maxLines) { truncated = true; break; }
     let compact = trimmed.replace(/\{\s*$/, '').trim();
     if (compact.length > 120) compact = `${compact.slice(0, 117)}...`;
     out.push(`L${i + 1}: ${compact}`);
-    if (out.length >= maxLines) break;
   }
+  if (truncated) out.push(`... [truncated at ${maxLines} symbols; ${lines.length} total lines]`);
   return out.join('\n');
 }
 
@@ -56,12 +58,13 @@ export const walkRepoFiles = (repoRoot, maxFiles = 250) => walkFiles(repoRoot, {
 export function extractImportTargets(sourceText, relFile, repoRoot, knownFiles = null) {
   if (typeof sourceText !== 'string' || !sourceText.trim() || !relFile || !repoRoot) return [];
   const rawSpecs = new Set();
-  for (const m of sourceText.matchAll(/(?:import|export)\s+(?:[^'"\n]*?\s+from\s+)?['"](\.[^'"\n]+)['"]|require\s*\(\s*['"](\.[^'"\n]+)['"]\s*\)/g)) rawSpecs.add(m[1] || m[2]);
+  for (const m of sourceText.matchAll(/(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"](\.[^'"\n]+)['"]|require\s*\(\s*['"](\.[^'"\n]+)['"]\s*\)/g)) rawSpecs.add(m[1] || m[2]);
   for (const m of sourceText.matchAll(/^\s*from\s+(\.[A-Za-z0-9_.]*)\s+import\b/gm)) {
     const dots = m[1].match(/^\.+/)?.[0]?.length || 1;
     rawSpecs.add(`${'../'.repeat(Math.max(0, dots - 1)) || './'}${m[1].slice(dots).replace(/\./g, '/')}`);
   }
   const exts = ['', '.mjs', '.js', '.ts', '.tsx', '.jsx', '.cjs', '.py', '/index.mjs', '/index.js', '/index.ts', '/index.tsx'];
+  const tsMap = { '.js': ['.ts', '.tsx'], '.mjs': ['.mts', '.ts'], '.jsx': ['.tsx'] };
   const baseDir = path.posix.dirname(String(relFile).replace(/\\/g, '/'));
   const fileExists = (rel) => {
     if (knownFiles && knownFiles.has(rel)) return true;
@@ -71,8 +74,10 @@ export function extractImportTargets(sourceText, relFile, repoRoot, knownFiles =
   for (const spec of rawSpecs) {
     const joined = path.posix.normalize(path.posix.join(baseDir, spec));
     if (joined.startsWith('..') || path.isAbsolute(joined)) continue;
-    for (const ext of exts) {
-      const cand = ext && joined.endsWith(ext) ? joined : `${joined}${ext}`;
+    const specExt = path.posix.extname(joined);
+    const mapped = tsMap[specExt] ? tsMap[specExt].map((e) => joined.slice(0, -specExt.length) + e) : [];
+    const candidates = [...mapped, ...exts.map((ext) => (ext && joined.endsWith(ext) ? joined : `${joined}${ext}`))];
+    for (const cand of candidates) {
       if (!isTestPath(cand) && fileExists(cand)) { if (!targets.includes(cand)) targets.push(cand); break; }
     }
   }
@@ -143,7 +148,7 @@ function matchedScopeCodeFiles(repoRoot, scopePaths, preWalked = null) {
       }
     }
     for (const f of getFallbackFiles()) {
-      if (!cleanNorm || f === cleanNorm || f.startsWith(`${cleanNorm}/`) || f.startsWith(cleanNorm)) addMatch(f);
+      if (!cleanNorm || f === cleanNorm || f.startsWith(`${cleanNorm}/`)) addMatch(f);
     }
   }
   return { matched, rawSet };

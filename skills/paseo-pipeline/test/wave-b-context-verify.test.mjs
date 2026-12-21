@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { compactText, compactToolResponse } from '../hooks/tool-output-hook.mjs';
-import { extractFailureDigest, discoverIncrementalVerifyCommands } from '../lib/verify-runner.mjs';
+import { extractFailureDigest, discoverIncrementalVerifyCommands, runShell, runVerifyCommand, DEFAULT_MAX_RSS_MB, DEFAULT_RSS_POLL_MS } from '../lib/verify-runner.mjs';
 import {
   walkRepoFiles, extractImportTargets, summarizeScopeSymbols, extractScopeReadDependencies, summarizeImportedSignatures,
 } from '../lib/code-context.mjs';
@@ -236,4 +236,54 @@ test('6. R1 Blocker 4: extractScopeReadDependencies scans all files beyond 12 in
 
   assert.deepEqual(extractScopeReadDependencies(repo, ['src/mod']), ['src/ext/late-dep.mjs']);
   assert.deepEqual(extractScopeReadDependencies(repo, fileList), ['src/ext/late-dep.mjs']);
+});
+
+test('7. verify-runner PGID RSS watchdog kills runaway process groups and marks FAILED(RESOURCE_LIMIT)', async () => {
+  assert.equal(DEFAULT_MAX_RSS_MB, 4096);
+  assert.equal(DEFAULT_RSS_POLL_MS, 1000);
+
+  const okRes = await runShell('echo healthy', { maxRssMB: 4096, rssPollMs: 1000 });
+  assert.equal(okRes.status, 0);
+  assert.equal(okRes.memoryExceeded, false);
+
+  const res = await runVerifyCommand(
+    `node -e "const bufs = []; setInterval(() => bufs.push(Buffer.alloc(32 * 1024 * 1024, 1)), 50);"`,
+    { timeout: 10_000, checkDirty: false, maxRssMB: 120, rssPollMs: 150 },
+  );
+  assert.equal(res.ok, false);
+  assert.equal(res.memoryExceeded, true);
+  assert.ok(res.maxRssMB > 120, `expected maxRssMB > 120, got ${res.maxRssMB}`);
+  assert.match(res.output, /FAILED\(RESOURCE_LIMIT\)/);
+  assert.equal(res.timedOut, false);
+});
+
+test('8. verify-runner kills detached child process group when parent receives SIGTERM', async () => {
+  const pidFile = path.join(os.tmpdir(), `paseo-orphan-probe-${process.pid}-${Date.now()}.pid`);
+  const runnerScript = `
+    import { runShell } from ${JSON.stringify(path.join(PIPELINE_DIR, 'lib', 'verify-runner.mjs'))};
+    runShell(\`echo $$ > ${pidFile}; sleep 60\`, { timeout: 30000, maxRssMB: 4096 });
+  `;
+  const { spawn } = await import('node:child_process');
+  const parent = spawn(process.execPath, ['--input-type=module', '-e', runnerScript], { stdio: 'ignore' });
+  let childPid = null;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(pidFile)) {
+      const n = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      if (n > 0) { childPid = n; break; }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  try {
+    assert.ok(childPid, 'expected detached child pid file');
+    parent.kill('SIGTERM');
+    await new Promise((r) => parent.once('close', r));
+    await new Promise((r) => setTimeout(r, 150));
+    let alive = false;
+    try { process.kill(childPid, 0); alive = true; } catch {}
+    assert.equal(alive, false, `expected child pid ${childPid} to be killed with parent`);
+  } finally {
+    try { if (childPid) process.kill(childPid, 'SIGKILL'); } catch {}
+    try { fs.rmSync(pidFile, { force: true }); } catch {}
+  }
 });

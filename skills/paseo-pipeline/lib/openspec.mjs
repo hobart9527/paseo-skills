@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { runGit, repoTopLevel, gitDirOf, listWorktreesMaybe } from './git.mjs';
 import { normalizeRelPath, isTestPath, isDocPath, pathsOverlap, isEphemeralScratch } from './paths.mjs';
+import { emitTelemetry } from './hook-core.mjs';
 
 export const OPENSPEC_MIN_VERSION = '2.4.1';
 const BINDING_FILE = 'paseo-change-binding.json';
@@ -276,7 +277,7 @@ export function parseTier2Tasks(text) {
       cur = {
         id: idMatch ? idMatch[1].toUpperCase() : `TASK-${tasks.length + 1}`,
         title: body, checked: m[1].toLowerCase() === 'x', line: i,
-        dependsOn: null, writeScope: [], entry: '', verifyWith: '', scenarios: [], deferred: false, text: [line],
+        dependsOn: null, writeScope: [], entry: '', verifyWith: '', scenarios: [], deferred: false, scopeReason: '', text: [line],
       };
       continue;
     }
@@ -293,6 +294,7 @@ export function parseTier2Tasks(text) {
       else if (key === 'verify with') cur.verifyWith = val;
       else if (key === 'scenarios') cur.scenarios.push(...matchScens(val));
       else if (key === 'deferred') cur.deferred = Boolean(val) && !/^(?:no|false|none)$/i.test(val);
+      else if (key === 'scope-reason' || key === 'scope reason') cur.scopeReason = val;
       continue;
     }
     if (/\bSCEN-/i.test(line)) cur.scenarios.push(...matchScens(line));
@@ -314,7 +316,41 @@ export function findStaleChanges({ root, exclude = null, threshold = 3 } = {}) {
   return others.length > threshold ? others : [];
 }
 
-export function checkContractStructure({ dir, repoRoot = null } = {}) {
+const MONOLITH_FILE_LINES = 1500;
+const CHANGE_MAX_TASKS = 5;
+const CHANGE_MAX_SRC_FILES = 15;
+const MIN_SCOPE_REASON_CHARS = 15;
+const PSEUDO_CLOSURE_TITLE_RE = /\b(?:closure|tier2-verify[^\n]*--closure)\b/i;
+
+function isExistingDir(root, rel) {
+  try { return fs.statSync(path.join(root, rel)).isDirectory(); } catch { return false; }
+}
+
+function countFileLines(root, rel) {
+  try {
+    const abs = path.join(root, rel);
+    const st = fs.statSync(abs);
+    if (!st.isFile() || st.size < 20_000) return 0;
+    return fs.readFileSync(abs, 'utf8').replace(/\r?\n$/, '').split(/\r?\n/).length;
+  } catch { return 0; }
+}
+
+function hasEmptyVerifiedCodeFacts(absDir) {
+  const factsPath = path.join(absDir, 'baseline-facts.md');
+  if (!fs.existsSync(factsPath)) return false;
+  let text = '';
+  try { text = fs.readFileSync(factsPath, 'utf8'); } catch { return false; }
+  const lines = visibleLines(text);
+  const start = lines.findIndex((l) => /^##\s+Verified Code Facts\b/i.test(l));
+  if (start < 0) return false;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^##\s+/.test(lines[i])) { end = i; break; }
+  }
+  return !lines.slice(start + 1, end).some((l) => l.trim().length > 0);
+}
+
+export function checkContractStructure({ dir, repoRoot = null, binding = null, requireFilledFacts = false, checkImmutableOverlap = false } = {}) {
   const errors = [];
   const advisories = [];
   const absDir = dir ? path.resolve(dir) : '';
@@ -322,6 +358,11 @@ export function checkContractStructure({ dir, repoRoot = null } = {}) {
     return { ok: false, errors: [{ code: 'MISSING_CHANGE_DIR', scenarios: [], message: `OpenSpec change directory not found: ${dir || ''}` }], advisories, declaredScenarios: [], claimedScenarios: [], tasks: [], staleChanges: [] };
   }
   const root = repoRoot || path.resolve(absDir, '..', '..', '..');
+  const changeName = path.basename(absDir);
+  const effectiveBinding = binding || readChangeBinding(gitDirOf(root));
+  const lockedImmutable = (effectiveBinding?.mode === 'openspec' && effectiveBinding.change === changeName && Array.isArray(effectiveBinding.immutableTests))
+    ? effectiveBinding.immutableTests
+    : [];
   const counts = new Map();
   for (const file of walkMarkdown(path.join(absDir, 'specs'))) {
     for (const line of visibleLines(fs.readFileSync(file, 'utf8'))) {
@@ -336,16 +377,61 @@ export function checkContractStructure({ dir, repoRoot = null } = {}) {
   if (duplicates.length) errors.push({ code: 'DUPLICATE_SCEN_ID', scenarios: duplicates, message: `Duplicate SCEN IDs in specs/: ${duplicates.join(', ')}` });
   const tasksPath = path.join(absDir, 'tasks.md');
   let tasks = [];
-  if (!fs.existsSync(tasksPath)) errors.push({ code: 'MISSING_TASKS', scenarios: [], message: `missing tasks.md in OpenSpec change ${path.basename(absDir)}` });
+  if (!fs.existsSync(tasksPath)) errors.push({ code: 'MISSING_TASKS', scenarios: [], message: `missing tasks.md in OpenSpec change ${changeName}` });
   else tasks = parseTier2Tasks(fs.readFileSync(tasksPath, 'utf8'));
   const claimedSet = new Set(tasks.flatMap((t) => t.scenarios));
   const unclaimed = declared.filter((id) => !claimedSet.has(id));
   if (unclaimed.length) errors.push({ code: 'SCEN_UNCLAIMED_IN_TASKS', scenarios: unclaimed, message: `Spec SCEN ids unclaimed in tasks.md: ${unclaimed.join(', ')}` });
   const undeclared = [...claimedSet].filter((id) => !counts.has(id)).sort();
   if (undeclared.length) errors.push({ code: 'SCEN_UNDECLARED_IN_SPECS', scenarios: undeclared, message: `Task SCEN ids not declared in specs/: ${undeclared.join(', ')}` });
+
+  // Tier 1: absolute hard-fail anti-patterns
+  if (requireFilledFacts && hasEmptyVerifiedCodeFacts(absDir)) {
+    errors.push({ code: 'ERR_EMPTY_BASELINE_FACTS', scenarios: [], message: 'baseline-facts.md "## Verified Code Facts" is empty; fill verified path:line facts before freezing contract' });
+  }
+  const allSrcFiles = new Set();
   for (const t of tasks) {
+    const dirScopes = t.writeScope.filter((s) => s.endsWith('/') || isExistingDir(root, s));
+    if (dirScopes.length) {
+      errors.push({ code: 'ERR_DIR_SCOPE', scenarios: t.scenarios, message: `task ${t.id} uses directory-level Write scope (${dirScopes.join(', ')}); list explicit files instead` });
+    }
     const src = t.writeScope.filter((s) => !isTestPath(s) && !isDocPath(s));
-    if (src.length > 5) advisories.push(`ADVISORY_TASK_WIDE: task ${t.id} writes ${src.length} source files (>5); split into a vertical micro-slice`);
+    for (const s of src) allSrcFiles.add(s);
+    const allOpenSpec = t.writeScope.length > 0 && t.writeScope.every((s) => s === 'openspec' || s.startsWith('openspec/'));
+    if (allOpenSpec || (!t.checked && PSEUDO_CLOSURE_TITLE_RE.test(t.title) && src.length === 0)) {
+      errors.push({ code: 'ERR_PSEUDO_CLOSURE_TASK', scenarios: t.scenarios, message: `task ${t.id} is a pseudo closure/openspec-only task; closure verification is run via tier2-verify --closure, not a task` });
+    }
+    if (checkImmutableOverlap && lockedImmutable.length) {
+      const overlaps = t.writeScope.filter((s) => lockedImmutable.some((im) => pathsOverlap(s, im)));
+      if (overlaps.length) {
+        errors.push({ code: 'ERR_IMMUTABLE_TEST_IN_SCOPE', scenarios: t.scenarios, message: `task ${t.id} Write scope overlaps locked immutable Red test(s): ${overlaps.join(', ')}` });
+      }
+    }
+    // Tier 2: single-slice sizing (hard fail unless explicit Scope-reason >= 15 chars)
+    const hasReason = String(t.scopeReason || '').trim().length >= MIN_SCOPE_REASON_CHARS;
+    if (src.length > 5) {
+      if (hasReason) {
+        advisories.push(`ADVISORY_TASK_WIDE_OVERRIDE: task ${t.id} writes ${src.length} source files (>5) with Scope-reason`);
+        emitTelemetry({ event: 'contract_scope_override', verdict: 'task_wide', ok: true, cwd: root, change: changeName, task: t.id, count: src.length });
+      } else {
+        errors.push({ code: 'ERR_TASK_WIDE', scenarios: t.scenarios, message: `task ${t.id} writes ${src.length} source files (>5); split into vertical micro-slices or add Scope-reason: (>=${MIN_SCOPE_REASON_CHARS} chars)` });
+      }
+    }
+    const monoliths = src.filter((s) => countFileLines(root, s) > MONOLITH_FILE_LINES);
+    if (monoliths.length >= 2) {
+      if (hasReason) {
+        advisories.push(`ADVISORY_MONOLITH_OVERRIDE: task ${t.id} bundles ${monoliths.length} monolith files (${monoliths.join(', ')}) with Scope-reason`);
+        emitTelemetry({ event: 'contract_scope_override', verdict: 'monolith_bundle', ok: true, cwd: root, change: changeName, task: t.id, count: monoliths.length });
+      } else {
+        errors.push({ code: 'ERR_MONOLITH_BUNDLE', scenarios: t.scenarios, message: `task ${t.id} bundles ${monoliths.length} monolith files (>${MONOLITH_FILE_LINES} LOC): ${monoliths.join(', ')}; split one monolith per task or add Scope-reason: (>=${MIN_SCOPE_REASON_CHARS} chars)` });
+      }
+    }
+  }
+  // Tier 3: change-level total size (strong advisory + telemetry)
+  const activeTasks = tasks.filter((t) => !t.deferred);
+  if (activeTasks.length > CHANGE_MAX_TASKS || allSrcFiles.size > CHANGE_MAX_SRC_FILES) {
+    advisories.push(`ADVISORY_CHANGE_OVERSIZED: change ${changeName} has ${activeTasks.length} tasks (target <=${CHANGE_MAX_TASKS}) and ${allSrcFiles.size} source files (target <=${CHANGE_MAX_SRC_FILES}); consider splitting into smaller changes`);
+    emitTelemetry({ event: 'contract_change_oversized', verdict: 'advisory', ok: true, cwd: root, change: changeName, tasks: activeTasks.length, sourceFiles: allSrcFiles.size });
   }
   for (let i = 0; i < tasks.length; i += 1) {
     for (let j = i + 1; j < tasks.length; j += 1) {
@@ -356,14 +442,14 @@ export function checkContractStructure({ dir, repoRoot = null } = {}) {
       if (!dep) advisories.push(`ADVISORY_SHARED_SCOPE_NO_WAVE0: tasks ${a.id} and ${b.id} share write scope (${shared.slice(0, 3).join(', ')}) without Depends on:; add a Wave 0 interface contract task`);
     }
   }
-  const stale = findStaleChanges({ root, exclude: path.basename(absDir) });
+  const stale = findStaleChanges({ root, exclude: changeName });
   if (stale.length) advisories.push(`ADVISE_ARCHIVE_STALE: ${stale.length} other unarchived OpenSpec change(s): ${stale.join(', ')}`);
   return {
     ok: errors.length === 0,
     errors, advisories,
     declaredScenarios: declared,
     claimedScenarios: [...claimedSet].sort(),
-    tasks: tasks.map((t) => ({ id: t.id, checked: t.checked, deferred: t.deferred, dependsOn: t.dependsOn, writeScope: t.writeScope, scenarios: t.scenarios })),
+    tasks: tasks.map((t) => ({ id: t.id, checked: t.checked, deferred: t.deferred, dependsOn: t.dependsOn, writeScope: t.writeScope, scenarios: t.scenarios, ...(t.scopeReason ? { scopeReason: t.scopeReason } : {}) })),
     staleChanges: stale,
   };
 }
@@ -499,7 +585,35 @@ function extractPurposeSummary(text) {
   return '';
 }
 
-export function listExistingCapabilities(repoRoot, { maxBytes = 2400 } = {}) {
+const QUERY_STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'fix', 'add', 'new', 'update', 'ux', 'ui', 'feat', 'refactor']);
+
+export function tokenizeCapabilityQuery(query) {
+  return [...new Set(String(query || '').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 2 && !QUERY_STOP_WORDS.has(w)))];
+}
+
+export function matchCapabilitiesForQuery(caps, query) {
+  const tokens = tokenizeCapabilityQuery(query);
+  if (!tokens.length || !Array.isArray(caps) || !caps.length) return [];
+  const qNorm = String(query || '').trim().toLowerCase();
+  return caps
+    .map((cap) => {
+      const idLower = String(cap.id || '').toLowerCase();
+      const idTokens = new Set(tokenizeCapabilityQuery(idLower));
+      const purposeLower = String(cap.purpose || '').toLowerCase();
+      let score = 0;
+      if (qNorm && idLower === qNorm) score += 100;
+      for (const tok of tokens) {
+        if (idTokens.has(tok)) score += 3;
+        else if (idLower.includes(tok)) score += 1;
+        else if (purposeLower.includes(tok)) score += 0.5;
+      }
+      return { cap, score };
+    })
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score || a.cap.id.localeCompare(b.cap.id));
+}
+
+export function listExistingCapabilities(repoRoot, { maxBytes = 2400, query = '' } = {}) {
   const root = repoRoot || process.cwd();
   const specsRoot = path.join(root, 'openspec', 'specs');
   const files = walkMarkdown(specsRoot).filter((f) => path.basename(f) === 'spec.md');
@@ -518,13 +632,24 @@ export function listExistingCapabilities(repoRoot, { maxBytes = 2400 } = {}) {
   caps.sort((a, b) => a.id.localeCompare(b.id));
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) return caps;
   if (Buffer.byteLength(JSON.stringify(caps), 'utf8') <= maxBytes) return caps;
+  // Two-stage ranking: keep all IDs compact, expand purpose for query-matched capabilities first.
+  const rankedIds = new Set(matchCapabilitiesForQuery(caps, query).slice(0, 8).map((m) => m.cap.id));
+  const ordered = [
+    ...caps.filter((c) => rankedIds.has(c.id)),
+    ...caps.filter((c) => !rankedIds.has(c.id)),
+  ];
   const out = [];
   let remaining = maxBytes - 2;
-  for (const cap of caps) {
+  for (const cap of ordered) {
     const base = { ...cap, purpose: '' };
     const baseBytes = Buffer.byteLength(JSON.stringify(base), 'utf8') + 1;
     if (remaining < baseBytes) break;
     remaining -= baseBytes;
+    const wantPurpose = !rankedIds.size || rankedIds.has(cap.id);
+    if (!wantPurpose) {
+      out.push(base);
+      continue;
+    }
     const fullBytes = Buffer.byteLength(JSON.stringify(cap), 'utf8') - Buffer.byteLength(JSON.stringify(base), 'utf8');
     if (fullBytes <= remaining) {
       out.push(cap);
@@ -544,6 +669,7 @@ export function listExistingCapabilities(repoRoot, { maxBytes = 2400 } = {}) {
     out.push({ ...cap, purpose: trimmed });
     remaining -= trimmedBytes;
   }
+  out.sort((a, b) => a.id.localeCompare(b.id));
   return out;
 }
 

@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { runGit } from './git.mjs';
 import { realOrResolved, isTestPath, FIXTURE_DIR, isEphemeralScratch, filterDirtyPorcelain, EXEMPT } from './paths.mjs';
 import { readJsonObject, normalizeRelPath } from './hook-core.mjs';
@@ -11,7 +11,9 @@ import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
 
 const RUNNABLE_TEST_RE = /\.(?:test|spec|e2e)\.(?:[cm]?[jt]sx?)$|(?:^|\/)test_[^/]*\.py$|(?:^|\/)[^/]+_test\.py$|(?:^|\/)[^/]+_test\.go$/i;
 const FAILURE_DIGEST_RE = /(?:✖|✗|\bFAIL(?:ED)?\b|AssertionError|TypeError|ReferenceError|SyntaxError|\bError:|error TS\d+|---\s*FAIL:|Traceback|panic:)/i;
-const VERIFY_ENTRY_RE = /^(?:(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*)(?:(?:npx|pnpx|bunx)\s+(?:--\S+(?:=\S+)?\s+)*)?(?:(?:npm|pnpm|yarn|bun)\s+(?:--\S+(?:=\S+)?\s+)*(?:test|run(?:-script)?\s+\S*(?:test|check|verify|lint|typecheck|build|spec|e2e)\S*|exec\s+\S*(?:vitest|jest|mocha|tsc|eslint|playwright|cypress)\S*)|node\s+(?:[^\n;&|]*?(?:--test\b|--check\b)|[^\n;&|]*?(?:test|spec|check|verify|audit|lint|pipeline-run|tier2-verify)\S*\.m?js\b)|(?:vitest|jest|mocha|ava|tap|uvu|playwright|cypress|tsc|eslint|biome|oxlint|ruff|mypy|flake8|pytest|unittest|go\s+(?:test|vet|build)|cargo\s+(?:test|check|clippy)|make\s+(?:test|check|verify|lint)|python3?\s+-m\s+(?:pytest|unittest|mypy|ruff|py_compile)|(?:bash|sh)\s+\S*(?:run-all|test|verify|check|install)\S*\.sh|(?:\.\/|\S+\/)\S*(?:test|spec|verify|check)\S*))\b/i;
+const FLAG_VAL = '(?:"[^"]*"|\'[^\']*\'|[^\\s;&|]+)';
+const CLI_FLAG = `(?:(?:--(?:prefix|filter|cwd|workspace)|-C)(?:=${FLAG_VAL}|\\s+${FLAG_VAL})|--\\S+(?:=\\S+)?)\\s+`;
+const VERIFY_ENTRY_RE = new RegExp(`^(?:(?:[A-Za-z_]\\w*=(?:"[^"]*"|'[^']*'|[^\\s;&|]+)\\s+)*)(?:(?:npx|pnpx|bunx)\\s+(?:${CLI_FLAG})*)?(?:(?:npm|pnpm|yarn|bun)\\s+(?:${CLI_FLAG})*(?:test|run(?:-script)?\\s+\\S*(?:test|check|verify|lint|typecheck|build|spec|e2e)\\S*|exec\\s+\\S*(?:vitest|jest|mocha|tsc|eslint|playwright|cypress)\\S*)|node\\s+(?:[^\\n;&|]*?(?:--test\\b|--check\\b)|[^\\n;&|]*?(?:test|spec|check|verify|audit|lint|pipeline-run|tier2-verify)\\S*\\.m?js\\b)|(?:vitest|jest|mocha|ava|tap|uvu|playwright|cypress|tsc|eslint|biome|oxlint|ruff|mypy|flake8|pytest|unittest|go\\s+(?:test|vet|build)|cargo\\s+(?:test|check|clippy)|make\\s+(?:test|check|verify|lint)|python3?\\s+-m\\s+(?:pytest|unittest|mypy|ruff|py_compile)|(?:bash|sh)\\s+\\S*(?:run-all|test|verify|check|install)\\S*\\.sh|(?:\\.\\/|\\S+\\/)\\S*(?:test|spec|verify|check)\\S*))\\b`, 'i');
 const UNSAFE_CHAIN_RE = /[\r\n;]|\|\||(?<![&>])&(?![&>])/;
 const BROAD_VERIFY_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\s|$)|(?:bash|sh)\s+\S*run-all\.sh(?:\s|$)|pytest(?:\s+-q)?$|go\s+test\s+\.\/\.\.\.$|cargo\s+test$|make\s+test$)/i;
 const STATIC_VERIFY_RE = /(?:^|\s)(?:npm|pnpm|yarn|bun)\s+(?:--prefix\s+\S+\s+)?(?:run\s+)?(?:typecheck|lint|check)\b|(?:^|\s)(?:tsc\s+--noEmit|eslint|biome|oxlint|ruff\s+check|mypy|flake8|node\s+--check|go\s+vet)\b/i;
@@ -36,15 +38,76 @@ export function worktreeFingerprint(cwd, { ephemeralPaths = [] } = {}) {
   return Array.isArray(ephemeralPaths) && ephemeralPaths.length ? filterDirtyPorcelain(res.stdout, { ephemeralPaths }).dirtyText : res.stdout;
 }
 
-export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capture = true, streamToStdout = false, maxBytes = 1024 * 1024, extraEnv = null } = {}) {
+export const DEFAULT_MAX_RSS_MB = 4096;
+export const DEFAULT_RSS_POLL_MS = 1000;
+
+export function sampleProcessGroupRssMB(pgid) {
+  return new Promise((resolve) => {
+    if (!pgid || process.platform === 'win32') return resolve(0);
+    execFile('ps', ['-axo', 'pgid=,rss='], { timeout: 2000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+      if (err || !stdout) return resolve(0);
+      let totalKB = 0;
+      const target = Number(pgid);
+      for (const line of String(stdout).split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const parts = trimmed.split(/\s+/);
+        if (parts.length >= 2 && Number(parts[0]) === target) {
+          const kb = Number(parts[1]);
+          if (Number.isFinite(kb) && kb > 0) totalKB += kb;
+        }
+      }
+      resolve(totalKB / 1024);
+    });
+  });
+}
+
+export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capture = true, streamToStdout = false, maxBytes = 1024 * 1024, extraEnv = null, maxRssMB = DEFAULT_MAX_RSS_MB, rssPollMs = DEFAULT_RSS_POLL_MS } = {}) {
   return new Promise((resolve) => {
     const childEnv = { ...process.env, ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}) };
     delete childEnv.NODE_TEST_CONTEXT;
     const child = spawn('/bin/bash', ['-c', `set -o pipefail; ${command}`], { cwd, env: childEnv, detached: true, stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
     const [outChunks, errChunks] = [[], []];
-    let [totalBytes, timedOut, overflow, error] = [0, false, false, null];
+    let [totalBytes, timedOut, overflow, memoryExceeded, maxRssSeenMB, error] = [0, false, false, false, 0, null];
+    let [closed, pollingRss, terminatedBySignal] = [false, false, null];
     const killTree = (sig = 'SIGKILL') => { try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch {} } };
+    const forwardSignals = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+    const onParentSignal = (sig) => {
+      if (closed || terminatedBySignal) return;
+      terminatedBySignal = sig;
+      killTree('SIGKILL');
+      try { process.kill(process.pid, sig); } catch {}
+    };
+    const signalHandlers = forwardSignals.map((sig) => {
+      const handler = () => onParentSignal(sig);
+      process.once(sig, handler);
+      return [sig, handler];
+    });
+    const cleanupSignals = () => {
+      for (const [sig, handler] of signalHandlers) process.removeListener(sig, handler);
+    };
     const timer = setTimeout(() => { timedOut = true; killTree('SIGTERM'); setTimeout(() => killTree('SIGKILL'), 2000).unref(); }, timeout);
+    const rssLimit = Number(maxRssMB);
+    const pollInterval = Number(rssPollMs);
+    const rssTimer = (Number.isFinite(rssLimit) && rssLimit > 0 && Number.isFinite(pollInterval) && pollInterval > 0 && process.platform !== 'win32' && child.pid)
+      ? setInterval(async () => {
+        if (closed || pollingRss || memoryExceeded) return;
+        pollingRss = true;
+        try {
+          const rssMB = await sampleProcessGroupRssMB(child.pid);
+          if (closed) return;
+          if (rssMB > maxRssSeenMB) maxRssSeenMB = rssMB;
+          if (rssMB > rssLimit) {
+            memoryExceeded = true;
+            clearInterval(rssTimer);
+            killTree('SIGKILL');
+          }
+        } finally {
+          pollingRss = false;
+        }
+      }, pollInterval)
+      : null;
+    if (rssTimer) rssTimer.unref();
 
     if (capture) {
       const append = (chunks, buf) => {
@@ -57,11 +120,17 @@ export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capt
     }
     child.on('error', (err) => { error = err.message; });
     child.on('close', (status, signal) => {
+      closed = true;
+      cleanupSignals();
       clearTimeout(timer);
-      const [stdout, stderr] = [Buffer.concat(outChunks).toString('utf8'), Buffer.concat(errChunks).toString('utf8')];
+      if (rssTimer) clearInterval(rssTimer);
+      const roundedRssMB = Math.round(maxRssSeenMB);
+      const rssNote = memoryExceeded ? `\n[verify-runner] FAILED(RESOURCE_LIMIT): process group RSS ${roundedRssMB} MB exceeded limit ${rssLimit} MB; sent SIGKILL\n` : '';
+      const stdout = Buffer.concat(outChunks).toString('utf8');
+      const stderr = `${Buffer.concat(errChunks).toString('utf8')}${rssNote}`;
       const output = `${stdout}${stderr}`;
       const missing = status !== 0 ? missingDependency(output, cwd) : null;
-      resolve({ status, signal, timedOut, overflow, error, stdout: stdout.slice(0, maxBytes), stderr: stderr.slice(0, maxBytes), output, missingDependency: missing, missingMessage: missing ? dependencyMessage(missing, cwd) : null });
+      resolve({ status, signal, timedOut, overflow, memoryExceeded, maxRssMB: roundedRssMB, error, stdout: stdout.slice(0, maxBytes), stderr: stderr.slice(0, maxBytes), output, missingDependency: missing, missingMessage: missing ? dependencyMessage(missing, cwd) : null });
     });
   });
 }
@@ -125,7 +194,7 @@ export function extractFailureDigest(output, { maxLines = 15, maxBytes = 2048 } 
   return kept.join('\n');
 }
 
-export async function runVerifyCommand(command, { cwd = process.cwd(), timeout = 120_000, streamToStdout = false, checkDirty = true } = {}) {
+export async function runVerifyCommand(command, { cwd = process.cwd(), timeout = 120_000, streamToStdout = false, checkDirty = true, maxRssMB = DEFAULT_MAX_RSS_MB, rssPollMs = DEFAULT_RSS_POLL_MS } = {}) {
   const harnessCfg = loadHarnessConfig(cwd);
   const ephemeralPaths = harnessCfg?.verify?.ephemeralPaths || [];
   let tmpVerifyDir = null;
@@ -138,12 +207,12 @@ export async function runVerifyCommand(command, { cwd = process.cwd(), timeout =
   try {
     const before = checkDirty ? worktreeFingerprint(cwd, { ephemeralPaths }) : null;
     const startedAt = Date.now();
-    const res = await runShell(command, { cwd, timeout, capture: true, streamToStdout, extraEnv });
+    const res = await runShell(command, { cwd, timeout, capture: true, streamToStdout, extraEnv, maxRssMB, rssPollMs });
     const durationMs = Date.now() - startedAt;
     const after = checkDirty ? worktreeFingerprint(cwd, { ephemeralPaths }) : null;
     const dirtyChanged = checkDirty && before !== null && after !== null && after !== before;
     const testSummary = parseTestOutput(res.output);
-    return { ...res, durationMs, dirtyChanged, testSummary, ok: !res.error && res.status === 0 && !res.signal && !res.timedOut && !res.overflow && !dirtyChanged };
+    return { ...res, durationMs, dirtyChanged, testSummary, ok: !res.error && res.status === 0 && !res.signal && !res.timedOut && !res.overflow && !res.memoryExceeded && !dirtyChanged };
   } finally {
     if (tmpVerifyDir) try { fs.rmSync(tmpVerifyDir, { recursive: true, force: true }); } catch {}
   }
@@ -179,8 +248,8 @@ function formatNarrowCommands(realRoot, { jsByPkg, pyTests, goPkgs, getPkg }) {
     const [pkg, filesForPkg] = [getPkg(pkgDir), [...jsByPkg.get(pkgDir)].sort()];
     const [runner, relPkg] = [detectJsRunner(pkg), path.relative(realRoot, pkgDir).split(path.sep).join('/') || '.'];
     const relArgs = filesForPkg.map((f) => (relPkg === '.' ? f : path.posix.relative(relPkg, f))).map(shellArg).join(' ');
-    if (runner === 'vitest') commands.push(relPkg === '.' ? `npx vitest run ${relArgs}` : `npx --prefix ${JSON.stringify(relPkg)} vitest run ${relArgs}`);
-    else if (runner === 'jest') commands.push(relPkg === '.' ? `npx jest ${relArgs}` : `npx --prefix ${JSON.stringify(relPkg)} jest ${relArgs}`);
+    if (runner === 'vitest') commands.push(relPkg === '.' ? `npx vitest run ${relArgs}` : `cd ${shellArg(relPkg)} && npx vitest run ${relArgs}`);
+    else if (runner === 'jest') commands.push(relPkg === '.' ? `npx jest ${relArgs}` : `cd ${shellArg(relPkg)} && npx jest ${relArgs}`);
     else commands.push(`${extractNodeTestPrefix(pkg)} ${filesForPkg.map(shellArg).join(' ')}`);
   }
   if (pyTests.size) commands.push(`pytest -q ${[...pyTests].sort().map(shellArg).join(' ')}`);

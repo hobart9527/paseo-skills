@@ -15,7 +15,6 @@ const VALID_ROLES = new Set([...IMPLEMENTER_ROLES, 'ceshi']);
 const VALID_SLUG = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
 const MICRO_SLICE_MAX_SRC_FILES = 5;
 const MONOLITH_FILE_LINES = 1500;
-const CLOSURE_TASK_RE = /\b(?:closure|independent review|tier2-verify[^\n]*--closure)\b/i;
 const normalizeScopes = (input) => [...new Set((Array.isArray(input) ? input : [input]).flatMap((s) => String(s || '').split(',')).map((s) => normalizeRelPath(s)).filter(Boolean))];
 
 function computeSliceAdvisories(repoRoot, scopes) {
@@ -144,6 +143,7 @@ export function dispatchSlice({
   if (!resolveCommit(originRoot, baseBranch)) return { ok: false, code: 3, stage: 'validate', error: `cannot resolve base ref "${baseBranch}"` };
 
   const baseWt = listWorktreesMaybe(originRoot).find((w) => !w.prunable && w.branch === baseBranch);
+  const contextRoot = baseWt?.path ? fs.realpathSync(baseWt.path) : (callerBranch === baseBranch ? root : originRoot);
   const parentBinding = readChangeBinding(gitDirOf(root)) || (baseWt?.path ? readChangeBinding(gitDirOf(baseWt.path)) : null);
   const taskId = task ? String(task).trim().toUpperCase() : null;
   const changeInfo = findOpenSpecChange({ cwd: root, root, base: baseBranch, change });
@@ -154,6 +154,7 @@ export function dispatchSlice({
   if (changeInfo?.name) {
     const integrity = checkSpecIntegrity({ dir: changeInfo.dir, binding: parentBinding, changeName: changeInfo.name });
     if (!integrity.ok) {
+      if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'spec_drift', reasonCode: 'SPEC_DRIFT', tier: '2', ok: false, stage: 'openspec', change: changeInfo.name, cwd: originRoot });
       return { ok: false, code: 47, stage: 'openspec', reasonCode: 'SPEC_DRIFT', error: integrity.error };
     }
     const validated = validateOpenSpecChange({ cwd: root, name: changeInfo.name });
@@ -162,7 +163,7 @@ export function dispatchSlice({
     }
     const contract = readOpenSpecContract({ dir: changeInfo.dir, task: taskId });
     if (contract.error) return { ok: false, code: 2, stage: 'openspec', error: contract.error };
-    structure = checkContractStructure({ dir: changeInfo.dir, repoRoot: originRoot });
+    structure = checkContractStructure({ dir: changeInfo.dir, repoRoot: contextRoot });
     if (!structure.ok) {
       return { ok: false, code: 46, stage: 'openspec', gate: 'contract-check', error: `OpenSpec contract check failed for ${changeInfo.name}: ${structure.errors.map((e) => e.message).join('; ')}`, structure };
     }
@@ -174,6 +175,7 @@ export function dispatchSlice({
   const boundImmutableTests = Array.isArray(boundOpenSpec?.immutableTests) ? boundOpenSpec.immutableTests : [];
   if (boundOpenSpec && chosenRole !== 'ceshi') {
     if (boundImmutableTests.length === 0) {
+      if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'red_oracle_required', reasonCode: 'RED_ORACLE_REQUIRED', role: chosenRole, tier: '2', ok: false, stage: 'openspec', change: boundOpenSpec.change, cwd: originRoot });
       return {
         ok: false,
         code: 48,
@@ -184,6 +186,7 @@ export function dispatchSlice({
     }
     const overlappingImmutable = scopes.filter((s) => boundImmutableTests.some((t) => pathsOverlap(s, t)));
     if (overlappingImmutable.length > 0) {
+      if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'immutable_test_in_scope', reasonCode: 'IMMUTABLE_TEST_IN_SCOPE', role: chosenRole, tier: '2', ok: false, stage: 'openspec', change: boundOpenSpec.change, cwd: originRoot });
       return {
         ok: false,
         code: 48,
@@ -197,8 +200,8 @@ export function dispatchSlice({
   const contractFields = { change: openSpec?.name || null, task: taskId, scenarios: openSpec?.scenarios || [] };
   const branch = `slice/${cleanSlug}`;
 
-  const preWalked = scopes.length ? walkRepoFiles(originRoot, 250) : null;
-  const readScopes = extractScopeReadDependencies(originRoot, scopes, preWalked);
+  const preWalked = scopes.length ? walkRepoFiles(contextRoot, 250) : null;
+  const readScopes = extractScopeReadDependencies(contextRoot, scopes, preWalked);
   const radar = detectWorktreeOverlaps({ cwd: originRoot, base: baseBranch, targetFiles: scopes, targetReadFiles: readScopes });
   if (radar.overlaps.length && !allowOverlap) {
     if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'overlap_blocked', tier: '2', ok: false, stage: 'radar', cwd: originRoot });
@@ -229,15 +232,15 @@ export function dispatchSlice({
   const wtRoot = worktreeRoot ? path.resolve(worktreeRoot) : path.join(path.dirname(originRoot), `${path.basename(originRoot)}-slices`);
   const existingWt = listWorktreesMaybe(originRoot).find((w) => w.branch === branch)?.path || null;
   const targetWt = existingWt || path.join(wtRoot, `slice-${cleanSlug}`);
-  const harnessCfg = loadHarnessConfig(originRoot);
+  const harnessCfg = loadHarnessConfig(contextRoot);
   let verifyCommands = (Array.isArray(verify) ? verify : (verify ? [verify] : [])).map((v) => String(v || '').trim()).filter(Boolean);
   if (!verifyCommands.length && harnessCfg) verifyCommands = [...new Set([...(harnessCfg.verify.fast || []), ...matchHarnessDomains(harnessCfg, scopes).commands, ...(harnessCfg.verify.invariants || [])])];
-  if (!verifyCommands.length) verifyCommands = discoverIncrementalVerifyCommands(originRoot, baseBranch, { files: scopes }).commands || [];
+  if (!verifyCommands.length) verifyCommands = discoverIncrementalVerifyCommands(contextRoot, baseBranch, { files: scopes }).commands || [];
 
   const title = `[Slice] ${chosenRole} ${cleanSlug}`.slice(0, 60);
-  const advisories = [...computeSliceAdvisories(originRoot, scopes), ...(structure?.advisories || [])];
+  const advisories = [...computeSliceAdvisories(contextRoot, scopes), ...(structure?.advisories || [])];
   const nextCommand = `node "$PIPELINE_HOME/pipeline-run.mjs" land-slice ${branch} --base ${baseBranch} --cleanup --json`;
-  const brief = buildSliceBrief({ slug: cleanSlug, goal: cleanGoal, role: chosenRole, branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot: originRoot, constitutionRoot: root, openSpec, taskId });
+  const brief = buildSliceBrief({ slug: cleanSlug, goal: cleanGoal, role: chosenRole, branch, baseBranch, scopes, verifyCommands, harnessCfg, repoRoot: contextRoot, constitutionRoot: contextRoot, openSpec, taskId });
   const createAgentPayload = {
     provider: chosenRole,
     title,
@@ -271,7 +274,7 @@ export function dispatchSlice({
   const bindingToInherit = parentBinding || (openSpec ? { mode: 'openspec', change: openSpec.name, specHash: computeSpecHash(openSpec.dir), immutableTests: [] } : (contractNoneReason ? { mode: 'none', reason: contractNoneReason } : (boundNone ? { mode: 'none', reason: changeInfo.reason } : null)));
   if (bindingToInherit) writeChangeBinding(childGitDir, bindingToInherit);
   const guardImmutablePaths = chosenRole !== 'ceshi' ? [...boundImmutableTests] : [];
-  const guardPath = writeTaskGuard(childGitDir, { taskId: `slice:${cleanSlug}`, role: chosenRole, task: taskId, change: openSpec?.name || (boundNone ? null : cleanSlug), scenarios: openSpec?.scenarios || [], scopes, readScopes, immutablePaths: guardImmutablePaths });
+  const guardPath = writeTaskGuard(childGitDir, { taskId: `slice:${cleanSlug}`, role: chosenRole, task: taskId, change: openSpec?.name || null, scenarios: openSpec?.scenarios || [], scopes, readScopes, immutablePaths: guardImmutablePaths });
   if (prepareOnly) {
     emitTelemetry({ event: 'slice_dispatch', verdict: 'prepared', tier: '2', ok: true, cwd: originRoot });
     return { ok: true, prepared: true, dispatchMode: 'mcp', slug: cleanSlug, role: chosenRole, ...contractFields, branch, base: baseBranch, worktree: worktreePath, createdBranch, createdWorktree, scopes, readScopes, verifyCommands, guardPath, hydration, advisories, nextCommand, createAgentPayload };
@@ -318,18 +321,16 @@ function computeNextWave(targetBase, baseBinding, sliceChange, hasSliceTask) {
     .filter((s) => s && !/^(?:NONE|-|—|N\/A)$/i.test(s));
   const readyTasks = uncheckedTasks.filter((t) => parseDeps(t.dependsOn).every((d) => doneSet.has(d)));
   const ready = readyTasks.map((t) => t.id);
-  const closureOnly = readyTasks.length === 1 && CLOSURE_TASK_RE.test(readyTasks[0].title);
+  const defaultBranch = defaultBranchOf(targetBase) || 'main';
   let cue;
   if (allChecked) {
-    cue = 'All tasks checked — proceed immediately to tier2-verify <default> --closure, risk-scan, and anchasi 1+1 review before reporting final result.';
-  } else if (closureOnly) {
-    cue = `Next: ${ready[0]} (closure) — proceed immediately to tier2-verify <default> --closure, risk-scan, and anchasi 1+1 review before reporting final result.`;
+    cue = `All tasks checked — proceed immediately to tier2-verify ${defaultBranch} --closure (risk-scan & review run automatically when required) before reporting final result.`;
   } else if (ready.length > 0) {
     cue = `Next ready tasks: ${ready.join(', ')} — dispatch immediately via slice_dispatch without pausing for user input.`;
   } else {
     cue = `Remaining blocked tasks: ${unchecked.join(', ')} — inspect tasks.md dependencies and continue.`;
   }
-  return { change: changeName, allChecked, ready, unchecked, closureOnly, cue };
+  return { change: changeName, allChecked, ready, unchecked, cue };
 }
 
 export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, cleanupSlice = false, noArchive = false, featureOnly = false, skipScopeAudit = false, timeout = null, contractNone = null, cwd = process.cwd() } = {}) {
@@ -458,7 +459,7 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
     const currentBaseBinding = readChangeBinding(gitDirOf(targetBase));
     const bindingChange = (currentBaseBinding?.mode === 'openspec' ? currentBaseBinding.change : null) || sliceGuard.change || null;
     let immutableTests = [];
-    if (bindingChange) {
+    if (bindingChange && fs.existsSync(path.join(targetBase, 'openspec', 'changes', bindingChange))) {
       const existingImmutable = currentBaseBinding?.mode === 'openspec' && currentBaseBinding.change === bindingChange && Array.isArray(currentBaseBinding.immutableTests)
         ? currentBaseBinding.immutableTests
         : [];
@@ -469,6 +470,17 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
       writeChangeBinding(gitDirOf(targetBase), { mode: 'openspec', change: bindingChange, specHash, immutableTests });
     }
     const updatedBaseBinding = readChangeBinding(gitDirOf(targetBase));
+    const immutableTaskOverlaps = [];
+    if (immutableTests.length && updatedBaseBinding?.mode === 'openspec' && updatedBaseBinding.change) {
+      const tPath = path.join(targetBase, 'openspec', 'changes', updatedBaseBinding.change, 'tasks.md');
+      try {
+        for (const t of parseTier2Tasks(fs.readFileSync(tPath, 'utf8'))) {
+          if (t.checked || t.deferred) continue;
+          const hits = t.writeScope.filter((s) => immutableTests.some((im) => pathsOverlap(s, im)));
+          if (hits.length) immutableTaskOverlaps.push({ task: t.id, files: hits });
+        }
+      } catch {}
+    }
     const nextWave = computeNextWave(targetBase, updatedBaseBinding, sliceGuard?.change || null, Boolean(sliceGuard?.task));
     const shouldCleanup = Boolean(cleanup || cleanupSlice);
     let cleanupInfo = null;
@@ -481,7 +493,7 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
       cleanupInfo = { removedWorktree: rmWt.status === 0, deletedBranch: !featureOnly && delBr.status === 0, ...(wsArch && !wsArch.skipped ? { archivedWorkspace: wsArch.archived === true, ...(wsArch.workspaceId ? { workspaceId: wsArch.workspaceId } : {}) } : {}) };
     }
     emitTelemetry({ event: 'slice_land', verdict: 'ceshi_red_landed', tier: '2', ok: true, cwd: originRoot });
-    return { ok: true, role: 'ceshi', branch, base: baseBranch, mergedSha, immutableTests, redVerifyResults, taskLedger, nextWave, cleanup: cleanupInfo };
+    return { ok: true, role: 'ceshi', branch, base: baseBranch, mergedSha, immutableTests, ...(immutableTaskOverlaps.length ? { immutableTaskOverlaps } : {}), redVerifyResults, taskLedger, nextWave, cleanup: cleanupInfo };
   }
 
   if (!skipScopeAudit) {
@@ -517,9 +529,11 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
   }
   const verifyList = (Array.isArray(verify) ? verify : [verify]).filter(Boolean);
   const deferReview = branch.startsWith('slice/') && baseBranch !== defBranch && !autoReview;
+  const incrementalLanding = branch.startsWith('slice/') && baseBranch !== defBranch && !['main', 'master'].includes(baseBranch);
   const shipArgs = [
     baseBranch, '--branch', branch, ...verifyList.flatMap((v) => ['--verify', v]),
     ...(!verifyList.length && autoVerify ? ['--auto-verify'] : []),
+    ...(incrementalLanding ? ['--incremental'] : []),
     ...(autoReview ? ['--auto-review'] : []), ...(noArchive ? ['--no-archive'] : []),
     ...(deferReview ? ['--defer-review'] : []),
     ...(contractNone ? ['--contract-none', String(contractNone)] : []),

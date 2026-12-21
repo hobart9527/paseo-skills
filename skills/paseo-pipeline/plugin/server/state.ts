@@ -119,6 +119,27 @@ export class ControlStateStore {
     return `${realOr(repoRoot)}::${branch}::${sha}`;
   }
 
+  reconcileOnBoot(now = Date.now()): void {
+    let changed = false;
+    for (const s of Object.values(this.state.slices)) {
+      if (s.status === "landing") {
+        s.status = "failed";
+        s.lastError = s.lastError || "Daemon restarted mid-land; safe to retry slice_land.";
+        s.updatedAt = now;
+        changed = true;
+      }
+    }
+    for (const r of Object.values(this.state.reviews)) {
+      if (r.status === "running") {
+        r.status = "failed";
+        r.verdict = r.verdict || "INCOMPLETE";
+        r.updatedAt = now;
+        changed = true;
+      }
+    }
+    if (changed) this.save();
+  }
+
   prune(now = Date.now()): void {
     let changed = false;
     for (const [id, rec] of Object.entries(this.state.agents)) {

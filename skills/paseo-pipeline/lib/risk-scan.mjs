@@ -34,13 +34,14 @@ const TEST_SKIP_ADDED = /\b(?:test|it|describe)\.(?:skip|todo|only)\b|@?(?:pytes
 const STRONG_ASSERTION = /\b(?:assert\.(?:equal|strictEqual|deepEqual|deepStrictEqual|match|throws|rejects|notEqual|doesNotMatch)|expect\s*\([^)]*\)\.(?:toBe|toEqual|toStrictEqual|toThrow|toMatch|toHaveBeenCalled|rejects)|should\.)/;
 const WEAK_ASSERTION = /\b(?:assert(?:\.ok)?\s*\(|toBeTruthy|toBeDefined|not\.toThrow|doesNotThrow)\b/;
 const DOC_OR_PROMPT_PATH = /(?:^|\/)(?:SKILL\.md|README\.md|CLAUDE\.md|task-routing\.md|(?:docs|templates)\/.*\.md)$/i;
+const OPENSPEC_SCHEMA_PATH = /(?:^|\/)openspec-schema[^/]*\/.*\.ya?ml$/i;
+const IMPORT_TYPE_LINE = /^\s*import\s+type\b/;
 const DOC_CAVEAT_TERM = /\b(?:never|must\s+not|shall\s+not|forbidden|prohibited|read-only|unverified|not\s+(?:independence|sandbox|self|verified|enforced)|do\s+not\s+(?:push|deploy|merge|skip|bypass|modify|edit|run))\b/gi;
 const UI_ONLY_PATH = /(?:^|\/)(?:components|pages|views|styles)\/.*\.(?:tsx|jsx|css|scss|less)$/i;
 const PASSIVE_DOMAIN_PATH = /(?:^|\/)(?:types?|dtos?|interfaces?|constants?|labels?|i18n|locales)\/.*\.(?:ts|tsx|js|mjs|d\.ts)$|\.(?:d\.ts|dto\.ts|types\.ts)$|(?:^|\/)(?:web|frontend|client|ui)\/src\/(?:hooks|utils|formatters)\/.*\.(?:ts|tsx|js|mjs)$/i;
 const UI_PATH_RULE_SKIP = new Set(['money', 'persistence', 'external-write']);
 const MONOLITH_DOWNGRADE_CLASSES = new Set(['money', 'persistence']);
 const COMMENT_ONLY_LINE = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!))/;
-const NON_BEHAVIORAL_LINE = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!)|import\s+(?:type\s+)?[\w*{]|import\s*['"]|export\s+(?:type|interface)\b|type\s+\w+\s*=|interface\s+\w+\s*[{<]|console\.(?:log|debug|info)\s*\(|logger\.(?:debug|info|trace)\s*\(|(?:readonly\s+)?[A-Za-z_]\w*\??\s*:\s*(?:string|number|boolean|unknown|any|void|never|null|undefined|Record<|Array<)[^=;{}]*;|\}$)/;
 const SIMPLE_LOG_ARG = `(?:(?:'[^'\\\\;()]*'|"[^"\\\\;()]*"|\`[^\`\\\\;()$]*\`|[A-Za-z_][A-Za-z0-9_.]*|\\d+(?:\\.\\d+)?|true|false|null|undefined))`;
 const SIMPLE_LOG_CALL = new RegExp(`^\\s*(?:console\\.(?:log|debug|info|warn)|logger\\.(?:debug|info|trace|warn))\\s*\\(\\s*(?:${SIMPLE_LOG_ARG}(?:\\s*,\\s*${SIMPLE_LOG_ARG})*)?\\s*\\)\\s*;?\\s*$`);
 const PRESENTATION_PROP_LINE = /^\s*(?:label|title|message|placeholder|description|hint|tooltip|caption|className|aria-[a-z-]+)\s*[:=]\s*(?:'[^'\\;]*'|"[^"\\;]*"|`[^`\\;$]*`)\s*[,;]?\s*$/i;
@@ -93,7 +94,9 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
     const fileHunk = hunks.get(file);
     if (isTestFile(file)) {
       if (entry.status === 'D' || entry.status === 'R') testMutations.push({ file, reason: `existing test file ${entry.status === 'D' ? 'deleted' : 'renamed'}` });
-      else if (entry.status !== 'A' && !isUntracked && fileHunk) {
+      else if ((entry.status === 'A' || isUntracked) && fileHunk?.added?.some((l) => !COMMENT_ONLY_LINE.test(l) && TEST_SKIP_ADDED.test(l))) {
+        testMutations.push({ file, reason: 'new test file contains .skip/.todo/.only' });
+      } else if (entry.status !== 'A' && !isUntracked && fileHunk) {
         const addedA = fileHunk.added.filter((l) => !COMMENT_ONLY_LINE.test(l) && TEST_REMOVED_ASSERTION.test(l));
         const removedA = fileHunk.removed.filter((l) => !COMMENT_ONLY_LINE.test(l) && TEST_REMOVED_ASSERTION.test(l));
         const [addedNorm, removedNorm] = [new Set(addedA.map(normalizeAssertionLine)), new Set(removedA.map(normalizeAssertionLine))];
@@ -119,18 +122,18 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
       const dropped = [...remT].filter(([t, c]) => c > (addT.get(t) || 0)).map(([t]) => t).sort();
       if (dropped.length) caveatRemovals.push({ file, terms: dropped, reason: `safety/prohibition qualifier removed (${dropped.join(', ')})` });
     }
-    if (UNCOUNTED(file) || /^(?:openspec|\.superpowers)(?:\/|$)/.test(file)) continue;
+    if (UNCOUNTED(file) || /^(?:openspec|\.superpowers)(?:\/|$)/.test(file) || OPENSPEC_SCHEMA_PATH.test(file)) continue;
 
     const changedLines = fileHunk ? [...fileHunk.added, ...fileHunk.removed] : (untrackedContents.has(file) ? String(untrackedContents.get(file)).split(/\r?\n/) : []);
     let hasHunkRuleMatch = false;
     for (const line of changedLines) {
-      if (COMMENT_ONLY_LINE.test(line)) continue;
+      if (COMMENT_ONLY_LINE.test(line) || IMPORT_TYPE_LINE.test(line)) continue;
       for (const [cls, pattern, reason] of HUNK_RULES) if (pattern.test(line)) { hasHunkRuleMatch = true; recordHit(cls, file, reason, isUntracked); }
     }
 
     const nonEmpty = changedLines.filter((l) => l.trim().length > 0);
     const modNoHunk = entry.status === 'M' && !isUntracked && Boolean(fileHunk) && !hasHunkRuleMatch && nonEmpty.length > 0;
-    const nonBehavioralOnly = modNoHunk && nonEmpty.every((l) => NON_BEHAVIORAL_LINE.test(l));
+    const nonBehavioralOnly = modNoHunk && nonEmpty.every((l) => STRICT_NON_BEHAVIORAL.test(l));
     const presentationOnly = !nonBehavioralOnly && modNoHunk && nonEmpty.length <= 20 && nonEmpty.every((l) => STRICT_NON_BEHAVIORAL.test(l) || SIMPLE_LOG_CALL.test(l) || PRESENTATION_PROP_LINE.test(l));
     const skipDomainPathOnly = UI_ONLY_PATH.test(file) || PASSIVE_DOMAIN_PATH.test(file);
 
@@ -182,7 +185,7 @@ export function scanRepo({ cwd = process.cwd(), base, head = null, workingTree =
   const mergeBaseSha = mbRes.status === 0 && mbRes.stdout.trim() ? mbRes.stdout.trim() : baseSha;
   const rangeArgs = useWorkingTree ? [mergeBaseSha] : [mergeBaseSha, headSha];
 
-  const nameStatus = runGit(root, ['diff', '--name-status', '-z', ...rangeArgs]);
+  const nameStatus = runGit(root, ['diff', '--no-renames', '--name-status', '-z', ...rangeArgs]);
   if (nameStatus.status !== 0) throw new Error(`git diff --name-status failed: ${nameStatus.stderr}`);
   const entries = parseNameStatusZ(nameStatus.stdout).filter(matchesFilter);
 

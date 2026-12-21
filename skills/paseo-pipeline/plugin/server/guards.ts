@@ -292,14 +292,6 @@ export function evaluateAgentCreateBefore(
         ? (request.metadata["pipeline.control"] as Record<string, unknown>)
         : null;
 
-    if (metaControl?.parentIsWorker === true) {
-      emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worker_nested_dispatch", cwd });
-      throw new PolicyError(
-        "worker_nested_dispatch",
-        "[pipeline-control] Slice/task workers must never spawn nested child agents. Commit verified work and end turn.",
-      );
-    }
-
     checkAdmission(cwd, intent, store);
 
     let nextConfig = request.config;
@@ -307,11 +299,28 @@ export function evaluateAgentCreateBefore(
       const roleForFailover = intent.role || (intent.access === "reviewer" ? "anchasi" : "gongbu");
       const fb = resolveHealthyFallback(roleForFailover, intent.providerPair, home);
       if (fb) {
+        const roleMeta = intent.role ? ROLE_META[intent.role] : null;
+        const originalModeId = String(request.config.modeId ?? "").trim();
+        const originalMode = originalModeId.toLowerCase();
+        const readOnlyRole =
+          intent.access !== "writer" ||
+          (intent.role != null && roleMeta?.isWriter === false) ||
+          STRICT_READ_ONLY_MODES.has(originalMode);
+        const readOnlyMode = STRICT_READ_ONLY_MODES.has(originalMode) ? originalModeId : "read-only";
+        const fbModeId = typeof fb.profile?.modeId === "string" ? fb.profile.modeId.trim() : "";
+        const fbMode = fbModeId.toLowerCase();
+        const failoverModeId = readOnlyRole
+          ? STRICT_READ_ONLY_MODES.has(fbMode)
+            ? fbModeId
+            : !fbMode || WRITE_MODES.has(fbMode)
+              ? readOnlyMode
+              : fbModeId
+          : fbModeId || undefined;
         nextConfig = {
           ...request.config,
           provider: fb.provider,
           model: fb.model,
-          ...(fb.profile?.modeId ? { modeId: fb.profile.modeId } : {}),
+          ...(failoverModeId ? { modeId: failoverModeId } : {}),
           ...(fb.profile?.thinkingOptionId ? { thinkingOptionId: fb.profile.thinkingOptionId } : {}),
         };
         emitTelemetry({

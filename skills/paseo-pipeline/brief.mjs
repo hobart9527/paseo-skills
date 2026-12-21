@@ -43,7 +43,11 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
       const result = await runBrief(['tier2-review', '--repo', reviewWorktree, '--base', base,
         ...(change ? ['--change', change] : [])], { quiet: true });
       if (result.status !== 0) throw new Error(result.stderr);
-      const prompt = `Read-only detached snapshot: ${reviewWorktree}\nReview only ${base}...${tip}. Confirm HEAD and report full SHA. Do not switch refs or edit files.\n\n${result.data.prompt}`;
+      const patchedPrompt = result.data.prompt.replace(new RegExp(base, 'g'), (m, offset, str) => {
+        const before = str.slice(Math.max(0, offset - 20), offset);
+        return /sha|head|tip/i.test(before) ? tip : m;
+      });
+      const prompt = `Read-only detached snapshot: ${reviewWorktree}\nReview only ${base}...${tip}. Confirm HEAD and report full SHA. Do not switch refs or edit files.\n\n${patchedPrompt}`;
       const data = { ...result.data, prompt, reviewWorktree, tip, base };
       if (!quiet) console.log(json ? JSON.stringify(data, null, 2) : prompt);
       return { status: 0, data, stderr: '' };

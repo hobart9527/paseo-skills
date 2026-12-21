@@ -177,23 +177,27 @@ export function isProviderCoolingDown(pair, { home = null, now = Date.now() } = 
   });
 }
 
+import { withDirLock } from './hook-core.mjs';
+
 export function markProviderUnhealthy(pair, { reason = 'provider_fault', cooldownMs = null, home = null, now = Date.now() } = {}) {
   if (!pair) return null;
   const file = providerHealthPath(home);
-  const current = readProviderHealth({ home });
   const ms = typeof cooldownMs === 'number' && cooldownMs > 0 ? cooldownMs : (QUOTA_FAULT_RE.test(String(reason)) ? 30 * 60_000 : 5 * 60_000);
-  const entry = { cooldownUntil: now + ms, reason: String(reason || 'provider_fault').slice(0, 180), updatedAt: new Date(now).toISOString() };
-  current[pair] = entry;
-  for (const [k, v] of Object.entries(current)) {
-    if (!v || typeof v.cooldownUntil !== 'number' || v.cooldownUntil <= now - 60_000) delete current[k];
-  }
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${now}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(current, null, 2)}\n`, 'utf8');
-    fs.renameSync(tmp, file);
-  } catch {}
-  return entry;
+  return withDirLock(`${file}.lock`, () => {
+    const current = readProviderHealth({ home });
+    const entry = { cooldownUntil: Math.max(current[pair]?.cooldownUntil ?? 0, now + ms), reason: String(reason || 'provider_fault').slice(0, 180), updatedAt: now };
+    current[pair] = entry;
+    for (const [k, v] of Object.entries(current)) {
+      if (!v || typeof v.cooldownUntil !== 'number' || v.cooldownUntil <= now - 60_000) delete current[k];
+    }
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const tmp = `${file}.${process.pid}.${now}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify(current, null, 2)}\n`, 'utf8');
+      fs.renameSync(tmp, file);
+    } catch {}
+    return entry;
+  });
 }
 
 export function resolveHealthyProfileForRole(roleQuery, { configPath = null, home = null, now = Date.now(), excludePairs = [] } = {}) {
@@ -228,13 +232,22 @@ export function resolveHealthyProfileForRole(roleQuery, { configPath = null, hom
 export function parseReviewVerdict(text) {
   const raw = String(text || '').trim();
   if (!raw) return { verdict: null, reason: 'empty reviewer output' };
-  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const m = /^(?:[-*#>]+\s*)?(?:\*{0,2})(?:VERDICT|RESULT|Decision)?\s*:?\s*\*{0,2}\b(PASS|BLOCKED|INCOMPLETE)\b\*{0,2}(?:\s*[-—:]\s*(.+))?$/i.exec(lines[i]);
-    if (m) return { verdict: m[1].toUpperCase(), reason: (m[2] || '').trim() };
+  const stripped = raw.replace(/(?:^|\n)[ \t]*(`{3,}|~{3,})[\s\S]*?(?:\n[ \t]*\1[ \t]*(?=\n|$)|$)/g, '\n');
+  const lines = stripped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return { verdict: null, reason: raw.slice(0, 200) };
+  const first = /^[*#>`\s-]*(BLOCKED|INCOMPLETE|PASS)\b[*`]*[\s—:-]*(.*)$/.exec(lines[0]);
+  if (first) return { verdict: first[1], reason: (first[2] || '').trim() };
+  const explicit = [];
+  for (const line of lines) {
+    const m = /^(?:[-*#>]+\s*)?\*{0,2}(?:VERDICT|RESULT|Decision)\s*:\s*\*{0,2}(BLOCKED|INCOMPLETE|PASS)\b\*{0,2}(?:\s*[-—:]\s*(.+))?$/i.exec(line);
+    if (m) explicit.push({ verdict: m[1].toUpperCase(), reason: (m[2] || '').trim() });
   }
-  const matches = [...raw.matchAll(/\b(BLOCKED|INCOMPLETE|PASS)\b/g)];
-  if (matches.length) return { verdict: matches.at(-1)[1].toUpperCase(), reason: lines.at(-1) || '' };
+  if (explicit.length) {
+    for (const v of ['BLOCKED', 'INCOMPLETE', 'PASS']) {
+      const hit = explicit.find((e) => e.verdict === v);
+      if (hit) return hit;
+    }
+  }
   return { verdict: null, reason: lines.slice(-3).join(' ').slice(0, 200) };
 }
 

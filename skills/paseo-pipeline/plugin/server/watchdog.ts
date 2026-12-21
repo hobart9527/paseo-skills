@@ -411,7 +411,15 @@ export async function checkReviewers(store: ControlStateStore, notifications: Pl
 }
 
 async function isSliceAlreadyLanded(slice: { worktree: string; repoRoot: string; branch: string; baseBranch: string }): Promise<boolean> {
-  if (!slice.worktree || !fs.existsSync(slice.worktree)) return true;
+  if (!slice.worktree || !fs.existsSync(slice.worktree)) {
+    try {
+      await execCommand("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${slice.branch}`], { cwd: slice.repoRoot, timeout: 5_000 });
+      const ahead = await execCommand("git", ["rev-list", "--count", `${slice.baseBranch}..${slice.branch}`], { cwd: slice.repoRoot, timeout: 5_000 });
+      return Number(ahead.stdout.trim()) === 0;
+    } catch {
+      return true;
+    }
+  }
   try {
     const status = await execCommand("git", ["status", "--porcelain"], { cwd: slice.worktree, timeout: 5_000 });
     if (status.stdout.trim().length > 0) return false;

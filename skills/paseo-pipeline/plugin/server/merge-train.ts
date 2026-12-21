@@ -53,10 +53,11 @@ function parseJsonLoose(text: string | undefined): Record<string, unknown> | nul
     const parsed = JSON.parse(trimmed);
     return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
   } catch {
-    const lastBrace = trimmed.lastIndexOf("{");
-    if (lastBrace >= 0) {
+    const firstBrace = trimmed.indexOf("{");
+    const lastBrace = trimmed.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
       try {
-        const parsed = JSON.parse(trimmed.slice(lastBrace));
+        const parsed = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
         return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
       } catch {}
     }
@@ -93,6 +94,7 @@ export async function notifyParentQueued(paseo: PaseoApi, parentAgentId: string 
 export class MergeTrain {
   private readonly chains = new Map<string, Promise<unknown>>();
   private readonly pendingCounts = new Map<string, number>();
+  private readonly queuedSlices = new Map<string, Promise<MergeTrainResult>>();
 
   constructor(
     private readonly store: ControlStateStore,
@@ -109,6 +111,9 @@ export class MergeTrain {
     signal?: AbortSignal,
   ): { position: number; promise: Promise<MergeTrainResult> } {
     const key = realOr(job.repoRoot);
+    const sliceKey = job.sliceKey || this.store.sliceKey(job.repoRoot, job.branch);
+    const inflight = this.queuedSlices.get(sliceKey);
+    if (inflight) return { position: this.queueDepth(job.repoRoot), promise: inflight };
     const nextCount = (this.pendingCounts.get(key) ?? 0) + 1;
     this.pendingCounts.set(key, nextCount);
     const prev = this.chains.get(key) ?? Promise.resolve();
@@ -117,6 +122,7 @@ export class MergeTrain {
       try {
         return await this.execute(job, paseo, signal);
       } finally {
+        this.queuedSlices.delete(sliceKey);
         const cur = (this.pendingCounts.get(key) ?? 1) - 1;
         if (cur <= 0) this.pendingCounts.delete(key);
         else this.pendingCounts.set(key, cur);
@@ -124,6 +130,7 @@ export class MergeTrain {
     };
 
     const nextPromise = prev.then(run, run);
+    this.queuedSlices.set(sliceKey, nextPromise);
     this.chains.set(
       key,
       nextPromise.catch(() => {}),
@@ -167,7 +174,8 @@ export class MergeTrain {
       this.store.updateSlice(sliceKey, { status: "landed", mergedSha: result.mergedSha, lastError: null });
       const remainingWriters = this.store.countActiveWritersForRepo(job.repoRoot).length;
       const remainingQueue = Math.max(0, this.queueDepth(job.repoRoot) - 1);
-      const isWaveComplete = remainingWriters === 0 && remainingQueue === 0;
+      const pendingSiblings = this.store.listSlices(job.repoRoot, false).some((s) => s.key !== sliceKey && (s.status === "ready_to_land" || s.status === "failed"));
+      const isWaveComplete = remainingWriters === 0 && remainingQueue === 0 && !pendingSiblings;
       const nextCue = isWaveComplete ? computeWaveNextCue(nextWave) : "";
       const waveSuffix = isWaveComplete ? ` [wave complete: 0 active writers, 0 queued]${nextCue}` : "";
       emitTelemetry({ event: "merge_train", verdict: "landed", branch: job.branch, cwd: job.repoRoot, ok: true });

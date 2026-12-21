@@ -1,18 +1,17 @@
 #!/usr/bin/env node
 // Unified Tier 2 micro-slice delivery gate.
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseOptions, isMain, emitOut } from './lib/cli.mjs';
 import { runGit, repoContext, gitDirOf, resolveCommit, detectWorktreeOverlaps, defaultBranchOf } from './lib/git.mjs';
-import { filterDirtyPorcelain, walkFiles, isTestPath, isDocPath } from './lib/paths.mjs';
+import { filterDirtyPorcelain, isTestPath, isDocPath } from './lib/paths.mjs';
 import { proveVerifyCommand, isBroadVerifyCommand, isStaticVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest } from './lib/verify-runner.mjs';
 import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews, releaseReviewSnapshot } from './lib/review-record.mjs';
 import { emitTelemetry } from './lib/hook-core.mjs';
-import { findOpenSpecChange, validateOpenSpecChange, checkContractStructure, findStaleChanges, checkSpecClosure, readChangeBinding, checkSpecIntegrity } from './lib/openspec.mjs';
+import { findOpenSpecChange, validateOpenSpecChange, checkContractStructure, findStaleChanges, checkSpecClosure, readChangeBinding, checkSpecIntegrity, computeSpecHash } from './lib/openspec.mjs';
 
 const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none <reason>] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 const SCHEMA = {
@@ -44,17 +43,6 @@ function changedEntries(cwd, base, workingTreeMode) {
   return entries;
 }
 
-function computeContractDigest(dir) {
-  if (!dir) return '';
-  const files = ['.openspec.yaml', 'tasks.md'].map((n) => [n, path.join(dir, n)]).filter(([, f]) => fs.existsSync(f));
-  const specsDir = path.join(dir, 'specs');
-  if (fs.existsSync(specsDir)) for (const rel of walkFiles(specsDir, { match: (n) => n === 'spec.md', sort: false })) files.push([`specs/${rel}`, path.join(specsDir, rel)]);
-  files.sort((a, b) => a[0].localeCompare(b[0]));
-  const hash = crypto.createHash('sha256');
-  for (const [rel, full] of files) hash.update(`${rel}\0`).update(fs.readFileSync(full)).update('\0');
-  return hash.digest('hex');
-}
-
 export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaultCwd = process.cwd(), quiet = false } = {}) {
   const startedAt = Date.now();
   const failUsage = (msg) => { if (!quiet) console.error(msg); return { status: 2, data: null, stderr: msg }; };
@@ -73,6 +61,12 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const workingTreeMode = Boolean(parsed.options['working-tree']);
   const incrementalMode = Boolean(parsed.options.fast || parsed.options.incremental || (workingTreeMode && parsed.options['auto-verify'] && !(parsed.options.verify ?? []).length));
   let verifyLayer = (parsed.options.fast || parsed.options.incremental) ? 'incremental' : 'full';
+  const explicitIncrementalMode = Boolean(parsed.options.fast || parsed.options.incremental);
+  const defaultBranch = defaultBranchOf(ctx.root) || 'main';
+  const baseSha = /^[0-9a-f]{40}$/i.test(String(base)) ? resolveCommit(ctx.root, base) : null;
+  const closureRequested = Boolean(parsed.options.closure) || (!incrementalMode && (['main', 'master'].includes(base) || base === defaultBranch
+    || Boolean(baseSha && resolveCommit(ctx.root, defaultBranch) && baseSha === resolveCommit(ctx.root, defaultBranch))));
+  if (closureRequested) verifyLayer = 'full';
   const dirtyState = filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout);
   const dirty = dirtyState.dirtyText;
   const isolatedWorktree = !ctx.isPrimary;
@@ -175,7 +169,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   }
 
   if (!verifyCommands.length && (parsed.options['auto-verify'] || incrementalMode)) {
-    if (incrementalMode) {
+    if (incrementalMode && !closureRequested) {
       const inc = discoverIncrementalVerifyCommands(ctx.root, base, { workingTree: workingTreeMode });
       autoDiscoveredVerify.push(...inc.commands);
       verifyLayer = inc.fallbackToFull ? 'full' : 'incremental';
@@ -187,6 +181,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
     verifyCommands.push(...autoDiscoveredVerify);
   }
 
+  if (closureRequested) verifyLayer = 'full';
   const harnessCfg = loadHarnessConfig(ctx.root);
   if (harnessCfg?.verify?.invariants?.length && verifyCommands.length) {
     for (const invCmd of harnessCfg.verify.invariants) {
@@ -199,11 +194,6 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   if (worktreeRadar.overlaps.length) {
     advisories.push(`ADVISORY_WORKTREE_OVERLAP: sibling worktree(s) overlap: ${worktreeRadar.overlaps.map((o) => `${o.branch} (${o.files.slice(0, 4).join(', ')})`).join('; ')}`);
   }
-  if (verifyLayer !== 'incremental' && verifyCommands.length && !verifyCommands.some(isBroadVerifyCommand) && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)) {
-    for (const cmd of discoverPackageVerifyCommands(ctx.root, base, { files: risk.sourceFiles })) {
-      if (!verifyCommands.includes(cmd)) { verifyCommands.push(cmd); autoDiscoveredVerify.push(cmd); advisories.push(`AUTO_FULL_VERIFY: appended package suite (${cmd})`); }
-    }
-  }
 
   const [unprovableVerify, provable] = [[], []];
   for (const cmd of verifyCommands) {
@@ -214,9 +204,15 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const fastRank = (cmd) => (isBroadVerifyCommand(cmd) ? 2 : /(?:^|\s)(?:node\s+--check|tsc\s+--noEmit|ruff\s+check|eslint\b)/.test(cmd) ? 0 : 1);
   const ordered = provable.map((cmd, idx) => ({ cmd, idx, rank: fastRank(cmd) })).sort((a, b) => a.rank - b.rank || a.idx - b.idx).map((i) => i.cmd);
 
-  const closureRequested = Boolean(parsed.options.closure) || ['main', 'master'].includes(base) || base === defaultBranchOf(ctx.root);
+  const BROAD_LANGUAGE_RUNNERS = [
+    { ext: /\.rs$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*(?:cargo\s+test(?:\s+(?:--workspace|--all-targets|--all-features|--locked|--offline|-q|--quiet|--no-fail-fast))*|make\s+test)$/ },
+    { ext: /\.go$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*go\s+test(?:\s+(?:-v|-race|-short|-count=\d+|-timeout=\S+|-shuffle=\S+))*\s+\.\/\.\.\.(?:\s+(?:-v|-race|-short|-count=\d+|-timeout=\S+|-shuffle=\S+))*$/ },
+    { ext: /\.py$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*(?:pytest|python3?\s+-m\s+pytest)(?:\s+(?:-q|-vv|-v|-x|--no-header|--tb=\S+|--maxfail=\d+))*$/ },
+  ];
   const commandCoversImmutable = (cmd, rel) => {
+    if (isStaticVerifyCommand(cmd)) return false;
     const trimmed = String(cmd || '').trim();
+    if (BROAD_LANGUAGE_RUNNERS.some(({ ext, re }) => ext.test(rel) && re.test(trimmed))) return true;
     const esc = rel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return new RegExp(`(?:^|[\\s"']|\\./)${esc}(?:$|[\\s"'])`).test(trimmed);
   };
@@ -247,6 +243,15 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
     }
     if (!appended) unverifiedImmutableTests.push(rel);
   }
+  if (verifyCommands.length && !verifyCommands.some(isBroadVerifyCommand) && (closureRequested || (!(explicitIncrementalMode && !parsed.options.closure) && verifyLayer !== 'incremental' && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)))) {
+    for (const cmd of discoverPackageVerifyCommands(ctx.root, base, { files: risk.sourceFiles })) {
+      if (verifyCommands.includes(cmd)) continue;
+      verifyCommands.push(cmd); autoDiscoveredVerify.push(cmd); advisories.push(`AUTO_FULL_VERIFY: appended package suite (${cmd})`);
+      const p = proveVerifyCommand(cmd);
+      if (p.ok) { if (!ordered.includes(p.command)) ordered.push(p.command); }
+      else unprovableVerify.push({ command: cmd, reason: p.reason });
+    }
+  }
   let specClosure = null;
   if (closureRequested && changeDir) {
     specClosure = checkSpecClosure({ cwd, base: risk.base || base, head: tip, dir: changeDir, binding: activeBinding });
@@ -266,7 +271,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const contractOk = !changeDir || (!openSpecStrictError && openSpecStrictExit === 0 && !(structure && !structure.ok));
   const prechecksOk = isolatedWorktree && (workingTreeMode || !dirty) && contractOk && verifyCommands.length > 0 && !unprovableVerify.length && unverifiedImmutableTests.length === 0;
   let [verifyResults, allVerifyPassed, verifyCached] = [[], prechecksOk, false];
-  const contractDigest = computeContractDigest(changeDir);
+  const contractDigest = computeSpecHash(changeDir) || '';
   const treeRes = runGit(cwd, ['rev-parse', '--verify', 'HEAD^{tree}']);
   const treeSha = treeRes.status === 0 ? treeRes.stdout.trim() : null;
   const rFile = (workingTreeMode || verifyLayer === 'incremental' || !gDir) ? null : path.join(gDir, 'paseo-tier2-verify.json');
@@ -290,7 +295,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         if (ts?.empty) advisories.push(`EMPTY_TEST_RUN: verify command ran 0 tests (${cmd})`);
         const effectiveOk = res.ok && !ts?.empty;
         const failureSummary = !effectiveOk ? extractFailureDigest(res.output) : '';
-        verifyResults.push({ command: cmd, ok: effectiveOk, status: res.status, dirtyChanged: res.dirtyChanged, durationMs: res.durationMs, missingDependency: res.missingDependency, cached: false, ...(failureSummary ? { failureSummary } : {}), ...(ts ? { testSummary: ts } : {}) });
+        verifyResults.push({ command: cmd, ok: effectiveOk, status: res.status, dirtyChanged: res.dirtyChanged, durationMs: res.durationMs, missingDependency: res.missingDependency, cached: false, ...(res.memoryExceeded ? { memoryExceeded: true, maxRssMB: res.maxRssMB } : {}), ...(failureSummary ? { failureSummary } : {}), ...(ts ? { testSummary: ts } : {}) });
         if (!effectiveOk) { allVerifyPassed = false; if (!parsed.options['no-fail-fast']) break; }
       }
       if (allVerifyPassed && closureOk && rFile && !workingTreeMode && filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText === '') {

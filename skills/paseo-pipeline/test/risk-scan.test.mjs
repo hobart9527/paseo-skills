@@ -433,3 +433,52 @@ test('path-only invoice/repository domain touches emit light advisoryHits withou
   assert.deepEqual(hardEscalation.classes, ['money', 'persistence']);
   assert.equal(hardEscalation.advisoryHits.length, 0);
 });
+
+test('Phase 3: risk-scan skips openspec-schema YAML & import type false positives, catches new test .skip, and emitTelemetry tags source', async () => {
+  const { emitTelemetry } = await import('../lib/hook-core.mjs');
+  const res = scanChanges({
+    entries: [
+      { status: 'M', file: 'skills/paseo-pipeline/openspec-schema-tier2/schema.yaml' },
+      { status: 'M', file: 'src/view.ts' },
+      { status: 'A', file: 'test/new.test.ts' },
+    ],
+    diffText: [
+      'diff --git a/skills/paseo-pipeline/openspec-schema-tier2/schema.yaml b/skills/paseo-pipeline/openspec-schema-tier2/schema.yaml',
+      '--- a/skills/paseo-pipeline/openspec-schema-tier2/schema.yaml',
+      '+++ b/skills/paseo-pipeline/openspec-schema-tier2/schema.yaml',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new',
+      'diff --git a/src/view.ts b/src/view.ts',
+      '--- a/src/view.ts',
+      '+++ b/src/view.ts',
+      '@@ -1 +1 @@',
+      '-',
+      '+import type { SessionId } from "./types";',
+      'diff --git a/test/new.test.ts b/test/new.test.ts',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/test/new.test.ts',
+      '@@ -0,0 +1 @@',
+      '+test.skip("later", () => {});',
+    ].join('\n'),
+  });
+  assert.deepEqual(res.hits, []);
+  assert.equal(res.testMutations.length, 1);
+  assert.match(res.testMutations[0].reason, /new test file contains \.skip/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'p3-tel-'));
+  const telFile = path.join(tmp, 'metrics.jsonl');
+  const prev = process.env.PIPELINE_TELEMETRY_FILE;
+  try {
+    process.env.PIPELINE_TELEMETRY_FILE = telFile;
+    emitTelemetry({ event: 'slice_dispatch', verdict: 'spec_drift', reasonCode: 'SPEC_DRIFT' });
+    const row = JSON.parse(fs.readFileSync(telFile, 'utf8').trim());
+    assert.equal(row.source, 'cli-hook');
+    assert.equal(row.reasonCode, 'SPEC_DRIFT');
+  } finally {
+    if (prev === undefined) delete process.env.PIPELINE_TELEMETRY_FILE;
+    else process.env.PIPELINE_TELEMETRY_FILE = prev;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

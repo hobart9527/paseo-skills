@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { emitTelemetry, readLatestContextUsage, readStdinJson, readJsonObject, tierGateStateDir } from '../lib/hook-core.mjs';
+import { emitTelemetry, inspectWorktreeAt, readLatestContextUsage, readStdinJson, readJsonObject, readTaskGuard, tierGateStateDir } from '../lib/hook-core.mjs';
 
 const [DEFAULT_MAX_BYTES, READ_DEFAULT_MAX_BYTES, MIN_MAX_BYTES, MAX_MAX_BYTES] = [8192, 49152, 2048, 65536];
 const [SPILL_TTL_MS, COMPACT_RESET_TOKENS, READ_REPEAT_WARN_COUNT, BASH_SEARCH_WARN_COUNT] = [86400_000, 70_000, 4, 6];
@@ -59,7 +59,12 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
   const prevTokens = typeof loaded.lastTokens === 'number' ? loaded.lastTokens : null;
   const compactDrop = Boolean(tokens) && (loaded.warnEmitted === true || loaded.stopEmitted === true || (prevTokens !== null && prevTokens >= COMPACT_RESET_TOKENS)) && (tokens < COMPACT_RESET_TOKENS || (prevTokens !== null && prevTokens - tokens >= 60_000));
   const state = compactDrop
-    ? { warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, bashSearchCount: 0, bashSearchReminded: false, toolCallCount: 0, budgetSoftReminded: false, budgetStrongReminded: false, budgetHardReminded: false, lastTokens: tokens }
+    ? {
+      warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, bashSearchCount: 0, bashSearchReminded: false,
+      toolCallCount: Number(loaded.toolCallCount) || 0,
+      budgetSoftReminded: loaded.budgetSoftReminded === true, budgetStrongReminded: loaded.budgetStrongReminded === true, budgetHardReminded: loaded.budgetHardReminded === true,
+      lastTokens: tokens,
+    }
     : {
       warnEmitted: loaded.warnEmitted === true, stopEmitted: loaded.stopEmitted === true,
       readCounts: loaded.readCounts && typeof loaded.readCounts === 'object' ? loaded.readCounts : {},
@@ -69,6 +74,8 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
       lastTokens: tokens || prevTokens,
     };
 
+  const wt = cwd ? inspectWorktreeAt(cwd) : null;
+  const isWorkerScope = Boolean(wt?.isLinked && readTaskGuard(wt.gitDir));
   const contexts = [];
   let changed = compactDrop || (tokens && prevTokens !== tokens);
   const k = tokens ? Math.round(tokens / 1000) : 0;
@@ -77,9 +84,11 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
     contexts.push(`[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens，逼近自动压缩线。立即停止大范围读文件/搜索，先收口输出结论。`);
   } else if (tokens && warnTokens && tokens >= warnTokens && !state.warnEmitted) {
     state.warnEmitted = changed = true;
-    contexts.push(`[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens。若还有独立模块待查，改用并行 Agent(Explore) 隔离上下文，或现在开始收敛并输出结论。`);
+    contexts.push(isWorkerScope
+      ? `[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens。优先缩小读取范围并准备收敛输出结论（不要在受限切片内派生子代理）。`
+      : `[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens。若还有独立模块待查，改用并行 Agent(Explore) 隔离上下文，或现在开始收敛并输出结论。`);
   }
-  if (trackStep) {
+  if (trackStep && (isWorkerScope || !wt || wt.isLinked)) {
     state.toolCallCount += 1;
     changed = true;
     if (hardSteps > 0 && state.toolCallCount >= hardSteps && !state.budgetHardReminded) {
@@ -96,11 +105,12 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
   }
   if (isRead) {
     const fp = toolInput.file_path.trim();
-    const count = (Number(state.readCounts[fp]) || 0) + 1;
-    state.readCounts[fp] = count; changed = true;
-    if (count >= READ_REPEAT_WARN_COUNT && state.readReminded[fp] !== true) {
-      state.readReminded[fp] = true;
-      contexts.push(`[read-guard] 同一文件已在本会话重复 Read ${count} 次：${fp}。只读必要行段，避免重复扫全文件。`);
+    const readKey = `${fp}:${toolInput.offset ?? ''}:${toolInput.limit ?? ''}`;
+    const count = (Number(state.readCounts[readKey]) || 0) + 1;
+    state.readCounts[readKey] = count; changed = true;
+    if (count >= READ_REPEAT_WARN_COUNT && state.readReminded[readKey] !== true) {
+      state.readReminded[readKey] = true;
+      contexts.push(`[read-guard] 同一文件/区间已在本会话重复 Read ${count} 次：${fp}。只读必要行段，避免重复扫全文件。`);
     }
   }
   if (isBashSearch) {

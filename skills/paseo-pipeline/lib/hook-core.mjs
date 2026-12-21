@@ -3,11 +3,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const TASK_BRANCH_RE = /^(?:task|slice)\/[^/]+/;
-export const ORCHESTRATOR_TITLE_RE = /\b(?:shangshu|orchestrator|coordinator)\b|尚书|协调/i;
+export const TASK_BRANCH_RE = /^(?:task|slice)\/[^/]+/i;
+export const ORCHESTRATOR_TITLE_RE = /\b(?:shangshu|orchestrator|coordinator)\b|尚书|协调|编排/i;
 export const READ_ONLY_AGENT_TITLE_RE = /(?:^|\b)(?:review|tier2-review|r0|final|recon|audit|anchasi|chanpin)(?:\b|$)|审查|评审|复审|复核|签注|按察司|中书|调研/i;
-export const WRITE_AGENT_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch|gongbu|gaogong|jiangzuo|hanlin|ceshi)(?:\b|$)|修复|实现|工部|高工|将作|翰林/i;
-export const REVIEW_TITLE_RE = /(?:review|audit|tier2|r0|final|anchasi|审查|评审|复审|复核|签注|按察)/i;
+export const WRITE_AGENT_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch|repair|slice|gongbu|gaogong|jiangzuo|hanlin|ceshi)(?:\b|$)|修复|实现|重构|开发|切片|工部|高工|将作|翰林|测试/i;
+export const REVIEW_TITLE_RE = /(?:review(?:er)?|audit|tier2-review|r0|final|anchasi|审查|评审|复审|复核|签注|按察)/i;
+
+const BARE_ACCEPT_REASON_RE = /^(?:继续|continue|ok|okay|yes|proceed|go|done|好|好的|可以|行|同意|确认|接受|human[ _-]?accept|accepted|lgtm|approved?)[.。!！\s]*$/i;
+
+export function isValidHumanAcceptReason(reason) {
+  const clean = String(reason || '').replace(/\r?\n+/g, ' ').trim();
+  return clean.length >= 10 && !BARE_ACCEPT_REASON_RE.test(clean);
+}
 
 export function realOr(p) {
   const abs = path.resolve(p);
@@ -42,7 +49,13 @@ export function isPathWithinScopes(relPath, scopes) {
     const s = normalizeRelPath(raw);
     if (!s) return false;
     if (s.includes('*')) {
-      const esc = s.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*');
+      const esc = s
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*\//g, '\u0001')
+        .replace(/\*\*/g, '\u0000')
+        .replace(/\*/g, '[^/]*')
+        .replace(/\u0001/g, '(?:.*/)?')
+        .replace(/\u0000/g, '.*');
       return new RegExp(`^${esc}(?:/.*)?$`).test(norm);
     }
     return norm === s || norm.startsWith(`${s}/`);
@@ -176,12 +189,26 @@ export function evaluateWriteBoundary({
   if (agentRole === 'hanlin' && rel !== 'openspec' && !rel.startsWith('openspec/')) {
     return { reasonCode: 'hanlin_outside_openspec', reason: `${prefix} Author role (hanlin) may only edit under openspec/; blocked: ${rel}` };
   }
+  const callerWt = typeof callerCwd === 'string' && callerCwd ? inspectWorktreeAt(callerCwd) : null;
+  const callerGuard = callerWt?.isLinked ? readTaskGuard(callerWt.gitDir) : null;
+  if (callerGuard) {
+    const targetAbs = realOr(path.resolve(root, rel));
+    if (!isInside(realOr(callerWt.wtRoot), targetAbs)) {
+      if (callerGuard.readOnly === true) {
+        return { reasonCode: 'readonly_role_write', reason: `${prefix} Read-only guarded workspace (${callerGuard.role || 'observer'}) cannot edit files: ${rel}` };
+      }
+      return {
+        reasonCode: scopeCode,
+        reason: `${prefix} Cross-worktree write ${targetAbs} escapes ${callerGuard.taskId || 'task'} frozen Write scope (${(callerGuard.scopes || []).join(', ')}).`,
+      };
+    }
+  }
   const guard = readTaskGuard(gitDir);
   if (!guard) {
     if (gitDir) {
       const binding = readJsonObject(path.join(gitDir, 'paseo-change-binding.json'));
       const normRel = normalizeRelPath(rel);
-      if (binding?.mode === 'openspec' && normRel && normRel !== 'openspec' && !normRel.startsWith('openspec/')) {
+      if (binding?.mode === 'openspec' && normRel && normRel !== 'openspec' && !normRel.startsWith('openspec/') && normRel !== 'handoff-progress.md') {
         return {
           reasonCode: 'orchestrator_direct_code_edit',
           reason: `${prefix} Orchestrator cannot directly edit non-spec path (${normRel}) on bound Tier 2-Spec feature worktree (${binding.change || 'openspec'}). Dispatch a slice via slice_dispatch (\`ceshi\` for tests, \`gongbu\`/\`gaogong\`/\`jiangzuo\` for implementation).`,
@@ -297,6 +324,8 @@ export function readLatestContextUsage(transcriptPath, maxTailBytes = 48 * 1024)
 
 export const readLatestContextTokens = (transcriptPath, maxTailBytes = 48 * 1024) => readLatestContextUsage(transcriptPath, maxTailBytes).tokens;
 
+const TELEMETRY_MAX_BYTES = 5 * 1024 * 1024;
+
 export function emitTelemetry(record) {
   try {
     if (['0', 'off', 'false'].includes(String(process.env.PIPELINE_TELEMETRY ?? '').trim().toLowerCase())) return;
@@ -311,8 +340,9 @@ export function emitTelemetry(record) {
       const baseDir = wt ? (wt.isLinked ? (primaryRootFromGitDir(wt.gitDir) || wt.wtRoot) : wt.wtRoot) : cwd;
       repo = path.basename(baseDir);
     }
-    const line = JSON.stringify({ ts: Date.now(), ...rest, ...(repo ? { repo } : {}) });
+    const line = JSON.stringify({ ts: Date.now(), source: 'cli-hook', ...rest, ...(repo ? { repo } : {}) });
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    try { if (fs.statSync(file).size >= TELEMETRY_MAX_BYTES) fs.renameSync(file, `${file}.1`); } catch {}
     fs.appendFileSync(file, `${line}\n`, 'utf8');
   } catch {}
 }
