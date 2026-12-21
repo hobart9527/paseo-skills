@@ -11,7 +11,8 @@ import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
 
 const RUNNABLE_TEST_RE = /\.(?:test|spec|e2e)\.(?:[cm]?[jt]sx?)$|(?:^|\/)test_[^/]*\.py$|(?:^|\/)[^/]+_test\.py$|(?:^|\/)[^/]+_test\.go$/i;
 const FAILURE_DIGEST_RE = /(?:✖|✗|\bFAIL(?:ED)?\b|AssertionError|TypeError|ReferenceError|SyntaxError|\bError:|error TS\d+|---\s*FAIL:|Traceback|panic:)/i;
-const VERIFY_ENTRY_RE = /^(?:(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*)(?:(?:npx|pnpx|bunx)\s+(?:--\S+(?:=\S+)?\s+)*)?(?:(?:npm|pnpm|yarn|bun)\s+(?:--\S+(?:=\S+)?\s+)*(?:test|run(?:-script)?\s+\S*(?:test|check|verify|lint|typecheck|build|spec|e2e)\S*|exec\s+\S*(?:vitest|jest|mocha|tsc|eslint|playwright|cypress)\S*)|node\s+(?:[^\n;&|]*?(?:--test\b|--check\b)|[^\n;&|]*?(?:test|spec|check|verify|audit|lint|pipeline-run|tier2-verify)\S*\.m?js\b)|(?:vitest|jest|mocha|ava|tap|uvu|playwright|cypress|tsc|eslint|biome|oxlint|ruff|mypy|flake8|pytest|unittest|go\s+(?:test|vet|build)|cargo\s+(?:test|check|clippy)|make\s+(?:test|check|verify|lint)|python3?\s+-m\s+(?:pytest|unittest|mypy|ruff|py_compile)|(?:bash|sh)\s+\S*(?:run-all|test|verify|check|install)\S*\.sh|(?:\.\/|\S+\/)\S*(?:test|spec|verify|check)\S*))\b/i;
+const CLI_FLAG = '(?:(?:--(?:prefix|filter|cwd|workspace)|-C)(?:=\\S+|\\s+\\S+)|--\\S+(?:=\\S+)?)\\s+';
+const VERIFY_ENTRY_RE = new RegExp(`^(?:(?:[A-Za-z_]\\w*=(?:"[^"]*"|'[^']*'|[^\\s;&|]+)\\s+)*)(?:(?:npx|pnpx|bunx)\\s+(?:${CLI_FLAG})*)?(?:(?:npm|pnpm|yarn|bun)\\s+(?:${CLI_FLAG})*(?:test|run(?:-script)?\\s+\\S*(?:test|check|verify|lint|typecheck|build|spec|e2e)\\S*|exec\\s+\\S*(?:vitest|jest|mocha|tsc|eslint|playwright|cypress)\\S*)|node\\s+(?:[^\\n;&|]*?(?:--test\\b|--check\\b)|[^\\n;&|]*?(?:test|spec|check|verify|audit|lint|pipeline-run|tier2-verify)\\S*\\.m?js\\b)|(?:vitest|jest|mocha|ava|tap|uvu|playwright|cypress|tsc|eslint|biome|oxlint|ruff|mypy|flake8|pytest|unittest|go\\s+(?:test|vet|build)|cargo\\s+(?:test|check|clippy)|make\\s+(?:test|check|verify|lint)|python3?\\s+-m\\s+(?:pytest|unittest|mypy|ruff|py_compile)|(?:bash|sh)\\s+\\S*(?:run-all|test|verify|check|install)\\S*\\.sh|(?:\\.\\/|\\S+\\/)\\S*(?:test|spec|verify|check)\\S*))\\b`, 'i');
 const UNSAFE_CHAIN_RE = /[\r\n;]|\|\||(?<![&>])&(?![&>])/;
 const BROAD_VERIFY_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\s|$)|(?:bash|sh)\s+\S*run-all\.sh(?:\s|$)|pytest(?:\s+-q)?$|go\s+test\s+\.\/\.\.\.$|cargo\s+test$|make\s+test$)/i;
 const STATIC_VERIFY_RE = /(?:^|\s)(?:npm|pnpm|yarn|bun)\s+(?:--prefix\s+\S+\s+)?(?:run\s+)?(?:typecheck|lint|check)\b|(?:^|\s)(?:tsc\s+--noEmit|eslint|biome|oxlint|ruff\s+check|mypy|flake8|node\s+--check|go\s+vet)\b/i;
@@ -179,8 +180,8 @@ function formatNarrowCommands(realRoot, { jsByPkg, pyTests, goPkgs, getPkg }) {
     const [pkg, filesForPkg] = [getPkg(pkgDir), [...jsByPkg.get(pkgDir)].sort()];
     const [runner, relPkg] = [detectJsRunner(pkg), path.relative(realRoot, pkgDir).split(path.sep).join('/') || '.'];
     const relArgs = filesForPkg.map((f) => (relPkg === '.' ? f : path.posix.relative(relPkg, f))).map(shellArg).join(' ');
-    if (runner === 'vitest') commands.push(relPkg === '.' ? `npx vitest run ${relArgs}` : `npx --prefix ${JSON.stringify(relPkg)} vitest run ${relArgs}`);
-    else if (runner === 'jest') commands.push(relPkg === '.' ? `npx jest ${relArgs}` : `npx --prefix ${JSON.stringify(relPkg)} jest ${relArgs}`);
+    if (runner === 'vitest') commands.push(relPkg === '.' ? `npx vitest run ${relArgs}` : `cd ${shellArg(relPkg)} && npx vitest run ${relArgs}`);
+    else if (runner === 'jest') commands.push(relPkg === '.' ? `npx jest ${relArgs}` : `cd ${shellArg(relPkg)} && npx jest ${relArgs}`);
     else commands.push(`${extractNodeTestPrefix(pkg)} ${filesForPkg.map(shellArg).join(' ')}`);
   }
   if (pyTests.size) commands.push(`pytest -q ${[...pyTests].sort().map(shellArg).join(' ')}`);

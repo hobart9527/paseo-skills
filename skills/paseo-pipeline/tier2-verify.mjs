@@ -1,18 +1,17 @@
 #!/usr/bin/env node
 // Unified Tier 2 micro-slice delivery gate.
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseOptions, isMain, emitOut } from './lib/cli.mjs';
 import { runGit, repoContext, gitDirOf, resolveCommit, detectWorktreeOverlaps, defaultBranchOf } from './lib/git.mjs';
-import { filterDirtyPorcelain, walkFiles, isTestPath, isDocPath } from './lib/paths.mjs';
+import { filterDirtyPorcelain, isTestPath, isDocPath } from './lib/paths.mjs';
 import { proveVerifyCommand, isBroadVerifyCommand, isStaticVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest } from './lib/verify-runner.mjs';
 import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews, releaseReviewSnapshot } from './lib/review-record.mjs';
 import { emitTelemetry } from './lib/hook-core.mjs';
-import { findOpenSpecChange, validateOpenSpecChange, checkContractStructure, findStaleChanges, checkSpecClosure, readChangeBinding, checkSpecIntegrity } from './lib/openspec.mjs';
+import { findOpenSpecChange, validateOpenSpecChange, checkContractStructure, findStaleChanges, checkSpecClosure, readChangeBinding, checkSpecIntegrity, computeSpecHash } from './lib/openspec.mjs';
 
 const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none <reason>] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 const SCHEMA = {
@@ -42,17 +41,6 @@ function changedEntries(cwd, base, workingTreeMode) {
     if (untracked.status === 0) for (const f of untracked.stdout.split('\0').filter(Boolean)) if (!entries.has(f)) entries.set(f, 'A');
   }
   return entries;
-}
-
-function computeContractDigest(dir) {
-  if (!dir) return '';
-  const files = ['.openspec.yaml', 'tasks.md'].map((n) => [n, path.join(dir, n)]).filter(([, f]) => fs.existsSync(f));
-  const specsDir = path.join(dir, 'specs');
-  if (fs.existsSync(specsDir)) for (const rel of walkFiles(specsDir, { match: (n) => n === 'spec.md', sort: false })) files.push([`specs/${rel}`, path.join(specsDir, rel)]);
-  files.sort((a, b) => a[0].localeCompare(b[0]));
-  const hash = crypto.createHash('sha256');
-  for (const [rel, full] of files) hash.update(`${rel}\0`).update(fs.readFileSync(full)).update('\0');
-  return hash.digest('hex');
 }
 
 export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaultCwd = process.cwd(), quiet = false } = {}) {
@@ -194,12 +182,17 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
     }
   }
 
+  const defaultBranch = defaultBranchOf(ctx.root) || 'main';
+  const baseSha = /^[0-9a-f]{40}$/i.test(String(base)) ? resolveCommit(ctx.root, base) : null;
+  const closureRequested = Boolean(parsed.options.closure) || ['main', 'master'].includes(base) || base === defaultBranch
+    || Boolean(baseSha && resolveCommit(ctx.root, defaultBranch) && baseSha === resolveCommit(ctx.root, defaultBranch));
+  const explicitIncrementalMode = Boolean(parsed.options.fast || parsed.options.incremental);
   const risk = scanRepo({ cwd, base, head: workingTreeMode ? null : tip, workingTree: workingTreeMode });
   const worktreeRadar = detectWorktreeOverlaps({ cwd: ctx.root, base, targetFiles: risk.sourceFiles });
   if (worktreeRadar.overlaps.length) {
     advisories.push(`ADVISORY_WORKTREE_OVERLAP: sibling worktree(s) overlap: ${worktreeRadar.overlaps.map((o) => `${o.branch} (${o.files.slice(0, 4).join(', ')})`).join('; ')}`);
   }
-  if (verifyLayer !== 'incremental' && verifyCommands.length && !verifyCommands.some(isBroadVerifyCommand) && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)) {
+  if (!(explicitIncrementalMode && !parsed.options.closure) && verifyLayer !== 'incremental' && verifyCommands.length && !verifyCommands.some(isBroadVerifyCommand) && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)) {
     for (const cmd of discoverPackageVerifyCommands(ctx.root, base, { files: risk.sourceFiles })) {
       if (!verifyCommands.includes(cmd)) { verifyCommands.push(cmd); autoDiscoveredVerify.push(cmd); advisories.push(`AUTO_FULL_VERIFY: appended package suite (${cmd})`); }
     }
@@ -214,9 +207,15 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const fastRank = (cmd) => (isBroadVerifyCommand(cmd) ? 2 : /(?:^|\s)(?:node\s+--check|tsc\s+--noEmit|ruff\s+check|eslint\b)/.test(cmd) ? 0 : 1);
   const ordered = provable.map((cmd, idx) => ({ cmd, idx, rank: fastRank(cmd) })).sort((a, b) => a.rank - b.rank || a.idx - b.idx).map((i) => i.cmd);
 
-  const closureRequested = Boolean(parsed.options.closure) || ['main', 'master'].includes(base) || base === defaultBranchOf(ctx.root);
+  const BROAD_LANGUAGE_RUNNERS = [
+    { ext: /\.rs$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*(?:cargo\s+test(?:\s|$)|make\s+test$)/ },
+    { ext: /\.go$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*go\s+test(?:\s+\.\/\.\.\.)?(?:\s|$)/ },
+    { ext: /\.py$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*(?:pytest(?:\s|$)|python3?\s+-m\s+pytest(?:\s|$))/ },
+  ];
   const commandCoversImmutable = (cmd, rel) => {
+    if (isStaticVerifyCommand(cmd)) return false;
     const trimmed = String(cmd || '').trim();
+    if (BROAD_LANGUAGE_RUNNERS.some(({ ext, re }) => ext.test(rel) && re.test(trimmed))) return true;
     const esc = rel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return new RegExp(`(?:^|[\\s"']|\\./)${esc}(?:$|[\\s"'])`).test(trimmed);
   };
@@ -266,7 +265,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const contractOk = !changeDir || (!openSpecStrictError && openSpecStrictExit === 0 && !(structure && !structure.ok));
   const prechecksOk = isolatedWorktree && (workingTreeMode || !dirty) && contractOk && verifyCommands.length > 0 && !unprovableVerify.length && unverifiedImmutableTests.length === 0;
   let [verifyResults, allVerifyPassed, verifyCached] = [[], prechecksOk, false];
-  const contractDigest = computeContractDigest(changeDir);
+  const contractDigest = computeSpecHash(changeDir) || '';
   const treeRes = runGit(cwd, ['rev-parse', '--verify', 'HEAD^{tree}']);
   const treeSha = treeRes.status === 0 ? treeRes.stdout.trim() : null;
   const rFile = (workingTreeMode || verifyLayer === 'incremental' || !gDir) ? null : path.join(gDir, 'paseo-tier2-verify.json');
