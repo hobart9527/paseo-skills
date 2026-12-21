@@ -264,3 +264,48 @@ test('SCEN-HH-14 untracked role-labelled reviewer and reader retain reopen and w
   await assert.doesNotReject(() => reviewerFixture.hooks['agent.turn.before']({ agent: readerBesideReviewer }), 'untracked reader must resume beside active reviewer');
   assert.equal(fs.existsSync(reviewerFixture.stopLog), false, 'reader and reviewer warm turns must not stop');
 });
+
+test('SCEN-HH-14 role-labelled neutral reviewer open remains reviewer and hard-stops on warm turn', async t => {
+  const f = fixture(t);
+  const reviewer = f.make('neutral-reviewer-peer', f.worktree, { title: 'Silver Compass Session', provider: 'codex', model: 'gpt-5' });
+  await f.hooks['agent.open.before']({ request: {
+    ...reviewer, agentId: reviewer.id, labels: { 'pipeline.role': 'anchasi' },
+    purpose: 'interactive', reason: 'resume', capabilities: { tools: true },
+  } });
+  assert.equal(fs.existsSync(path.join(f.home, 'state.json')), false, 'reviewer open must remain non-locking');
+  const warmInitialReviewer = f.make(reviewer.id, f.worktree, { title: reviewer.title, provider: 'codex', model: 'gpt-5' });
+  assert.equal(warmInitialReviewer.labels, undefined, 'PluginHookAgent warm callback has no labels');
+  await f.hooks['agent.turn.before']({ agent: warmInitialReviewer });
+  assert.equal(f.state().agents[reviewer.id]?.access, 'reviewer', 'open role label must survive label-free warm callback');
+  assert.equal(f.state().agents[reviewer.id]?.role, 'anchasi');
+  assert.equal(fs.existsSync(f.stopLog), false, 'reviewer without active writer must not be stopped');
+
+  const writer = f.make('later-ordinary-writer', f.worktree, { title: 'Copper Meadow Session' });
+  await f.seedTracked(writer);
+  const resumedReviewer = f.make(reviewer.id, f.worktree, { title: reviewer.title, provider: 'codex', model: 'gpt-5' });
+  await f.hooks['agent.turn.before']({ agent: resumedReviewer });
+  assert.match(fs.readFileSync(f.stopLog, 'utf8'), /stop neutral-reviewer-peer/, 'reviewer against active writer must hard-stop');
+  assert.equal(f.notificationAttempts.some(notice => notice.title === 'Shared worktree warning'), false, 'review conflict must never downgrade to soft warning');
+});
+
+test('SCEN-HH-14 role-labelled neutral reader stays non-conflicting beside reviewer', async t => {
+  const f = fixture(t);
+  const reviewer = f.make('neutral-active-reviewer', f.worktree, { title: 'Amber Harbor Session' });
+  await f.hooks['agent.open.before']({ request: {
+    ...reviewer, agentId: reviewer.id, labels: { 'pipeline.role': 'anchasi' },
+    purpose: 'interactive', reason: 'resume', capabilities: { tools: true },
+  } });
+  const warmReviewer = f.make(reviewer.id, f.worktree, { title: reviewer.title });
+  await f.hooks['agent.turn.before']({ agent: warmReviewer });
+  assert.equal(f.state().agents[reviewer.id]?.access, 'reviewer');
+  const reader = f.make('neutral-reader-beside-reviewer', f.worktree, { title: 'Quiet River Session' });
+  await f.hooks['agent.open.before']({ request: {
+    ...reader, agentId: reader.id, labels: { 'pipeline.role': 'chanpin' },
+    purpose: 'interactive', reason: 'resume', capabilities: { tools: true },
+  } });
+  const warmReader = f.make(reader.id, f.worktree, { title: reader.title });
+  assert.equal(warmReader.labels, undefined);
+  await assert.doesNotReject(() => f.hooks['agent.turn.before']({ agent: warmReader }), 'reader must remain non-conflicting beside reviewer');
+  assert.equal(f.state().agents[reader.id]?.access, 'reader', 'open role label must survive label-free warm callback');
+  assert.equal(fs.existsSync(f.stopLog), false, 'reader beside reviewer must not be stopped');
+});
