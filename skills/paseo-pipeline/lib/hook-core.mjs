@@ -208,10 +208,11 @@ export function evaluateWriteBoundary({
     if (gitDir) {
       const binding = readJsonObject(path.join(gitDir, 'paseo-change-binding.json'));
       const normRel = normalizeRelPath(rel);
-      if (binding?.mode === 'openspec' && normRel && normRel !== 'openspec' && !normRel.startsWith('openspec/') && normRel !== 'handoff-progress.md') {
+      // ADR-0019: Direct-worktree edits are allowed by default; only strictTdd bindings lock the orchestrator out of code/tests.
+      if (binding?.mode === 'openspec' && binding?.strictTdd === true && normRel && normRel !== 'openspec' && !normRel.startsWith('openspec/') && normRel !== 'handoff-progress.md') {
         return {
           reasonCode: 'orchestrator_direct_code_edit',
-          reason: `${prefix} Orchestrator cannot directly edit non-spec path (${normRel}) on bound Tier 2-Spec feature worktree (${binding.change || 'openspec'}). Dispatch a slice via slice_dispatch (\`ceshi\` for tests, \`gongbu\`/\`gaogong\`/\`jiangzuo\` for implementation).`,
+          reason: `${prefix} Orchestrator cannot directly edit non-spec path (${normRel}) on strict-tdd Tier 2-Spec feature worktree (${binding.change || 'openspec'}). Dispatch a slice via slice_dispatch (\`ceshi\` for tests, \`gongbu\`/\`gaogong\`/\`jiangzuo\` for implementation).`,
         };
       }
     }

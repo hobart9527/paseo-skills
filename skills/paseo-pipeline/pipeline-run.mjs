@@ -10,7 +10,8 @@ const USAGE = {
   'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
   'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--no-archive] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
   'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--auto-review] [--no-archive] [--closure] [--contract-none "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
-  'bind-change': 'bind-change [<name>|--none "<reason>"|--clear] [--cwd <dir>] [--json]',
+  'bind-change': 'bind-change [<name> [--strict-tdd]|--none "<reason>"|--clear] [--cwd <dir>] [--json]',
+  'amend-change': 'amend-change --reason "<text>" [--change <name>] [--cwd <dir>] [--json]',
   'contract-check': 'contract-check [--change <name>] [--cwd <dir>] [--json]',
   'escalate-tier2': 'escalate-tier2 [<slug>] [--into <worktree>] [--branch <name>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]',
   'risk-scan': 'risk-scan <base> [<head>] [--cwd <dir>] [--working-tree] [--files <p1,p2>] [--tracked-only] [--json] [--require-clean]',
@@ -63,7 +64,7 @@ async function dispatch() {
     return h.attempted && !h.ok ? 1 : 0;
   }
   if (command === 'bind-change') {
-    const parsed = parseOrFail({ none: 'value', clear: 'boolean', cwd: 'value', json: 'boolean' }, rest);
+    const parsed = parseOrFail({ none: 'value', clear: 'boolean', 'strict-tdd': 'boolean', cwd: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length > 1) fail(`Usage: pipeline-run.mjs ${USAGE['bind-change']}`);
     const targetCwd = path.resolve(parsed.options.cwd || process.cwd());
     const g = await git();
@@ -139,17 +140,40 @@ async function dispatch() {
         return 46;
       }
       const specHash = os.computeSpecHash(found.dir);
+      const strictTdd = Boolean(parsed.options['strict-tdd']) || os.isStrictTddEnabled(found.dir, existing);
+      const amendmentCount = existing?.mode === 'openspec' && existing.change === found.name ? (existing.amendmentCount || 0) : 0;
       const bindingPath = os.writeChangeBinding(gitDir, {
         mode: 'openspec',
         change: found.name,
         specHash,
         immutableTests: existingImmutableTests,
+        strictTdd,
+        amendmentCount,
       });
       if (!bindingPath) fail('failed to write change binding', 1);
-      out = { ok: true, mode: 'openspec', change: found.name, specHash, immutableTests: existingImmutableTests, bindingPath, binding: os.readChangeBinding(gitDir) };
+      out = { ok: true, mode: 'openspec', change: found.name, specHash, strictTdd, amendmentCount, immutableTests: existingImmutableTests, bindingPath, binding: os.readChangeBinding(gitDir) };
     }
-    emitOut(parsed.options.json, out, () => console.log(out.mode === 'cleared' ? `[bind-change] cleared (${gitDir})` : out.mode === 'none' ? `[bind-change] none: ${out.reason}` : `[bind-change] openspec: ${out.change} (${out.bindingPath})`));
+    emitOut(parsed.options.json, out, () => console.log(out.mode === 'cleared' ? `[bind-change] cleared (${gitDir})` : out.mode === 'none' ? `[bind-change] none: ${out.reason}` : `[bind-change] openspec: ${out.change}${out.strictTdd ? ' [strict-tdd]' : ''} (${out.bindingPath})`));
     return 0;
+  }
+  if (command === 'amend-change') {
+    const parsed = parseOrFail({ reason: 'value', change: 'value', cwd: 'value', json: 'boolean' }, rest);
+    if (parsed.positional.length) fail(`Usage: pipeline-run.mjs ${USAGE['amend-change']}`, 2);
+    const targetCwd = path.resolve(parsed.options.cwd || process.cwd());
+    const g = await git();
+    const rootDir = g.repoTopLevel(targetCwd);
+    if (!rootDir) fail(`not a git repository: ${targetCwd}`, 3);
+    const os = await import('./lib/openspec.mjs');
+    const found = os.findOpenSpecChange({ cwd: targetCwd, root: rootDir, base: null, change: parsed.options.change || null });
+    if (found?.error) fail(found.error, 2);
+    if (!found || found.mode === 'none') fail('no bound OpenSpec change to amend', 2);
+    const out = os.amendChange({ cwd: targetCwd, dir: found.dir, reason: parsed.options.reason || '' });
+    emitOut(parsed.options.json, out, () => {
+      if (!out.ok) { console.error(`[amend-change] FAIL: ${out.error}`); return; }
+      console.log(`[amend-change] ok: ${out.change} (#${out.amendmentCount}, specHash=${out.specHash?.slice(0, 12)})`);
+      if (out.warning) console.log(`WARN: ${out.warning}`);
+    });
+    return out.ok ? 0 : (out.code ?? 1);
   }
   if (command === 'contract-check') {
     const parsed = parseOrFail({ change: 'value', cwd: 'value', json: 'boolean' }, rest);

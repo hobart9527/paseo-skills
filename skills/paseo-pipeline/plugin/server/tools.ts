@@ -801,6 +801,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           access: a.access,
           branch: a.branch,
           provider: a.providerPair,
+          ...(a.writeScope?.length ? { writeScope: a.writeScope } : {}),
           elapsedSec: Math.round((now - a.lastActivityAt) / 1000),
         })),
         coolingDownProviders: coolingDown,

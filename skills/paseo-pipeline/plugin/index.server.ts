@@ -6,6 +6,7 @@ import {
   emitTelemetry,
   inspectWorktreeFast,
   isPluginBypassed,
+  normalizeLeaseScope,
   resolveProviderPair,
 } from "./server/config";
 import {
@@ -65,6 +66,7 @@ function recordTrackedAgent(
       : agent.provider || null;
   const providerPair = rawPair ? resolveProviderPair(rawPair, null, role) || rawPair : null;
 
+  const writeScope = normalizeLeaseScope(ctrl?.writeScope);
   store.upsertAgent({
     agentId: agent.id,
     parentAgentId: agent.parentAgentId,
@@ -80,6 +82,7 @@ function recordTrackedAgent(
     providerPair,
     title: agent.title,
     sliceKey: typeof ctrl?.sliceKey === "string" ? ctrl.sliceKey : null,
+    ...(writeScope.length ? { writeScope } : {}),
     startedAt: now,
     lastActivityAt: now,
     inTurn: true,
@@ -112,9 +115,11 @@ export default function contribute(server: PluginServerContext) {
         const metaControl =
           meta && typeof meta === "object" ? (meta as Record<string, unknown>) : undefined;
         const labelManaged = hasWorkerControlLabels(request.labels);
+        const metaWriteScope = normalizeLeaseScope(metaControl?.writeScope);
         const intent = tracked
           ? {
               ...tracked,
+              ...(metaWriteScope.length ? { writeScope: metaWriteScope } : {}),
               managed:
                 (typeof tracked.managed === "boolean" ? tracked.managed : isManagedProvenance(tracked)) ||
                 managedFromControlMeta(metaControl, request.title) ||
@@ -133,6 +138,7 @@ export default function contribute(server: PluginServerContext) {
               parentAgentId: typeof metaControl?.parentAgentId === "string" ? metaControl.parentAgentId : null,
               via: typeof metaControl?.via === "string" ? metaControl.via : null,
               title: request.title,
+              ...(metaWriteScope.length ? { writeScope: metaWriteScope } : {}),
             };
         checkAdmission(request.cwd, intent, store, request.agentId);
         openedSessions.set(request.agentId, {

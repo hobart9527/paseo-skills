@@ -224,7 +224,8 @@ SCEN-FAKE-01 ignored fence
   assert.deepEqual(byCode.SCEN_UNDECLARED_IN_SPECS, ['SCEN-GAP-99']);
   assert.equal(data.declaredScenarios.includes('SCEN-FAKE-01'), false);
   assert.equal(data.declaredScenarios.includes('SCEN-HID-01'), false);
-  assert.deepEqual(byCode.ERR_TASK_WIDE, ['SCEN-GAP-01', 'SCEN-GAP-99']);
+  assert.equal(byCode.ERR_TASK_WIDE, undefined);
+  assert.ok(data.advisories.some((a) => a.startsWith('ADVISORY_TASK_WIDE') && a.includes('T-01')));
   assert.ok(data.advisories.some((a) => a.startsWith('ADVISORY_SHARED_SCOPE_NO_WAVE0') && a.includes('T-01') && a.includes('T-02')));
   assert.ok(data.advisories.some((a) => a.startsWith('ADVISE_ARCHIVE_STALE')));
 
@@ -628,7 +629,8 @@ test('Phase 1: contract-check enforces Tier 1 anti-patterns, Tier 2 monolith bun
   assert.ok(codes.has('ERR_DIR_SCOPE'), [...codes].join(','));
   assert.ok(codes.has('ERR_PSEUDO_CLOSURE_TASK'), [...codes].join(','));
   assert.ok(codes.has('ERR_IMMUTABLE_TEST_IN_SCOPE'), [...codes].join(','));
-  assert.ok(codes.has('ERR_MONOLITH_BUNDLE'), [...codes].join(','));
+  assert.equal(codes.has('ERR_MONOLITH_BUNDLE'), false, [...codes].join(','));
+  assert.ok(checked.advisories.some((a) => a.startsWith('ADVISORY_MONOLITH_BUNDLE')));
   assert.ok(checked.advisories.some((a) => a.startsWith('ADVISORY_CHANGE_OVERSIZED')));
 
   // syncDriftMerge surfaces real git error instead of mislabeling non-conflict failures

@@ -22,6 +22,7 @@ export interface TrackedAgentRecord {
   providerPair: string | null;
   title: string | null;
   sliceKey: string | null;
+  writeScope?: string[];
   startedAt: number;
   lastActivityAt: number;
   inTurn: boolean;

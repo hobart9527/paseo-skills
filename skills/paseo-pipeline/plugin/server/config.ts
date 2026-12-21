@@ -41,6 +41,43 @@ export interface TaskGuardData {
   scopes?: string[];
   readScopes?: string[];
   immutablePaths?: string[];
+  sharedWorktree?: boolean;
+}
+
+export function normalizeLeaseScope(input: unknown): string[] {
+  const raw = Array.isArray(input) ? input : (typeof input === "string" ? input.split(",") : []);
+  const out = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    let s = item.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/+/g, "/");
+    if (s.length > 1 && s.endsWith("/")) s = s.slice(0, -1);
+    if (s && s !== ".") out.add(s);
+  }
+  return [...out].sort();
+}
+
+function leasePatternMatches(pat: string, target: string): boolean {
+  const esc = pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\u0000/g, ".*");
+  return new RegExp(`^${esc}(?:/.*)?$`).test(target);
+}
+
+export function leaseScopesOverlap(a: readonly string[], b: readonly string[]): string[] {
+  const hits: string[] = [];
+  for (const x of a) {
+    for (const y of b) {
+      if (x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`)) { hits.push(`${x}<->${y}`); continue; }
+      const xGlob = x.includes("*");
+      const yGlob = y.includes("*");
+      if ((xGlob && !yGlob && leasePatternMatches(x, y)) || (yGlob && !xGlob && leasePatternMatches(y, x))) {
+        hits.push(`${x}<->${y}`);
+      } else if (xGlob && yGlob) {
+        const xPre = x.split("*")[0];
+        const yPre = y.split("*")[0];
+        if (xPre.startsWith(yPre) || yPre.startsWith(xPre)) hits.push(`${x}<->${y}`);
+      }
+    }
+  }
+  return hits;
 }
 
 export interface WorktreeInspection {
@@ -364,6 +401,8 @@ export function readBoundChange(gitDir: string | null | undefined): {
   change: string | null;
   reason: string;
   specFrozen?: boolean;
+  strictTdd?: boolean;
+  amendmentCount?: number;
   immutableTests?: string[];
 } | null {
   if (!gitDir) return null;
@@ -372,10 +411,12 @@ export function readBoundChange(gitDir: string | null | undefined): {
   if (parsed.mode === "none") return { mode: "none", change: null, reason: String(parsed.reason || "") };
   if (parsed.mode === "openspec" && typeof parsed.change === "string" && parsed.change.trim()) {
     const specFrozen = typeof parsed.specHash === "string" && parsed.specHash.trim().length > 0;
+    const strictTdd = parsed.strictTdd === true;
+    const amendmentCount = typeof parsed.amendmentCount === "number" && parsed.amendmentCount > 0 ? parsed.amendmentCount : 0;
     const immutableTests = Array.isArray(parsed.immutableTests)
       ? parsed.immutableTests.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
       : [];
-    return { mode: "openspec", change: parsed.change.trim(), reason: "", specFrozen, immutableTests };
+    return { mode: "openspec", change: parsed.change.trim(), reason: "", specFrozen, strictTdd, ...(amendmentCount ? { amendmentCount } : {}), immutableTests };
   }
   return null;
 }

@@ -17,8 +17,10 @@ import {
   inspectWorktreeFast,
   isPluginBypassed,
   isProviderCoolingDown,
+  leaseScopesOverlap,
   loadProfiles,
   maxConcurrentWriters,
+  normalizeLeaseScope,
   paseoHome,
   profilePair,
   readTaskGuard,
@@ -38,6 +40,7 @@ export interface ClassifiedAgentIntent {
   isOrchestrator: boolean;
   managed: boolean;
   providerPair: string | null;
+  writeScope: string[];
 }
 
 export interface AdmissionIntent {
@@ -49,6 +52,7 @@ export interface AdmissionIntent {
   parentAgentId?: string | null;
   title?: string | null;
   via?: string | null;
+  writeScope?: string[];
 }
 
 export interface AdmissionWarning {
@@ -181,7 +185,8 @@ export function classifyCreateIntent(
     modeId: cfg.modeId,
   });
 
-  return { role, access, isOrchestrator, managed, providerPair: resolvedPair };
+  const writeScope = normalizeLeaseScope(metaControl?.writeScope);
+  return { role, access, isOrchestrator, managed, providerPair: resolvedPair, writeScope };
 }
 
 export function checkAdmission(
@@ -221,14 +226,32 @@ export function checkAdmission(
       const managedConflict =
         managedTarget || isManagedProvenance(intent) || activeWriters.some((a) => isManagedProvenance(a));
       if (managedConflict) {
-        const conflicting = activeWriters.find((a) => isManagedProvenance(a)) || activeWriters[0];
-        emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
-        throw new PolicyError(
-          "worktree_concurrency_conflict",
-          `[pipeline-control] Writer agent ${desc(conflicting)} is already running in ${wt.wtRoot}. Single-writer invariant: wait for commit or isolate parallel slices via \`slice_dispatch\`.`,
-        );
-      }
-      if (options.warnOnOrdinaryOverlap) {
+        // ADR-0019: Allow managed same-worktree concurrency when incoming and ALL active writers declare disjoint writeScope leases.
+        const incomingScope = normalizeLeaseScope(intent.writeScope);
+        const allLeased =
+          incomingScope.length > 0 &&
+          activeWriters.every((a) => Array.isArray(a.writeScope) && a.writeScope.length > 0);
+        if (allLeased) {
+          const conflict = activeWriters.find((a) => leaseScopesOverlap(incomingScope, a.writeScope!).length > 0);
+          if (!conflict) {
+            emitTelemetry({ event: "tool_guard", action: "allow", reasonCode: "same_worktree_lease_admitted", cwd, scopeCount: incomingScope.length, activeLeases: activeWriters.length });
+          } else {
+            const hits = leaseScopesOverlap(incomingScope, conflict.writeScope!).slice(0, 4).join(", ");
+            emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
+            throw new PolicyError(
+              "worktree_concurrency_conflict",
+              `[pipeline-control] File-lease overlap with active writer ${desc(conflict)} in ${wt.wtRoot} (${hits}). Choose a disjoint writeScope or wait for completion.`,
+            );
+          }
+        } else {
+          const conflicting = activeWriters.find((a) => isManagedProvenance(a)) || activeWriters[0];
+          emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
+          throw new PolicyError(
+            "worktree_concurrency_conflict",
+            `[pipeline-control] Writer agent ${desc(conflicting)} is already running in ${wt.wtRoot}. Declare disjoint metadata["pipeline.control"].writeScope leases for same-worktree concurrency (writers must not commit), wait for completion, or isolate via \`slice_dispatch\`.`,
+          );
+        }
+      } else if (options.warnOnOrdinaryOverlap) {
         const peerList = activeWriters.map((a) => desc(a)).join(", ");
         warning = {
           worktree: wt.wtRoot,
@@ -350,6 +373,7 @@ export function evaluateAgentCreateBefore(
         repoRoot: wt?.primaryRoot ?? null,
         wtRoot: wt?.wtRoot ?? null,
         branch: wt?.branch ?? null,
+        ...(intent.writeScope.length ? { writeScope: intent.writeScope } : {}),
       },
     };
 
@@ -387,8 +411,13 @@ export function evaluateAgentOpenBefore(
 
     if (isWorker) {
       if (!request.capabilities.appendSystemPrompt) return undefined;
-      const scopeHint = scopes.length ? `Frozen Write scope: ${scopes.join(", ")}.` : "Stay strictly inside this linked slice worktree.";
-      const reminder = `[pipeline-control] Slice worker guardrails: ${scopeHint} Out-of-scope edits are rejected at slice_land diff-scope audit. Never spawn nested child agents or merge to main.`;
+      const leaseScopes = normalizeLeaseScope((request.metadata?.["pipeline.control"] as Record<string, unknown> | undefined)?.writeScope);
+      const scopeHint = scopes.length
+        ? `Frozen Write scope: ${scopes.join(", ")}.`
+        : leaseScopes.length
+          ? `Shared-worktree file lease: ${leaseScopes.join(", ")}. Do NOT run git commit/reset/checkout; edit leased files only and let the parent coordinator commit.`
+          : "Stay strictly inside this linked slice worktree.";
+      const reminder = `[pipeline-control] Worker guardrails: ${scopeHint} Out-of-scope edits are rejected. Never spawn nested child agents or merge to main.`;
       return {
         ...request,
         appendSystemPrompt: [...(request.appendSystemPrompt ?? []), reminder],

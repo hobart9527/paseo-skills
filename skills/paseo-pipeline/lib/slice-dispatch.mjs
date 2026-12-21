@@ -9,7 +9,7 @@ import { loadRepoMap, summarizeScopeSymbols, summarizeImportedSignatures, extrac
 import { ensureLocalWorkspace, dispatchPaseoAgent, archiveLocalWorkspaceForPath } from './paseo.mjs';
 import { loadHarnessConfig, matchHarnessDomains } from './harness-config.mjs';
 import { isTestPath, isDocPath, filterDirtyPorcelain } from './paths.mjs';
-import { findOpenSpecChange, validateOpenSpecChange, readOpenSpecContract, readChangeBinding, writeChangeBinding, checkContractStructure, markTaskCompleted, parseTier2Tasks, computeSpecHash, checkSpecIntegrity, scanScenarios, readProjectConstitution } from './openspec.mjs';
+import { findOpenSpecChange, validateOpenSpecChange, readOpenSpecContract, readChangeBinding, writeChangeBinding, checkContractStructure, markTaskCompleted, parseTier2Tasks, computeSpecHash, checkSpecIntegrity, scanScenarios, readProjectConstitution, isStrictTddEnabled } from './openspec.mjs';
 
 const VALID_ROLES = new Set([...IMPLEMENTER_ROLES, 'ceshi']);
 const VALID_SLUG = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
@@ -173,15 +173,16 @@ export function dispatchSlice({
   }
   const boundOpenSpec = parentBinding?.mode === 'openspec' && (!openSpec || parentBinding.change === openSpec.name) ? parentBinding : null;
   const boundImmutableTests = Array.isArray(boundOpenSpec?.immutableTests) ? boundOpenSpec.immutableTests : [];
+  const strictTdd = Boolean(boundOpenSpec && isStrictTddEnabled(openSpec?.dir, boundOpenSpec));
   if (boundOpenSpec && chosenRole !== 'ceshi') {
-    if (boundImmutableTests.length === 0) {
+    if (strictTdd && boundImmutableTests.length === 0) {
       if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'red_oracle_required', reasonCode: 'RED_ORACLE_REQUIRED', role: chosenRole, tier: '2', ok: false, stage: 'openspec', change: boundOpenSpec.change, cwd: originRoot });
       return {
         ok: false,
         code: 48,
         stage: 'openspec',
         reasonCode: 'RED_ORACLE_REQUIRED',
-        error: `RED_ORACLE_REQUIRED: bound Tier 2-Spec change "${boundOpenSpec.change}" has no landed ceshi Red acceptance tests yet. Dispatch a role="ceshi" test-only slice first.`,
+        error: `RED_ORACLE_REQUIRED: strict-tdd change "${boundOpenSpec.change}" has no landed ceshi Red acceptance tests yet. Dispatch a role="ceshi" test-only slice first.`,
       };
     }
     const overlappingImmutable = scopes.filter((s) => boundImmutableTests.some((t) => pathsOverlap(s, t)));
@@ -467,7 +468,7 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
       const specHash = currentBaseBinding?.mode === 'openspec' && currentBaseBinding.change === bindingChange && currentBaseBinding.specHash
         ? currentBaseBinding.specHash
         : computeSpecHash(path.join(targetBase, 'openspec', 'changes', bindingChange));
-      writeChangeBinding(gitDirOf(targetBase), { mode: 'openspec', change: bindingChange, specHash, immutableTests });
+      writeChangeBinding(gitDirOf(targetBase), { mode: 'openspec', change: bindingChange, specHash, immutableTests, strictTdd: baseBinding?.strictTdd === true, amendmentCount: baseBinding?.amendmentCount || 0 });
     }
     const updatedBaseBinding = readChangeBinding(gitDirOf(targetBase));
     const immutableTaskOverlaps = [];

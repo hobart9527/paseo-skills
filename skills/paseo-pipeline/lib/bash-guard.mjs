@@ -10,6 +10,7 @@ const DESTRUCTIVE_GIT_RE = /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&
 const ORCHESTRATOR_DESTRUCTIVE_GIT_RE = /\bgit\s+(?:reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|apply\b)/;
 const INLINE_MUTATE_RE = /(?:^|[;&|(\s])(?:perl\s+-[^\s]*i\b|truncate(?:\s|$)|patch(?:\s|$))/;
 const WORKER_BLOCKED_GIT_RE = /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|apply\b|checkout\s+--|restore\b)/;
+const SHARED_LEASE_BLOCKED_GIT_RE = /\bgit\s+(?:commit\b|reset\b|rebase\b|checkout\s+--|clean\b|restore\b)/;
 const WORKER_INLINE_MUTATE_RE = /(?:^|[;&|(\s])(?:patch(?:\s|$)|perl\s+-[^\s]*i\b|truncate(?:\s|$))/;
 const MUT_CMD_RE = /(?:^|[;&|(\s])(?:sed\s+-[^\s]*i\b|perl\s+-[^\s]*i\b|tee\b|rm\b|mv\b|cp\b|truncate\b|patch\b|git\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|commit\b|add\b|apply\b|checkout\s+--|restore\b))/;
 const PASEO_POLL_RE = /\bpaseo\b|\bget_agent_status\b|\bget_agent_activity\b|\.paseo\/(?:agents|worktrees)\b|\bagent\b/i;
@@ -229,12 +230,13 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
   const unquoted = stripQuotedArgs(command);
   const hasRedir = /(?:^|[^0-9&])>{1,2}\s*(?!\/dev\/null\b|&\d)/.test(unquoted);
   const hasMutCmd = MUT_CMD_RE.test(unquoted);
-  if (!hasRedir && !hasMutCmd) return null;
+  const hasSharedGit = SHARED_LEASE_BLOCKED_GIT_RE.test(unquoted);
+  if (!hasRedir && !hasMutCmd && !hasSharedGit) return null;
 
   const info = hookCwd ? inspectWorktreeAt(hookCwd) : null;
   const guard = info?.isLinked ? readTaskGuard(info.gitDir) : null;
   const binding = info?.isLinked && !guard ? readJsonObject(path.join(info.gitDir, 'paseo-change-binding.json')) : null;
-  const isBoundSpecOrchestrator = Boolean(!guard && binding?.mode === 'openspec');
+  const isBoundSpecOrchestrator = Boolean(!guard && binding?.mode === 'openspec' && binding?.strictTdd === true);
   const agentRole = detectPipelineAgentRole([primaryRootFromGitDir(info?.gitDir), hookCwd, info?.wtRoot]);
   const roRole = agentRole === 'anchasi' || agentRole === 'chanpin' ? agentRole : null;
   if (!roRole && agentRole !== 'hanlin' && !guard && !isBoundSpecOrchestrator) return null;
@@ -254,6 +256,9 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
   }
   if (guard && (WORKER_BLOCKED_GIT_RE.test(unquoted) || WORKER_INLINE_MUTATE_RE.test(unquoted))) {
     return { reasonCode: 'task_destructive_git', reason: `[tool-guard] Guarded task worker (${guard.taskId || 'task'}) cannot run destructive git or inline-mutating shell commands (patch/perl -i/truncate/git push/apply/checkout --/restore/reset/clean).` };
+  }
+  if (guard?.sharedWorktree === true && SHARED_LEASE_BLOCKED_GIT_RE.test(unquoted)) {
+    return { reasonCode: 'shared_worktree_git_mutation', reason: `[tool-guard] Shared-worktree file-lease worker (${guard.taskId || 'task'}) cannot run git commit/reset/rebase/checkout/clean/restore; edit leased files only and let the parent coordinator commit.` };
   }
 
   const writeTargets = [...extractRedirTargets(command).map((raw) => ({ raw, op: 'redir' }))];

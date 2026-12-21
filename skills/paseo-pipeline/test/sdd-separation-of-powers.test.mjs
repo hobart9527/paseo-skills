@@ -325,9 +325,9 @@ test('SCEN-SOP-03: implementers blocked before Red oracle, locked out of immutab
   writeSpecChange(featWt, 'sop-lock');
   git(featWt, 'add', 'openspec');
   git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-lock');
-  assert.equal(runCli(featWt, ['bind-change', 'sop-lock', '--json']).status, 0);
+  assert.equal(runCli(featWt, ['bind-change', 'sop-lock', '--strict-tdd', '--json']).status, 0);
 
-  // Before Red tests land, gongbu MUST fail code 48 RED_ORACLE_REQUIRED
+  // Under --strict-tdd, before Red tests land, gongbu MUST fail code 48 RED_ORACLE_REQUIRED
   const preRed = dispatchSlice({
     slug: 'impl-early', goal: 'implement before red', scope: ['src/calc.mjs'],
     role: 'gongbu', task: 'T-01', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
@@ -543,9 +543,9 @@ test('SCEN-SOP-05: orchestrator direct edits outside openspec/ denied on bound f
   writeSpecChange(featWt, 'sop-guard');
   git(featWt, 'add', 'openspec');
   git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-guard');
-  assert.equal(runCli(featWt, ['bind-change', 'sop-guard', '--json']).status, 0);
+  assert.equal(runCli(featWt, ['bind-change', 'sop-guard', '--strict-tdd', '--json']).status, 0);
 
-  // Write tool targeting src/ outside openspec/ -> denied with orchestrator_direct_code_edit
+  // Write tool targeting src/ outside openspec/ -> denied with orchestrator_direct_code_edit under --strict-tdd
   const denyWrite = runHook({
     tool_name: 'Write',
     cwd: featWt,

@@ -68,7 +68,7 @@ test('SCEN-P0-02 Bash assessment blocks guarded worker patch/perl/truncate/git a
 });
 
 test('SCEN-P0-03 bound orchestrator allows legitimate git/handoff/spec/outside operations but blocks direct src and test edits', (t) => {
-  const r = repo(t); fs.writeFileSync(path.join(r.gitDir, 'paseo-change-binding.json'), JSON.stringify({ mode: 'openspec', change: 'bound' }));
+  const r = repo(t); fs.writeFileSync(path.join(r.gitDir, 'paseo-change-binding.json'), JSON.stringify({ mode: 'openspec', change: 'bound', strictTdd: true }));
   const metaHome = fs.mkdtempSync(path.join(os.tmpdir(), 'p0-orchestrator-')); t.after(() => fs.rmSync(metaHome, { recursive: true, force: true }));
   const enc = r.wt.replace(/^\/+/, '').replaceAll('/', '-'); fs.mkdirSync(path.join(metaHome, 'agents', enc), { recursive: true }); fs.writeFileSync(path.join(metaHome, 'agents', enc, 'orch.json'), JSON.stringify({ id: 'orch', title: '[Pipeline] shangshu', labels: { 'pipeline.role': 'shangshu' } }));
   for (const command of ['git push origin feature', 'echo x > handoff-progress.md', 'git restore openspec/changes/foo/tasks.md', `echo x > ${path.join(r.dir, 'outside.txt')}`]) {

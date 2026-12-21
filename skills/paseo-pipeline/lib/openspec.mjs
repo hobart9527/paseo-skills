@@ -30,11 +30,15 @@ export function readChangeBinding(gitDir) {
       if (!change) return null;
       const specHash = typeof parsed.specHash === 'string' && parsed.specHash.trim() ? parsed.specHash.trim() : null;
       const immutableTests = normalizePathList(parsed.immutableTests);
+      const strictTdd = parsed.strictTdd === true;
+      const amendmentCount = Number.isInteger(parsed.amendmentCount) && parsed.amendmentCount > 0 ? parsed.amendmentCount : 0;
       return {
         mode: 'openspec',
         change,
         ...(specHash ? { specHash } : {}),
         immutableTests,
+        ...(strictTdd ? { strictTdd: true } : {}),
+        ...(amendmentCount ? { amendmentCount } : {}),
         ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {}),
       };
     }
@@ -52,11 +56,15 @@ export function writeChangeBinding(gitDir, binding) {
     const change = cleanChangeName(binding?.change);
     if (!change) return null;
     const specHash = typeof binding?.specHash === 'string' && binding.specHash.trim() ? binding.specHash.trim() : null;
+    const strictTdd = binding?.strictTdd === true;
+    const amendmentCount = Number.isInteger(binding?.amendmentCount) && binding.amendmentCount > 0 ? binding.amendmentCount : 0;
     entry = {
       mode: 'openspec',
       change,
       ...(specHash ? { specHash } : {}),
       immutableTests: normalizePathList(binding?.immutableTests),
+      ...(strictTdd ? { strictTdd: true } : {}),
+      ...(amendmentCount ? { amendmentCount } : {}),
     };
   }
   fs.mkdirSync(gitDir, { recursive: true });
@@ -126,6 +134,74 @@ export function findPreExistingNonSpecChanges({ cwd, base } = {}) {
     if (res.status === 0) add(res.stdout);
   }
   return [...files].sort();
+}
+
+export function isStrictTddEnabled(dir, binding = null) {
+  if (binding?.strictTdd === true) return true;
+  if (!dir) return false;
+  try {
+    const raw = fs.readFileSync(path.join(dir, '.openspec.yaml'), 'utf8');
+    return /^\s*strict_tdd\s*:\s*true\s*$/im.test(raw);
+  } catch { return false; }
+}
+
+const MAX_AMENDMENTS_BEFORE_SPLIT = 2;
+
+export function amendChange({ cwd = process.cwd(), dir, binding = null, reason = '' } = {}) {
+  const cleanReason = String(reason || '').replace(/\s+/g, ' ').trim();
+  if (cleanReason.length < 10) {
+    return { ok: false, code: 2, error: 'amend-change requires --reason with at least 10 characters explaining the same-target adjustment.' };
+  }
+  if (!dir || !fs.existsSync(dir)) {
+    return { ok: false, code: 2, error: `OpenSpec change directory not found: ${dir || ''}` };
+  }
+  const changeName = path.basename(dir);
+  const gitDir = gitDirOf(cwd);
+  const existing = binding || readChangeBinding(gitDir);
+  if (!existing || existing.mode !== 'openspec' || existing.change !== changeName) {
+    return { ok: false, code: 2, error: `Change "${changeName}" is not bound in ${cwd}; run bind-change ${changeName} first.` };
+  }
+  const proposalPath = path.join(dir, 'proposal.md');
+  const today = new Date().toISOString().slice(0, 10);
+  const bullet = `- ${today}: ${cleanReason}`;
+  if (fs.existsSync(proposalPath)) {
+    const raw = fs.readFileSync(proposalPath, 'utf8').replace(/\r\n/g, '\n');
+    const lines = raw.split('\n');
+    const idx = lines.findIndex((l) => /^##\s+Amendments\b/i.test(l));
+    if (idx >= 0) {
+      let end = idx + 1;
+      while (end < lines.length && !/^##\s+/.test(lines[end])) end += 1;
+      while (end > idx + 1 && !lines[end - 1].trim()) end -= 1;
+      lines.splice(end, 0, bullet);
+      fs.writeFileSync(proposalPath, `${lines.join('\n').replace(/\n+$/, '')}\n`, 'utf8');
+    } else {
+      fs.writeFileSync(proposalPath, `${raw.trimEnd()}\n\n## Amendments\n\n${bullet}\n`, 'utf8');
+    }
+  } else {
+    fs.writeFileSync(proposalPath, `# Proposal: ${changeName}\n\n## Amendments\n\n${bullet}\n`, 'utf8');
+  }
+  const specHash = computeSpecHash(dir);
+  const amendmentCount = (Number.isInteger(existing.amendmentCount) ? existing.amendmentCount : 0) + 1;
+  const bindingPath = writeChangeBinding(gitDir, {
+    mode: 'openspec',
+    change: changeName,
+    specHash,
+    immutableTests: existing.immutableTests || [],
+    strictTdd: existing.strictTdd === true,
+    amendmentCount,
+  });
+  const warned = amendmentCount > MAX_AMENDMENTS_BEFORE_SPLIT;
+  emitTelemetry({ event: 'spec_amended', verdict: warned ? 'split_recommended' : 'amended', ok: true, cwd, change: changeName, amendmentCount });
+  return {
+    ok: true,
+    change: changeName,
+    proposalPath,
+    bindingPath,
+    specHash,
+    amendmentCount,
+    warned,
+    ...(warned ? { warning: `Change "${changeName}" has ${amendmentCount} amendments (>${MAX_AMENDMENTS_BEFORE_SPLIT}); ship this minimal closed loop to main and open a new Change for further scope.` } : {}),
+  };
 }
 
 export function clearChangeBinding(gitDir) {
@@ -407,24 +483,16 @@ export function checkContractStructure({ dir, repoRoot = null, binding = null, r
         errors.push({ code: 'ERR_IMMUTABLE_TEST_IN_SCOPE', scenarios: t.scenarios, message: `task ${t.id} Write scope overlaps locked immutable Red test(s): ${overlaps.join(', ')}` });
       }
     }
-    // Tier 2: single-slice sizing (hard fail unless explicit Scope-reason >= 15 chars)
+    // Tier 2 (ADR-0019): soft sizing advisories (stop forcing artificial micro-slicing).
     const hasReason = String(t.scopeReason || '').trim().length >= MIN_SCOPE_REASON_CHARS;
     if (src.length > 5) {
-      if (hasReason) {
-        advisories.push(`ADVISORY_TASK_WIDE_OVERRIDE: task ${t.id} writes ${src.length} source files (>5) with Scope-reason`);
-        emitTelemetry({ event: 'contract_scope_override', verdict: 'task_wide', ok: true, cwd: root, change: changeName, task: t.id, count: src.length });
-      } else {
-        errors.push({ code: 'ERR_TASK_WIDE', scenarios: t.scenarios, message: `task ${t.id} writes ${src.length} source files (>5); split into vertical micro-slices or add Scope-reason: (>=${MIN_SCOPE_REASON_CHARS} chars)` });
-      }
+      advisories.push(`ADVISORY_TASK_WIDE${hasReason ? '_OVERRIDE' : ''}: task ${t.id} writes ${src.length} source files (>5)${hasReason ? ' with Scope-reason' : '; verify cohesion or split vertically if subsystems are independent'}`);
+      emitTelemetry({ event: 'contract_scope_override', verdict: 'task_wide', ok: true, cwd: root, change: changeName, task: t.id, count: src.length });
     }
     const monoliths = src.filter((s) => countFileLines(root, s) > MONOLITH_FILE_LINES);
     if (monoliths.length >= 2) {
-      if (hasReason) {
-        advisories.push(`ADVISORY_MONOLITH_OVERRIDE: task ${t.id} bundles ${monoliths.length} monolith files (${monoliths.join(', ')}) with Scope-reason`);
-        emitTelemetry({ event: 'contract_scope_override', verdict: 'monolith_bundle', ok: true, cwd: root, change: changeName, task: t.id, count: monoliths.length });
-      } else {
-        errors.push({ code: 'ERR_MONOLITH_BUNDLE', scenarios: t.scenarios, message: `task ${t.id} bundles ${monoliths.length} monolith files (>${MONOLITH_FILE_LINES} LOC): ${monoliths.join(', ')}; split one monolith per task or add Scope-reason: (>=${MIN_SCOPE_REASON_CHARS} chars)` });
-      }
+      advisories.push(`ADVISORY_MONOLITH_BUNDLE${hasReason ? '_OVERRIDE' : ''}: task ${t.id} bundles ${monoliths.length} monolith files (>${MONOLITH_FILE_LINES} LOC): ${monoliths.join(', ')}${hasReason ? ' with Scope-reason' : ''}`);
+      emitTelemetry({ event: 'contract_scope_override', verdict: 'monolith_bundle', ok: true, cwd: root, change: changeName, task: t.id, count: monoliths.length });
     }
   }
   // Tier 3: change-level total size (strong advisory + telemetry)
