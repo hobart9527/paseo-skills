@@ -17,6 +17,8 @@ export interface TrackedAgentRecord {
   role: string | null;
   access: AgentAccess;
   isOrchestrator: boolean;
+  /** Explicit Pipeline provenance; absent on legacy records. */
+  managed?: boolean;
   providerPair: string | null;
   title: string | null;
   sliceKey: string | null;

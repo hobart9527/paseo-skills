@@ -9,7 +9,12 @@ import {
   isPluginBypassed,
   resolveProviderPair,
 } from "./server/config";
-import { checkAdmission, evaluateAgentCreateBefore, evaluateAgentOpenBefore } from "./server/guards";
+import {
+  checkAdmission,
+  evaluateAgentCreateBefore,
+  evaluateAgentOpenBefore,
+  managedFromControlMeta,
+} from "./server/guards";
 import { MergeTrain, notifyParentQueued } from "./server/merge-train";
 import { ControlStateStore, type AgentAccess } from "./server/state";
 import { createPipelineTools } from "./server/tools";
@@ -25,6 +30,7 @@ function recordTrackedAgent(agent: PluginHookAgent, store: ControlStateStore): v
   const role = typeof ctrl?.role === "string" ? ctrl.role.trim().toLowerCase() || null : null;
   const title = typeof agent.title === "string" ? agent.title : "";
   const isOrchestrator = ctrl?.isOrchestrator === true || role === "shangshu" || ORCHESTRATOR_TITLE_RE.test(title);
+  const managed = managedFromControlMeta(ctrl, title);
   const access: AgentAccess = isOrchestrator
     ? "reader"
     : ctrl?.access === "reviewer" || ctrl?.access === "reader" || ctrl?.access === "writer"
@@ -47,6 +53,7 @@ function recordTrackedAgent(agent: PluginHookAgent, store: ControlStateStore): v
     role,
     access,
     isOrchestrator,
+    managed,
     providerPair,
     title: agent.title,
     sliceKey: typeof ctrl?.sliceKey === "string" ? ctrl.sliceKey : null,
@@ -77,10 +84,21 @@ export default function contribute(server: PluginServerContext) {
       lastPaseo = ctx.paseo;
       if (!isPluginBypassed() && request.purpose === "interactive") {
         const tracked = store.getAgent(request.agentId);
-        const meta = request.metadata?.["pipeline.control"] as Partial<{ access: AgentAccess; isOrchestrator: boolean }> | undefined;
-        if (tracked || meta) checkAdmission(request.cwd, tracked ?? {
-          access: meta?.access ?? "writer", isOrchestrator: meta?.isOrchestrator === true,
-        }, store, request.agentId);
+        const meta = request.metadata?.["pipeline.control"] as
+          | Partial<{ access: AgentAccess; isOrchestrator: boolean; role: string | null; sliceKey: string | null }>
+          | undefined;
+        if (tracked || meta) {
+          const intent = tracked ?? {
+            access: meta?.access ?? "writer",
+            isOrchestrator: meta?.isOrchestrator === true,
+            role: typeof meta?.role === "string" ? meta.role : null,
+            sliceKey: typeof meta?.sliceKey === "string" ? meta.sliceKey : null,
+            managed:
+              managedFromControlMeta(meta as Record<string, unknown> | undefined, request.title) ||
+              Boolean(request.labels?.["pipeline.slice"] || request.labels?.["pipeline.role"]),
+          };
+          checkAdmission(request.cwd, intent, store, request.agentId);
+        }
       }
       return evaluateAgentOpenBefore(request, tools);
     }),
@@ -113,16 +131,30 @@ export default function contribute(server: PluginServerContext) {
       lastPaseo = ctx.paseo;
       if (isPluginBypassed()) return;
       // Warm sessions skip open.before. turn.before is notification-only: interrupt
-      // the conflicting newcomer and retain its lock until termination is confirmed.
+      // conflicting managed/review newcomers (retaining the lock until stop is confirmed),
+      // and warn once without blocking when ordinary writers merely share a worktree.
       recordTrackedAgent(agent, store);
       const rec = store.getAgent(agent.id)!;
+      let warning: Awaited<ReturnType<typeof checkAdmission>> = null;
       try {
-        checkAdmission(agent.cwd, rec, store, agent.id);
+        warning = checkAdmission(agent.cwd, rec, store, agent.id, { warnOnOrdinaryOverlap: true });
       } catch (error) {
         const stopped = await stopAndConfirm(rec, store, ctx.paseo);
         const message = `[pipeline-control] Turn conflict ${agent.id}: ${String(error)}. ${stopped ? "Stopped" : "Stop unconfirmed; lock retained"}.`;
         await notifyParentQueued(ctx.paseo, agent.parentAgentId, message);
-        await server.notifications.send({ title: "Pipeline turn conflict", body: message });
+        try {
+          await server.notifications.send({ title: "Pipeline turn conflict", body: message });
+        } catch (notifyErr) {
+          console.error("[pipeline-control] conflict notification failed:", notifyErr);
+        }
+        return;
+      }
+      if (warning) {
+        try {
+          await server.notifications.send({ title: "Shared worktree warning", body: warning.message });
+        } catch (notifyErr) {
+          console.error("[pipeline-control] ordinary overlap notification failed:", notifyErr);
+        }
       }
     }),
   );

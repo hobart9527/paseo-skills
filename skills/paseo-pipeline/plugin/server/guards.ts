@@ -27,6 +27,7 @@ import {
   roleForProfile,
 } from "./config";
 import type { AgentAccess, ControlStateStore } from "./state";
+import type { WorktreeInspection } from "./config";
 
 const STRICT_READ_ONLY_MODES = new Set(["plan", "read-only"]);
 const WRITE_MODES = new Set(["auto", "accept-edits", "acceptedits", "bypasspermissions", "full-access"]);
@@ -35,7 +36,57 @@ export interface ClassifiedAgentIntent {
   role: string | null;
   access: AgentAccess;
   isOrchestrator: boolean;
+  managed: boolean;
   providerPair: string | null;
+}
+
+export interface AdmissionIntent {
+  access: AgentAccess;
+  isOrchestrator: boolean;
+  managed?: boolean;
+  role?: string | null;
+  sliceKey?: string | null;
+  parentAgentId?: string | null;
+  title?: string | null;
+}
+
+export interface AdmissionWarning {
+  worktree: string;
+  peers: Array<{ agentId: string; title: string | null }>;
+  message: string;
+}
+
+export interface AdmissionOptions {
+  warnOnOrdinaryOverlap?: boolean;
+}
+
+const PIPELINE_TITLE_ROLE_RE = /^\[(?:Pipeline|Slice)\]\s+([a-z]+)\b/i;
+
+export function managedFromControlMeta(
+  meta: Record<string, unknown> | null | undefined,
+  title?: string | null,
+): boolean {
+  const titleManaged = Boolean(title && PIPELINE_TITLE_ROLE_RE.test(title));
+  if (!meta) return titleManaged;
+  if (typeof meta.managed === "boolean") return meta.managed || titleManaged;
+  const role = typeof meta.role === "string" && meta.role.trim() ? meta.role.trim().toLowerCase() : null;
+  const sliceKey = typeof meta.sliceKey === "string" && meta.sliceKey.trim() ? meta.sliceKey.trim() : null;
+  return Boolean(role || sliceKey || meta.via === "slice_dispatch" || titleManaged);
+}
+
+// Explicit provenance wins; legacy records without it fall back to assignment signals.
+export function isManagedProvenance(
+  rec: Pick<AdmissionIntent, "managed" | "role" | "sliceKey" | "parentAgentId" | "title">,
+): boolean {
+  if (typeof rec.managed === "boolean") return rec.managed;
+  const role = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim().toLowerCase() : null;
+  const sliceKey = typeof rec.sliceKey === "string" && rec.sliceKey.trim() ? rec.sliceKey.trim() : null;
+  const titleManaged = Boolean(rec.title && PIPELINE_TITLE_ROLE_RE.test(rec.title));
+  return Boolean(role || sliceKey || rec.parentAgentId || titleManaged);
+}
+
+function isManagedTargetWorktree(wt: WorktreeInspection | null, guard: unknown): boolean {
+  return Boolean(guard) || Boolean(wt && wt.isLinked && TASK_BRANCH_RE.test(wt.branch || ""));
 }
 
 export function classifyCreateIntent(
@@ -54,8 +105,9 @@ export function classifyCreateIntent(
 
   const metaRole = typeof metaControl?.role === "string" ? metaControl.role.trim().toLowerCase() : null;
   const title = typeof cfg.title === "string" ? cfg.title.trim() : "";
-  const titleRoleMatch = title.match(/^\[(?:Pipeline|Slice)\]\s+([a-z]+)\b/i);
+  const titleRoleMatch = title.match(PIPELINE_TITLE_ROLE_RE);
   const role = metaRole || titleRoleMatch?.[1]?.toLowerCase() || roleForProfile(matchedProf) || null;
+  const managed = managedFromControlMeta(metaControl, title);
   const resolvedPair = resolveProviderPair(cfg.provider, cfg.model, role, home);
 
   const isOrchestrator =
@@ -83,12 +135,17 @@ export function classifyCreateIntent(
     }
   }
 
-  return { role, access, isOrchestrator, providerPair: resolvedPair };
+  return { role, access, isOrchestrator, managed, providerPair: resolvedPair };
 }
 
 export function checkAdmission(
-  cwd: string, intent: Pick<ClassifiedAgentIntent, "access" | "isOrchestrator">, store: ControlStateStore, self?: string,
-): void {
+  cwd: string,
+  intent: AdmissionIntent,
+  store: ControlStateStore,
+  self?: string,
+  options: AdmissionOptions = {},
+): AdmissionWarning | null {
+  let warning: AdmissionWarning | null = null;
   const wt = inspectWorktreeFast(cwd);
   const guard = wt?.isLinked ? readTaskGuard(wt.gitDir) : null;
   if (wt && guard?.readOnly && guard.taskId?.startsWith("review:")) {
@@ -100,8 +157,10 @@ export function checkAdmission(
   }
   if (wt && (!intent.isOrchestrator || guard?.reviewBranch)) {
     const activeInWt = store.findActiveInWorktree(wt.wtRoot).filter(a => a.agentId !== self);
-    const runningReviewer = activeInWt.find((a) => a.access === "reviewer");
-    const runningWriter = activeInWt.find((a) => a.access === "writer");
+    const activeReviewers = activeInWt.filter((a) => a.access === "reviewer");
+    const activeWriters = activeInWt.filter((a) => a.access === "writer");
+    const runningReviewer = activeReviewers[0] || null;
+    const runningWriter = activeWriters[0] || null;
     const desc = (a: { agentId: string; title: string | null }) =>
       `${a.agentId.slice(0, 8)}${a.title ? ` "${a.title.slice(0, 48)}"` : ""}`;
     if (intent.access === "writer" && runningReviewer) {
@@ -111,12 +170,26 @@ export function checkAdmission(
         `[pipeline-control] Review agent ${desc(runningReviewer)} is running in ${wt.wtRoot}. Wait for review completion before dispatching a writer.`,
       );
     }
-    if (intent.access === "writer" && runningWriter) {
-      emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
-      throw new PolicyError(
-        "worktree_concurrency_conflict",
-        `[pipeline-control] Writer agent ${desc(runningWriter)} is already running in ${wt.wtRoot}. Single-writer invariant: wait for commit or isolate parallel slices via \`slice_dispatch\`.`,
-      );
+    if (intent.access === "writer" && activeWriters.length > 0) {
+      const managedTarget = isManagedTargetWorktree(wt, guard);
+      const managedConflict =
+        managedTarget || isManagedProvenance(intent) || activeWriters.some((a) => isManagedProvenance(a));
+      if (managedConflict) {
+        const conflicting = activeWriters.find((a) => isManagedProvenance(a)) || activeWriters[0];
+        emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
+        throw new PolicyError(
+          "worktree_concurrency_conflict",
+          `[pipeline-control] Writer agent ${desc(conflicting)} is already running in ${wt.wtRoot}. Single-writer invariant: wait for commit or isolate parallel slices via \`slice_dispatch\`.`,
+        );
+      }
+      if (options.warnOnOrdinaryOverlap) {
+        const peerList = activeWriters.map((a) => desc(a)).join(", ");
+        warning = {
+          worktree: wt.wtRoot,
+          peers: activeWriters.map((a) => ({ agentId: a.agentId, title: a.title })),
+          message: `[pipeline-control] Another writer (${peerList}) is active in ${wt.wtRoot}. Concurrent edits in the same shared worktree may conflict; isolate concurrent edits in a separate worktree.`,
+        };
+      }
     }
     if (intent.access === "reviewer" && runningWriter) {
       emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
@@ -127,10 +200,10 @@ export function checkAdmission(
     }
     if (intent.access === "writer" && wt.isLinked && TASK_BRANCH_RE.test(wt.branch || "")) {
       const cap = maxConcurrentWriters();
-      const activeWriters = store.countActiveWritersForRepo(wt.primaryRoot).filter(a => a.agentId !== self);
-      if (activeWriters.length >= cap) {
+      const repoWriters = store.countActiveWritersForRepo(wt.primaryRoot).filter(a => a.agentId !== self);
+      if (repoWriters.length >= cap) {
         emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "max_concurrent_writers", cwd });
-        const runningDesc = activeWriters.map((a) => `${a.branch || a.agentId.slice(0, 8)}`).join(", ");
+        const runningDesc = repoWriters.map((a) => `${a.branch || a.agentId.slice(0, 8)}`).join(", ");
         throw new PolicyError(
           "max_concurrent_writers",
           `[pipeline-control] Per-repo concurrent writer cap (${cap}) reached for ${wt.primaryRoot} (active: ${runningDesc}). Wait for an active slice to finish before dispatching another writer.`,
@@ -155,6 +228,7 @@ export function checkAdmission(
       }
     }
   }
+  return warning;
 }
 
 export function evaluateAgentCreateBefore(
@@ -217,6 +291,7 @@ export function evaluateAgentCreateBefore(
         role: intent.role,
         access: intent.access,
         isOrchestrator: intent.isOrchestrator,
+        managed: intent.managed,
         repoRoot: wt?.primaryRoot ?? null,
         wtRoot: wt?.wtRoot ?? null,
         branch: wt?.branch ?? null,
