@@ -31,7 +31,7 @@
   - Verify with: node --test skills/paseo-pipeline/test/wave-b-context-verify.test.mjs skills/paseo-pipeline/test/sdd-separation-of-powers.test.mjs
   - Scenarios: SCEN-P0-06, SCEN-P0-07
 
-- [ ] 2.2 T-04 Unblock multi-slice `ceshi` Red oracle × `land-slice` deadlock, read `dispatchSlice` context from `baseWt`, and stop unbound `ceshi` from forging `paseo-change-binding.json`
+- [x] 2.2 T-04 Unblock multi-slice `ceshi` Red oracle × `land-slice` deadlock, read `dispatchSlice` context from `baseWt`, and stop unbound `ceshi` from forging `paseo-change-binding.json`
   - Depends on: T-03
   - Write scope: skills/paseo-pipeline/lib/slice-dispatch.mjs, skills/paseo-pipeline/lib/merge-ops.mjs
   - Entry: `skills/paseo-pipeline/lib/slice-dispatch.mjs`
