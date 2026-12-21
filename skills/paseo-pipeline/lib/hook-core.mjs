@@ -42,7 +42,13 @@ export function isPathWithinScopes(relPath, scopes) {
     const s = normalizeRelPath(raw);
     if (!s) return false;
     if (s.includes('*')) {
-      const esc = s.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*');
+      const esc = s
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*\//g, '\u0001')
+        .replace(/\*\*/g, '\u0000')
+        .replace(/\*/g, '[^/]*')
+        .replace(/\u0001/g, '(?:.*/)?')
+        .replace(/\u0000/g, '.*');
       return new RegExp(`^${esc}(?:/.*)?$`).test(norm);
     }
     return norm === s || norm.startsWith(`${s}/`);
@@ -176,12 +182,26 @@ export function evaluateWriteBoundary({
   if (agentRole === 'hanlin' && rel !== 'openspec' && !rel.startsWith('openspec/')) {
     return { reasonCode: 'hanlin_outside_openspec', reason: `${prefix} Author role (hanlin) may only edit under openspec/; blocked: ${rel}` };
   }
+  const callerWt = typeof callerCwd === 'string' && callerCwd ? inspectWorktreeAt(callerCwd) : null;
+  const callerGuard = callerWt?.isLinked ? readTaskGuard(callerWt.gitDir) : null;
+  if (callerGuard) {
+    const targetAbs = realOr(path.resolve(root, rel));
+    if (!isInside(realOr(callerWt.wtRoot), targetAbs)) {
+      if (callerGuard.readOnly === true) {
+        return { reasonCode: 'readonly_role_write', reason: `${prefix} Read-only guarded workspace (${callerGuard.role || 'observer'}) cannot edit files: ${rel}` };
+      }
+      return {
+        reasonCode: scopeCode,
+        reason: `${prefix} Cross-worktree write ${targetAbs} escapes ${callerGuard.taskId || 'task'} frozen Write scope (${(callerGuard.scopes || []).join(', ')}).`,
+      };
+    }
+  }
   const guard = readTaskGuard(gitDir);
   if (!guard) {
     if (gitDir) {
       const binding = readJsonObject(path.join(gitDir, 'paseo-change-binding.json'));
       const normRel = normalizeRelPath(rel);
-      if (binding?.mode === 'openspec' && normRel && normRel !== 'openspec' && !normRel.startsWith('openspec/')) {
+      if (binding?.mode === 'openspec' && normRel && normRel !== 'openspec' && !normRel.startsWith('openspec/') && normRel !== 'handoff-progress.md') {
         return {
           reasonCode: 'orchestrator_direct_code_edit',
           reason: `${prefix} Orchestrator cannot directly edit non-spec path (${normRel}) on bound Tier 2-Spec feature worktree (${binding.change || 'openspec'}). Dispatch a slice via slice_dispatch (\`ceshi\` for tests, \`gongbu\`/\`gaogong\`/\`jiangzuo\` for implementation).`,
