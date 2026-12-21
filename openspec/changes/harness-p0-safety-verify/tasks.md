@@ -8,7 +8,7 @@
 
 ## 1. Guard & Security Boundaries
 
-- [ ] 1.1 T-01 Fix cross-worktree Write/Edit escape, `**` glob regex, Bash worker escapes, `orchestrator_direct_code_edit` false positives, and hook read-only failover `modeId`
+- [x] 1.1 T-01 Fix cross-worktree Write/Edit escape, `**` glob regex, Bash worker escapes, `orchestrator_direct_code_edit` false positives, and hook read-only failover `modeId`
   - Depends on: none
   - Write scope: skills/paseo-pipeline/lib/hook-core.mjs, skills/paseo-pipeline/hooks/tool-guard-hook.mjs, skills/paseo-pipeline/lib/bash-guard.mjs
   - Entry: `skills/paseo-pipeline/hooks/tool-guard-hook.mjs`
