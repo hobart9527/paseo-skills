@@ -142,23 +142,36 @@ test('SCEN-HH-13 managed peers in either order, guarded worktrees, and warm stop
   await assert.rejects(guarded.create(guarded.make('guarded-new', guarded.worktree)), { code: 'worktree_concurrency_conflict' });
 });
 
+test('SCEN-HH-13 metadata-free interactive reopen rejects against active managed writer', async t => {
+  const f = fixture(t);
+  const managed = f.make('managed-reopen-peer', f.worktree, { title: '[Pipeline] gongbu', metadata: { 'pipeline.control': { role: 'gongbu', sliceKey: 'reopen-slice' } } });
+  await f.seedTracked(managed);
+  const reopened = f.make('ordinary-edit-reopen', f.worktree, { title: 'ordinary edit' });
+  assert.equal(reopened.metadata, undefined);
+  await assert.rejects(f.open(reopened), { code: 'worktree_concurrency_conflict' });
+});
+
 test('SCEN-HH-14 real detached review snapshot excludes writers; reviewers and writers exclude symmetrically', async t => {
   const f = fixture(t);
-  const writer = f.make('review-writer', f.worktree);
+  const writer = f.make('review-writer', f.worktree, { title: 'ordinary edit', metadata: { 'pipeline.control': { access: 'writer' } } });
   await f.seedTracked(writer);
   const reviewer = f.make('reviewer', f.worktree, { title: '[Pipeline] anchasi', provider: 'codex', model: 'gpt-5', metadata: { 'pipeline.control': { role: 'anchasi', access: 'reviewer' } } });
   await assert.rejects(f.create(reviewer), { code: 'worktree_concurrency_conflict' });
+
+  const warmFixture = fixture(t);
+  const warmReviewer = warmFixture.make('warm-reviewer-peer', warmFixture.worktree, { title: '[Pipeline] anchasi', provider: 'codex', model: 'gpt-5', metadata: { 'pipeline.control': { role: 'anchasi', access: 'reviewer' } } });
+  await warmFixture.seedTracked(warmReviewer);
+  const warmWriter = warmFixture.make('ordinary-edit-warm-review-conflict', warmFixture.worktree, { title: 'ordinary edit', metadata: { 'pipeline.control': { access: 'writer' } } });
+  await warmFixture.seedTracked(warmWriter);
+  await warmFixture.hooks['agent.turn.before']({ agent: warmWriter });
+  assert.match(fs.readFileSync(warmFixture.stopLog, 'utf8'), /stop ordinary-edit-warm-review-conflict/);
 
   const reviewLib = await import('../lib/review-record.mjs');
   const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: f.worktree, encoding: 'utf8' }).trim();
   const snapshot = reviewLib.prepareReviewSnapshot(f.worktree, sha);
   try {
-    const writerOnSnapshot = f.make('writer-on-review-snapshot', snapshot, { metadata: { 'pipeline.control': { access: 'writer' } } });
-    const snapshotResult = await f.create(writerOnSnapshot);
-    assert.ok(snapshotResult?.metadata?.['pipeline.control']?.access === 'reviewer' || snapshotResult === undefined, 'snapshot guard must be exercised by actual create hook');
-    await f.hooks['agent.turn.before']({ agent: writerOnSnapshot });
-    await new Promise(resolve => setTimeout(resolve, 50));
-    assert.ok(!fs.existsSync(f.stopLog) || /stop writer-on-review-snapshot/.test(fs.readFileSync(f.stopLog, 'utf8')), 'snapshot writer must be stopped on warm admission');
+    const writerOnSnapshot = f.make('writer-on-review-snapshot', snapshot, { title: 'ordinary edit', metadata: { 'pipeline.control': { access: 'writer' } } });
+    await assert.rejects(f.create(writerOnSnapshot), { code: 'worktree_concurrency_conflict' });
   } finally { reviewLib.releaseReviewSnapshot(snapshot); }
 
   const reverse = fixture(t);
@@ -170,4 +183,25 @@ test('SCEN-HH-14 real detached review snapshot excludes writers; reviewers and w
   await assert.rejects(reverse.open(blockedWriter), { code: 'worktree_concurrency_conflict' });
   await reverse.hooks['agent.turn.before']({ agent: blockedWriter });
   assert.match(fs.readFileSync(reverse.stopLog, 'utf8'), /stop writer-after-review/);
+});
+
+test('SCEN-HH-14 metadata-free interactive reopen rejects against active reviewer and detached snapshot', async t => {
+  const f = fixture(t);
+  const reviewer = f.make('review-reopen-peer', f.worktree, { title: '[Pipeline] anchasi', provider: 'codex', model: 'gpt-5', metadata: { 'pipeline.control': { role: 'anchasi', access: 'reviewer' } } });
+  await f.seedTracked(reviewer);
+  const reopened = f.make('ordinary-edit-review-reopen', f.worktree, { title: 'ordinary edit' });
+  assert.equal(reopened.metadata, undefined);
+  const reviewerReopen = await f.open(reopened).then(() => null, error => error);
+
+  const reviewLib = await import('../lib/review-record.mjs');
+  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: f.worktree, encoding: 'utf8' }).trim();
+  const snapshot = reviewLib.prepareReviewSnapshot(f.worktree, sha);
+  let snapshotReopenError;
+  try {
+    const snapshotReopen = f.make('ordinary-edit-snapshot-reopen', snapshot, { title: 'ordinary edit' });
+    assert.equal(snapshotReopen.metadata, undefined);
+    snapshotReopenError = await f.open(snapshotReopen).then(() => null, error => error);
+  } finally { reviewLib.releaseReviewSnapshot(snapshot); }
+  assert.equal(reviewerReopen?.code, 'worktree_concurrency_conflict', 'active reviewer must reject metadata-free interactive reopen');
+  assert.equal(snapshotReopenError?.code, 'worktree_concurrency_conflict', 'detached review snapshot must reject metadata-free interactive reopen');
 });
