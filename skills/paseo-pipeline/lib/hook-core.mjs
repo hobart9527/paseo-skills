@@ -324,6 +324,8 @@ export function readLatestContextUsage(transcriptPath, maxTailBytes = 48 * 1024)
 
 export const readLatestContextTokens = (transcriptPath, maxTailBytes = 48 * 1024) => readLatestContextUsage(transcriptPath, maxTailBytes).tokens;
 
+const TELEMETRY_MAX_BYTES = 5 * 1024 * 1024;
+
 export function emitTelemetry(record) {
   try {
     if (['0', 'off', 'false'].includes(String(process.env.PIPELINE_TELEMETRY ?? '').trim().toLowerCase())) return;
@@ -338,8 +340,9 @@ export function emitTelemetry(record) {
       const baseDir = wt ? (wt.isLinked ? (primaryRootFromGitDir(wt.gitDir) || wt.wtRoot) : wt.wtRoot) : cwd;
       repo = path.basename(baseDir);
     }
-    const line = JSON.stringify({ ts: Date.now(), ...rest, ...(repo ? { repo } : {}) });
+    const line = JSON.stringify({ ts: Date.now(), source: 'cli-hook', ...rest, ...(repo ? { repo } : {}) });
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    try { if (fs.statSync(file).size >= TELEMETRY_MAX_BYTES) fs.renameSync(file, `${file}.1`); } catch {}
     fs.appendFileSync(file, `${line}\n`, 'utf8');
   } catch {}
 }

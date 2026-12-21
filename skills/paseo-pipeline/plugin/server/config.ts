@@ -148,6 +148,8 @@ export function readJsonObject<T = Record<string, unknown>>(file: string): T | n
   }
 }
 
+const TELEMETRY_MAX_BYTES = 5 * 1024 * 1024;
+
 export function emitTelemetry(record: Record<string, unknown>): void {
   try {
     const flag = String(process.env.PIPELINE_TELEMETRY ?? "").trim().toLowerCase();
@@ -162,6 +164,7 @@ export function emitTelemetry(record: Record<string, unknown>): void {
     }
     const payload = { ts: Date.now(), source: "paseo-plugin", ...rest, ...(repo ? { repo } : {}) };
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    try { if (fs.statSync(file).size >= TELEMETRY_MAX_BYTES) fs.renameSync(file, `${file}.1`); } catch {}
     fs.appendFileSync(file, `${JSON.stringify(payload)}\n`, "utf8");
   } catch {}
 }

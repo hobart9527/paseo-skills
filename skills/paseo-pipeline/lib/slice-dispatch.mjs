@@ -154,6 +154,7 @@ export function dispatchSlice({
   if (changeInfo?.name) {
     const integrity = checkSpecIntegrity({ dir: changeInfo.dir, binding: parentBinding, changeName: changeInfo.name });
     if (!integrity.ok) {
+      if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'spec_drift', reasonCode: 'SPEC_DRIFT', tier: '2', ok: false, stage: 'openspec', change: changeInfo.name, cwd: originRoot });
       return { ok: false, code: 47, stage: 'openspec', reasonCode: 'SPEC_DRIFT', error: integrity.error };
     }
     const validated = validateOpenSpecChange({ cwd: root, name: changeInfo.name });
@@ -174,6 +175,7 @@ export function dispatchSlice({
   const boundImmutableTests = Array.isArray(boundOpenSpec?.immutableTests) ? boundOpenSpec.immutableTests : [];
   if (boundOpenSpec && chosenRole !== 'ceshi') {
     if (boundImmutableTests.length === 0) {
+      if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'red_oracle_required', reasonCode: 'RED_ORACLE_REQUIRED', role: chosenRole, tier: '2', ok: false, stage: 'openspec', change: boundOpenSpec.change, cwd: originRoot });
       return {
         ok: false,
         code: 48,
@@ -184,6 +186,7 @@ export function dispatchSlice({
     }
     const overlappingImmutable = scopes.filter((s) => boundImmutableTests.some((t) => pathsOverlap(s, t)));
     if (overlappingImmutable.length > 0) {
+      if (!dryRun) emitTelemetry({ event: 'slice_dispatch', verdict: 'immutable_test_in_scope', reasonCode: 'IMMUTABLE_TEST_IN_SCOPE', role: chosenRole, tier: '2', ok: false, stage: 'openspec', change: boundOpenSpec.change, cwd: originRoot });
       return {
         ok: false,
         code: 48,
