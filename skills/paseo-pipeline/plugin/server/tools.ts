@@ -342,7 +342,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         parentAgentId: agent.id,
         status: "running",
         autoLand: effectiveAutoLand,
-        verify: input.verify ?? [],
+        verify: input.verify?.length ? input.verify : (Array.isArray(prep.verifyCommands) ? (prep.verifyCommands as string[]) : []),
         createdAt: now,
         updatedAt: now,
       });
@@ -787,6 +787,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           base: s.baseBranch,
           role: s.role,
           status: s.status,
+          worktree: s.worktree,
           agentId: s.agentId,
           autoLand: s.autoLand,
           scopes: s.scopes,

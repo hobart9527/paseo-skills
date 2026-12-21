@@ -3,11 +3,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const TASK_BRANCH_RE = /^(?:task|slice)\/[^/]+/;
-export const ORCHESTRATOR_TITLE_RE = /\b(?:shangshu|orchestrator|coordinator)\b|尚书|协调/i;
+export const TASK_BRANCH_RE = /^(?:task|slice)\/[^/]+/i;
+export const ORCHESTRATOR_TITLE_RE = /\b(?:shangshu|orchestrator|coordinator)\b|尚书|协调|编排/i;
 export const READ_ONLY_AGENT_TITLE_RE = /(?:^|\b)(?:review|tier2-review|r0|final|recon|audit|anchasi|chanpin)(?:\b|$)|审查|评审|复审|复核|签注|按察司|中书|调研/i;
-export const WRITE_AGENT_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch|gongbu|gaogong|jiangzuo|hanlin|ceshi)(?:\b|$)|修复|实现|工部|高工|将作|翰林/i;
-export const REVIEW_TITLE_RE = /(?:review|audit|tier2|r0|final|anchasi|审查|评审|复审|复核|签注|按察)/i;
+export const WRITE_AGENT_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch|repair|slice|gongbu|gaogong|jiangzuo|hanlin|ceshi)(?:\b|$)|修复|实现|重构|开发|切片|工部|高工|将作|翰林|测试/i;
+export const REVIEW_TITLE_RE = /(?:review(?:er)?|audit|tier2-review|r0|final|anchasi|审查|评审|复审|复核|签注|按察)/i;
+
+const BARE_ACCEPT_REASON_RE = /^(?:继续|continue|ok|okay|yes|proceed|go|done|好|好的|可以|行|同意|确认|接受|human[ _-]?accept|accepted|lgtm|approved?)[.。!！\s]*$/i;
+
+export function isValidHumanAcceptReason(reason) {
+  const clean = String(reason || '').replace(/\r?\n+/g, ' ').trim();
+  return clean.length >= 10 && !BARE_ACCEPT_REASON_RE.test(clean);
+}
 
 export function realOr(p) {
   const abs = path.resolve(p);

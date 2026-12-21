@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { runGit, gitDirOf, commonGitDir, resolveCommit, diffNamesZ, repoTopLevel } from './git.mjs';
-import { withDirLock, emitTelemetry, readTaskGuard, writeTaskGuard } from './hook-core.mjs';
+import { withDirLock, emitTelemetry, isValidHumanAcceptReason, readTaskGuard, writeTaskGuard } from './hook-core.mjs';
+export { isValidHumanAcceptReason };
 import { archiveLocalWorkspaceForPath } from './paseo.mjs';
 
 export const REVIEW_MODES = ['tier2', 'tier1'];
@@ -40,13 +41,6 @@ export function readReviewLedger(gitDirs) {
     }
   }
   return entries.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
-}
-
-const BARE_ACCEPT_REASON_RE = /^(?:继续|continue|ok|okay|yes|proceed|go|done|好|好的|可以|行|同意|确认|接受|human[ _-]?accept|accepted|lgtm|approved?)[.。!！\s]*$/i;
-
-export function isValidHumanAcceptReason(reason) {
-  const clean = String(reason || '').replace(/\r?\n+/g, ' ').trim();
-  return clean.length >= 10 && !BARE_ACCEPT_REASON_RE.test(clean);
 }
 
 function activeBlockedState(entries, mode, branch) {

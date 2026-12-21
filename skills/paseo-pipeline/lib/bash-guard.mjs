@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { realOr, inspectWorktreeAt, primaryRootFromGitDir, readTaskGuard, readJsonObject, detectPipelineAgentRole, evaluateWriteBoundary, pathsOverlap } from './hook-core.mjs';
+import { realOr, inspectWorktreeAt, primaryRootFromGitDir, readTaskGuard, readJsonObject, detectPipelineAgentRole, evaluateWriteBoundary, isValidHumanAcceptReason, pathsOverlap } from './hook-core.mjs';
 
 const TMP_BASES = new Set([realOr(os.tmpdir()), '/tmp', '/private/tmp']);
 const DESTRUCTIVE_GIT_RE = /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|apply\b|checkout\s+--|restore\b)/;
@@ -357,8 +357,6 @@ export function assessSliceMergeBypass(command, hookCwd = null) {
   return null;
 }
 
-const BARE_ACCEPT_REASON_RE = /^(?:继续|continue|ok|okay|yes|proceed|go|done|好|好的|可以|行|同意|确认|接受|human[ _-]?accept|accepted|lgtm|approved?)[.。!！\s]*$/i;
-
 function extractReasonArg(seg) {
   const m = seg.match(/--reason(?:=|\s+)(?:"([^"]*)"|'([^']*)'|(\S+))/i);
   if (!m) return '';
@@ -371,7 +369,7 @@ export function assessAiHumanAccept(command) {
     if (!/\brecord-review\b/i.test(seg)) continue;
     if (/(?:--verdict(?:=|\s+)|['"\s])HUMAN_ACCEPT\b/i.test(seg) || /\bhuman-accept\b/i.test(seg)) {
       const reason = extractReasonArg(seg);
-      if (reason.length < 10 || BARE_ACCEPT_REASON_RE.test(reason)) {
+      if (!isValidHumanAcceptReason(reason)) {
         return {
           reasonCode: 'ai_human_accept_unconfirmed',
           reason: '[tool-guard] HUMAN_ACCEPT requires explicit --reason (>=10 chars) quoting the user\'s explicit acceptance decision. Never infer acceptance from bare "继续"/"ok"; ask the user to choose Accept, +1 extra review round (--extra-round), or Abort.',

@@ -134,19 +134,29 @@ export default function contribute(server: PluginServerContext) {
     }),
   );
 
+  const releaseAgent = (agentId: string) => {
+    store.removeAgent(agentId);
+    for (const r of store.listReviews()) {
+      if (r.agentId === agentId && r.status === "running") {
+        store.updateReview(r.key, { status: "failed", verdict: "INCOMPLETE" });
+      }
+    }
+  };
+
   unsubs.push(
     server.addHook("agent.close.after", async ({ agent }) => {
-      store.removeAgent(agent.id);
+      releaseAgent(agent.id);
     }),
   );
 
   unsubs.push(
     server.addHook("agent.archive.after", async ({ agent }) => {
-      store.removeAgent(agent.id);
+      releaseAgent(agent.id);
     }),
   );
 
   const stopWatchdog = startWatchdog(store, server.notifications, () => lastPaseo);
+  store.reconcileOnBoot();
 
   return async () => {
     stopWatchdog();

@@ -52,11 +52,11 @@ export interface WorktreeInspection {
   branch: string | null;
 }
 
-export const TASK_BRANCH_RE = /^(?:slice|task)\//i;
-export const REVIEW_TITLE_RE = /\b(?:review(?:er)?|audit|verify|anchasi)\b|审查|评审|复核|按察司/i;
-export const READ_ONLY_TITLE_RE = /\b(?:recon|read-?only|explore|research|chanpin|investigat|diagnos)\b|只读|调研|勘探|排查|产品/i;
-export const WRITE_TITLE_RE = /\b(?:fix|implement|refactor|edit|write|patch|build|migrate|repair|slice|gongbu|gaogong|jiangzuo|ceshi)\b|修复|实现|重构|开发|切片|工部|高工|将作|测试/i;
-export const ORCHESTRATOR_TITLE_RE = /\b(?:shangshu|orchestrator)\b|尚书|编排/i;
+export const TASK_BRANCH_RE = /^(?:task|slice)\/[^/]+/i;
+export const REVIEW_TITLE_RE = /(?:review(?:er)?|audit|tier2-review|r0|final|anchasi|审查|评审|复审|复核|签注|按察)/i;
+export const READ_ONLY_TITLE_RE = /\b(?:recon|read-?only|explore|research|chanpin|investigat|diagnos)\b|只读|调研|勘探|排查|产品|中书/i;
+export const WRITE_TITLE_RE = /\b(?:handoff|implement|fix|refactor|migrate|feat|patch|repair|slice|gongbu|gaogong|jiangzuo|hanlin|ceshi)\b|修复|实现|重构|开发|切片|工部|高工|将作|翰林|测试/i;
+export const ORCHESTRATOR_TITLE_RE = /\b(?:shangshu|orchestrator|coordinator)\b|尚书|协调|编排/i;
 
 export const PROVIDER_FAULT_RE =
   /(?:unexpected status\s+(?:429|50[234])|503\s+Service\s+Unavailable|429\s+Too\s+Many\s+Requests|Individual\s+quota\s+reached|quota\s+(?:reached|exceeded)|rate[_\s-]?limit(?:ed)?|overloaded_error|ECONNRESET|service\s+unavailable)/i;
@@ -381,21 +381,23 @@ export function getActiveBlockedReviewState(wt: WorktreeInspection, mode = "tier
   const dirs = [...new Set([wt.commonDir, wt.gitDir].filter(Boolean))];
   const seen = new Set<string>();
   const rows: Array<{ ts: number; verdict: string; sha: string }> = [];
+  const targetBranch = wt.branch || "detached";
   for (const d of dirs) {
     const file = path.join(d, "paseo-reviews.jsonl");
     if (!fs.existsSync(file)) continue;
-    try {
-      for (const line of fs.readFileSync(file, "utf8").split("\n")) {
-        if (!line.trim()) continue;
-        const rec = JSON.parse(line) as { mode?: string; branch?: string; verdict?: string; sha?: string; reviewer?: string; ts?: number };
-        if (rec.mode !== mode) continue;
-        if (wt.branch && rec.branch && rec.branch !== wt.branch) continue;
-        const key = `${rec.ts || 0}:${rec.verdict}:${rec.sha || ""}:${rec.reviewer || ""}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        rows.push({ ts: Number(rec.ts) || 0, verdict: String(rec.verdict || "").toUpperCase(), sha: String(rec.sha || "").toLowerCase() });
-      }
-    } catch {}
+    let raw = "";
+    try { raw = fs.readFileSync(file, "utf8"); } catch { continue; }
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let rec: { mode?: string; branch?: string; verdict?: string; sha?: string; reviewer?: string; ts?: number };
+      try { rec = JSON.parse(line); } catch { continue; }
+      if (rec.mode !== mode) continue;
+      if ((rec.branch || "detached") !== targetBranch) continue;
+      const key = `${rec.ts || 0}:${rec.verdict}:${rec.sha || ""}:${rec.reviewer || ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push({ ts: Number(rec.ts) || 0, verdict: String(rec.verdict || "").toUpperCase(), sha: String(rec.sha || "").toLowerCase() });
+    }
   }
   rows.sort((a, b) => a.ts - b.ts);
   let blocked = 0;

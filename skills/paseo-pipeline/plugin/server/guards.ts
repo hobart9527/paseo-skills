@@ -172,14 +172,6 @@ export function evaluateAgentCreateBefore(
         ? (request.metadata["pipeline.control"] as Record<string, unknown>)
         : null;
 
-    if (metaControl?.parentIsWorker === true) {
-      emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worker_nested_dispatch", cwd });
-      throw new PolicyError(
-        "worker_nested_dispatch",
-        "[pipeline-control] Slice/task workers must never spawn nested child agents. Commit verified work and end turn.",
-      );
-    }
-
     checkAdmission(cwd, intent, store);
 
     let nextConfig = request.config;
