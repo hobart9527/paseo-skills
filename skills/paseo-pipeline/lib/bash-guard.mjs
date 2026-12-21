@@ -272,6 +272,10 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
 
   for (const { raw, op } of writeTargets) {
     if (isEphemeralPath(raw, wtRoot)) continue;
+    if (/(?:\$(?:\{?[A-Za-z_]\w*|\(|[0-9@*#?$!-])?|`)/.test(raw)) {
+      if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: `[tool-guard] Author role (hanlin) may only modify files under openspec/; blocked unexpanded shell target: ${raw}` };
+      if (guard?.scopes?.length || guard?.readOnly) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Shell write to unexpanded variable/substitution target (${raw}) blocked under ${guard.taskId || 'task'} guard.` };
+    }
     const abs = path.isAbsolute(raw) ? realOr(raw) : realOr(path.resolve(hookCwd || wtRoot, raw));
     const rel = path.relative(wtRoot, abs).split(path.sep).join('/');
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {

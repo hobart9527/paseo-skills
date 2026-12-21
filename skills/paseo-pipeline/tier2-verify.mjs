@@ -61,6 +61,12 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const workingTreeMode = Boolean(parsed.options['working-tree']);
   const incrementalMode = Boolean(parsed.options.fast || parsed.options.incremental || (workingTreeMode && parsed.options['auto-verify'] && !(parsed.options.verify ?? []).length));
   let verifyLayer = (parsed.options.fast || parsed.options.incremental) ? 'incremental' : 'full';
+  const explicitIncrementalMode = Boolean(parsed.options.fast || parsed.options.incremental);
+  const defaultBranch = defaultBranchOf(ctx.root) || 'main';
+  const baseSha = /^[0-9a-f]{40}$/i.test(String(base)) ? resolveCommit(ctx.root, base) : null;
+  const closureRequested = Boolean(parsed.options.closure) || (!incrementalMode && (['main', 'master'].includes(base) || base === defaultBranch
+    || Boolean(baseSha && resolveCommit(ctx.root, defaultBranch) && baseSha === resolveCommit(ctx.root, defaultBranch))));
+  if (closureRequested) verifyLayer = 'full';
   const dirtyState = filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout);
   const dirty = dirtyState.dirtyText;
   const isolatedWorktree = !ctx.isPrimary;
@@ -163,7 +169,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   }
 
   if (!verifyCommands.length && (parsed.options['auto-verify'] || incrementalMode)) {
-    if (incrementalMode) {
+    if (incrementalMode && !closureRequested) {
       const inc = discoverIncrementalVerifyCommands(ctx.root, base, { workingTree: workingTreeMode });
       autoDiscoveredVerify.push(...inc.commands);
       verifyLayer = inc.fallbackToFull ? 'full' : 'incremental';
@@ -175,6 +181,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
     verifyCommands.push(...autoDiscoveredVerify);
   }
 
+  if (closureRequested) verifyLayer = 'full';
   const harnessCfg = loadHarnessConfig(ctx.root);
   if (harnessCfg?.verify?.invariants?.length && verifyCommands.length) {
     for (const invCmd of harnessCfg.verify.invariants) {
@@ -182,20 +189,10 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
     }
   }
 
-  const defaultBranch = defaultBranchOf(ctx.root) || 'main';
-  const baseSha = /^[0-9a-f]{40}$/i.test(String(base)) ? resolveCommit(ctx.root, base) : null;
-  const closureRequested = Boolean(parsed.options.closure) || ['main', 'master'].includes(base) || base === defaultBranch
-    || Boolean(baseSha && resolveCommit(ctx.root, defaultBranch) && baseSha === resolveCommit(ctx.root, defaultBranch));
-  const explicitIncrementalMode = Boolean(parsed.options.fast || parsed.options.incremental);
   const risk = scanRepo({ cwd, base, head: workingTreeMode ? null : tip, workingTree: workingTreeMode });
   const worktreeRadar = detectWorktreeOverlaps({ cwd: ctx.root, base, targetFiles: risk.sourceFiles });
   if (worktreeRadar.overlaps.length) {
     advisories.push(`ADVISORY_WORKTREE_OVERLAP: sibling worktree(s) overlap: ${worktreeRadar.overlaps.map((o) => `${o.branch} (${o.files.slice(0, 4).join(', ')})`).join('; ')}`);
-  }
-  if (!(explicitIncrementalMode && !parsed.options.closure) && verifyLayer !== 'incremental' && verifyCommands.length && !verifyCommands.some(isBroadVerifyCommand) && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)) {
-    for (const cmd of discoverPackageVerifyCommands(ctx.root, base, { files: risk.sourceFiles })) {
-      if (!verifyCommands.includes(cmd)) { verifyCommands.push(cmd); autoDiscoveredVerify.push(cmd); advisories.push(`AUTO_FULL_VERIFY: appended package suite (${cmd})`); }
-    }
   }
 
   const [unprovableVerify, provable] = [[], []];
@@ -245,6 +242,15 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
       appended = true;
     }
     if (!appended) unverifiedImmutableTests.push(rel);
+  }
+  if (verifyCommands.length && !verifyCommands.some(isBroadVerifyCommand) && (closureRequested || (!(explicitIncrementalMode && !parsed.options.closure) && verifyLayer !== 'incremental' && (risk.classes.includes('persistence') || risk.sourceFiles.length > 10)))) {
+    for (const cmd of discoverPackageVerifyCommands(ctx.root, base, { files: risk.sourceFiles })) {
+      if (verifyCommands.includes(cmd)) continue;
+      verifyCommands.push(cmd); autoDiscoveredVerify.push(cmd); advisories.push(`AUTO_FULL_VERIFY: appended package suite (${cmd})`);
+      const p = proveVerifyCommand(cmd);
+      if (p.ok) { if (!ordered.includes(p.command)) ordered.push(p.command); }
+      else unprovableVerify.push({ command: cmd, reason: p.reason });
+    }
   }
   let specClosure = null;
   if (closureRequested && changeDir) {
