@@ -205,3 +205,62 @@ test('SCEN-HH-14 metadata-free interactive reopen rejects against active reviewe
   assert.equal(reviewerReopen?.code, 'worktree_concurrency_conflict', 'active reviewer must reject metadata-free interactive reopen');
   assert.equal(snapshotReopenError?.code, 'worktree_concurrency_conflict', 'detached review snapshot must reject metadata-free interactive reopen');
 });
+
+test('SCEN-HH-11 legacy top-level generated writer role stays ordinary on reopen and warm turns', async t => {
+  const f = fixture(t);
+  const legacy = f.make('legacy-generated-gongbu', f.worktree, {
+    title: 'ordinary session without worker title',
+    metadata: { 'pipeline.control': { role: 'gongbu', access: 'writer', providerPair: { provider: 'claude', model: 'flash' } } },
+  });
+  await f.create(legacy);
+  await f.seedTracked(legacy);
+  const stored = f.state().agents[legacy.id];
+  assert.equal(stored.role, 'gongbu');
+  assert.equal(stored.access, 'writer');
+  assert.equal(stored.sliceKey, null);
+  assert.equal(stored.parentAgentId, null);
+
+  const peer = f.make('legacy-role-ordinary-peer', f.worktree, { provider: 'codex', model: 'gpt-5' });
+  await assert.doesNotReject(() => f.create(peer), 'legacy generated role must not block ordinary creation');
+  await f.seedTracked(peer);
+  await assert.doesNotReject(() => f.open(peer), 'legacy generated role must not block ordinary reopen');
+  await assert.doesNotReject(() => f.hooks['agent.turn.before']({ agent: peer }), 'legacy generated role must not block ordinary warm turn');
+  await assert.doesNotReject(() => f.open(legacy), 'legacy ordinary record must reopen');
+  assert.equal(fs.existsSync(f.stopLog), false, 'ordinary overlap must not stop either writer');
+});
+
+test('SCEN-HH-14 untracked role-labelled reviewer and reader retain reopen and warm access', async t => {
+  const snapshotFixture = fixture(t);
+  const snapshotLib = await import('../lib/review-record.mjs');
+  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: snapshotFixture.worktree, encoding: 'utf8' }).trim();
+  const snapshot = snapshotLib.prepareReviewSnapshot(snapshotFixture.worktree, sha);
+  try {
+    await assert.doesNotReject(() => snapshotFixture.hooks['agent.open.before']({ request: {
+      ...snapshotFixture.make('untracked-snapshot-anchasi', snapshot, { title: '[Pipeline] anchasi', provider: 'codex', model: 'gpt-5' }),
+      agentId: 'untracked-snapshot-anchasi',
+      labels: { 'pipeline.role': 'anchasi' },
+      purpose: 'interactive', reason: 'resume', capabilities: { tools: true },
+    } }), 'untracked labelled reviewer must reopen detached review snapshot');
+  } finally { snapshotLib.releaseReviewSnapshot(snapshot); }
+
+  const f = fixture(t);
+  const writer = f.make('writer-for-untracked-readers', f.worktree);
+  await f.seedTracked(writer);
+  const readerRequest = {
+    ...f.make('untracked-reader-against-reviewer', f.worktree, { title: '[Pipeline] chanpin' }),
+    agentId: 'untracked-reader-against-reviewer', labels: { 'pipeline.role': 'chanpin' },
+    purpose: 'interactive', reason: 'resume', capabilities: { tools: true },
+  };
+  await assert.doesNotReject(() => f.hooks['agent.open.before']({ request: readerRequest }), 'untracked labelled reader must resume beside writer');
+  const warmReader = f.make('untracked-warm-chanpin', f.worktree, { title: '[Pipeline] chanpin' });
+  warmReader.labels = { 'pipeline.role': 'chanpin' };
+  await assert.doesNotReject(() => f.hooks['agent.turn.before']({ agent: warmReader }), 'untracked reader warm turn must resume beside writer');
+  assert.equal(fs.existsSync(f.stopLog), false, 'read-only reader must not stop or block');
+
+  const reviewerFixture = fixture(t);
+  const activeReviewer = reviewerFixture.make('warm-untracked-peer-anchasi', reviewerFixture.worktree, { title: '[Pipeline] anchasi', provider: 'codex', model: 'gpt-5' });
+  await reviewerFixture.hooks['agent.turn.before']({ agent: activeReviewer });
+  const readerBesideReviewer = reviewerFixture.make('warm-untracked-peer-chanpin', reviewerFixture.worktree, { title: '[Pipeline] chanpin', provider: 'codex', model: 'gpt-5' });
+  await assert.doesNotReject(() => reviewerFixture.hooks['agent.turn.before']({ agent: readerBesideReviewer }), 'untracked reader must resume beside active reviewer');
+  assert.equal(fs.existsSync(reviewerFixture.stopLog), false, 'reader and reviewer warm turns must not stop');
+});
