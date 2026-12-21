@@ -208,9 +208,9 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const ordered = provable.map((cmd, idx) => ({ cmd, idx, rank: fastRank(cmd) })).sort((a, b) => a.rank - b.rank || a.idx - b.idx).map((i) => i.cmd);
 
   const BROAD_LANGUAGE_RUNNERS = [
-    { ext: /\.rs$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*(?:cargo\s+test(?:\s|$)|make\s+test$)/ },
-    { ext: /\.go$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*go\s+test(?:\s+\.\/\.\.\.)?(?:\s|$)/ },
-    { ext: /\.py$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*(?:pytest(?:\s|$)|python3?\s+-m\s+pytest(?:\s|$))/ },
+    { ext: /\.rs$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*(?:cargo\s+test(?:\s+(?:--workspace|--all-targets|--all-features|--locked|--offline|-q|--quiet|--no-fail-fast))*|make\s+test)$/ },
+    { ext: /\.go$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*go\s+test(?:\s+(?:-v|-race|-short|-count=\d+|-timeout=\S+|-shuffle=\S+))*\s+\.\/\.\.\.(?:\s+(?:-v|-race|-short|-count=\d+|-timeout=\S+|-shuffle=\S+))*$/ },
+    { ext: /\.py$/i, re: /^(?:[A-Za-z_]\w*=\S*\s+)*(?:pytest|python3?\s+-m\s+pytest)(?:\s+(?:-q|-vv|-v|-x|--no-header|--tb=\S+|--maxfail=\d+))*$/ },
   ];
   const commandCoversImmutable = (cmd, rel) => {
     if (isStaticVerifyCommand(cmd)) return false;
