@@ -16,13 +16,18 @@ import {
   isManagedProvenance,
   managedFromControlMeta,
   recoverSessionIntent,
+  type RecoveredSessionIntent,
 } from "./server/guards";
 import { MergeTrain, notifyParentQueued } from "./server/merge-train";
 import { ControlStateStore } from "./server/state";
 import { createPipelineTools } from "./server/tools";
 import { handleTurnAfter, startWatchdog, stopAndConfirm } from "./server/watchdog";
 
-function recordTrackedAgent(agent: PluginHookAgent, store: ControlStateStore): void {
+function recordTrackedAgent(
+  agent: PluginHookAgent,
+  store: ControlStateStore,
+  recoveredAtOpen?: RecoveredSessionIntent,
+): void {
   const ctrl =
     agent.metadata && typeof agent.metadata["pipeline.control"] === "object" && agent.metadata["pipeline.control"]
       ? (agent.metadata["pipeline.control"] as Record<string, unknown>)
@@ -30,16 +35,30 @@ function recordTrackedAgent(agent: PluginHookAgent, store: ControlStateStore): v
   const wt = agent.cwd ? inspectWorktreeFast(agent.cwd) : null;
   const now = Date.now();
   const title = typeof agent.title === "string" ? agent.title : "";
-  const labels = (agent as { labels?: Readonly<Record<string, string>> }).labels;
-  const { role, access, isOrchestrator } = recoverSessionIntent({
-    title,
-    role: ctrl?.role,
-    access: ctrl?.access,
-    isOrchestrator: ctrl?.isOrchestrator,
-    labels,
-  });
-  const managed =
-    managedFromControlMeta(ctrl, title) || Boolean(agent.parentAgentId) || hasWorkerControlLabels(labels);
+  const explicitIdentity = Boolean(
+    (typeof ctrl?.role === "string" && ctrl.role.trim()) ||
+      ctrl?.access === "reviewer" ||
+      ctrl?.access === "reader" ||
+      ctrl?.access === "writer" ||
+      ctrl?.isOrchestrator === true,
+  );
+  let recovered: RecoveredSessionIntent;
+  if (explicitIdentity) {
+    recovered = recoverSessionIntent({
+      title,
+      role: ctrl?.role,
+      access: ctrl?.access,
+      isOrchestrator: ctrl?.isOrchestrator,
+    });
+  } else {
+    const fromTitle = recoverSessionIntent({ title });
+    recovered =
+      recoveredAtOpen && fromTitle.role === null && fromTitle.access === "writer" && !fromTitle.isOrchestrator
+        ? recoveredAtOpen
+        : fromTitle;
+  }
+  const { role, access, isOrchestrator } = recovered;
+  const managed = managedFromControlMeta(ctrl, title) || Boolean(agent.parentAgentId);
   const rawPair =
     typeof ctrl?.providerPair === "string" && ctrl.providerPair.trim()
       ? ctrl.providerPair.trim()
@@ -72,6 +91,7 @@ export default function contribute(server: PluginServerContext) {
   const store = new ControlStateStore();
   const mergeTrain = new MergeTrain(store, server.notifications);
   const tools = createPipelineTools(store, mergeTrain);
+  const openedSessions = new Map<string, RecoveredSessionIntent>();
   let lastPaseo: PaseoApi | null = null;
 
   const unsubs: Array<() => void> = [];
@@ -115,6 +135,11 @@ export default function contribute(server: PluginServerContext) {
               title: request.title,
             };
         checkAdmission(request.cwd, intent, store, request.agentId);
+        openedSessions.set(request.agentId, {
+          role: intent.role ?? null,
+          access: intent.access,
+          isOrchestrator: intent.isOrchestrator,
+        });
       }
       return evaluateAgentOpenBefore(request, tools);
     }),
@@ -149,7 +174,7 @@ export default function contribute(server: PluginServerContext) {
       // Warm sessions skip open.before. turn.before is notification-only: interrupt
       // conflicting managed/review newcomers (retaining the lock until stop is confirmed),
       // and warn once without blocking when ordinary writers merely share a worktree.
-      recordTrackedAgent(agent, store);
+      recordTrackedAgent(agent, store, openedSessions.get(agent.id));
       const rec = store.getAgent(agent.id)!;
       let warning: Awaited<ReturnType<typeof checkAdmission>> = null;
       try {
@@ -184,12 +209,14 @@ export default function contribute(server: PluginServerContext) {
 
   unsubs.push(
     server.addHook("agent.close.after", async ({ agent }) => {
+      openedSessions.delete(agent.id);
       store.removeAgent(agent.id);
     }),
   );
 
   unsubs.push(
     server.addHook("agent.archive.after", async ({ agent }) => {
+      openedSessions.delete(agent.id);
       store.removeAgent(agent.id);
     }),
   );
