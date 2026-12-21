@@ -290,7 +290,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         if (ts?.empty) advisories.push(`EMPTY_TEST_RUN: verify command ran 0 tests (${cmd})`);
         const effectiveOk = res.ok && !ts?.empty;
         const failureSummary = !effectiveOk ? extractFailureDigest(res.output) : '';
-        verifyResults.push({ command: cmd, ok: effectiveOk, status: res.status, dirtyChanged: res.dirtyChanged, durationMs: res.durationMs, missingDependency: res.missingDependency, cached: false, ...(failureSummary ? { failureSummary } : {}), ...(ts ? { testSummary: ts } : {}) });
+        verifyResults.push({ command: cmd, ok: effectiveOk, status: res.status, dirtyChanged: res.dirtyChanged, durationMs: res.durationMs, missingDependency: res.missingDependency, cached: false, ...(res.memoryExceeded ? { memoryExceeded: true, maxRssMB: res.maxRssMB } : {}), ...(failureSummary ? { failureSummary } : {}), ...(ts ? { testSummary: ts } : {}) });
         if (!effectiveOk) { allVerifyPassed = false; if (!parsed.options['no-fail-fast']) break; }
       }
       if (allVerifyPassed && closureOk && rFile && !workingTreeMode && filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText === '') {
