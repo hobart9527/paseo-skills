@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   TASK_BRANCH_RE,
   countActiveBlockedReviews,
+  getActiveBlockedReviewState,
   emitTelemetry,
   inspectWorktreeFast,
   isProviderCoolingDown,
@@ -447,6 +448,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       base: z.string().min(1).optional().describe("Base branch or commit ref (default: repo default branch)"),
       sha: z.string().min(1).optional().describe("Commit SHA to review (default: clean HEAD)"),
       change: z.string().min(1).optional().describe("OpenSpec change name for spec/scenario verification"),
+      extraRound: z.boolean().optional().describe("User-authorized +1 delta review round on a new repair SHA after 2 BLOCKED verdicts"),
       cwd: z.string().min(1).optional().describe("Repository or worktree directory (default: caller agent cwd)"),
     }),
     async execute(input, { agent, paseo, signal }) {
@@ -587,11 +589,15 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         };
       }
 
-      const blockedRounds = countActiveBlockedReviews({ ...sourceWt, branch: branchName }, "tier2");
-      if (blockedRounds >= 2) {
+      const blockedState = getActiveBlockedReviewState({ ...sourceWt, branch: branchName }, "tier2");
+      const blockedRounds = blockedState.count;
+      const allowExtra = input.extraRound === true && blockedRounds === 2 && !blockedState.shas.has(tip.toLowerCase());
+      if (blockedRounds >= 2 && !allowExtra) {
         return {
           isError: true,
-          text: `Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on \`${branchName}\` (${blockedRounds} recorded BLOCKED verdicts). Escalate unresolved blockers verbatim to the user for HUMAN_ACCEPT or fix/abort.`,
+          text: input.extraRound === true
+            ? `Cannot run extra review round on \`${branchName}\` @ \`${tip.slice(0, 7)}\`: requires exactly 2 prior BLOCKED verdicts and a new commit SHA distinct from prior BLOCKED commits (active BLOCKED=${blockedRounds}). Ask the user to choose Accept (HUMAN_ACCEPT with explicit --reason) or Abort.`
+            : `Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on \`${branchName}\` (${blockedRounds} recorded BLOCKED verdicts). Ask the user to choose: (A) Accept & merge (explicit HUMAN_ACCEPT with --reason quoting user approval), (B) +1 extra review round on a new repair SHA (extraRound: true), or (C) Abort.`,
           structuredContent: { ok: false, stage: "review-budget", branch: branchName, blockedRounds },
         };
       }
@@ -630,6 +636,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         "--repo",
         sourceWt.wtRoot,
         ...(effectiveChange ? ["--change", effectiveChange] : []),
+        ...(allowExtra ? ["--extra-round"] : []),
         "--json",
       ];
       const briefRes = await runPipelineJson(briefArgs, { cwd: sourceWt.wtRoot, timeout: 60_000, signal });
@@ -716,6 +723,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         parentAgentId: agent.id,
         providerPair: pair,
         status: "running",
+        ...(allowExtra ? { extraRound: true } : {}),
         createdAt: now,
         updatedAt: now,
       });

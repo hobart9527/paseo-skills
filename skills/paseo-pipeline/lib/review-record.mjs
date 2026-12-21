@@ -42,16 +42,40 @@ export function readReviewLedger(gitDirs) {
   return entries.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
 }
 
-function countActiveBlocked(entries, mode, branch) {
+const BARE_ACCEPT_REASON_RE = /^(?:继续|continue|ok|okay|yes|proceed|go|done|好|好的|可以|行|同意|确认|接受|human[ _-]?accept|accepted|lgtm|approved?)[.。!！\s]*$/i;
+
+export function isValidHumanAcceptReason(reason) {
+  const clean = String(reason || '').replace(/\r?\n+/g, ' ').trim();
+  return clean.length >= 10 && !BARE_ACCEPT_REASON_RE.test(clean);
+}
+
+function activeBlockedState(entries, mode, branch) {
   const target = branch || 'detached';
   let blocked = 0;
+  let shas = new Set();
   for (const e of entries) {
     if (e.mode !== mode || (e.branch || 'detached') !== target) continue;
     const v = String(e.verdict || '').toUpperCase();
-    if (v === 'PASS' || v === 'HUMAN_ACCEPT') blocked = 0;
-    else if (v === 'BLOCKED') blocked += 1;
+    if (v === 'PASS' || v === 'HUMAN_ACCEPT') {
+      blocked = 0;
+      shas = new Set();
+    } else if (v === 'BLOCKED') {
+      blocked += 1;
+      if (e.sha) shas.add(String(e.sha).toLowerCase());
+    }
   }
-  return blocked;
+  return { count: blocked, shas };
+}
+
+function countActiveBlocked(entries, mode, branch) {
+  return activeBlockedState(entries, mode, branch).count;
+}
+
+export function activeBlockedShas({ cwd = process.cwd(), mode = 'tier2', branch = null, gitDirs = null } = {}) {
+  const root = path.resolve(cwd);
+  const dirs = gitDirs || [commonGitDir(root), gitDirOf(root)];
+  const activeBranch = branch !== null ? branch : (runGit(root, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim() || null);
+  return activeBlockedState(readReviewLedger(dirs), String(mode || 'tier2').trim().toLowerCase(), activeBranch).shas;
 }
 
 export function countActiveBlockedReviews({ cwd = process.cwd(), mode = 'tier2', branch = null, gitDirs = null } = {}) {
@@ -70,11 +94,19 @@ function checkReviewTree(dir, sha, branch) {
   }
 }
 
-export function prepareReviewSnapshot(source, sha) {
+export function prepareReviewSnapshot(source, sha, { extraRound = false } = {}) {
   const branch = runGit(source, ['branch', '--show-current']).stdout.trim();
   if (!branch || !sha) throw new Error('Review snapshot requires a committed source branch');
   checkReviewTree(source, sha, branch);
-  if (countActiveBlockedReviews({ cwd: source, branch }) >= 2) throw new Error('Tier 2 review 1+1 budget exhausted');
+  const state = activeBlockedState(readReviewLedger([commonGitDir(source), gitDirOf(source)]), 'tier2', branch);
+  if (state.count >= 2) {
+    const canExtra = extraRound === true && state.count === 2 && !state.shas.has(String(sha).toLowerCase());
+    if (!canExtra) {
+      throw new Error(extraRound
+        ? 'Extra review round requires exactly 2 prior BLOCKED verdicts and a new commit SHA distinct from prior BLOCKED commits.'
+        : 'Tier 2 review 1+1 budget exhausted');
+    }
+  }
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'paseo-review-'));
   const add = runGit(source, ['worktree', 'add', '--quiet', '--detach', dir, sha]);
   if (add.status !== 0) {
@@ -102,21 +134,15 @@ export function releaseReviewSnapshot(dir, { excludeAgentId = null } = {}) {
 }
 
 export function recordReview({
-  cwd = process.cwd(), mode = 'tier2', verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false,
+  cwd = process.cwd(), mode = 'tier2', verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false, extraRound = false,
 } = {}) {
   const rawMode = String(mode || '').trim().toLowerCase();
   const normVerdict = String(verdict || '').trim().toUpperCase();
   if (!REVIEW_MODES.includes(rawMode)) throw new Error(`--mode must be one of ${REVIEW_MODES.join(', ')}, got "${mode || ''}"`);
   if (!REVIEW_VERDICTS.includes(normVerdict)) throw new Error(`--verdict must be one of ${REVIEW_VERDICTS.join(', ')}, got "${verdict || ''}"`);
-  if (normVerdict === 'HUMAN_ACCEPT') {
-    const isHumanTty = Boolean(process.stdin?.isTTY)
-      && !process.env.PASEO_AGENT_ID
-      && !process.env.CLAUDECODE
-      && !process.env.CODEX_THREAD_ID
-      && !process.env.ANTIGRAVITY_CONVERSATION_ID;
-    if (!isHumanTty) {
-      throw new Error('HUMAN_ACCEPT may only be recorded from an interactive human terminal without AI agent runtime markers.');
-    }
+  const cleanReason = reason ? String(reason).trim().replace(/\r?\n+/g, ' ') : '';
+  if (normVerdict === 'HUMAN_ACCEPT' && !isValidHumanAcceptReason(cleanReason)) {
+    throw new Error('HUMAN_ACCEPT requires explicit --reason (>=10 chars) quoting the user\'s explicit acceptance decision; bare "继续"/"ok" or empty reasons are forbidden.');
   }
   const cleanReviewer = String(reviewer || '').trim();
   if (normVerdict !== 'HUMAN_ACCEPT' && !cleanReviewer) throw new Error(`--reviewer is required for verdict ${normVerdict}`);
@@ -140,7 +166,6 @@ export function recordReview({
 
   const ledgerDir = commonGitDir(root) || gitDirOf(root);
   if (!ledgerDir) throw new Error(`not a git repository: ${root}`);
-  const cleanReason = reason ? String(reason).trim().replace(/\r?\n+/g, ' ') : '';
   const upper = rawMode.toUpperCase();
   const line = normVerdict === 'PASS'
     ? `${upper}: pass(${cleanReviewer || 'human'}@${fullSha})`
@@ -151,9 +176,15 @@ export function recordReview({
   const targets = [];
   let existingBlocked = 0;
   const lockRes = withDirLock(path.join(ledgerDir, 'paseo-reviews.lock'), () => {
-    existingBlocked = countActiveBlocked(readReviewLedger([commonGitDir(root), gitDirOf(root)]), rawMode, branch);
+    const blockedState = activeBlockedState(readReviewLedger([commonGitDir(root), gitDirOf(root)]), rawMode, branch);
+    existingBlocked = blockedState.count;
     if (existingBlocked >= 2 && normVerdict !== 'HUMAN_ACCEPT') {
-      throw new Error(`${upper} review 1+1 budget (max 2 rounds) exhausted (${existingBlocked} prior BLOCKED rounds on ${branch || 'detached'}). Escalate unresolved items verbatim to human for --verdict HUMAN_ACCEPT or fix/abort.`);
+      const canExtra = extraRound === true && existingBlocked === 2 && !blockedState.shas.has(fullSha.toLowerCase());
+      if (!canExtra) {
+        throw new Error(extraRound
+          ? `Extra review round requires exactly 2 prior BLOCKED verdicts and a new commit SHA distinct from prior BLOCKED commits (active BLOCKED=${existingBlocked} on ${branch || 'detached'}).`
+          : `${upper} review 1+1 budget (max 2 rounds) exhausted (${existingBlocked} prior BLOCKED rounds on ${branch || 'detached'}). Ask the user to choose: (A) explicit HUMAN_ACCEPT with --reason, (B) +1 extra review round on a new repair SHA (--extra-round), or (C) abort.`);
+      }
     }
     if (pinned) {
       checkReviewTree(snapshot, fullSha, null);

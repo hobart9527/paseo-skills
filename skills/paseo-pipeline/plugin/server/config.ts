@@ -375,10 +375,10 @@ export function readBoundChange(gitDir: string | null | undefined): {
   return null;
 }
 
-export function countActiveBlockedReviews(wt: WorktreeInspection, mode = "tier2"): number {
+export function getActiveBlockedReviewState(wt: WorktreeInspection, mode = "tier2"): { count: number; shas: Set<string> } {
   const dirs = [...new Set([wt.commonDir, wt.gitDir].filter(Boolean))];
   const seen = new Set<string>();
-  const rows: Array<{ ts: number; verdict: string }> = [];
+  const rows: Array<{ ts: number; verdict: string; sha: string }> = [];
   for (const d of dirs) {
     const file = path.join(d, "paseo-reviews.jsonl");
     if (!fs.existsSync(file)) continue;
@@ -391,15 +391,25 @@ export function countActiveBlockedReviews(wt: WorktreeInspection, mode = "tier2"
         const key = `${rec.ts || 0}:${rec.verdict}:${rec.sha || ""}:${rec.reviewer || ""}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        rows.push({ ts: Number(rec.ts) || 0, verdict: String(rec.verdict || "").toUpperCase() });
+        rows.push({ ts: Number(rec.ts) || 0, verdict: String(rec.verdict || "").toUpperCase(), sha: String(rec.sha || "").toLowerCase() });
       }
     } catch {}
   }
   rows.sort((a, b) => a.ts - b.ts);
   let blocked = 0;
+  let shas = new Set<string>();
   for (const r of rows) {
-    if (r.verdict === "PASS" || r.verdict === "HUMAN_ACCEPT") blocked = 0;
-    else if (r.verdict === "BLOCKED") blocked += 1;
+    if (r.verdict === "PASS" || r.verdict === "HUMAN_ACCEPT") {
+      blocked = 0;
+      shas = new Set<string>();
+    } else if (r.verdict === "BLOCKED") {
+      blocked += 1;
+      if (r.sha) shas.add(r.sha);
+    }
   }
-  return blocked;
+  return { count: blocked, shas };
+}
+
+export function countActiveBlockedReviews(wt: WorktreeInspection, mode = "tier2"): number {
+  return getActiveBlockedReviewState(wt, mode).count;
 }

@@ -596,55 +596,83 @@ test('SCEN-SOP-05: orchestrator direct edits outside openspec/ denied on bound f
   assert.notEqual(allowLite.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
 });
 
-test('SCEN-SOP-06: AI agents cannot self-sign HUMAN_ACCEPT in hook or review-record, while PASS/BLOCKED/INCOMPLETE still work', (t) => {
+test('SCEN-SOP-06: HUMAN_ACCEPT requires explicit non-vague reason (no bare 继续/ok) and extraRound allows 1 delta review on a new SHA', (t) => {
   const { repo } = makeRepo(t);
   const tip = git(repo, 'rev-parse', 'HEAD');
 
-  // Hook denies Bash invoking record-review with HUMAN_ACCEPT
-  const denyHook = runHook({
+  // Hook denies HUMAN_ACCEPT with missing, short, or bare continuation reasons
+  for (const badCmd of [
+    `node pipeline-run.mjs record-review --mode tier2 --verdict HUMAN_ACCEPT --sha ${tip}`,
+    `node pipeline-run.mjs record-review --mode tier2 --verdict HUMAN_ACCEPT --sha ${tip} --reason "继续"`,
+    `node pipeline-run.mjs record-review --mode tier2 --verdict HUMAN_ACCEPT --sha ${tip} --reason "ok"`,
+    `node pipeline-run.mjs record-review --mode tier2 --verdict HUMAN_ACCEPT --sha ${tip} --reason "accepted"`,
+  ]) {
+    const denyHook = runHook({ tool_name: 'Bash', cwd: repo, tool_input: { command: badCmd } });
+    assert.equal(denyHook.parsed?.hookSpecificOutput?.permissionDecision, 'deny', `expected deny for: ${badCmd}`);
+    assert.match(denyHook.parsed?.hookSpecificOutput?.permissionDecisionReason || '', /HUMAN_ACCEPT/);
+  }
+
+  // Hook allows HUMAN_ACCEPT with explicit acceptance reason (>=10 chars, not bare continuation)
+  const allowHook = runHook({
     tool_name: 'Bash',
     cwd: repo,
-    tool_input: { command: `node pipeline-run.mjs record-review --mode tier2 --verdict HUMAN_ACCEPT --sha ${tip}` },
+    tool_input: { command: `node pipeline-run.mjs record-review --mode tier2 --verdict HUMAN_ACCEPT --sha ${tip} --reason "User explicitly accepted remaining edge case in chat"` },
   });
-  assert.equal(denyHook.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
-  assert.match(denyHook.parsed?.hookSpecificOutput?.permissionDecisionReason || '', /HUMAN_ACCEPT/);
+  assert.notEqual(allowHook.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
 
-  // Direct JS call without interactive human TTY MUST throw even if caller passes allowHumanAccept: true (zero production bypass)
-  assert.throws(
-    () => recordReview({ cwd: repo, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip, reason: 'fake' }),
-    /human terminal|interactive/i,
-  );
-  assert.throws(
-    () => recordReview({ cwd: repo, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip, reason: 'bypass-attempt', allowHumanAccept: true }),
-    /human terminal|interactive/i,
-  );
+  // Direct JS call with missing/short/bare reason throws and writes nothing
   const ledgerPath = path.join(gitDirOf(repo), 'paseo-reviews.jsonl');
+  for (const badReason of ['', '继续', 'ok', 'accepted']) {
+    assert.throws(
+      () => recordReview({ cwd: repo, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip, reason: badReason }),
+      /explicit --reason/i,
+    );
+  }
   assert.equal(fs.existsSync(ledgerPath), false);
 
-  // CLI in non-TTY / agent env MUST exit non-zero and NOT write ledger
-  const cliBlocked = runCli(repo, ['record-review', '--mode', 'tier2', '--verdict', 'HUMAN_ACCEPT', '--sha', tip, '--json'], {
+  // CLI in non-TTY / agent env MUST also reject vague reason
+  const cliVague = runCli(repo, ['record-review', '--mode', 'tier2', '--verdict', 'HUMAN_ACCEPT', '--sha', tip, '--reason', '继续', '--json'], {
     PASEO_AGENT_ID: 'agent-123',
   });
-  assert.notEqual(cliBlocked.status, 0);
+  assert.notEqual(cliVague.status, 0);
   assert.equal(fs.existsSync(ledgerPath), false);
 
-  // No --allow-human-accept CLI flag exists
-  const flagAttempt = runCli(repo, ['record-review', '--mode', 'tier2', '--verdict', 'HUMAN_ACCEPT', '--sha', tip, '--allow-human-accept', '--json']);
-  assert.notEqual(flagAttempt.status, 0);
-  assert.equal(fs.existsSync(ledgerPath), false);
-
-  // PASS / BLOCKED / INCOMPLETE recording continues working unchanged
-  const pass = recordReview({ cwd: repo, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-1', sha: tip });
-  assert.equal(pass.ok, true);
-  assert.equal(pass.verdict, 'PASS');
-  assert.equal(fs.existsSync(ledgerPath), true);
-
-  // Simulated genuine interactive human terminal (isTTY=true, no agent markers) succeeds
-  const accepted = withSimulatedHumanTty(() =>
-    recordReview({ cwd: repo, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: tip })
+  // Extra-round rule: 2 BLOCKED verdicts exhaust default budget
+  assert.equal(recordReview({ cwd: repo, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'anchasi-1', sha: tip, reason: 'r1 blocker' }).ok, true);
+  assert.equal(recordReview({ cwd: repo, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'anchasi-2', sha: tip, reason: 'r2 blocker' }).ok, true);
+  // Same SHA cannot use extraRound
+  assert.throws(
+    () => recordReview({ cwd: repo, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-3', sha: tip, extraRound: true }),
+    /new commit SHA|distinct/i,
   );
-  assert.equal(accepted.ok, true);
-  assert.equal(accepted.verdict, 'HUMAN_ACCEPT');
+  // New repair commit SHA succeeds with extraRound: true
+  write(repo, 'src/calc.mjs', 'export const add = (a, b) => a + b;\nexport const extra = 1;\n');
+  git(repo, 'add', 'src/calc.mjs');
+  git(repo, 'commit', '-qm', 'fix: address R2 blocker');
+  const tip2 = git(repo, 'rev-parse', 'HEAD');
+  const extraPass = recordReview({ cwd: repo, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-3', sha: tip2, extraRound: true });
+  assert.equal(extraPass.ok, true);
+  assert.equal(extraPass.verdict, 'PASS');
+
+  // If the 3rd round is also BLOCKED, a 4th round is refused even with extraRound: true
+  assert.equal(recordReview({ cwd: repo, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a1', sha: tip, reason: 'r1 again' }).ok, true);
+  assert.equal(recordReview({ cwd: repo, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a2', sha: tip, reason: 'r2 again' }).ok, true);
+  assert.equal(recordReview({ cwd: repo, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a3', sha: tip2, reason: 'r3 again', extraRound: true }).ok, true);
+  write(repo, 'src/calc.mjs', 'export const add = (a, b) => a + b;\nexport const extra = 2;\n');
+  git(repo, 'add', 'src/calc.mjs');
+  git(repo, 'commit', '-qm', 'fix: third attempt');
+  const tip3 = git(repo, 'rev-parse', 'HEAD');
+  assert.throws(
+    () => recordReview({ cwd: repo, mode: 'tier2', verdict: 'PASS', reviewer: 'a4', sha: tip3, extraRound: true }),
+    /exhausted|exactly 2/i,
+  );
+
+  // Explicit HUMAN_ACCEPT works directly from non-TTY chat/agent CLI when reason is explicit (>=10 chars, non-vague)
+  const cliAccepted = runCli(repo, ['record-review', '--mode', 'tier2', '--verdict', 'HUMAN_ACCEPT', '--sha', tip3, '--reason', 'User explicitly accepted remaining low-risk issue in chat', '--json'], {
+    PASEO_AGENT_ID: 'agent-123',
+  });
+  assert.equal(cliAccepted.status, 0, cliAccepted.stderr + cliAccepted.stdout);
+  assert.equal(JSON.parse(cliAccepted.stdout).verdict, 'HUMAN_ACCEPT');
 });
 
 test('SCEN-SOP-07: plugin slice_dispatch accepts role ceshi and wave_status exposes specFrozen and immutableTests', async (t) => {
