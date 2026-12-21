@@ -11,7 +11,7 @@
 
 ## 2. Shared admission policy and lifecycle integration
 
-- [ ] 2.1 T-02 gongbu: Distinguish managed provenance from writer capability in the shared admission owner. Integrate all three paths and best-effort turn warning, preserve existing records, and sync plugin and skill documentation.
+- [x] 2.1 T-02 gongbu: Distinguish managed provenance from writer capability in the shared admission owner. Integrate all three paths and best-effort turn warning, preserve existing records, and sync plugin and skill documentation.
   - Depends on: T-01
   - Write scope: skills/paseo-pipeline/plugin/server/guards.ts, skills/paseo-pipeline/plugin/server/state.ts, skills/paseo-pipeline/plugin/index.server.ts, skills/paseo-pipeline/plugin/OVERVIEW.md, skills/paseo-pipeline/SKILL.md
   - Entry: Plugin `skills/paseo-pipeline/plugin/index.server.ts` lifecycle hooks
