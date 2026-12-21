@@ -1,9 +1,13 @@
 # Tier 2 Tasks
 
 <!--
-  单微切片任务契约：每项必须含 ID（如 T-01）、Write scope、Entry、Verify with 与 Scenarios。
-  按真实依赖填写 Depends on（不要人为串联无关任务）；任务应绑定一个 OpenSpec change，
-  并由 dispatch-slice --change <name> --task <T-id> 传入执行者。契约在实现期间保持冻结。
+  Two-layer slicing protocol:
+  - Change level: one coherent goal per change (target <=5 implementation tasks, <=15 source files).
+  - Slice level: explicit file paths only (no directories), <=5 source files, <=1 monolith (>1500 LOC).
+    Add `Scope-reason: <>=15 chars>` only when a slice is genuinely inseparable.
+  - No pseudo closure or openspec/-only tasks (run `tier2-verify <base> --closure` instead).
+  - Keep `ceshi` acceptance test files (e.g. `*.acceptance.test.*`) disjoint from implementer Write scopes.
+  - Fill `baseline-facts.md` `## Verified Code Facts` before running `bind-change`.
 -->
 
 ## 1. <任务组名>

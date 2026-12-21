@@ -15,7 +15,6 @@ const VALID_ROLES = new Set([...IMPLEMENTER_ROLES, 'ceshi']);
 const VALID_SLUG = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
 const MICRO_SLICE_MAX_SRC_FILES = 5;
 const MONOLITH_FILE_LINES = 1500;
-const CLOSURE_TASK_RE = /\b(?:closure|independent review|tier2-verify[^\n]*--closure)\b/i;
 const normalizeScopes = (input) => [...new Set((Array.isArray(input) ? input : [input]).flatMap((s) => String(s || '').split(',')).map((s) => normalizeRelPath(s)).filter(Boolean))];
 
 function computeSliceAdvisories(repoRoot, scopes) {
@@ -319,18 +318,16 @@ function computeNextWave(targetBase, baseBinding, sliceChange, hasSliceTask) {
     .filter((s) => s && !/^(?:NONE|-|—|N\/A)$/i.test(s));
   const readyTasks = uncheckedTasks.filter((t) => parseDeps(t.dependsOn).every((d) => doneSet.has(d)));
   const ready = readyTasks.map((t) => t.id);
-  const closureOnly = readyTasks.length === 1 && CLOSURE_TASK_RE.test(readyTasks[0].title);
+  const defaultBranch = defaultBranchOf(targetBase) || 'main';
   let cue;
   if (allChecked) {
-    cue = 'All tasks checked — proceed immediately to tier2-verify <default> --closure, risk-scan, and anchasi 1+1 review before reporting final result.';
-  } else if (closureOnly) {
-    cue = `Next: ${ready[0]} (closure) — proceed immediately to tier2-verify <default> --closure, risk-scan, and anchasi 1+1 review before reporting final result.`;
+    cue = `All tasks checked — proceed immediately to tier2-verify ${defaultBranch} --closure (risk-scan & review run automatically when required) before reporting final result.`;
   } else if (ready.length > 0) {
     cue = `Next ready tasks: ${ready.join(', ')} — dispatch immediately via slice_dispatch without pausing for user input.`;
   } else {
     cue = `Remaining blocked tasks: ${unchecked.join(', ')} — inspect tasks.md dependencies and continue.`;
   }
-  return { change: changeName, allChecked, ready, unchecked, closureOnly, cue };
+  return { change: changeName, allChecked, ready, unchecked, cue };
 }
 
 export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, cleanupSlice = false, noArchive = false, featureOnly = false, skipScopeAudit = false, timeout = null, contractNone = null, cwd = process.cwd() } = {}) {
@@ -470,6 +467,17 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
       writeChangeBinding(gitDirOf(targetBase), { mode: 'openspec', change: bindingChange, specHash, immutableTests });
     }
     const updatedBaseBinding = readChangeBinding(gitDirOf(targetBase));
+    const immutableTaskOverlaps = [];
+    if (immutableTests.length && updatedBaseBinding?.mode === 'openspec' && updatedBaseBinding.change) {
+      const tPath = path.join(targetBase, 'openspec', 'changes', updatedBaseBinding.change, 'tasks.md');
+      try {
+        for (const t of parseTier2Tasks(fs.readFileSync(tPath, 'utf8'))) {
+          if (t.checked || t.deferred) continue;
+          const hits = t.writeScope.filter((s) => immutableTests.some((im) => pathsOverlap(s, im)));
+          if (hits.length) immutableTaskOverlaps.push({ task: t.id, files: hits });
+        }
+      } catch {}
+    }
     const nextWave = computeNextWave(targetBase, updatedBaseBinding, sliceGuard?.change || null, Boolean(sliceGuard?.task));
     const shouldCleanup = Boolean(cleanup || cleanupSlice);
     let cleanupInfo = null;
@@ -482,7 +490,7 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
       cleanupInfo = { removedWorktree: rmWt.status === 0, deletedBranch: !featureOnly && delBr.status === 0, ...(wsArch && !wsArch.skipped ? { archivedWorkspace: wsArch.archived === true, ...(wsArch.workspaceId ? { workspaceId: wsArch.workspaceId } : {}) } : {}) };
     }
     emitTelemetry({ event: 'slice_land', verdict: 'ceshi_red_landed', tier: '2', ok: true, cwd: originRoot });
-    return { ok: true, role: 'ceshi', branch, base: baseBranch, mergedSha, immutableTests, redVerifyResults, taskLedger, nextWave, cleanup: cleanupInfo };
+    return { ok: true, role: 'ceshi', branch, base: baseBranch, mergedSha, immutableTests, ...(immutableTaskOverlaps.length ? { immutableTaskOverlaps } : {}), redVerifyResults, taskLedger, nextWave, cleanup: cleanupInfo };
   }
 
   if (!skipScopeAudit) {

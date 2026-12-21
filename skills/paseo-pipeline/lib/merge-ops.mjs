@@ -32,9 +32,18 @@ function resolveDriftSignoff({ signoffCwd, root, relChangeDir, tipSha, tipRef, d
 }
 
 export function syncDriftMerge(branchWt, branchTip, baseShaBefore, { baseBranch, branch }) {
-  if (runGit(branchWt, ['merge', '--no-ff', '--no-edit', baseShaBefore]).status !== 0) {
+  const res = runGit(branchWt, ['merge', '--no-ff', '--no-edit', baseShaBefore]);
+  if (res.status !== 0) {
     runGit(branchWt, ['merge', '--abort']);
-    return { ok: false, code: 10, error: `${baseBranch} drifted and conflicts with ${branch}; resolve manually in ${branchWt} and re-run tier2-verify` };
+    const detail = `${res.stderr || ''}\n${res.stdout || ''}`.trim();
+    const isConflict = /CONFLICT|Automatic merge failed/i.test(detail);
+    return {
+      ok: false,
+      code: 10,
+      error: isConflict
+        ? `${baseBranch} drifted and conflicts with ${branch}; resolve manually in ${branchWt} and re-run tier2-verify`
+        : `${baseBranch} drift merge failed for ${branch}: ${detail.split(/\r?\n/)[0] || `exit ${res.status}`}`,
+    };
   }
   const mergeTip = shaOf(branchWt, 'HEAD');
   if (runGit(branchWt, ['rev-list', '--parents', '-1', mergeTip]).stdout.trim() !== `${mergeTip} ${branchTip} ${baseShaBefore}`) {

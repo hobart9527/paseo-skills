@@ -224,19 +224,31 @@ SCEN-FAKE-01 ignored fence
   assert.deepEqual(byCode.SCEN_UNDECLARED_IN_SPECS, ['SCEN-GAP-99']);
   assert.equal(data.declaredScenarios.includes('SCEN-FAKE-01'), false);
   assert.equal(data.declaredScenarios.includes('SCEN-HID-01'), false);
-  assert.ok(data.advisories.some((a) => a.startsWith('ADVISORY_TASK_WIDE') && a.includes('T-01')));
+  assert.deepEqual(byCode.ERR_TASK_WIDE, ['SCEN-GAP-01', 'SCEN-GAP-99']);
   assert.ok(data.advisories.some((a) => a.startsWith('ADVISORY_SHARED_SCOPE_NO_WAVE0') && a.includes('T-01') && a.includes('T-02')));
   assert.ok(data.advisories.some((a) => a.startsWith('ADVISE_ARCHIVE_STALE')));
 
-  assert.equal(run(repo, ['bind-change', 'bad-change', '--json']).status, 0);
+  // bind-change now refuses to freeze a contract failing contract-check (code 46)
+  const badBind = run(repo, ['bind-change', 'bad-change', '--json']);
+  assert.equal(badBind.status, 46, badBind.stderr + badBind.stdout);
+  assert.equal(JSON.parse(badBind.stdout).reasonCode, 'CONTRACT_CHECK_FAILED');
+
+  // Fix bad-change (remove dup/unclaimed/undeclared, add Scope-reason for 6-file T-01) and verify bind-change succeeds
+  write(repo, 'openspec/changes/bad-change/specs/core/spec.md', '## Purpose\n\nCheck valid contract.\n\n## ADDED Requirements\n\n### Requirement: Gap\n\nThe system SHALL work.\n\n#### Scenario: SCEN-GAP-01 ok\n- **WHEN** tested\n- **THEN** passes\n');
+  write(repo, 'openspec/changes/bad-change/tasks.md', '# Tier 2 Tasks\n\n- [ ] 1.1 T-01 Wide task with reason\n  - Depends on: none\n  - Write scope: src/a.mjs, src/b.mjs, src/c.mjs, src/d.mjs, src/e.mjs, src/f.mjs\n  - Scope-reason: atomic cross-module rename across six tightly coupled files\n  - Entry: node src/a.mjs\n  - Verify with: node --test\n  - Scenarios: SCEN-GAP-01\n');
+  const goodBind = run(repo, ['bind-change', 'bad-change', '--json']);
+  assert.equal(goodBind.status, 0, goodBind.stderr + goodBind.stdout);
   const bound = run(repo, ['contract-check', '--json']);
-  assert.equal(JSON.parse(bound.stdout).source, 'binding');
-  assert.equal(JSON.parse(bound.stdout).change, 'bad-change');
+  const boundData = JSON.parse(bound.stdout);
+  assert.equal(boundData.source, 'binding');
+  assert.equal(boundData.change, 'bad-change');
+  assert.equal(boundData.ok, true);
+  assert.ok(boundData.advisories.some((a) => a.startsWith('ADVISORY_TASK_WIDE_OVERRIDE')));
 
   const started = performance.now();
   const direct = checkContractStructure({ dir: path.join(repo, 'openspec/changes/bad-change'), repoRoot: repo });
   assert.ok(performance.now() - started < 500, 'checkContractStructure must stay under 500ms');
-  assert.equal(direct.ok, false);
+  assert.equal(direct.ok, true);
 });
 
 test('SCEN-SDD-05: targeted SCEN extraction survives byte 8000 and land-slice checks tasks.md', (t) => {
@@ -323,7 +335,6 @@ The system SHALL expose late behavior to the assigned task brief.
     allChecked: false,
     ready: ['T-01'],
     unchecked: ['T-01'],
-    closureOnly: false,
     cue: 'Next ready tasks: T-01 — dispatch immediately via slice_dispatch without pausing for user input.',
   });
   const tasksMd = fs.readFileSync(path.join(featWt, 'openspec/changes/big-change/tasks.md'), 'utf8');
@@ -523,8 +534,7 @@ test('SCEN-HH-08: landSlice nextWave handles ready, closureOnly, allChecked, and
     allChecked: false,
     ready: ['T-02'],
     unchecked: ['T-02'],
-    closureOnly: true,
-    cue: 'Next: T-02 (closure) — proceed immediately to tier2-verify <default> --closure, risk-scan, and anchasi 1+1 review before reporting final result.',
+    cue: 'Next ready tasks: T-02 — dispatch immediately via slice_dispatch without pausing for user input.',
   });
 
   const d2 = run(featWt, ['dispatch-slice', 'nw-t2', '--goal', 'closure task', '--scope', 'src/b.mjs', '--task', 'T-02', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
@@ -542,9 +552,90 @@ test('SCEN-HH-08: landSlice nextWave handles ready, closureOnly, allChecked, and
     allChecked: true,
     ready: [],
     unchecked: [],
-    closureOnly: false,
-    cue: 'All tasks checked — proceed immediately to tier2-verify <default> --closure, risk-scan, and anchasi 1+1 review before reporting final result.',
+    cue: 'All tasks checked — proceed immediately to tier2-verify main --closure (risk-scan & review run automatically when required) before reporting final result.',
   });
+});
+
+test('Phase 1: contract-check enforces Tier 1 anti-patterns, Tier 2 monolith bundle, Tier 3 oversized advisory, and two-stage capability matching', async (t) => {
+  const { listExistingCapabilities } = await import('../lib/openspec.mjs');
+  const { syncDriftMerge } = await import('../lib/merge-ops.mjs');
+  const { repo } = makeRepo(t);
+
+  // Two-stage capability discovery keeps late-alphabet relevant match with purpose even under 2400B cap
+  for (let i = 0; i < 15; i += 1) {
+    const id = `aaa-unrelated-${String(i).padStart(2, '0')}`;
+    write(repo, `openspec/specs/${id}/spec.md`, `# ${id}\n\nPurpose: ${'z'.repeat(180)}\n`);
+  }
+  write(repo, 'openspec/specs/single-finding-conclusion-system/spec.md', '# SFC\n\nPurpose: Unified validation conclusion UX across surfaces.\n');
+  const caps = listExistingCapabilities(repo, { maxBytes: 2400, query: 'validation-conclusion-ux' });
+  const sfc = caps.find((c) => c.id === 'single-finding-conclusion-system');
+  assert.ok(sfc, 'late-alphabet matching capability must remain discoverable');
+  assert.match(sfc.purpose, /Unified validation conclusion/);
+
+  // prepare-author skips auto-creating duplicate ADDED spec on strong match
+  const prep = run(repo, ['prepare-author', 'openspec/changes/single-finding-conclusion-system', '--scaffold', '--json']);
+  assert.equal(prep.status, 0, prep.stderr + prep.stdout);
+  const prepData = JSON.parse(prep.stdout);
+  assert.deepEqual(prepData.matchedCapabilities, ['single-finding-conclusion-system']);
+  assert.equal(fs.existsSync(path.join(repo, 'openspec/changes/single-finding-conclusion-system/specs/single-finding-conclusion-system/spec.md')), false);
+
+  // Tier 1 + Tier 2 + Tier 3 checks
+  write(repo, 'src/big1.mjs', `${'export const x = 1;\n'.repeat(1600)}`);
+  write(repo, 'src/big2.mjs', `${'export const y = 2;\n'.repeat(1600)}`);
+  fs.mkdirSync(path.join(repo, 'packages/web/test'), { recursive: true });
+  write(repo, 'openspec/changes/p1-rules/baseline-facts.md', '# Baseline Facts\n\n## Verified Code Facts\n\n## Affected Existing Tests\n');
+  write(repo, 'openspec/changes/p1-rules/specs/core/spec.md', '## Purpose\n\nVerify Phase 1 rules.\n\n## ADDED Requirements\n\n### Requirement: Rules\n\nThe system SHALL enforce slicing.\n\n#### Scenario: SCEN-P1-01 rules\n- **WHEN** checked\n- **THEN** rejects anti-patterns\n');
+  write(repo, 'openspec/changes/p1-rules/tasks.md', `# Tier 2 Tasks
+- [ ] 1.1 T-01 Dir and monoliths
+  - Depends on: none
+  - Write scope: packages/web/test, src/big1.mjs, src/big2.mjs, test/locked.test.mjs
+  - Entry: node src/big1.mjs
+  - Verify with: node --test
+  - Scenarios: SCEN-P1-01
+- [ ] 1.2 T-02 Closure gate
+  - Depends on: T-01
+  - Write scope: openspec/changes/p1-rules
+  - Entry: closure
+  - Verify with: node --test
+  - Scenarios: SCEN-P1-01
+- [ ] 1.3 T-03 Extra A
+  - Depends on: none
+  - Write scope: src/e1.mjs
+  - Scenarios: SCEN-P1-01
+- [ ] 1.4 T-04 Extra B
+  - Depends on: none
+  - Write scope: src/e2.mjs
+  - Scenarios: SCEN-P1-01
+- [ ] 1.5 T-05 Extra C
+  - Depends on: none
+  - Write scope: src/e3.mjs
+  - Scenarios: SCEN-P1-01
+- [ ] 1.6 T-06 Extra D
+  - Depends on: none
+  - Write scope: src/e4.mjs
+  - Scenarios: SCEN-P1-01
+`);
+  const checked = checkContractStructure({
+    dir: path.join(repo, 'openspec/changes/p1-rules'),
+    repoRoot: repo,
+    binding: { mode: 'openspec', change: 'p1-rules', immutableTests: ['test/locked.test.mjs'] },
+    requireFilledFacts: true,
+    checkImmutableOverlap: true,
+  });
+  assert.equal(checked.ok, false);
+  const codes = new Set(checked.errors.map((e) => e.code));
+  assert.ok(codes.has('ERR_EMPTY_BASELINE_FACTS'), [...codes].join(','));
+  assert.ok(codes.has('ERR_DIR_SCOPE'), [...codes].join(','));
+  assert.ok(codes.has('ERR_PSEUDO_CLOSURE_TASK'), [...codes].join(','));
+  assert.ok(codes.has('ERR_IMMUTABLE_TEST_IN_SCOPE'), [...codes].join(','));
+  assert.ok(codes.has('ERR_MONOLITH_BUNDLE'), [...codes].join(','));
+  assert.ok(checked.advisories.some((a) => a.startsWith('ADVISORY_CHANGE_OVERSIZED')));
+
+  // syncDriftMerge surfaces real git error instead of mislabeling non-conflict failures
+  const nonConflict = syncDriftMerge(repo, 'HEAD', 'nonexistent-ref-xyz', { baseBranch: 'main', branch: 'feat/x' });
+  assert.equal(nonConflict.ok, false);
+  assert.doesNotMatch(nonConflict.error, /conflicts with/i);
+  assert.match(nonConflict.error, /drift merge failed/i);
 });
 
 test('SCEN-SDD-03 regression: dispatch-slice --contract-none persists none binding into child slice for verify and land', (t) => {

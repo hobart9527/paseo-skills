@@ -106,10 +106,38 @@ async function dispatch() {
           return 47;
         }
       }
+      const validated = os.validateOpenSpecChange({ cwd: targetCwd, name: found.name });
+      if (!validated.ok) {
+        const errOut = {
+          ok: false,
+          code: 44,
+          stage: 'openspec',
+          reasonCode: 'STRICT_VALIDATE_FAILED',
+          change: found.name,
+          error: `OpenSpec validate --strict failed for ${found.name}: ${validated.error}`,
+        };
+        emitOut(parsed.options.json, errOut, () => console.error(`[bind-change] FAIL (${errOut.reasonCode}): ${errOut.error}`));
+        return 44;
+      }
       const existing = os.readChangeBinding(gitDir);
       const existingImmutableTests = existing?.mode === 'openspec' && existing.change === found.name && Array.isArray(existing.immutableTests)
         ? existing.immutableTests
         : [];
+      const structure = os.checkContractStructure({ dir: found.dir, repoRoot: rootDir, binding: existing, requireFilledFacts: true, checkImmutableOverlap: true });
+      if (!structure.ok) {
+        const errOut = {
+          ok: false,
+          code: 46,
+          stage: 'openspec',
+          reasonCode: 'CONTRACT_CHECK_FAILED',
+          change: found.name,
+          errors: structure.errors,
+          advisories: structure.advisories,
+          error: `OpenSpec contract check failed for ${found.name}: ${structure.errors.map((e) => e.message).join('; ')}`,
+        };
+        emitOut(parsed.options.json, errOut, () => console.error(`[bind-change] FAIL (${errOut.reasonCode}): ${errOut.error}`));
+        return 46;
+      }
       const specHash = os.computeSpecHash(found.dir);
       const bindingPath = os.writeChangeBinding(gitDir, {
         mode: 'openspec',
@@ -139,7 +167,7 @@ async function dispatch() {
       return 0;
     }
     const startedAt = Date.now();
-    const result = os.checkContractStructure({ dir: found.dir, repoRoot: rootDir });
+    const result = os.checkContractStructure({ dir: found.dir, repoRoot: rootDir, requireFilledFacts: true, checkImmutableOverlap: true });
     const out = { ...result, ok: result.ok, change: found.name, source: found.source, durationMs: Date.now() - startedAt };
     emitOut(parsed.options.json, out, () => {
       console.log(`[contract-check] ${found.name} (${found.source}): ${result.ok ? 'PASS' : 'FAIL'} errors=${result.errors.length} advisories=${result.advisories.length} (${out.durationMs}ms)`);

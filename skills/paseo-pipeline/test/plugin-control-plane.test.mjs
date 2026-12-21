@@ -444,8 +444,10 @@ test('SCEN-SDD-08: slice_dispatch forwards contractNone and wave_status reports 
   });
   assert.equal(dispatched.structuredContent.ok, true, dispatched.text);
 
-  fs.mkdirSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd'), { recursive: true });
+  fs.mkdirSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/specs/demo'), { recursive: true });
   fs.writeFileSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/.openspec.yaml'), 'schema: paseo-tier2\ncreated: 2026-12-20\n');
+  fs.writeFileSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/specs/demo/spec.md'), '## Purpose\n\nMinimal valid spec for binding and wave_status reporting.\n\n## ADDED Requirements\n\n### Requirement: Binding\nThe system SHALL report boundChange.\n\n#### Scenario: SCEN-SDD-08 reports bound change\n- **WHEN** wave_status runs\n- **THEN** boundChange equals demo-sdd\n');
+  fs.writeFileSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/tasks.md'), '# Tier 2 Tasks\n\n- [ ] 1.1 T-01 Demo task\n  - Depends on: none\n  - Write scope: src/a.ts\n  - Entry: src/a.ts\n  - Verify with: node --test\n  - Scenarios: SCEN-SDD-08\n');
   const bind = spawnSync('node', [path.join(SKILL_ROOT, 'pipeline-run.mjs'), 'bind-change', 'demo-sdd', '--json'], {
     cwd: worktrees.feature, encoding: 'utf8', env: { ...GIT_ENV, ...process.env },
   });

@@ -74,7 +74,7 @@ test('SCEN-P0-03 bound orchestrator allows legitimate git/handoff/spec/outside o
   for (const command of ['git push origin feature', 'echo x > handoff-progress.md', 'git restore openspec/changes/foo/tasks.md', `echo x > ${path.join(r.dir, 'outside.txt')}`]) {
     const assessed = assessBashWriteEscape(command, r.wt);
     assert.notEqual(assessed?.reasonCode, 'orchestrator_direct_code_edit', command);
-    if (command.startsWith('echo')) { const file = command.includes('handoff') ? path.join(r.wt, 'handoff-progress.md') : path.join(r.dir, 'outside.txt'); const hookOut = callHook({ tool_name: 'Write', cwd: r.wt, tool_input: { file_path: file, content: 'x' } }, { PASEO_HOME: metaHome, PASEO_AGENT_ID: 'orch' }); assert.notEqual(hookOut.permissionDecisionReason, 'orchestrator_direct_code_edit'); }
+    if (command.startsWith('echo')) { const file = command.includes('handoff') ? path.join(r.wt, 'handoff-progress.md') : path.join(r.dir, 'outside.txt'); const hookOut = callHook({ tool_name: 'Write', cwd: r.wt, tool_input: { file_path: file, content: 'x' } }, { PASEO_HOME: metaHome, PASEO_AGENT_ID: 'orch' }); assert.notEqual(hookOut.permissionDecision, 'deny', file); }
   }
   for (const file of ['src/a.mjs', 'test/a.test.mjs']) {
     const out = callHook({ tool_name: 'Write', cwd: r.wt, tool_input: { file_path: path.join(r.wt, file), content: 'x' } });
