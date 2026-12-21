@@ -2,7 +2,7 @@
 
 ## 1. Red acceptance oracle
 
-- [ ] 1.1 T-01 ceshi: Exercise registered lifecycle hooks with isolated state and real temporary worktrees; stub only external notification and stop boundaries. Reproduce ordinary denial and verify managed and review exclusions without changing existing tests.
+- [x] 1.1 T-01 ceshi: Exercise registered lifecycle hooks with isolated state and real temporary worktrees; stub only external notification and stop boundaries. Reproduce ordinary denial and verify managed and review exclusions without changing existing tests.
   - Depends on: none
   - Write scope: skills/paseo-pipeline/test/ordinary-session-concurrency.test.mjs
   - Entry: CLI `node --test skills/paseo-pipeline/test/ordinary-session-concurrency.test.mjs`
