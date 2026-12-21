@@ -15,7 +15,7 @@
   - Verify with: node --test skills/paseo-pipeline/test/tool-guard-hook.test.mjs skills/paseo-pipeline/test/sdd-separation-of-powers.test.mjs
   - Scenarios: SCEN-P0-01, SCEN-P0-02, SCEN-P0-03, SCEN-P0-04
 
-- [ ] 1.2 T-02 Block plugin read-only role failover `modeId` escalation and retire permissive `NON_BEHAVIORAL_LINE` in `risk-scan.mjs`
+- [x] 1.2 T-02 Block plugin read-only role failover `modeId` escalation and retire permissive `NON_BEHAVIORAL_LINE` in `risk-scan.mjs`
   - Depends on: none
   - Write scope: skills/paseo-pipeline/plugin/server/guards.ts, skills/paseo-pipeline/plugin/server/roles.json, skills/paseo-pipeline/lib/risk-scan.mjs
   - Entry: `skills/paseo-pipeline/plugin/server/guards.ts`
