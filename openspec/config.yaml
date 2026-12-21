@@ -1,12 +1,13 @@
 schema: paseo-tier2
 context: |
   paseo-skills domain constitution (permanent ADRs).
-  ADR-0015 zero-bloat pruning discipline: one schema (paseo-tier2), two hard hooks, zero new tracks or subcommands, zero-friction Tier 2-Lite.
-  ADR-0018 separation of powers: frozen checkbox-normalized specHash, ceshi-only immutable Red oracle tests, no orchestrator direct code edits on bound Tier 2-Spec worktrees, human-only HUMAN_ACCEPT, cross-provider enforcement.
+  ADR-0015 zero-bloat pruning discipline: one schema (paseo-tier2), two hard hooks, lean telemetry, zero-friction Tier 2-Lite.
+  ADR-0019 direct-worktree golden path (amends ADR-0018): 1 Change = 1 feat/* worktree by default, enabling inner loop (amend-change for <=2 same-target refinements, same-worktree disjoint file-lease concurrency), strict feat->main outer gate (tier2-verify --closure + RSS watchdog + risk-scan + heterogeneous anchasi + human-only HUMAN_ACCEPT).
+  Opt-in separation of powers: pass --strict-tdd (strict_tdd: true) for mandatory ceshi Red-first separation and orchestrator edit lock on high-determinism backend/money/protocol invariants; locked immutableTests stay protected whenever present.
 rules:
   specs:
     - Inspect existing capabilities in openspec/specs/ first; reuse them with MODIFIED/REMOVED deltas, never duplicate names.
-    - Record explicit retirement/negative invariants so ceshi Red tests assert removals too.
+    - Record explicit retirement/negative invariants so acceptance tests assert removals too.
   tasks:
-    - Keep one schema and two hard hooks; add no new tracks or subcommands.
-    - Preserve separation of powers in every task Verify with command.
+    - Keep one schema and two hard hooks; prefer cohesive vertical tasks on one feat/* worktree over artificial micro-slicing.
+    - Never split review-fix or 1-3 file bugfixes into parallel slices; preserve outer-gate verification in every Verify with command.

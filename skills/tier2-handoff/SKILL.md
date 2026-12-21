@@ -1,22 +1,20 @@
 ---
 name: tier2-handoff
-description: Fill the Tier 2 delegation brief (Authorization, Pending decisions, Slices, size estimate) and run the pre-dispatch check, then dispatch through /paseo-handoff. Use whenever Tier 2 work is delegated to another agent.
+description: Fill the Tier 2 delegation brief and hand off a cohesive feat/* worktree task (or optional isolated slice/* wave) per ADR-0019. Use whenever Tier 2 work is delegated to another agent.
 user-invocable: true
 ---
 
-# Tier 2 Handoff
+# Tier 2 Handoff (ADR-0019)
 
 `/paseo-handoff` is bundled with Paseo and synced by the app, so it is not edited. Fill and check the brief, then invoke `/paseo-handoff`.
 
-1. Heavy/serial work (post-`/brainstorming`, compacted, or `>80`-line edit on a `>=800`-line file): run Stage 0 `pipeline-run.mjs prepare-author openspec/changes/<name> --schema paseo-tier2 --hydrate` and write verified facts into `baseline-facts.md` (≤15KB) first.
-2. Read `docs/tier2-handoff-brief.md` from the skills checkout. It is the only template; do not restate it.
-3. Fill every Assignment field. `Slices` is serial by default, one line per slice, no DAG. Disjoint `≤5`-file vertical slices with frozen/no shared interfaces run in parallel worktrees via the single default concurrent track: `dispatch-slice` -> `mcp__paseo__create_agent` -> `land-slice` (≤4 slices; never split by layer).
-4. Run `Pre-dispatch check`; do not dispatch while any item fails:
-   - Missing `Delegate:`, `Testing:`, `Authorization:`, `Pending decisions`, `Slices`, `Risk:`, or `Contract:` (`none — <reason>` counts), or named contract fails `openspec validate <name> --strict`.
-   - Requested independent Red lacks test paths, real interface, or Verify. Default owner testing adds no dispatch; verify Red evidence before handing the same branch to Delegate (never pick models by display name).
-   - Move any must-pass defect-locking test into its slice as "change to …".
+1. Heavy/multi-module work: run `pipeline-run.mjs prepare-author openspec/changes/<name> --schema paseo-tier2 --scaffold --hydrate` and fill `baseline-facts.md` (`## Verified Code Facts`) first.
+2. Read `docs/tier2-handoff-brief.md` from the skills checkout.
+3. Prefer **1 cohesive `feat/*` worktree** handed to 1 continuous writer (code + tests together). For medium changes (`6–15` files), organize into sequential Phases and optionally dispatch disjoint **same-worktree file-lease** writers (`metadata["pipeline.control"].writeScope`; concurrent leased writers MUST NOT run `git commit/reset/checkout`). Use isolated `slice_dispatch` -> `slice_land` worktrees **only** for mutually exclusive environments or `--strict-tdd` `ceshi` Red slices; never split review-fix into parallel slices.
+4. Run `Pre-dispatch check`:
+   - Missing `Delegate:`, `Testing:`, `Authorization:`, `Pending decisions`, `Risk:`, or `Contract:` (`none — <reason>` counts), or named contract fails `openspec validate <name> --strict`.
    - Unanswered risky operation / auth / money decision: ask user once with exact reply sentence and end turn.
-5. Tell user the size estimate (files, lines, minutes) and slice count.
-6. Single-track handoff uses `/paseo-handoff`; disjoint parallel slices use `dispatch-slice` -> `mcp__paseo__create_agent` -> `land-slice` (merged before step 8). Render JIT prompts via `brief.mjs tier2 --change <name> --repo <wt>` (`baseline-facts.md`, `repo-map.md`, `handoff-progress.md`); for review fixes on the same branch use `brief.mjs repair --findings <file>`.
-7. Track progress by finished slices and Git tips, not elapsed time; forward hard-risk questions verbatim.
-8. Delivery Evidence recheck: run `pipeline-run.mjs tier2-ship <base> [--auto-review]` (location-independent Verify + `risk-scan.mjs` + drift-safe `--ff-only` merge) or `tier2-verify <base> [--change-dir openspec/changes/<name>]`. If `REVIEW_REQUIRED`, run 1+1 `anchasi` (`brief.mjs tier2-review`) + `record-review --mode tier2`; present unresolved `BLOCKED` verbatim before merge.
+5. Tell user the size estimate (files, lines, minutes).
+6. Render JIT prompts via `brief.mjs tier2 --change <name> --repo <wt>` (or `brief.mjs repair --findings <file>` for review fixes on the same `feat/*` branch).
+7. Track progress by Phase checkpoints, real verification evidence (browser/E2E for UI), and Git tips.
+8. Outer gate (`feat/* -> main`): run `pipeline-run.mjs tier2-verify <base> --auto-verify --closure` + `risk-scan`. If `REVIEW_REQUIRED`, run 1+1 `anchasi` (`slice_review` / `brief.mjs tier2-review --snapshot`); present unresolved `BLOCKED` verbatim before merge.

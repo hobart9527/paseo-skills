@@ -336,7 +336,7 @@ The system SHALL expose late behavior to the assigned task brief.
     allChecked: false,
     ready: ['T-01'],
     unchecked: ['T-01'],
-    cue: 'Next ready tasks: T-01 — dispatch immediately via slice_dispatch without pausing for user input.',
+    cue: 'Next ready tasks: T-01 — continue in the same feat/* worktree (use same-worktree disjoint file leases or optional slice_dispatch only when needed) without pausing for user input.',
   });
   const tasksMd = fs.readFileSync(path.join(featWt, 'openspec/changes/big-change/tasks.md'), 'utf8');
   assert.match(tasksMd, /- \[x\] 1\.2 T-02 Late task/);
@@ -535,7 +535,7 @@ test('SCEN-HH-08: landSlice nextWave handles ready, closureOnly, allChecked, and
     allChecked: false,
     ready: ['T-02'],
     unchecked: ['T-02'],
-    cue: 'Next ready tasks: T-02 — dispatch immediately via slice_dispatch without pausing for user input.',
+    cue: 'Next ready tasks: T-02 — continue in the same feat/* worktree (use same-worktree disjoint file leases or optional slice_dispatch only when needed) without pausing for user input.',
   });
 
   const d2 = run(featWt, ['dispatch-slice', 'nw-t2', '--goal', 'closure task', '--scope', 'src/b.mjs', '--task', 'T-02', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);

@@ -41,7 +41,7 @@ function contractBriefBlock(openSpec, taskId) {
   if (!openSpec) return [];
   return [
     '', '## OpenSpec Change Contract',
-    `- Change: \`openspec/changes/${openSpec.name}/\` (frozen; do not edit contract files)`,
+    `- Change: \`openspec/changes/${openSpec.name}/\` (do not edit contract files inside a worker; coordinator uses amend-change for <=2 same-target refinements)`,
     ...(taskId ? [`- Assigned task: \`${taskId}\``] : []),
     ...(openSpec.scenarios?.length ? [`- Scenarios: ${openSpec.scenarios.join(', ')}`] : []),
     ...(openSpec.specs ? ['', openSpec.specs] : []),
@@ -327,7 +327,7 @@ function computeNextWave(targetBase, baseBinding, sliceChange, hasSliceTask) {
   if (allChecked) {
     cue = `All tasks checked — proceed immediately to tier2-verify ${defaultBranch} --closure (risk-scan & review run automatically when required) before reporting final result.`;
   } else if (ready.length > 0) {
-    cue = `Next ready tasks: ${ready.join(', ')} — dispatch immediately via slice_dispatch without pausing for user input.`;
+    cue = `Next ready tasks: ${ready.join(', ')} — continue in the same feat/* worktree (use same-worktree disjoint file leases or optional slice_dispatch only when needed) without pausing for user input.`;
   } else {
     cue = `Remaining blocked tasks: ${unchecked.join(', ')} — inspect tasks.md dependencies and continue.`;
   }

@@ -191,9 +191,9 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
   const inFlightReviews = new Set<string>();
   const sliceDispatchTool = defineAgentTool({
     name: "slice_dispatch",
-    title: "Dispatch Tier 2 Micro-Slice",
+    title: "Dispatch Isolated Slice Worktree (Optional)",
     description:
-      "Prepare and dispatch an isolated Tier 2 micro-slice worker in 1 hop: runs WW-overlap + RW-Scope import dependency radar, enforces per-repo concurrency cap, writes task guard, and launches the Paseo worker.",
+      "Optional isolated slice/* worktree dispatch (ADR-0019): use ONLY for mutually exclusive environments (conflicting builds/ports/DBs) or --strict-tdd ceshi Red slices. Default work stays in 1 feat/* worktree (single writer or same-worktree disjoint file-lease waves). Never split review-fix into parallel slices.",
     input: z.strictObject({
       slug: z.string().min(1).max(48).describe("Short kebab-case slice identifier"),
       goal: z.string().min(1).describe("Concrete objective for the worker"),
