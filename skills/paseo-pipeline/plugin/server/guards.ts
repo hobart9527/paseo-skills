@@ -12,7 +12,7 @@ import {
   ROLE_META,
   TASK_BRANCH_RE,
   WRITE_TITLE_RE,
-  countActiveBlockedReviews,
+  getActiveBlockedReviewState,
   emitTelemetry,
   inspectWorktreeFast,
   isPluginBypassed,
@@ -138,12 +138,19 @@ export function checkAdmission(
       }
     }
     if (intent.access === "reviewer") {
-      const blockedRounds = countActiveBlockedReviews(wt, "tier2");
-      if (blockedRounds >= 2) {
+      const blockedState = getActiveBlockedReviewState(wt, "tier2");
+      const allowExtra = Boolean(
+        blockedState.count === 2 &&
+          guard?.taskId?.startsWith("review:") &&
+          guard.extraRound === true &&
+          guard.reviewSha &&
+          !blockedState.shas.has(guard.reviewSha.toLowerCase()),
+      );
+      if (blockedState.count >= 2 && !allowExtra) {
         emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "review_budget_exceeded", cwd });
         throw new PolicyError(
           "review_budget_exceeded",
-          `[pipeline-control] Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on ${wt.branch || "detached"} (${blockedRounds} recorded BLOCKED verdicts). Escalate unresolved blockers verbatim to the user for HUMAN_ACCEPT or fix/abort.`,
+          `[pipeline-control] Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on ${wt.branch || "detached"} (${blockedState.count} recorded BLOCKED verdicts). Ask the user to choose: (A) Accept & merge (explicit HUMAN_ACCEPT with --reason), (B) +1 extra review round on a new repair SHA (extraRound: true), or (C) Abort.`,
         );
       }
     }

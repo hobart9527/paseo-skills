@@ -36,6 +36,8 @@ export interface TaskGuardData {
   change?: string;
   readOnly?: boolean;
   reviewBranch?: string;
+  reviewSha?: string;
+  extraRound?: boolean;
   scopes?: string[];
   readScopes?: string[];
   immutablePaths?: string[];

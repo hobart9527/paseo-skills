@@ -317,7 +317,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   if (verdict === 'REVIEW_REQUIRED' && parsed.options['auto-review'] && !workingTreeMode) {
     const priorBlocked = countActiveBlockedReviews({ cwd: ctx.root, mode: 'tier2', branch: ctx.branch || null });
     if (priorBlocked >= 2) {
-      autoReview = { ok: false, reviewer: 'anchasi-auto', verdict: null, error: `TIER2 review 1+1 budget (max 2 BLOCKED rounds) exhausted (${priorBlocked} prior BLOCKED verdicts); escalate to human for HUMAN_ACCEPT or abort` };
+      autoReview = { ok: false, reviewer: 'anchasi-auto', verdict: null, error: `TIER2 review 1+1 budget (max 2 BLOCKED rounds) exhausted (${priorBlocked} prior BLOCKED verdicts); ask user to choose: (A) explicit HUMAN_ACCEPT with --reason, (B) +1 extra review round on a new repair SHA (--extra-round), or (C) abort` };
     } else {
       const [{ ensureLocalWorkspace, dispatchPaseoAgent, waitPaseoAgent, getPaseoAgentLogs, parseAutoReviewOutput }, { runBrief }] = await Promise.all([import('./lib/paseo.mjs'), import('./brief.mjs')]);
       const briefRes = await runBrief(['tier2-review', '--snapshot', '--sha', tip, ...(currentChangeName ? ['--change', currentChangeName] : []), '--base', risk.base, '--repo', ctx.root, '--json'], { cwd: ctx.root, quiet: true });
@@ -367,7 +367,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
     advisories.push('Source HEAD changed during verification or review; verify the new commit.');
   }
   const exhausted = verdict === 'REVIEW_REQUIRED' && countActiveBlockedReviews({ cwd: ctx.root, branch: ctx.branch }) >= 2;
-  const nextActions = exhausted ? [{ kind: 'human_decision', reason: '1+1 budget exhausted; do not dispatch another reviewer.' }] : verdict === 'REVIEW_REQUIRED' ? [{
+  const nextActions = exhausted ? [{ kind: 'human_decision', reason: '1+1 budget exhausted; ask user to choose: (A) explicit HUMAN_ACCEPT with --reason, (B) +1 extra review round on a new repair SHA (--extra-round), or (C) abort.' }] : verdict === 'REVIEW_REQUIRED' ? [{
     kind: 'independent_review',
     briefCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" brief tier2-review ${currentChangeName ? `--change ${currentChangeName} ` : ''}--base ${risk.base} --repo ${JSON.stringify(ctx.root)} --snapshot --sha ${tip} --json`,
     dispatchHint: 'create_agent(provider: "anchasi", workspaceId: local workspace for reviewWorktree)',

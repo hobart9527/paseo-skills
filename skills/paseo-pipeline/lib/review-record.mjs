@@ -99,9 +99,10 @@ export function prepareReviewSnapshot(source, sha, { extraRound = false } = {}) 
   if (!branch || !sha) throw new Error('Review snapshot requires a committed source branch');
   checkReviewTree(source, sha, branch);
   const state = activeBlockedState(readReviewLedger([commonGitDir(source), gitDirOf(source)]), 'tier2', branch);
+  let allowExtra = false;
   if (state.count >= 2) {
-    const canExtra = extraRound === true && state.count === 2 && !state.shas.has(String(sha).toLowerCase());
-    if (!canExtra) {
+    allowExtra = extraRound === true && state.count === 2 && !state.shas.has(String(sha).toLowerCase());
+    if (!allowExtra) {
       throw new Error(extraRound
         ? 'Extra review round requires exactly 2 prior BLOCKED verdicts and a new commit SHA distinct from prior BLOCKED commits.'
         : 'Tier 2 review 1+1 budget exhausted');
@@ -114,8 +115,11 @@ export function prepareReviewSnapshot(source, sha, { extraRound = false } = {}) 
     throw new Error(`Cannot prepare review snapshot: ${add.stderr}`);
   }
   try {
-    writeTaskGuard(gitDirOf(dir), { taskId: `review:${sha}`, role: 'anchasi', readOnly: true,
-      reviewBranch: branch, reviewSource: source, reviewSha: sha, scopes: [] });
+    writeTaskGuard(gitDirOf(dir), {
+      taskId: `review:${sha}`, role: 'anchasi', readOnly: true,
+      reviewBranch: branch, reviewSource: source, reviewSha: sha, scopes: [],
+      ...(allowExtra ? { extraRound: true } : {}),
+    });
     checkReviewTree(dir, sha, null);
     return dir;
   } catch (error) {

@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import * as openspec from '../lib/openspec.mjs';
 import { dispatchSlice, landSlice } from '../lib/slice-dispatch.mjs';
-import { recordReview } from '../lib/review-record.mjs';
+import { recordReview, prepareReviewSnapshot, releaseReviewSnapshot } from '../lib/review-record.mjs';
 import { readTaskGuard } from '../lib/hook-core.mjs';
 
 const SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -136,6 +136,7 @@ function transpilePluginModules(t) {
   return {
     cfg: req(path.join(outDir, 'server', 'config.js')),
     state: req(path.join(outDir, 'server', 'state.js')),
+    guards: req(path.join(outDir, 'server', 'guards.js')),
     mergeTrain: req(path.join(outDir, 'server', 'merge-train.js')),
     tools: req(path.join(outDir, 'server', 'tools.js')),
   };
@@ -673,6 +674,72 @@ test('SCEN-SOP-06: HUMAN_ACCEPT requires explicit non-vague reason (no bare 继�
   });
   assert.equal(cliAccepted.status, 0, cliAccepted.stderr + cliAccepted.stdout);
   assert.equal(JSON.parse(cliAccepted.stdout).verdict, 'HUMAN_ACCEPT');
+});
+
+test('SCEN-SOP-06 admission: extraRound snapshot passes plugin checkAdmission and tool-guard-hook only for new SHA at 2 BLOCKED', (t) => {
+  const { repo } = makeRepo(t);
+  const featWt = addFeatureWorktree(repo, 'feat/sop-extra-admission');
+  const tip1 = git(featWt, 'rev-parse', 'HEAD');
+  assert.equal(recordReview({ cwd: featWt, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a1', sha: tip1, reason: 'r1 blocker' }).ok, true);
+  assert.equal(recordReview({ cwd: featWt, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a2', sha: tip1, reason: 'r2 blocker' }).ok, true);
+
+  write(featWt, 'src/calc.mjs', 'export const add = (a, b) => a + b;\nexport const fixed = true;\n');
+  git(featWt, 'add', 'src/calc.mjs');
+  git(featWt, 'commit', '-qm', 'fix: repair R2 blocker');
+  const tip2 = git(featWt, 'rev-parse', 'HEAD');
+
+  const { state, guards } = transpilePluginModules(t);
+  const store = new state.ControlStateStore(path.join(path.dirname(repo), 'admission-state.json'));
+
+  // Without extraRound snapshot guard, checkAdmission MUST reject reviewer on featWt
+  assert.throws(
+    () => guards.checkAdmission(featWt, { access: 'reviewer', isOrchestrator: false }, store),
+    /review_budget_exceeded|1\+1 budget/i,
+  );
+
+  // prepareReviewSnapshot with extraRound: true writes extraRound: true into snapshot guard
+  const snap = prepareReviewSnapshot(featWt, tip2, { extraRound: true });
+  t.after(() => { try { releaseReviewSnapshot(snap); } catch {} });
+  const snapGuard = readTaskGuard(gitDirOf(snap));
+  assert.equal(snapGuard?.extraRound, true);
+  assert.equal(snapGuard?.reviewSha, tip2);
+
+  // Plugin checkAdmission MUST allow reviewer on the extraRound snapshot
+  assert.doesNotThrow(() =>
+    guards.checkAdmission(snap, { access: 'reviewer', isOrchestrator: false }, store),
+  );
+
+  // Claude local tool-guard-hook MUST allow mcp__paseo__create_agent on the extraRound snapshot
+  const paseoHome = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-extra-home-'));
+  t.after(() => fs.rmSync(paseoHome, { recursive: true, force: true }));
+  write(paseoHome, 'projects/workspaces.json', JSON.stringify([{ workspaceId: 'wks_snap', cwd: snap, worktreeRoot: snap }]));
+  write(paseoHome, 'config.json', JSON.stringify({ daemon: { agentProfiles: [{ id: 'agent_profile_anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt', modeId: 'full-access' }] } }));
+  const hookAllow = runHook({
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: featWt,
+    tool_input: { provider: 'anchasi', title: '[Review] extra round', initialPrompt: 'review', workspaceId: 'wks_snap' },
+  }, { PASEO_HOME: paseoHome });
+  assert.notEqual(hookAllow.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // If 3rd round is also BLOCKED, checkAdmission and tool-guard-hook MUST deny even with extraRound: true
+  assert.equal(recordReview({ cwd: snap, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a3', sha: tip2, reason: 'r3 blocker', extraRound: true }).ok, true);
+  write(featWt, 'src/calc.mjs', 'export const add = (a, b) => a + b;\nexport const attempt = 4;\n');
+  git(featWt, 'add', 'src/calc.mjs');
+  git(featWt, 'commit', '-qm', 'fix: attempt 4');
+  const tip3 = git(featWt, 'rev-parse', 'HEAD');
+  assert.throws(() => prepareReviewSnapshot(featWt, tip3, { extraRound: true }), /exactly 2|exhausted/i);
+  assert.throws(
+    () => guards.checkAdmission(featWt, { access: 'reviewer', isOrchestrator: false }, store),
+    /1\+1 budget/i,
+  );
+  // Hook on featWt without extraRound snapshot denies reviewer
+  write(paseoHome, 'projects/workspaces.json', JSON.stringify([{ workspaceId: 'wks_feat', cwd: featWt, worktreeRoot: featWt }]));
+  const hookDeny = runHook({
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: featWt,
+    tool_input: { provider: 'anchasi', title: '[Review] round 4', initialPrompt: 'review', workspaceId: 'wks_feat' },
+  }, { PASEO_HOME: paseoHome });
+  assert.equal(hookDeny.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
 });
 
 test('SCEN-SOP-07: plugin slice_dispatch accepts role ceshi and wave_status exposes specFrozen and immutableTests', async (t) => {
