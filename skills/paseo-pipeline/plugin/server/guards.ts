@@ -23,10 +23,12 @@ import {
   normalizeLeaseScope,
   paseoHome,
   profilePair,
+  readBoundChange,
   readTaskGuard,
   resolveHealthyFallback,
   resolveProviderPair,
   roleForProfile,
+  writeAgentGuardFile,
 } from "./config";
 import type { AgentAccess, ControlStateStore } from "./state";
 import type { WorktreeInspection } from "./config";
@@ -81,7 +83,16 @@ function roleFromPipelineTitle(title: string): string | null {
 }
 
 export function hasWorkerControlLabels(labels: Readonly<Record<string, string>> | null | undefined): boolean {
-  return Boolean(labels?.["pipeline.slice"] || labels?.["pipeline.role"]);
+  return Boolean(labels?.["pipeline.slice"] || labels?.["pipeline.role"] || labels?.["pipeline.lease"]);
+}
+
+export function extractLeaseScope(
+  metaControl: Record<string, unknown> | null | undefined,
+  labels?: Readonly<Record<string, string>> | null,
+): string[] {
+  const fromMeta = normalizeLeaseScope(metaControl?.writeScope);
+  if (fromMeta.length) return fromMeta;
+  return normalizeLeaseScope(labels?.["pipeline.lease"]);
 }
 
 export interface RecoveredSessionIntent {
@@ -185,8 +196,10 @@ export function classifyCreateIntent(
     modeId: cfg.modeId,
   });
 
-  const writeScope = normalizeLeaseScope(metaControl?.writeScope);
-  return { role, access, isOrchestrator, managed, providerPair: resolvedPair, writeScope };
+  const reqLabels = (request.config as { labels?: Readonly<Record<string, string>> }).labels
+    ?? (request as { labels?: Readonly<Record<string, string>> }).labels;
+  const writeScope = extractLeaseScope(metaControl, reqLabels);
+  return { role, access, isOrchestrator, managed: managed || writeScope.length > 0, providerPair: resolvedPair, writeScope };
 }
 
 export function checkAdmission(
@@ -209,7 +222,13 @@ export function checkAdmission(
   if (wt && (!intent.isOrchestrator || guard?.reviewBranch)) {
     const activeInWt = store.findActiveInWorktree(wt.wtRoot).filter(a => a.agentId !== self);
     const activeReviewers = activeInWt.filter((a) => a.access === "reviewer");
-    const activeWriters = activeInWt.filter((a) => a.access === "writer");
+    const activeWritersAll = activeInWt.filter((a) => a.access === "writer");
+    // ADR-0019: Exempt parent coordinator <-> its own same-worktree leased child workers from self-conflict.
+    const activeWriters = activeWritersAll.filter((a) => {
+      if (intent.parentAgentId && a.agentId === intent.parentAgentId && normalizeLeaseScope(intent.writeScope).length > 0) return false;
+      if (self && a.parentAgentId === self && Array.isArray(a.writeScope) && a.writeScope.length > 0 && normalizeLeaseScope(intent.writeScope).length === 0) return false;
+      return true;
+    });
     const runningReviewer = activeReviewers[0] || null;
     const runningWriter = activeWriters[0] || null;
     const desc = (a: { agentId: string; title: string | null }) =>
@@ -248,7 +267,7 @@ export function checkAdmission(
           emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
           throw new PolicyError(
             "worktree_concurrency_conflict",
-            `[pipeline-control] Writer agent ${desc(conflicting)} is already running in ${wt.wtRoot}. Declare disjoint metadata["pipeline.control"].writeScope leases for same-worktree concurrency (writers must not commit), wait for completion, or isolate via \`slice_dispatch\`.`,
+            `[pipeline-control] Writer agent ${desc(conflicting)} is already running in ${wt.wtRoot}. Use \`wave_dispatch\` (disjoint writeScope file leases; writers must not commit), wait for completion, or isolate via \`slice_dispatch\`.`,
           );
         }
       } else if (options.warnOnOrdinaryOverlap) {
@@ -267,7 +286,10 @@ export function checkAdmission(
         `[pipeline-control] Writer agent ${desc(runningWriter)} is still running in ${wt.wtRoot}. Wait for a clean commit before dispatching an independent reviewer.`,
       );
     }
-    if (intent.access === "writer" && wt.isLinked && TASK_BRANCH_RE.test(wt.branch || "")) {
+    const incomingIsManagedWriter =
+      intent.access === "writer" &&
+      ((wt.isLinked && TASK_BRANCH_RE.test(wt.branch || "")) || normalizeLeaseScope(intent.writeScope).length > 0);
+    if (incomingIsManagedWriter) {
       const cap = maxConcurrentWriters();
       const repoWriters = store.countActiveWritersForRepo(wt.primaryRoot).filter(a => a.agentId !== self);
       if (repoWriters.length >= cap) {
@@ -275,7 +297,7 @@ export function checkAdmission(
         const runningDesc = repoWriters.map((a) => `${a.branch || a.agentId.slice(0, 8)}`).join(", ");
         throw new PolicyError(
           "max_concurrent_writers",
-          `[pipeline-control] Per-repo concurrent writer cap (${cap}) reached for ${wt.primaryRoot} (active: ${runningDesc}). Wait for an active slice to finish before dispatching another writer.`,
+          `[pipeline-control] Per-repo concurrent writer cap (${cap}) reached for ${wt.primaryRoot} (active: ${runningDesc}). Wait for an active slice/lease to finish before dispatching another writer.`,
         );
       }
     }
@@ -390,7 +412,7 @@ export function isSliceWorkerOpen(request: PluginSessionOpenRequest): { isWorker
     request.metadata && typeof request.metadata["pipeline.control"] === "object" && request.metadata["pipeline.control"]
       ? (request.metadata["pipeline.control"] as Record<string, unknown>)
       : null;
-  const leaseScopes = normalizeLeaseScope(ctrl?.writeScope);
+  const leaseScopes = extractLeaseScope(ctrl, request.labels);
   if (request.labels?.["pipeline.slice"]) {
     const wt = request.cwd ? inspectWorktreeFast(request.cwd) : null;
     const guard = readTaskGuard(wt?.gitDir);
@@ -415,12 +437,36 @@ export function evaluateAgentOpenBefore(
   if (isPluginBypassed()) return undefined;
   try {
     if (request.purpose !== "interactive") return undefined;
-    if (readTaskGuard(inspectWorktreeFast(request.cwd)?.gitDir)?.readOnly) return undefined;
+    const wt = request.cwd ? inspectWorktreeFast(request.cwd) : null;
+    if (readTaskGuard(wt?.gitDir)?.readOnly) return undefined;
     const { isWorker, scopes } = isSliceWorkerOpen(request);
 
     if (isWorker) {
-      if (!request.capabilities.appendSystemPrompt) return undefined;
-      const leaseScopes = normalizeLeaseScope((request.metadata?.["pipeline.control"] as Record<string, unknown> | undefined)?.writeScope);
+      const ctrl =
+        request.metadata && typeof request.metadata["pipeline.control"] === "object" && request.metadata["pipeline.control"]
+          ? (request.metadata["pipeline.control"] as Record<string, unknown>)
+          : null;
+      const leaseScopes = extractLeaseScope(ctrl, request.labels);
+      let nextEnv = request.env ? { ...request.env } : {};
+      let envMutated = false;
+      if (leaseScopes.length > 0 && wt?.gitDir && request.agentId) {
+        const bound = readBoundChange(wt.gitDir);
+        const role = cleanRole(ctrl?.role) || cleanRole(request.labels?.["pipeline.role"]) || "gongbu";
+        const guardFile = writeAgentGuardFile(wt.gitDir, request.agentId, {
+          taskId: `lease:${typeof ctrl?.leaseSlug === "string" ? ctrl.leaseSlug : request.agentId.slice(0, 8)}`,
+          role,
+          ...(bound?.mode === "openspec" && bound.change ? { change: bound.change } : {}),
+          sharedWorktree: true,
+          scopes: leaseScopes,
+          immutablePaths: role !== "ceshi" && bound?.immutableTests ? [...bound.immutableTests] : [],
+        });
+        if (guardFile) {
+          nextEnv.PIPELINE_AGENT_GUARD_FILE = guardFile;
+          nextEnv.PIPELINE_SHARED_WORKTREE_LEASE = "1";
+          envMutated = true;
+        }
+      }
+      if (!request.capabilities.appendSystemPrompt && !envMutated) return undefined;
       const scopeHint = scopes.length
         ? `Frozen Write scope: ${scopes.join(", ")}.`
         : leaseScopes.length
@@ -429,7 +475,8 @@ export function evaluateAgentOpenBefore(
       const reminder = `[pipeline-control] Worker guardrails: ${scopeHint} Out-of-scope edits are rejected. Never spawn nested child agents or merge to main.`;
       return {
         ...request,
-        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), reminder],
+        ...(envMutated ? { env: nextEnv } : {}),
+        ...(request.capabilities.appendSystemPrompt ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), reminder] } : {}),
       };
     }
 

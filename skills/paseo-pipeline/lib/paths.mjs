@@ -1,7 +1,7 @@
 // Single authoritative path & scope classifier for Tier 1/2/3 gates and risk scanning.
 import fs from 'node:fs';
 import path from 'node:path';
-import { realOr, isInside, normalizeRelPath, pathsOverlap, isPathWithinScopes } from './hook-core.mjs';
+import { realOr, isInside, normalizeRelPath, pathsOverlap, isPathWithinScopes, SHARED_POLICY } from './hook-core.mjs';
 
 export { realOr as realOrResolved, isInside as isInsideDir, normalizeRelPath, pathsOverlap, isPathWithinScopes };
 export const DEFAULT_LIMIT = 3;
@@ -75,7 +75,8 @@ export function walkFiles(rootDir, {
   return results;
 }
 
-export const EPHEMERAL_SCRATCH_RE = /(?:^|\/)(?:handoff-progress\.md|\.DS_Store)$/i;
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export const EPHEMERAL_SCRATCH_RE = new RegExp(`(?:^|/)(?:${(SHARED_POLICY.ephemeralScratchFiles || ['handoff-progress.md', '.DS_Store']).map(escapeRe).join('|')})$`, 'i');
 export function isEphemeralScratch(rel) {
   const normalized = normSlash(rel).replace(/^\/+/, '');
   return normalized.length > 0 && EPHEMERAL_SCRATCH_RE.test(normalized);

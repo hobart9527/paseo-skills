@@ -3,6 +3,7 @@ import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/serv
 import { execCommand } from "@getpaseo/plugin/server";
 import {
   TASK_BRANCH_RE,
+  clearAgentGuardFile,
   emitTelemetry,
   inspectWorktreeFast,
   isPluginBypassed,
@@ -13,6 +14,7 @@ import {
   checkAdmission,
   evaluateAgentCreateBefore,
   evaluateAgentOpenBefore,
+  extractLeaseScope,
   hasWorkerControlLabels,
   isManagedProvenance,
   managedFromControlMeta,
@@ -67,7 +69,8 @@ function recordTrackedAgent(
   const providerPair = rawPair ? resolveProviderPair(rawPair, null, role) || rawPair : null;
 
   const prev = store.getAgent(agent.id);
-  const parsedLease = normalizeLeaseScope(ctrl?.writeScope);
+  const labelLease = (agent as { labels?: Readonly<Record<string, string>> }).labels;
+  const parsedLease = extractLeaseScope(ctrl, labelLease);
   const writeScope = parsedLease.length ? parsedLease : (prev?.writeScope ?? []);
   store.upsertAgent({
     agentId: agent.id,
@@ -117,7 +120,7 @@ export default function contribute(server: PluginServerContext) {
         const metaControl =
           meta && typeof meta === "object" ? (meta as Record<string, unknown>) : undefined;
         const labelManaged = hasWorkerControlLabels(request.labels);
-        const metaWriteScope = normalizeLeaseScope(metaControl?.writeScope);
+        const metaWriteScope = extractLeaseScope(metaControl, request.labels);
         const intent = tracked
           ? {
               ...tracked,
@@ -216,6 +219,15 @@ export default function contribute(server: PluginServerContext) {
   );
 
   const releaseAgent = (agentId: string) => {
+    const tracked = store.getAgent(agentId);
+    const lease = store.findLeaseByAgent(agentId);
+    if (lease) {
+      clearAgentGuardFile(lease.gitDir, agentId);
+      if (lease.status === "running") store.updateLease(lease.key, { status: "canceled" });
+    } else if (tracked?.cwd) {
+      const wt = inspectWorktreeFast(tracked.cwd);
+      if (wt?.gitDir) clearAgentGuardFile(wt.gitDir, agentId);
+    }
     store.removeAgent(agentId);
     for (const r of store.listReviews()) {
       if (r.agentId === agentId && r.status === "running") {

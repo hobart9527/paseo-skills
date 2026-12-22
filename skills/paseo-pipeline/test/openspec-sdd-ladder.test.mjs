@@ -492,6 +492,8 @@ test('SCEN-HH-10: bound none reason is inherited cleanly into child slice worktr
 test('SCEN-HH-08: landSlice nextWave handles ready, closureOnly, allChecked, and null when unbound', async (t) => {
   const { landSlice } = await import('../lib/slice-dispatch.mjs');
   const { tmp, repo } = makeRepo(t);
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@t');
   const featWt = addWorktree(t, repo, 'feat/next-wave');
   write(featWt, 'openspec/changes/wave-change/.openspec.yaml', 'schema: paseo-tier2\ncreated: 2026-12-20\n');
   write(featWt, 'openspec/changes/wave-change/specs/core/spec.md',

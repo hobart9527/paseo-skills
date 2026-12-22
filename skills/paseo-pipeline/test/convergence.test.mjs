@@ -154,6 +154,8 @@ test('end-to-end: risky diff requires review signoff, enforces 1+1 budget, and d
   fs.writeFileSync(path.join(repo, 'src/auth/token.mjs'), 'export const verifyToken = (s) => s === "ok";\n');
   fs.writeFileSync(path.join(repo, 'test/token.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { verifyToken } from "../src/auth/token.mjs"; test("verify", () => assert.equal(verifyToken("ok"), true));\n');
   git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@t');
   git(repo, 'add', '.');
   git(repo, 'commit', '-qm', 'init');
 
@@ -220,6 +222,8 @@ test('SCEN-SDD-07: tier2-review brief injects bound OpenSpec purpose, invariants
   fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'src/a.mjs'), 'export const a = 1;\n');
   git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@t');
   git(repo, 'add', '.');
   git(repo, 'commit', '-qm', 'init');
   git(repo, 'worktree', 'add', '-qb', 'feature', wt, 'main');
@@ -321,6 +325,8 @@ test('counts verify runs on synced tree', () => {
 `
   );
   git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@t');
   git(repo, 'add', '.');
   git(repo, 'commit', '-qm', 'init');
 

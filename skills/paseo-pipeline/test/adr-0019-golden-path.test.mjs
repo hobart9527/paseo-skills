@@ -133,6 +133,7 @@ test('ADR-0019: plugin checkAdmission admits disjoint same-worktree file leases 
   fs.mkdirSync(path.join(outDir, 'server'), { recursive: true });
   fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
   for (const name of ['config', 'state', 'guards']) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
@@ -185,4 +186,369 @@ test('ADR-0019: plugin checkAdmission admits disjoint same-worktree file leases 
   const openRes = evaluateAgentOpenBefore(openReq, [{ name: 'slice_dispatch' }]);
   assert.ok(openRes.appendSystemPrompt.some((s) => /Shared-worktree file lease: src\/b\.mjs/.test(s) && /Do NOT run git commit/.test(s)));
   assert.equal(openRes.tools.length, 0);
+});
+
+test('ADR-0019 closure: WHAT/HOW specHash separation, amend-change validation rollback, evidence.json UI closure, and --adopt-existing', async (t) => {
+  const { featWt } = makeFixture(t);
+  const gDir = gitDirOf(featWt);
+  const changeDir = path.join(featWt, 'openspec/changes/ux');
+  const { checkSpecClosure } = await import('../lib/openspec.mjs');
+
+  // Default binding hashes specs/ (WHAT) only; editing tasks.md (HOW) does not trigger SPEC_DRIFT
+  const bindRes = spawnSync(process.execPath, [CLI, 'bind-change', 'ux', '--cwd', featWt, '--json'], { encoding: 'utf8' });
+  assert.equal(bindRes.status, 0, bindRes.stderr + bindRes.stdout);
+  const bound = readChangeBinding(gDir);
+  assert.equal(bound.specHashScope, 'specs');
+  const tasksPath = path.join(changeDir, 'tasks.md');
+  fs.writeFileSync(tasksPath, fs.readFileSync(tasksPath, 'utf8').replace('node src/a.mjs', 'node src/a.mjs --check'), 'utf8');
+  assert.equal(checkSpecIntegrity({ dir: changeDir, binding: bound, changeName: 'ux' }).ok, true);
+
+  // strict-tdd binding locks both specs+tasks
+  const strictHash = computeSpecHash(changeDir, { includeTasks: true });
+  assert.notEqual(strictHash, computeSpecHash(changeDir, { includeTasks: false }));
+
+  // amend-change rejects invalid contract changes without mutating specHash
+  const origTasks = fs.readFileSync(tasksPath, 'utf8');
+  fs.writeFileSync(tasksPath, origTasks.replace('SCEN-UX-01', 'SCEN-UX-99'), 'utf8');
+  const badAmend = amendChange({ cwd: featWt, dir: changeDir, reason: 'Invalid amendment attempt with broken task' });
+  assert.equal(badAmend.ok, false);
+  assert.equal(badAmend.reasonCode, 'CONTRACT_CHECK_FAILED');
+  fs.writeFileSync(tasksPath, origTasks.replace('- [ ] 1.1 T-01', '- [x] 1.1 T-01'), 'utf8');
+
+  // Valid amend-change records ## Amendments and brief.mjs tier2-review injects it
+  const goodAmend = amendChange({ cwd: featWt, dir: changeDir, reason: 'Clarify unified summary card spacing' });
+  assert.equal(goodAmend.ok, true, goodAmend.error);
+  const { runBrief } = await import('../brief.mjs');
+  const revBrief = await runBrief(['tier2-review', '--repo', featWt, '--base', 'main', '--change', 'ux', '--json'], { cwd: featWt, quiet: true });
+  assert.equal(revBrief.status, 0);
+  assert.match(revBrief.data.prompt, /Contract Amendments/);
+  assert.match(revBrief.data.prompt, /Clarify unified summary card spacing/);
+
+  // evidence.json satisfies UI SCEN-* closure in default mode (and is ignored in strictTdd)
+  fs.writeFileSync(
+    path.join(changeDir, 'evidence.json'),
+    JSON.stringify({ scenarios: { 'SCEN-UX-01': { status: 'PASS', command: 'node skills/paseo-ui/capture.mjs' } } }),
+  );
+  const closureDefault = checkSpecClosure({ cwd: featWt, base: 'main', head: 'HEAD', dir: changeDir, binding: readChangeBinding(gDir) });
+  assert.equal(closureDefault.ok, true, closureDefault.error);
+  assert.deepEqual(closureDefault.evidenceScenarios, ['SCEN-UX-01']);
+
+  const strictBinding = { ...readChangeBinding(gDir), strictTdd: true, specHashScope: 'specs+tasks', specHash: computeSpecHash(changeDir, { includeTasks: true }) };
+  const closureStrict = checkSpecClosure({ cwd: featWt, base: 'main', head: 'HEAD', dir: changeDir, binding: strictBinding });
+  assert.equal(closureStrict.ok, false);
+  assert.deepEqual(closureStrict.untracedScenarios, ['SCEN-UX-01']);
+
+  // Mid-flight adoption breaks code 45 -> code 47 deadlock cleanly and flags reviewer brief
+  git(featWt, 'config', 'user.name', 't');
+  git(featWt, 'config', 'user.email', 't@t');
+  write(featWt, 'src/a.mjs', 'export const a = 42;\n');
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'feat: edit before bind');
+  spawnSync(process.execPath, [CLI, 'bind-change', '--clear', '--cwd', featWt], { encoding: 'utf8' });
+  const blocked = spawnSync(process.execPath, [CLI, 'bind-change', 'ux', '--cwd', featWt, '--json'], { encoding: 'utf8' });
+  assert.equal(blocked.status, 47);
+  const adopted = spawnSync(process.execPath, [CLI, 'bind-change', 'ux', '--adopt-existing', '--reason', 'Feature grew past 5 files mid-flight', '--cwd', featWt, '--json'], { encoding: 'utf8' });
+  assert.equal(adopted.status, 0, adopted.stderr + adopted.stdout);
+  assert.equal(JSON.parse(adopted.stdout).adoptedMidflight, true);
+  const adoptBrief = await runBrief(['tier2-review', '--repo', featWt, '--base', 'main', '--change', 'ux', '--json'], { cwd: featWt, quiet: true });
+  assert.match(adoptBrief.data.prompt, /ADOPTED MID-FLIGHT/);
+});
+
+test('ADR-0019 closure: quick-fix creates Quadrant 3 fix/* worktree and tier2-ship --cleanup removes merged feat/*', (t) => {
+  const { tmp, repo, featWt } = makeFixture(t);
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@t');
+  const fixPath = path.join(tmp, 'fix-infra');
+  const qf = spawnSync(process.execPath, [CLI, 'quick-fix', 'infra-bug', '--path', fixPath, '--cwd', featWt, '--json'], { encoding: 'utf8' });
+  assert.equal(qf.status, 0, qf.stderr + qf.stdout);
+  const qfData = JSON.parse(qf.stdout);
+  assert.equal(qfData.branch, 'fix/infra-bug');
+  assert.equal(qfData.originatingBranch, 'feat/ux');
+  assert.equal(readChangeBinding(gitDirOf(fixPath)).mode, 'none');
+
+  // Fix and ship with --cleanup
+  write(fixPath, 'src/b.mjs', 'export const b = 99;\n');
+  write(fixPath, 'test/b.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; import { b } from "../src/b.mjs"; test("b", () => assert.equal(b, 99));\n');
+  git(fixPath, 'add', '.');
+  git(fixPath, 'commit', '-qm', 'fix: infra bug');
+  const ship = spawnSync(process.execPath, [CLI, 'tier2-ship', 'main', '--verify', 'node --test test/b.test.mjs', '--cleanup', '--cwd', fixPath, '--json'], { encoding: 'utf8' });
+  assert.equal(ship.status, 0, ship.stderr + ship.stdout);
+  const shipData = JSON.parse(ship.stdout);
+  assert.equal(shipData.ok, true);
+  assert.equal(shipData.cleanup.removedWorktree, true);
+  assert.equal(fs.existsSync(fixPath), false);
+});
+
+test('ADR-0019 closure: wave_dispatch writes per-agent guards, exempts parent, counts unified cap, audits diff & wakes parent', async (t) => {
+  const { createRequire } = await import('node:module');
+  const { tmp, repo, featWt } = makeFixture(t);
+  const req = createRequire(path.join(PLUGIN_DIR, 'package.json'));
+  const ts = req('typescript');
+  const outDir = path.join(tmp, 'plugin-wave');
+  fs.mkdirSync(path.join(outDir, 'server'), { recursive: true });
+  fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
+  for (const name of ['config', 'state', 'guards', 'merge-train', 'watchdog', 'tools']) {
+    const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
+    const out = ts.transpileModule(src, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    });
+    fs.writeFileSync(path.join(outDir, 'server', `${name}.js`), out.outputText, 'utf8');
+  }
+  const prevState = process.env.PIPELINE_CONTROL_STATE_FILE;
+  const prevTel = process.env.PIPELINE_TELEMETRY;
+  process.env.PIPELINE_CONTROL_STATE_FILE = path.join(tmp, 'wave-state.json');
+  process.env.PIPELINE_TELEMETRY = 'off';
+  t.after(() => {
+    if (prevState === undefined) delete process.env.PIPELINE_CONTROL_STATE_FILE;
+    else process.env.PIPELINE_CONTROL_STATE_FILE = prevState;
+    if (prevTel === undefined) delete process.env.PIPELINE_TELEMETRY;
+    else process.env.PIPELINE_TELEMETRY = prevTel;
+  });
+
+  const { ControlStateStore } = req(path.join(outDir, 'server', 'state.js'));
+  const { MergeTrain } = req(path.join(outDir, 'server', 'merge-train.js'));
+  const { createPipelineTools } = req(path.join(outDir, 'server', 'tools.js'));
+  const { auditLeaseTurn } = req(path.join(outDir, 'server', 'watchdog.js'));
+  const { checkAdmission } = req(path.join(outDir, 'server', 'guards.js'));
+  const { agentGuardFilePath } = req(path.join(outDir, 'server', 'config.js'));
+
+  const store = new ControlStateStore(tmp);
+  const sent = [];
+  const paseo = {
+    workspaces: {
+      open: async () => ({
+        id: 'ws-feat',
+        agents: {
+          create: async (opts) => ({ id: opts.labels['pipeline.lease-slug'] === 'lease-a' ? 'agent-a' : 'agent-b' }),
+        },
+      }),
+    },
+    agents: {
+      ref: (id) => ({
+        send: async (msg) => { sent.push({ id, msg }); },
+      }),
+    },
+  };
+  const tools = createPipelineTools(store, new MergeTrain(store, { send: async () => {} }));
+  const waveDispatch = tools.find((x) => x.name === 'wave_dispatch');
+  const wt = fs.realpathSync(featWt);
+  const parent = { id: 'parent-coord', cwd: wt, background: false, metadata: {} };
+
+  // Record parent as active ordinary writer in the same worktree (must NOT self-conflict with its own child lease!)
+  store.upsertAgent({
+    agentId: 'parent-coord', parentAgentId: null, workspaceId: 'ws-feat', cwd: wt,
+    repoRoot: fs.realpathSync(repo), wtRoot: wt, branch: 'feat/ux',
+    role: null, access: 'writer', isOrchestrator: false, providerPair: 'claude/opus',
+    title: 'feature session', sliceKey: null, startedAt: Date.now(), lastActivityAt: Date.now(), inTurn: true, stallHandled: false,
+  });
+
+  // Dir scope rejected
+  const badDir = await waveDispatch.execute(waveDispatch.input.parse({ slug: 'bad', goal: 'x', scope: ['src/'] }), { agent: parent, paseo });
+  assert.equal(badDir.isError, true);
+
+  // Dispatch lease A & disjoint lease B
+  const dA = await waveDispatch.execute(waveDispatch.input.parse({ slug: 'lease-a', goal: 'edit a', scope: ['src/a.mjs'] }), { agent: parent, paseo });
+  assert.equal(Boolean(dA.isError), false, dA.text);
+  const dB = await waveDispatch.execute(waveDispatch.input.parse({ slug: 'lease-b', goal: 'edit b', scope: ['src/b.mjs'] }), { agent: parent, paseo });
+  assert.equal(Boolean(dB.isError), false, dB.text);
+
+  // Per-agent guard files exist separately (parent is NOT locked)
+  const gDir = gitDirOf(wt);
+  assert.equal(fs.existsSync(agentGuardFilePath(gDir, 'agent-a')), true);
+  assert.equal(fs.existsSync(agentGuardFilePath(gDir, 'agent-b')), true);
+  assert.equal(fs.existsSync(path.join(gDir, 'paseo-task-guard.json')), false);
+
+  // Parent-child self-conflict exemption works in checkAdmission
+  assert.doesNotThrow(() => checkAdmission(wt, { access: 'writer', isOrchestrator: false, parentAgentId: 'parent-coord', writeScope: ['src/c.mjs'] }, store, 'agent-c'));
+
+  // Simulate unified writer count including feat/* leased writers
+  store.upsertAgent({
+    agentId: 'agent-a', parentAgentId: 'parent-coord', workspaceId: 'ws-feat', cwd: wt,
+    repoRoot: fs.realpathSync(repo), wtRoot: wt, branch: 'feat/ux',
+    role: 'gongbu', access: 'writer', isOrchestrator: false, managed: true, providerPair: 'claude/flash',
+    title: '[Lease] gongbu lease-a', sliceKey: null, writeScope: ['src/a.mjs'],
+    startedAt: Date.now(), lastActivityAt: Date.now(), inTurn: true, stallHandled: false,
+  });
+  assert.equal(store.countActiveWritersForRepo(fs.realpathSync(repo)).length, 1);
+
+  // Overlapping lease rejected
+  const overlap = await waveDispatch.execute(waveDispatch.input.parse({ slug: 'lease-dup', goal: 'overlap', scope: ['src/a.mjs'] }), { agent: parent, paseo });
+  assert.equal(overlap.isError, true);
+
+  // Simulate agent-a editing in-scope src/a.mjs + sibling editing src/b.mjs -> NO violation for agent-a!
+  write(wt, 'src/a.mjs', 'export const a = 10;\n');
+  write(wt, 'src/b.mjs', 'export const b = 20;\n');
+  await auditLeaseTurn(store.findLeaseByAgent('agent-a'), { kind: 'completed' }, paseo, store);
+  assert.equal(store.findLeaseByAgent('agent-a').status, 'completed');
+  assert.equal(fs.existsSync(agentGuardFilePath(gDir, 'agent-a')), false);
+
+  // Simulate agent-b ALSO escaping to src/escaped.mjs -> VIOLATION + wave-complete wakeup!
+  write(wt, 'src/escaped.mjs', 'export const bad = true;\n');
+  await auditLeaseTurn(store.findLeaseByAgent('agent-b'), { kind: 'completed' }, paseo, store);
+  assert.equal(store.findLeaseByAgent('agent-b').status, 'violation');
+  assert.deepEqual(store.findLeaseByAgent('agent-b').escapedFiles, ['src/escaped.mjs']);
+  assert.ok(sent.some((s) => /VIOLATION.*src\/escaped\.mjs/.test(s.msg)));
+  assert.ok(sent.some((s) => /Wave complete/.test(s.msg)));
+});
+
+test('Anti-escape 5 pillars: dirty-base block, default-branch merge gate, risk-scan state, commit radar, change_start & bounded auto-continue', async (t) => {
+  const { createRequire } = await import('node:module');
+  const { tmp, repo, featWt } = makeFixture(t);
+  const { assessDirtyFeatureBranchOff, assessDefaultBranchMergeBypass } = await import('../lib/bash-guard.mjs');
+  const { evaluateInTurnReminders } = await import('../hooks/tool-output-hook.mjs');
+
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@t');
+
+  // Pillar 1a: dirty-base guard blocks implicit HEAD branch-off from non-default branch, allows explicit main
+  const fixWt = path.join(tmp, 'wt-fix');
+  git(repo, 'worktree', 'add', '-q', '-b', 'fix/unmerged', fixWt, 'main');
+  const dirtyDeny = assessDirtyFeatureBranchOff(`git worktree add -b feat/new-thing ${path.join(tmp, 'wt-new')} HEAD`, fixWt);
+  assert.equal(dirtyDeny?.reasonCode, 'dirty_feature_base');
+  assert.equal(assessDirtyFeatureBranchOff(`git worktree add -b feat/new-thing ${path.join(tmp, 'wt-new')} main`, fixWt), null);
+
+  // Pillar 2a: risk-scan persists paseo-risk-state.json & emits telemetry
+  write(featWt, 'src/auth/login.mjs', 'export const authorize = () => true;\n');
+  for (let i = 0; i < 6; i += 1) write(featWt, `src/f${i}.mjs`, `export const f${i} = ${i};\n`);
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'feat: auth and 6 files');
+  const headSha = git(featWt, 'rev-parse', 'HEAD');
+  const telFile = path.join(tmp, 'tel.jsonl');
+  const rs = spawnSync(process.execPath, [CLI, 'risk-scan', 'main', '--cwd', featWt, '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, PIPELINE_TELEMETRY_FILE: telFile },
+  });
+  assert.equal(rs.status, 0, rs.stderr);
+  const riskStatePath = path.join(gitDirOf(featWt), 'paseo-risk-state.json');
+  assert.equal(fs.existsSync(riskStatePath), true);
+  assert.equal(JSON.parse(fs.readFileSync(riskStatePath, 'utf8')).reviewRequired, true);
+  assert.match(fs.readFileSync(telFile, 'utf8'), /"event":"risk_scan"/);
+
+  // Pillar 4: default-branch merge gate blocks unverified/unsigned feat/* -> main
+  const gateDeny = assessDefaultBranchMergeBypass('git merge feat/ux', repo);
+  assert.equal(gateDeny?.reasonCode, 'default_branch_merge_gate');
+  assert.match(gateDeny.reason, /tier2-verify PASS receipt/);
+  assert.match(gateDeny.reason, /anchasi PASS/);
+
+  // Once PASS receipt + PASS signoff match tip SHA, raw merge gate allows it
+  fs.writeFileSync(path.join(gitDirOf(featWt), 'paseo-tier2-verify.json'), JSON.stringify({ tip: headSha, allVerifyPassed: true }));
+  const ledgerPath = path.join(gitDirOf(repo), 'paseo-reviews.jsonl');
+  fs.writeFileSync(ledgerPath, `${JSON.stringify({ ts: Date.now(), mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-1', sha: headSha, branch: 'feat/ux' })}\n`);
+  assert.equal(assessDefaultBranchMergeBypass('git merge feat/ux', repo), null);
+
+  // Pillar 2b: passive commit radar fires once for >5 unbound source files
+  const prevStateDir = process.env.PIPELINE_TIER_GATE_STATE;
+  const prevTel = process.env.PIPELINE_TELEMETRY_FILE;
+  process.env.PIPELINE_TIER_GATE_STATE = path.join(tmp, 'gate-state');
+  process.env.PIPELINE_TELEMETRY_FILE = telFile;
+  t.after(() => {
+    if (prevStateDir === undefined) delete process.env.PIPELINE_TIER_GATE_STATE;
+    else process.env.PIPELINE_TIER_GATE_STATE = prevStateDir;
+    if (prevTel === undefined) delete process.env.PIPELINE_TELEMETRY_FILE;
+    else process.env.PIPELINE_TELEMETRY_FILE = prevTel;
+  });
+  const rad1 = evaluateInTurnReminders({
+    sessionId: 'sess-radar',
+    toolName: 'Bash',
+    toolInput: { command: `cd ${featWt} && git commit -m "feat: batch"` },
+    toolResponse: { stdout: '[feat/ux abc1234] feat: batch\n 1 file changed' },
+    cwd: repo,
+  });
+  assert.ok(rad1.contexts.some((c) => /\[contract-radar\]/.test(c)));
+  const rad2 = evaluateInTurnReminders({
+    sessionId: 'sess-radar',
+    toolName: 'Bash',
+    toolInput: { command: `cd ${featWt} && git commit -m "feat: batch 2"` },
+    toolResponse: { stdout: '[feat/ux def5678] feat: batch 2\n 1 file changed' },
+    cwd: repo,
+  });
+  assert.equal(rad2.contexts.some((c) => /\[contract-radar\]/.test(c)), false);
+
+  // Pillar 1b + 3: change_start + bounded auto-continue in plugin
+  const req = createRequire(path.join(PLUGIN_DIR, 'package.json'));
+  const ts = req('typescript');
+  const outDir = path.join(tmp, 'plugin-anti-escape');
+  fs.mkdirSync(path.join(outDir, 'server'), { recursive: true });
+  fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
+  for (const name of ['config', 'state', 'guards', 'merge-train', 'watchdog', 'tools']) {
+    const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
+    const out = ts.transpileModule(src, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    });
+    fs.writeFileSync(path.join(outDir, 'server', `${name}.js`), out.outputText, 'utf8');
+  }
+  const prevState = process.env.PIPELINE_CONTROL_STATE_FILE;
+  process.env.PIPELINE_CONTROL_STATE_FILE = path.join(tmp, 'ae-state.json');
+  t.after(() => {
+    if (prevState === undefined) delete process.env.PIPELINE_CONTROL_STATE_FILE;
+    else process.env.PIPELINE_CONTROL_STATE_FILE = prevState;
+  });
+
+  const { ControlStateStore } = req(path.join(outDir, 'server', 'state.js'));
+  const { MergeTrain } = req(path.join(outDir, 'server', 'merge-train.js'));
+  const { createPipelineTools } = req(path.join(outDir, 'server', 'tools.js'));
+  const { auditMainSessionTurn } = req(path.join(outDir, 'server', 'watchdog.js'));
+  const store = new ControlStateStore(tmp);
+  const queued = [];
+  let tailText = '已提交第一阶段改动，包含核心校验函数。';
+  const paseo = {
+    workspaces: { open: async () => ({ id: 'ws-new' }) },
+    agents: {
+      ref: (id) => ({
+        send: async (msg) => { queued.push({ id, msg }); },
+        timeline: { refetch: async () => ({ entries: [{ item: { type: 'assistant_message', text: tailText } }] }) },
+      }),
+    },
+  };
+  const tools = createPipelineTools(store, new MergeTrain(store, { send: async () => {} }));
+  const changeStart = tools.find((x) => x.name === 'change_start');
+  const caller = { id: 'main-orch', cwd: repo, background: false, metadata: {} };
+  store.upsertAgent({
+    agentId: 'main-orch', parentAgentId: null, workspaceId: 'ws-repo', cwd: repo,
+    repoRoot: fs.realpathSync(repo), wtRoot: fs.realpathSync(repo), branch: 'main',
+    role: 'shangshu', access: 'reader', isOrchestrator: true, providerPair: 'claude/flash',
+    title: 'main', sliceKey: null, startedAt: Date.now(), lastActivityAt: Date.now(), inTurn: true, stallHandled: false,
+  });
+
+  // Refuse non-default base without opt-in
+  const badBase = await changeStart.execute(changeStart.input.parse({ slug: 'stacked', goal: 'x', size: 'lite', base: 'fix/unmerged' }), { agent: caller, paseo, signal: new AbortController().signal });
+  assert.equal(badBase.isError, true);
+
+  // Create clean lite change from main
+  const started = await changeStart.execute(
+    changeStart.input.parse({ slug: 'clean-start', goal: 'tiny fix', size: 'lite', path: path.join(tmp, 'wt-clean-start') }),
+    { agent: caller, paseo, signal: new AbortController().signal },
+  );
+  assert.equal(Boolean(started.isError), false, started.text);
+  const cleanWt = started.structuredContent.worktree;
+  assert.equal(readChangeBinding(gitDirOf(cleanWt)).mode, 'none');
+
+  // Remove verify receipt on featWt to test auto-continue on unverified >5-file commit
+  fs.rmSync(path.join(gitDirOf(featWt), 'paseo-tier2-verify.json'), { force: true });
+  const rec = store.touchAgent('main-orch', { activeWorktree: fs.realpathSync(featWt), lastTurnHead: null });
+  const ac1 = await auditMainSessionTurn({ id: 'main-orch', cwd: repo }, rec, null, paseo, store);
+  assert.equal(ac1.continued, true);
+  assert.equal(queued.length, 1);
+  assert.match(queued[0].msg, /Auto-continue \(1\/3\)/);
+  assert.match(queued[0].msg, /tier2-verify/);
+
+  // Same SHA does NOT auto-continue twice
+  const acDup = await auditMainSessionTurn({ id: 'main-orch', cwd: repo }, store.getAgent('main-orch'), null, paseo, store);
+  assert.equal(acDup.continued, false);
+
+  // New commit with explicit stop/question signal does NOT auto-continue
+  tailText = '要现在合并到 main 吗？';
+  write(featWt, 'src/f0.mjs', 'export const f0 = 99;\n');
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'feat: bump f0');
+  const acStop = await auditMainSessionTurn({ id: 'main-orch', cwd: repo }, { ...store.getAgent('main-orch'), lastTurnHead: headSha }, null, paseo, store);
+  assert.equal(acStop.continued, false);
+  assert.equal(acStop.reason, 'stop_or_question_signal');
+
+  // Verify change_turn_audit telemetry was written
+  assert.match(fs.readFileSync(telFile, 'utf8'), /"event":"change_turn_audit"/);
 });

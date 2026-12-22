@@ -2,6 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import roleRegistry from "./roles.json";
+import sharedPolicy from "./policy.json";
+
+export const SHARED_POLICY = sharedPolicy;
+export const AGENT_GUARDS_DIR = sharedPolicy.agentGuardsDir || "paseo-task-guards";
 
 export class PolicyError extends Error {
   readonly code: string;
@@ -57,8 +61,83 @@ export function normalizeLeaseScope(input: unknown): string[] {
 }
 
 function leasePatternMatches(pat: string, target: string): boolean {
-  const esc = pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\u0000/g, ".*");
+  const esc = pat
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*\//g, "\u0001")
+    .replace(/\*\*/g, "\u0000")
+    .replace(/\*/g, "[^/]*")
+    .replace(/\u0001/g, "(?:.*/)?")
+    .replace(/\u0000/g, ".*");
   return new RegExp(`^${esc}(?:/.*)?$`).test(target);
+}
+
+export function isPathWithinLeaseScopes(relPath: string, scopes: readonly string[]): boolean {
+  const [norm] = normalizeLeaseScope([relPath]);
+  if (!norm || norm.startsWith("..") || path.isAbsolute(norm)) return false;
+  return scopes.some((raw) => {
+    const [s] = normalizeLeaseScope([raw]);
+    if (!s) return false;
+    if (s.includes("*")) return leasePatternMatches(s, norm);
+    return norm === s || norm.startsWith(`${s}/`);
+  });
+}
+
+export function sanitizeAgentId(agentId: string): string {
+  return String(agentId || "").trim().replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 128);
+}
+
+export function agentGuardFilePath(gitDir: string | null | undefined, agentId: string | null | undefined): string | null {
+  const safe = agentId ? sanitizeAgentId(agentId) : "";
+  return gitDir && safe ? path.join(gitDir, AGENT_GUARDS_DIR, `${safe}.json`) : null;
+}
+
+export function writeAgentGuardFile(
+  gitDir: string | null | undefined,
+  agentId: string,
+  guard: TaskGuardData,
+): string | null {
+  const filePath = agentGuardFilePath(gitDir, agentId);
+  if (!filePath) return null;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(
+      filePath,
+      `${JSON.stringify({ version: 1, readOnly: false, sharedWorktree: true, agentId, ...guard, updatedAt: new Date().toISOString() }, null, 2)}\n`,
+      "utf8",
+    );
+    return filePath;
+  } catch {
+    return null;
+  }
+}
+
+export function clearAgentGuardFile(gitDir: string | null | undefined, agentId: string | null | undefined): void {
+  const filePath = agentGuardFilePath(gitDir, agentId);
+  if (!filePath) return;
+  try { fs.rmSync(filePath, { force: true }); } catch {}
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const EPHEMERAL_SCRATCH_RE = new RegExp(
+  `(?:^|/)(?:${(sharedPolicy.ephemeralScratchFiles || ["handoff-progress.md", ".DS_Store"]).map(escapeRe).join("|")})$`,
+  "i",
+);
+
+export function filterDirtyPorcelainText(porcelainText: string): { realDirtyLines: string[]; scratchUntracked: string[] } {
+  const realDirtyLines: string[] = [];
+  const scratchUntracked: string[] = [];
+  for (const line of String(porcelainText || "").split(/\r?\n/).filter(Boolean)) {
+    const rawRel = line.slice(3).trim();
+    const unquoted = rawRel.startsWith('"') && rawRel.endsWith('"') && rawRel.length >= 2
+      ? rawRel.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\")
+      : rawRel;
+    if (line.slice(0, 2) === "??" && EPHEMERAL_SCRATCH_RE.test(unquoted.replace(/^\/+/, ""))) {
+      scratchUntracked.push(unquoted);
+    } else {
+      realDirtyLines.push(line);
+    }
+  }
+  return { realDirtyLines, scratchUntracked };
 }
 
 export function leaseScopesOverlap(a: readonly string[], b: readonly string[]): string[] {
@@ -89,15 +168,14 @@ export interface WorktreeInspection {
   branch: string | null;
 }
 
-export const TASK_BRANCH_RE = /^(?:task|slice)\/[^/]+/i;
+export const TASK_BRANCH_RE = new RegExp(sharedPolicy.taskBranchPattern, "i");
 export const REVIEW_TITLE_RE = /(?:review(?:er)?|audit|tier2-review|r0|final|anchasi|审查|评审|复审|复核|签注|按察)/i;
 export const READ_ONLY_TITLE_RE = /\b(?:recon|read-?only|explore|research|chanpin|investigat|diagnos)\b|只读|调研|勘探|排查|产品|中书/i;
 export const WRITE_TITLE_RE = /\b(?:handoff|implement|fix|refactor|migrate|feat|patch|repair|slice|gongbu|gaogong|jiangzuo|hanlin|ceshi)\b|修复|实现|重构|开发|切片|工部|高工|将作|翰林|测试/i;
 export const ORCHESTRATOR_TITLE_RE = /\b(?:shangshu|orchestrator|coordinator)\b|尚书|协调|编排/i;
 
-export const PROVIDER_FAULT_RE =
-  /(?:unexpected status\s+(?:429|50[234])|503\s+Service\s+Unavailable|429\s+Too\s+Many\s+Requests|Individual\s+quota\s+reached|quota\s+(?:reached|exceeded)|rate[_\s-]?limit(?:ed)?|overloaded_error|ECONNRESET|service\s+unavailable)/i;
-export const QUOTA_FAULT_RE = /(?:Individual\s+quota\s+reached|quota\s+(?:reached|exceeded))/i;
+export const PROVIDER_FAULT_RE = new RegExp(sharedPolicy.providerFaultPattern, "i");
+export const QUOTA_FAULT_RE = new RegExp(sharedPolicy.quotaFaultPattern, "i");
 
 type RoleRegistryEntry = { kind?: string; isWriter?: boolean; isImplementer?: boolean; fallbacks?: readonly string[] };
 export const ROLE_META: Record<string, { profileId: string; isWriter: boolean; fallback: readonly string[] }> =
@@ -123,8 +201,9 @@ export function isPluginBypassed(): boolean {
 }
 
 export function maxConcurrentWriters(): number {
-  const n = Number(process.env.PIPELINE_MAX_CONCURRENT_WRITERS ?? 3);
-  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 3;
+  const fallback = Number(sharedPolicy.maxConcurrentWritersDefault) || 3;
+  const n = Number(process.env.PIPELINE_MAX_CONCURRENT_WRITERS ?? fallback);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
 }
 
 export function reviewStallMs(): number {
@@ -135,6 +214,17 @@ export function reviewStallMs(): number {
 export function writerStallMs(): number {
   const n = Number(process.env.PIPELINE_WRITER_STALL_MS ?? 10 * 60_000);
   return Number.isFinite(n) && n >= 10_000 ? Math.floor(n) : 10 * 60_000;
+}
+
+export function isAutoContinueEnabled(): boolean {
+  const v = String(process.env.PIPELINE_AUTO_CONTINUE ?? "").trim().toLowerCase();
+  return v !== "0" && v !== "off" && v !== "false";
+}
+
+export function autoContinueMax(): number {
+  const fallback = Number((sharedPolicy as { autoContinueMaxDefault?: number }).autoContinueMaxDefault) || 3;
+  const n = Number(process.env.PIPELINE_AUTO_CONTINUE_MAX ?? fallback);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 }
 
 let cachedPipelineHome: string | null = null;
@@ -185,7 +275,7 @@ export function readJsonObject<T = Record<string, unknown>>(file: string): T | n
   }
 }
 
-const TELEMETRY_MAX_BYTES = 5 * 1024 * 1024;
+const TELEMETRY_MAX_BYTES = Number(sharedPolicy.telemetryMaxBytes) || (5 * 1024 * 1024);
 
 export function emitTelemetry(record: Record<string, unknown>): void {
   try {
@@ -401,7 +491,9 @@ export function readBoundChange(gitDir: string | null | undefined): {
   change: string | null;
   reason: string;
   specFrozen?: boolean;
+  specHashScope?: string;
   strictTdd?: boolean;
+  adoptedMidflight?: boolean;
   amendmentCount?: number;
   immutableTests?: string[];
 } | null {
@@ -411,12 +503,24 @@ export function readBoundChange(gitDir: string | null | undefined): {
   if (parsed.mode === "none") return { mode: "none", change: null, reason: String(parsed.reason || "") };
   if (parsed.mode === "openspec" && typeof parsed.change === "string" && parsed.change.trim()) {
     const specFrozen = typeof parsed.specHash === "string" && parsed.specHash.trim().length > 0;
+    const specHashScope = typeof parsed.specHashScope === "string" ? parsed.specHashScope : undefined;
     const strictTdd = parsed.strictTdd === true;
+    const adoptedMidflight = parsed.adoptedMidflight === true;
     const amendmentCount = typeof parsed.amendmentCount === "number" && parsed.amendmentCount > 0 ? parsed.amendmentCount : 0;
     const immutableTests = Array.isArray(parsed.immutableTests)
       ? parsed.immutableTests.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
       : [];
-    return { mode: "openspec", change: parsed.change.trim(), reason: "", specFrozen, strictTdd, ...(amendmentCount ? { amendmentCount } : {}), immutableTests };
+    return {
+      mode: "openspec",
+      change: parsed.change.trim(),
+      reason: "",
+      specFrozen,
+      ...(specHashScope ? { specHashScope } : {}),
+      strictTdd,
+      ...(adoptedMidflight ? { adoptedMidflight: true } : {}),
+      ...(amendmentCount ? { amendmentCount } : {}),
+      immutableTests,
+    };
   }
   return null;
 }
@@ -460,4 +564,104 @@ export function getActiveBlockedReviewState(wt: WorktreeInspection, mode = "tier
 
 export function countActiveBlockedReviews(wt: WorktreeInspection, mode = "tier2"): number {
   return getActiveBlockedReviewState(wt, mode).count;
+}
+
+export interface RiskStateRecord {
+  ts?: number;
+  base?: string;
+  tip?: string;
+  workingTree?: boolean;
+  reviewRequired?: boolean;
+  classes?: string[];
+  testMutationsCount?: number;
+  caveatRemovalsCount?: number;
+  sourceFilesCount?: number;
+}
+
+export function readRiskState(gitDir: string | null | undefined): RiskStateRecord | null {
+  return gitDir ? readJsonObject<RiskStateRecord>(path.join(gitDir, "paseo-risk-state.json")) : null;
+}
+
+export interface VerifyReceiptRecord {
+  tip?: string;
+  treeSha?: string;
+  allVerifyPassed?: boolean;
+  closureOk?: boolean;
+  at?: number;
+}
+
+export function readVerifyReceipt(gitDir: string | null | undefined): VerifyReceiptRecord | null {
+  return gitDir ? readJsonObject<VerifyReceiptRecord>(path.join(gitDir, "paseo-tier2-verify.json")) : null;
+}
+
+export function isReviewSatisfiedAtSha(wt: WorktreeInspection, sha: string, mode = "tier2"): boolean {
+  if (!sha) return false;
+  const targetSha = sha.toLowerCase();
+  const targetBranch = wt.branch || "detached";
+  for (const d of [...new Set([wt.commonDir, wt.gitDir].filter(Boolean))]) {
+    const file = path.join(d, "paseo-reviews.jsonl");
+    if (!fs.existsSync(file)) continue;
+    let raw = "";
+    try { raw = fs.readFileSync(file, "utf8"); } catch { continue; }
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let rec: { mode?: string; branch?: string; verdict?: string; sha?: string };
+      try { rec = JSON.parse(line); } catch { continue; }
+      if (rec.mode !== mode || (rec.branch || "detached") !== targetBranch) continue;
+      const v = String(rec.verdict || "").toUpperCase();
+      const recSha = String(rec.sha || "").toLowerCase();
+      if ((v === "PASS" || v === "HUMAN_ACCEPT") && recSha && (recSha === targetSha || (recSha.length >= 7 && targetSha.startsWith(recSha)))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function readTasksSummary(
+  wtRoot: string,
+  changeName: string,
+): { ready: string[]; unchecked: string[]; allChecked: boolean } | null {
+  const tasksPath = path.join(wtRoot, "openspec", "changes", changeName, "tasks.md");
+  let raw = "";
+  try { raw = fs.readFileSync(tasksPath, "utf8"); } catch { return null; }
+  const tasks: Array<{ id: string; checked: boolean; deferred: boolean; dependsOn: string[] }> = [];
+  let cur: { id: string; checked: boolean; deferred: boolean; dependsOn: string[] } | null = null;
+  let fence: string | null = null;
+  for (const line of raw.split(/\r?\n/)) {
+    const fOpen = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fOpen) { fence = fence ? (fOpen[1][0] === fence ? null : fence) : fOpen[1][0]; continue; }
+    if (fence) continue;
+    if (/^#{1,3}\s/.test(line)) { if (cur) { tasks.push(cur); cur = null; } continue; }
+    const m = line.match(/^\s*-\s*\[([ xX])\]\s*(.*)$/);
+    if (m) {
+      if (cur) tasks.push(cur);
+      const body = m[2].trim();
+      const idMatch = body.match(/\b(T-[A-Z0-9]+)\b/i);
+      cur = {
+        id: idMatch ? idMatch[1].toUpperCase() : `TASK-${tasks.length + 1}`,
+        checked: m[1].toLowerCase() === "x",
+        deferred: /\[deferred\]|\(deferred\)/i.test(body),
+        dependsOn: [],
+      };
+      continue;
+    }
+    if (!cur) continue;
+    const dep = line.match(/^\s*(?:[-*]\s*)?Depends on\s*:\s*(.*)$/i);
+    if (dep) {
+      cur.dependsOn = dep[1]
+        .split(",")
+        .map((s) => s.trim().toUpperCase())
+        .filter((s) => s && !/^(?:NONE|-|—|N\/A)$/i.test(s));
+    } else if (/^\s*(?:[-*]\s*)?Deferred\s*:\s*(?:yes|true)/i.test(line)) {
+      cur.deferred = true;
+    }
+  }
+  if (cur) tasks.push(cur);
+  if (!tasks.length) return null;
+  const doneSet = new Set(tasks.filter((t) => t.checked || t.deferred).map((t) => t.id));
+  const uncheckedTasks = tasks.filter((t) => !t.checked && !t.deferred);
+  const ready = uncheckedTasks.filter((t) => t.dependsOn.every((d) => doneSet.has(d))).map((t) => t.id);
+  const unchecked = uncheckedTasks.map((t) => t.id);
+  return { ready, unchecked, allChecked: unchecked.length === 0 };
 }

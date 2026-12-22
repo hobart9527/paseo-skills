@@ -8,10 +8,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   realOr, readStdinJson, readTranscriptTail, inspectWorktreeAt, readWorktreeBranch,
-  primaryRootFromGitDir, findPaseoAgentMeta, isSpawnedWorkerMeta, findActiveWorktreeAgents, readTaskGuard,
+  primaryRootFromGitDir, findPaseoAgentMeta, isSpawnedWorkerMeta, findActiveWorktreeAgents, readTaskGuard, readEffectiveTaskGuard,
+  parseLeaseScope, pathsOverlap, recordSessionActiveWorktree,
   evaluateWriteBoundary, emitTelemetry, TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
 } from '../lib/hook-core.mjs';
-import { assessBashWriteEscape, assessSliceMergeBypass, assessAiHumanAccept, isBusyWaitPolling } from '../lib/bash-guard.mjs';
+import { assessBashWriteEscape, assessSliceMergeBypass, assessDirtyFeatureBranchOff, assessDefaultBranchMergeBypass, assessAiHumanAccept, isBusyWaitPolling } from '../lib/bash-guard.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const BRANCH_OFF_EXTRAS = ['branch', 'prNumber', 'forge'];
@@ -130,17 +131,31 @@ function isReviewerDispatch(input, rawProvider, prof) {
     || (String(input?.provider || '').trim().toLowerCase() === 'codex/gpt' && REVIEW_TITLE_RE.test(String(input?.title || '')));
 }
 
-function assessWorktreeConcurrency(targetDir, { isWriter, isReviewer, paseoHomeFn }) {
+function assessWorktreeConcurrency(targetDir, { isWriter, isReviewer, paseoHomeFn, incomingWriteScope = [] }) {
   if (['off', '0', 'false'].includes(String(process.env.PIPELINE_WORKTREE_LOCK ?? '').trim().toLowerCase()) || !targetDir) return null;
   const wtInfo = inspectWorktreeAt(targetDir);
   if (!wtInfo) return null;
+  const selfId = String(process.env.PASEO_AGENT_ID || '').trim();
   const active = findActiveWorktreeAgents(wtInfo.wtRoot, { paseoHome: paseoHomeFn() })
     .filter((a) => !a.isOrchestrator && (wtInfo.isLinked || Boolean(a.labels?.['paseo.parent-agent-id']) || a.access === 'reviewer'));
   if (!active.length) return null;
-  const [runningReviewer, runningWriter] = [active.find((a) => a.access === 'reviewer'), active.find((a) => a.access === 'writer')];
+  const [runningReviewer, runningWriters] = [active.find((a) => a.access === 'reviewer'), active.filter((a) => a.access === 'writer')];
+  const runningWriter = runningWriters[0] || null;
   const desc = (a) => `${a.id.slice(0, 8)}${a.title ? ` "${a.title.slice(0, 48)}"` : ''}`;
   if (isWriter && runningReviewer) return `[tool-guard] Review agent ${desc(runningReviewer)} is running in ${wtInfo.wtRoot}. Wait for review completion before dispatching a writer.`;
-  if (isWriter && runningWriter) return `[tool-guard] Writer agent ${desc(runningWriter)} is already running in ${wtInfo.wtRoot}. Single-writer invariant: wait for commit or isolate parallel slices via \`pipeline-run.mjs dispatch-slice\`.`;
+  if (isWriter && runningWriters.length > 0) {
+    // ADR-0019: Allow same-worktree concurrency when incoming and ALL non-parent active writers declare disjoint file leases.
+    const nonParentWriters = runningWriters.filter((a) => !(selfId && a.id === selfId) && !(selfId && a.labels?.['paseo.parent-agent-id'] === selfId && incomingWriteScope.length === 0));
+    if (nonParentWriters.length === 0) return null;
+    const allLeased = incomingWriteScope.length > 0 && nonParentWriters.every((a) => Array.isArray(a.writeScope) && a.writeScope.length > 0);
+    if (allLeased) {
+      const overlap = nonParentWriters.find((a) => a.writeScope.some((s) => incomingWriteScope.some((inc) => pathsOverlap(s, inc))));
+      if (!overlap) return null;
+      return `[tool-guard] File-lease overlap with active writer ${desc(overlap)} in ${wtInfo.wtRoot}. Choose a disjoint pipeline.lease/writeScope or wait for completion.`;
+    }
+    const first = nonParentWriters[0];
+    return `[tool-guard] Writer agent ${desc(first)} is already running in ${wtInfo.wtRoot}. Declare disjoint labels["pipeline.lease"] (or use \`wave_dispatch\`) for same-worktree concurrency, wait for commit, or isolate mutually exclusive envs via \`slice_dispatch\`.`;
+  }
   if (isReviewer && runningWriter) return `[tool-guard] Writer agent ${desc(runningWriter)} is still running in ${wtInfo.wtRoot}. Wait for a clean commit before dispatching an independent reviewer.`;
   return null;
 }
@@ -230,7 +245,8 @@ async function main() {
     const wt = inspectWorktreeAt(path.isAbsolute(rawTarget) ? rawTarget : path.resolve(hookCwd || process.cwd(), rawTarget));
     if (!wt) return;
     const violation = evaluateWriteBoundary({ root: wt.wtRoot, rel: wt.rel, gitDir: wt.isLinked ? wt.gitDir : null, callerCwd: hookCwd || '' });
-    if (violation) deny(violation.reason, violation.reasonCode, hookCwd);
+    if (violation) { deny(violation.reason, violation.reasonCode, hookCwd); return; }
+    if (wt.isLinked && payload.session_id) recordSessionActiveWorktree(payload.session_id, wt.wtRoot);
     return;
   }
   if (name === 'Agent') { const r = builtinAgentReviewReason(input); if (r) deny(r, 'builtin_agent_review', hookCwd); return; }
@@ -242,6 +258,10 @@ async function main() {
     if (bashEscape) return deny(bashEscape.reason, bashEscape.reasonCode, hookCwd);
     const mergeBypass = assessSliceMergeBypass(input.command, hookCwd);
     if (mergeBypass) return deny(mergeBypass.reason, mergeBypass.reasonCode, hookCwd);
+    const dirtyBase = assessDirtyFeatureBranchOff(input.command, hookCwd);
+    if (dirtyBase) return deny(dirtyBase.reason, dirtyBase.reasonCode, hookCwd);
+    const mainMergeGate = assessDefaultBranchMergeBypass(input.command, hookCwd);
+    if (mainMergeGate) return deny(mainMergeGate.reason, mainMergeGate.reasonCode, hookCwd);
     return;
   }
   if (typeof name !== 'string' || !name.startsWith('mcp__')) return;
@@ -278,10 +298,11 @@ async function main() {
 
       const cwdWtInfo = hookCwd ? inspectWorktreeAt(hookCwd) : null;
       const cwdBranch = cwdWtInfo ? readWorktreeBranch(cwdWtInfo.gitDir) : null;
+      const cwdGuard = cwdWtInfo?.isLinked ? readEffectiveTaskGuard(cwdWtInfo.gitDir) : null;
       const spawnedWorker = Boolean(cwdWtInfo && isSpawnedWorkerMeta(findPaseoAgentMeta([hookCwd, cwdWtInfo.wtRoot, cwdWtInfo.isLinked ? primaryRootFromGitDir(cwdWtInfo.gitDir) : null], { paseoHome: paseoHome() })))
         || Boolean(hookCwd && !cwdWtInfo && isSpawnedWorkerMeta(findPaseoAgentMeta([hookCwd], { paseoHome: paseoHome() })));
-      if ((cwdWtInfo?.isLinked && TASK_BRANCH_RE.test(cwdBranch || '')) || spawnedWorker) {
-        return deny('Slice/task workers must never spawn nested child agents. Commit verified work and end turn to return control to parent.', 'worker_nested_dispatch', hookCwd);
+      if ((cwdWtInfo?.isLinked && TASK_BRANCH_RE.test(cwdBranch || '')) || cwdGuard?.sharedWorktree === true || spawnedWorker) {
+        return deny('Slice/task/lease workers must never spawn nested child agents. Commit verified work (or finish leased edits) and end turn to return control to parent.', 'worker_nested_dispatch', hookCwd);
       }
 
       const targetProf = pinnedProfile || profiles.find((p) => profilePair(p) === updated.provider) || null;
@@ -305,7 +326,8 @@ async function main() {
       const wsId = typeof updated.workspaceId === 'string' ? updated.workspaceId.trim() : '';
       const wsHit = wsId ? workspaces.find((w) => w?.workspaceId === wsId) : null;
       const targetDir = wsHit && (wsHit.worktreeRoot || wsHit.cwd) ? realOr(wsHit.worktreeRoot || wsHit.cwd) : (hookCwd ? realOr(hookCwd) : null);
-      const conflict = assessWorktreeConcurrency(targetDir, { isWriter: !callIsReadOnly, isReviewer: callIsReviewer, paseoHomeFn: paseoHome });
+      const incomingWriteScope = parseLeaseScope(updated.labels?.['pipeline.lease']);
+      const conflict = assessWorktreeConcurrency(targetDir, { isWriter: !callIsReadOnly, isReviewer: callIsReviewer, paseoHomeFn: paseoHome, incomingWriteScope });
       if (conflict) return deny(conflict, 'worktree_concurrency_conflict', hookCwd);
       if (callIsReviewer && targetDir) {
         const revWt = inspectWorktreeAt(targetDir);

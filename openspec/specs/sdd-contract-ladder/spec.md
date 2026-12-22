@@ -4,10 +4,10 @@
 
 Establish a Progressive Tier 2 SDD Contract Ladder (`Tier 2-Lite` / `Tier 2-Spec`) and close the Enabling Harness plugin loop on top of the single micro-slice execution engine without reintroducing heavy static-DAG Tier 3 orchestration.
 
-**Invariants & Non-Goals:**
-- **Single execution engine:** All concurrent slices continue using the single micro-slice track (`slice_dispatch` -> worker -> `tier2-verify` -> `slice_land`), 2 hard safety hooks (`tool-guard-hook.mjs` + `tool-output-hook.mjs`), and 1 OpenSpec schema (`paseo-tier2`).
-- **Lean surface:** Keep core pipeline changes modular, zero-dependency, and fast (`contract-check` `<500ms`); do not reintroduce `executor.mjs`, `fanout`, soft hooks, or v1/v2 schemas.
-- **Safety symmetry, ceremony asymmetry:** Explicit `--contract-none "<reason>"` escape hatches keep mechanical/refactor slices zero-friction while blocking silent SDD bypasses on multi-slice or cross-layer work.
+**Invariants & Non-Goals (Updated by ADR-0019 — 2026-12-22):**
+- **Direct-Worktree primary track, optional isolated slices:** Default work runs directly in 1 `feat/*` worktree (single continuous writer or same-worktree disjoint file-lease waves via `wave_dispatch` with per-agent guard slots and Post-Turn Lease Diff Audit). Isolated `slice_dispatch` -> `slice_land` Merge Train remains available for mutually exclusive environments and `--strict-tdd` `ceshi` Red slices.
+- **Lean surface & SSOT:** 2 hard safety hooks (`tool-guard-hook.mjs` + `tool-output-hook.mjs`), 1 OpenSpec schema (`paseo-tier2`), and canonical `plugin/server/{policy,roles}.json` shared across plugin, CLI, and hooks.
+- **Safety symmetry, ceremony asymmetry:** Explicit `--contract-none "<reason>"` / `bind-change --none "<reason>"` keeps mechanical/small fixes zero-friction, and `quick-fix` handles Quadrant 3 blocking infra bugs off `main`.
 - **No silent fail-open on stale directories:** Branch-level contract binding (`paseo-change-binding.json`) always wins over heuristic directory scanning.
 
 ## Requirements

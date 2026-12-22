@@ -20,6 +20,7 @@ before(() => {
   fs.symlinkSync(path.join(PLUGIN, 'node_modules'), path.join(outDir, 'node_modules'));
   fs.mkdirSync(path.join(outDir, 'server'));
   fs.copyFileSync(path.join(PLUGIN, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
+  fs.copyFileSync(path.join(PLUGIN, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
   for (const name of ['index.server', ...['config', 'state', 'guards', 'merge-train', 'watchdog', 'tools'].map(n => `server/${n}`)]) {
     const source = fs.readFileSync(path.join(PLUGIN, `${name}.ts`), 'utf8');
     const built = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } });

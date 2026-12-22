@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gitMaybe, gitDirOf, primaryWorktree } from './lib/git.mjs';
 import { argValue, positionalArgs, isMain } from './lib/cli.mjs';
-import { findOpenSpecChange, parseTier2Tasks, readOpenSpecContract, readProjectConstitution } from './lib/openspec.mjs';
+import { findOpenSpecChange, parseTier2Tasks, readOpenSpecContract, readProjectConstitution, readProposalAmendments, readChangeBinding } from './lib/openspec.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
@@ -129,10 +129,16 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
       const found = findOpenSpecChange({ cwd: repo, base, change });
       if (found?.dir && found.mode !== 'none') {
         const contract = readOpenSpecContract({ dir: found.dir, maxBytes: Infinity });
+        const amendments = readProposalAmendments(found.dir, 2400);
+        const binding = readChangeBinding(gitDirOf(repo));
         let tasks = [];
         try { tasks = parseTier2Tasks(fs.readFileSync(path.join(found.dir, 'tasks.md'), 'utf8')); } catch {}
         const allScenarios = contract.allScenarios?.length ? contract.allScenarios : contract.scenarios || [];
         const lines = ['## Spec Contract & Scenarios', `- OpenSpec change: \`${found.name}\` (source: ${found.source || 'auto'})`];
+        if (binding?.mode === 'openspec' && binding.change === found.name && binding.adoptedMidflight) {
+          lines.push(`- **ADOPTED MID-FLIGHT:** Audit reverse spec conformance closely — code existed before spec binding${binding.adoptedReason ? ` (${binding.adoptedReason})` : ''}.`);
+        }
+        if (amendments) lines.push('', '### Contract Amendments (audit together with spec)', amendments);
         if (contract.specs?.trim()) lines.push('', '### Purpose, Invariants & Declared Scenarios', contract.specs.trim());
         if (allScenarios.length) lines.push('', `- Declared SCEN IDs: ${allScenarios.join(', ')}`);
         if (tasks.length) lines.push('', '### Tasks Checklist', ...tasks.map((t) => `- [${t.checked ? 'x' : ' '}] ${t.id}: ${t.title}`));

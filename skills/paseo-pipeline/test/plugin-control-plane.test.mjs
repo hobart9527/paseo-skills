@@ -34,6 +34,7 @@ before(() => {
   fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
   fs.mkdirSync(path.join(outDir, 'server'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
   for (const name of ['index.server', ...['config', 'state', 'guards', 'merge-train', 'watchdog', 'tools'].map(n => `server/${n}`)]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
@@ -1199,7 +1200,7 @@ test('SCEN-HH-04/05/07: index.server resolves providerPair, forces shangshu read
   const { tools } = await open({ id: 'orch-1', cwd: worktrees.feature });
   assert.deepEqual(
     tools.map((tool) => tool.name).sort(),
-    ['slice_dispatch', 'slice_land', 'slice_review', 'wave_status'],
+    ['change_start', 'slice_dispatch', 'slice_land', 'slice_review', 'wave_dispatch', 'wave_status'],
   );
 });
 

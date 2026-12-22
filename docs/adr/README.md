@@ -11,20 +11,21 @@
 flowchart TB
   subgraph L1["Layer 1: Single Source of Truth"]
     CLAUDE["~/.claude/CLAUDE.md + SKILL.md (runtime rules)"]
-    ROLES["lib/roles.mjs + ~/.paseo/config.json (roles & profiles)"]
+    ROLES["plugin/server/{roles,policy}.json (canonical roles & policy SSOT)"]
   end
 
-  subgraph L2["Layer 2: Shared Execution Core (<=4,000 LOC)"]
-    CORE["lib/paths | lib/git | lib/paseo | lib/hook-core | lib/bash-guard | lib/code-context | lib/verify-runner | lib/risk-scan | lib/review-record | lib/slice-dispatch | lib/merge-ops"]
+  subgraph L2["Layer 2: 7 Closed Delivery Domains"]
+    CORE["Contract/SDD | Concurrency & Leases | 4-Way Evolution | Verify & Watchdog | Risk/Review Gate | Ship & Cleanup | Telemetry & Failover"]
   end
 
-  subgraph L3["Layer 3: Unified Facade & 2 Hard Safety Hooks"]
-    CLI["pipeline-run.mjs (dispatch-slice / land-slice / tier2-verify / brief repair)"]
-    HOOKS["tool-guard-hook (PreToolUse) + tool-output-hook (PostToolUse)"]
+  subgraph L3["Layer 3: Plugin Control Plane, CLI Facade & 2 Hard Safety Hooks"]
+    PLUGIN["paseo-pipeline-control (wave_dispatch / slice_review / wave_status / slice_dispatch / slice_land)"]
+    CLI["pipeline-run.mjs (bind-change / amend-change / quick-fix / tier2-verify / tier2-ship / brief)"]
+    HOOKS["tool-guard-hook (PreToolUse + per-agent lease slots) + tool-output-hook (PostToolUse)"]
   end
 
-  subgraph L4["Layer 4: Progressive Delivery (Tier 0 → 1 → 2 Micro-Slice)"]
-    TIERS["Tier 0 (read-only) ↔ Tier 1 (primary <=3 files) ↔ Tier 2 (worktree + disjoint <=5-file micro-slices)"]
+  subgraph L4["Layer 4: Direct-Worktree 5-Step Golden Path (ADR-0019)"]
+    TIERS["Align → Build (1 feat/* + Phases + File-Lease Wave) → Verify & Evolve (4-way) → Gate (--closure + anchasi) → Ship & Reset"]
   end
 
   L1 --> L2 --> L3 --> L4

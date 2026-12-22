@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { realOr, inspectWorktreeAt, primaryRootFromGitDir, readTaskGuard, readJsonObject, detectPipelineAgentRole, evaluateWriteBoundary, isValidHumanAcceptReason, pathsOverlap } from './hook-core.mjs';
+import { realOr, inspectWorktreeAt, primaryRootFromGitDir, readTaskGuard, readEffectiveTaskGuard, readJsonObject, detectPipelineAgentRole, evaluateWriteBoundary, isValidHumanAcceptReason, pathsOverlap } from './hook-core.mjs';
 
 const TMP_BASES = new Set([realOr(os.tmpdir()), '/tmp', '/private/tmp']);
 const DESTRUCTIVE_GIT_RE = /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|apply\b|checkout\s+--|restore\b)/;
@@ -234,12 +234,13 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
   if (!hasRedir && !hasMutCmd && !hasSharedGit) return null;
 
   const info = hookCwd ? inspectWorktreeAt(hookCwd) : null;
-  const guard = info?.isLinked ? readTaskGuard(info.gitDir) : null;
+  const guard = info?.isLinked ? readEffectiveTaskGuard(info.gitDir) : null;
   const binding = info?.isLinked && !guard ? readJsonObject(path.join(info.gitDir, 'paseo-change-binding.json')) : null;
   const isBoundSpecOrchestrator = Boolean(!guard && binding?.mode === 'openspec' && binding?.strictTdd === true);
   const agentRole = detectPipelineAgentRole([primaryRootFromGitDir(info?.gitDir), hookCwd, info?.wtRoot]);
   const roRole = agentRole === 'anchasi' || agentRole === 'chanpin' ? agentRole : null;
-  if (!roRole && agentRole !== 'hanlin' && !guard && !isBoundSpecOrchestrator) return null;
+  const envSharedLease = process.env.PIPELINE_SHARED_WORKTREE_LEASE === '1';
+  if (!roRole && agentRole !== 'hanlin' && !guard && !isBoundSpecOrchestrator && !envSharedLease) return null;
 
   const wtRoot = info?.wtRoot;
   if (guard?.readOnly === true || roRole) {
@@ -257,8 +258,8 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
   if (guard && (WORKER_BLOCKED_GIT_RE.test(unquoted) || WORKER_INLINE_MUTATE_RE.test(unquoted))) {
     return { reasonCode: 'task_destructive_git', reason: `[tool-guard] Guarded task worker (${guard.taskId || 'task'}) cannot run destructive git or inline-mutating shell commands (patch/perl -i/truncate/git push/apply/checkout --/restore/reset/clean).` };
   }
-  if (guard?.sharedWorktree === true && SHARED_LEASE_BLOCKED_GIT_RE.test(unquoted)) {
-    return { reasonCode: 'shared_worktree_git_mutation', reason: `[tool-guard] Shared-worktree file-lease worker (${guard.taskId || 'task'}) cannot run git commit/reset/rebase/checkout/clean/restore; edit leased files only and let the parent coordinator commit.` };
+  if ((guard?.sharedWorktree === true || envSharedLease) && SHARED_LEASE_BLOCKED_GIT_RE.test(unquoted)) {
+    return { reasonCode: 'shared_worktree_git_mutation', reason: `[tool-guard] Shared-worktree file-lease worker (${guard?.taskId || 'lease'}) cannot run git commit/reset/rebase/checkout/clean/restore; edit leased files only and let the parent coordinator commit.` };
   }
 
   const writeTargets = [...extractRedirTargets(command).map((raw) => ({ raw, op: 'redir' }))];
@@ -378,6 +379,164 @@ export function assessAiHumanAccept(command) {
         return {
           reasonCode: 'ai_human_accept_unconfirmed',
           reason: '[tool-guard] HUMAN_ACCEPT requires explicit --reason (>=10 chars) quoting the user\'s explicit acceptance decision. Never infer acceptance from bare "继续"/"ok"; ask the user to choose Accept, +1 extra review round (--extra-round), or Abort.',
+        };
+      }
+    }
+  }
+  return null;
+}
+
+export function assessDirtyFeatureBranchOff(command, hookCwd = null) {
+  if (typeof command !== 'string' || !command.trim()) return null;
+  if (String(process.env.PIPELINE_ALLOW_DIRTY_BASE ?? '').trim() === '1') return null;
+  let curCwd = hookCwd || process.cwd();
+  for (const seg of splitSegments(stripHeredocBodies(command), { splitAll: true })) {
+    const tokens = tokenize(seg);
+    let i = 0;
+    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+    if (tokens[i] === 'cd' && tokens[i + 1]) {
+      curCwd = path.isAbsolute(tokens[i + 1]) ? tokens[i + 1] : path.resolve(curCwd, tokens[i + 1]);
+      continue;
+    }
+    let gitCwd = curCwd;
+    if (!tokens[i] || !/(?:^|\/)git$/.test(tokens[i])) continue;
+    i += 1;
+    while (i < tokens.length) {
+      const t = tokens[i];
+      if (t === '-C' && tokens[i + 1]) { gitCwd = path.isAbsolute(tokens[i + 1]) ? tokens[i + 1] : path.resolve(gitCwd, tokens[i + 1]); i += 2; continue; }
+      if (['-c', '--git-dir', '--work-tree', '--namespace'].includes(t)) { i += 2; continue; }
+      if (t.startsWith('-')) { i += 1; continue; }
+      break;
+    }
+    if (tokens[i] !== 'worktree' || tokens[i + 1] !== 'add') continue;
+    let newBranch = null;
+    const positionals = [];
+    for (i += 2; i < tokens.length; i += 1) {
+      const t = tokens[i];
+      if ((t === '-b' || t === '-B') && tokens[i + 1]) { newBranch = tokens[++i]; continue; }
+      if (['--reason'].includes(t)) { i += 1; continue; }
+      if (t.startsWith('-')) continue;
+      positionals.push(t);
+    }
+    if (!newBranch || !/^(?:feat|feature)\//i.test(newBranch)) continue;
+    const baseArg = positionals[1] || '';
+    if (baseArg && baseArg !== 'HEAD' && baseArg !== '@') continue;
+    const brRes = spawnSync('git', ['-C', gitCwd, 'symbolic-ref', '--short', '-q', 'HEAD'], { encoding: 'utf8', timeout: 3000 });
+    const currentBranch = brRes.status === 0 ? brRes.stdout.trim() : '';
+    if (!currentBranch || currentBranch === 'main' || currentBranch === 'master') continue;
+    return {
+      reasonCode: 'dirty_feature_base',
+      reason: `[tool-guard] Refusing to branch ${newBranch} from non-default branch "${currentBranch}" using implicit ${baseArg || 'HEAD'}. Pass explicit \`main\` (or use \`change_start\`), or set PIPELINE_ALLOW_DIRTY_BASE=1 if intentionally stacking.`,
+    };
+  }
+  return null;
+}
+
+function defaultBranchForGit(cwd) {
+  const sym = spawnSync('git', ['-C', cwd, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { encoding: 'utf8', timeout: 3000 });
+  if (sym.status === 0 && sym.stdout.trim()) return sym.stdout.trim().replace(/^origin\//, '');
+  for (const cand of ['main', 'master']) {
+    if (spawnSync('git', ['-C', cwd, 'rev-parse', '--verify', '--quiet', `refs/heads/${cand}`], { encoding: 'utf8', timeout: 3000 }).status === 0) return cand;
+  }
+  return 'main';
+}
+
+export function assessDefaultBranchMergeBypass(command, hookCwd = null) {
+  if (typeof command !== 'string' || !command.trim()) return null;
+  if (String(process.env.PIPELINE_ALLOW_RAW_MAIN_MERGE ?? '').trim() === '1') return null;
+  let curCwd = hookCwd || process.cwd();
+  let assumedBranch = null;
+  for (const seg of splitSegments(stripHeredocBodies(command), { splitAll: true })) {
+    const tokens = tokenize(seg);
+    let i = 0;
+    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+    if (tokens[i] === 'cd' && tokens[i + 1]) {
+      curCwd = path.isAbsolute(tokens[i + 1]) ? tokens[i + 1] : path.resolve(curCwd, tokens[i + 1]);
+      assumedBranch = null;
+      continue;
+    }
+    let gitCwd = curCwd;
+    if (!tokens[i] || !/(?:^|\/)git$/.test(tokens[i])) continue;
+    i += 1;
+    while (i < tokens.length) {
+      const t = tokens[i];
+      if (t === '-C' && tokens[i + 1]) { gitCwd = path.isAbsolute(tokens[i + 1]) ? tokens[i + 1] : path.resolve(gitCwd, tokens[i + 1]); i += 2; continue; }
+      if (['-c', '--git-dir', '--work-tree', '--namespace'].includes(t)) { i += 2; continue; }
+      if (t.startsWith('-')) { i += 1; continue; }
+      break;
+    }
+    const sub = tokens[i];
+    if (sub === 'checkout' || sub === 'switch') {
+      const target = tokens.slice(i + 1).find((t) => !t.startsWith('-') && t !== '--');
+      if (target) assumedBranch = target;
+      continue;
+    }
+    if (sub !== 'merge') continue;
+    const refs = [];
+    for (i += 1; i < tokens.length; i += 1) {
+      const t = tokens[i];
+      if (SLICE_MERGE_OPTIONS_WITH_VALUE.has(t)) { i += 1; continue; }
+      if (t.startsWith('-')) continue;
+      refs.push(t);
+    }
+    if (!refs.length) continue;
+    const defBranch = defaultBranchForGit(gitCwd);
+    const liveBranchRes = spawnSync('git', ['-C', gitCwd, 'symbolic-ref', '--short', '-q', 'HEAD'], { encoding: 'utf8', timeout: 3000 });
+    const currentBranch = assumedBranch || (liveBranchRes.status === 0 ? liveBranchRes.stdout.trim() : '');
+    if (currentBranch !== defBranch) continue;
+
+    for (const raw of refs) {
+      const branch = raw.replace(/^refs\/heads\//, '');
+      if (!branch || branch === defBranch || branch === `origin/${defBranch}` || /^remotes\//.test(branch)) continue;
+      const tipRes = spawnSync('git', ['-C', gitCwd, 'rev-parse', '--verify', '--quiet', `${branch}^{commit}`], { encoding: 'utf8', timeout: 3000 });
+      const tipSha = tipRes.status === 0 ? tipRes.stdout.trim() : '';
+      if (!tipSha) continue;
+      const wtEntry = listWorktreeBranches(gitCwd).find((w) => String(w.branch || '').replace(/^refs\/heads\//, '') === branch);
+      const branchInfo = wtEntry ? inspectWorktreeAt(wtEntry.path) : inspectWorktreeAt(gitCwd);
+      const binding = branchInfo?.gitDir ? readJsonObject(path.join(branchInfo.gitDir, 'paseo-change-binding.json')) : null;
+      const riskState = branchInfo?.gitDir ? readJsonObject(path.join(branchInfo.gitDir, 'paseo-risk-state.json')) : null;
+      const receipt = branchInfo?.gitDir ? readJsonObject(path.join(branchInfo.gitDir, 'paseo-tier2-verify.json')) : null;
+
+      // Count source files ahead of default branch (only gate Tier 2-Spec / risky / >5 src files / active BLOCKED).
+      const diffRes = spawnSync('git', ['-C', gitCwd, 'diff', '--name-only', `${defBranch}...${tipSha}`], { encoding: 'utf8', timeout: 3000 });
+      const changedFiles = diffRes.status === 0 ? diffRes.stdout.split(/\r?\n/).filter(Boolean) : [];
+      const srcCount = changedFiles.filter((f) => !/\.(?:md|mdx)$/i.test(f) && !f.startsWith('openspec/') && !/(?:^|\/)(?:test|tests|__tests__|spec|e2e)\//i.test(f)).length;
+
+      // Check review ledger for active BLOCKED or PASS/HUMAN_ACCEPT at tipSha.
+      let activeBlocked = 0;
+      let signedAtTip = false;
+      const commonDir = branchInfo?.commonDir || branchInfo?.gitDir;
+      if (commonDir) {
+        const ledgerPath = path.join(commonDir, 'paseo-reviews.jsonl');
+        if (fs.existsSync(ledgerPath)) {
+          try {
+            const rows = fs.readFileSync(ledgerPath, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+            for (const r of rows) {
+              if (r.mode !== 'tier2' || r.branch !== branch) continue;
+              const v = String(r.verdict || '').toUpperCase();
+              if (v === 'PASS' || v === 'HUMAN_ACCEPT') {
+                activeBlocked = 0;
+                if (r.sha && String(r.sha).toLowerCase() === tipSha.toLowerCase()) signedAtTip = true;
+              } else if (v === 'BLOCKED') {
+                activeBlocked += 1;
+              }
+            }
+          } catch {}
+        }
+      }
+      const needsGate = binding?.mode === 'openspec' || riskState?.reviewRequired === true || activeBlocked > 0 || srcCount > 5;
+      if (!needsGate) continue;
+
+      const verifyOk = Boolean(receipt && receipt.allVerifyPassed === true && receipt.tip === tipSha);
+      const reviewNeeded = riskState?.reviewRequired === true || activeBlocked > 0;
+      if (!verifyOk || (reviewNeeded && !signedAtTip)) {
+        const missing = [
+          ...(!verifyOk ? [`tier2-verify PASS receipt at ${tipSha.slice(0, 7)}`] : []),
+          ...(reviewNeeded && !signedAtTip ? [`valid anchasi PASS / HUMAN_ACCEPT signoff at ${tipSha.slice(0, 7)}`] : []),
+        ].join(' and ');
+        return {
+          reasonCode: 'default_branch_merge_gate',
+          reason: `[tool-guard] Raw \`git merge ${branch}\` into \`${defBranch}\` blocked: missing ${missing}. Run \`pipeline-run.mjs tier2-ship ${defBranch} --branch ${branch} --auto-verify --closure\` (or \`slice_review\` first). Emergency override: PIPELINE_ALLOW_RAW_MAIN_MERGE=1.`,
         };
       }
     }

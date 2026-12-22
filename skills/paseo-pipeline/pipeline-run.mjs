@@ -9,9 +9,10 @@ const USAGE = {
   'land-slice': 'land-slice <branch> [--base main] [--verify <cmd>]... [--auto-verify] [--auto-review] [--cleanup] [--no-archive] [--contract-none "<reason>"] [--skip-scope-audit] [--timeout ms] [--cwd <dir>] [--json]',
   'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
   'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--no-archive] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
-  'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--auto-review] [--no-archive] [--closure] [--contract-none "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
-  'bind-change': 'bind-change [<name> [--strict-tdd]|--none "<reason>"|--clear] [--cwd <dir>] [--json]',
+  'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--auto-review] [--no-archive] [--cleanup] [--closure] [--contract-none "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
+  'bind-change': 'bind-change [<name> [--strict-tdd] [--adopt-existing --reason "<text>"]|--none "<reason>"|--clear] [--cwd <dir>] [--json]',
   'amend-change': 'amend-change --reason "<text>" [--change <name>] [--cwd <dir>] [--json]',
+  'quick-fix': 'quick-fix <slug> [--into-branch <feat>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]',
   'contract-check': 'contract-check [--change <name>] [--cwd <dir>] [--json]',
   'escalate-tier2': 'escalate-tier2 [<slug>] [--into <worktree>] [--branch <name>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]',
   'risk-scan': 'risk-scan <base> [<head>] [--cwd <dir>] [--working-tree] [--files <p1,p2>] [--tracked-only] [--json] [--require-clean]',
@@ -42,6 +43,7 @@ const DIRECT = {
   'tier2-merge': ['./lib/merge-ops.mjs', 'runTier2Merge'],
   'tier2-ship': ['./lib/merge-ops.mjs', 'runTier2Ship'],
   'escalate-tier2': ['./lib/merge-ops.mjs', 'runEscalateTier2'],
+  'quick-fix': ['./lib/merge-ops.mjs', 'runQuickFix'],
 };
 
 async function dispatch() {
@@ -64,7 +66,7 @@ async function dispatch() {
     return h.attempted && !h.ok ? 1 : 0;
   }
   if (command === 'bind-change') {
-    const parsed = parseOrFail({ none: 'value', clear: 'boolean', 'strict-tdd': 'boolean', cwd: 'value', json: 'boolean' }, rest);
+    const parsed = parseOrFail({ none: 'value', clear: 'boolean', 'strict-tdd': 'boolean', 'adopt-existing': 'boolean', reason: 'value', cwd: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length > 1) fail(`Usage: pipeline-run.mjs ${USAGE['bind-change']}`);
     const targetCwd = path.resolve(parsed.options.cwd || process.cwd());
     const g = await git();
@@ -88,9 +90,14 @@ async function dispatch() {
       const rootDir = g.repoTopLevel(targetCwd) || targetCwd;
       const found = os.findOpenSpecChange({ cwd: targetCwd, root: rootDir, change: name });
       if (found?.error) fail(found.error, 2);
+      const adoptExisting = Boolean(parsed.options['adopt-existing']);
+      const adoptReason = String(parsed.options.reason || '').replace(/\s+/g, ' ').trim();
+      if (adoptExisting && adoptReason.length < 10) {
+        fail('bind-change --adopt-existing requires --reason "<text>" (>=10 chars) explaining why spec is adopted mid-flight', 2);
+      }
       const currentBranch = g.runGit(targetCwd, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
       const defBranch = g.defaultBranchOf(rootDir) || 'main';
-      if (currentBranch && currentBranch !== defBranch) {
+      if (currentBranch && currentBranch !== defBranch && !adoptExisting) {
         const preExisting = os.findPreExistingNonSpecChanges({ cwd: targetCwd, base: defBranch });
         if (preExisting.length > 0) {
           const errOut = {
@@ -101,7 +108,7 @@ async function dispatch() {
             change: found.name,
             base: defBranch,
             files: preExisting,
-            error: `SPEC_AFTER_CODE: refusing to bind ${found.name} on ${currentBranch}; non-openspec file(s) already changed ahead of ${defBranch}: ${preExisting.slice(0, 8).join(', ')}`,
+            error: `SPEC_AFTER_CODE: refusing to bind ${found.name} on ${currentBranch}; non-openspec file(s) already changed ahead of ${defBranch}: ${preExisting.slice(0, 8).join(', ')}. To adopt mid-flight honestly (triggers reverse spec review), run \`bind-change ${found.name} --adopt-existing --reason "<text>"\`.`,
           };
           emitOut(parsed.options.json, errOut, () => console.error(`[bind-change] FAIL (${errOut.reasonCode}): ${errOut.error}`));
           return 47;
@@ -124,7 +131,15 @@ async function dispatch() {
       const existingImmutableTests = existing?.mode === 'openspec' && existing.change === found.name && Array.isArray(existing.immutableTests)
         ? existing.immutableTests
         : [];
-      const structure = os.checkContractStructure({ dir: found.dir, repoRoot: rootDir, binding: existing, requireFilledFacts: true, checkImmutableOverlap: true });
+      const strictTdd = Boolean(parsed.options['strict-tdd']) || os.isStrictTddEnabled(found.dir, existing);
+      const structure = os.checkContractStructure({
+        dir: found.dir,
+        repoRoot: rootDir,
+        binding: existing,
+        requireFilledFacts: true,
+        checkImmutableOverlap: true,
+        requireExplicitFileScopes: strictTdd,
+      });
       if (!structure.ok) {
         const errOut = {
           ok: false,
@@ -139,21 +154,27 @@ async function dispatch() {
         emitOut(parsed.options.json, errOut, () => console.error(`[bind-change] FAIL (${errOut.reasonCode}): ${errOut.error}`));
         return 46;
       }
-      const specHash = os.computeSpecHash(found.dir);
-      const strictTdd = Boolean(parsed.options['strict-tdd']) || os.isStrictTddEnabled(found.dir, existing);
+      const specHash = os.computeSpecHash(found.dir, { includeTasks: strictTdd });
+      const specHashScope = strictTdd ? 'specs+tasks' : 'specs';
       const amendmentCount = existing?.mode === 'openspec' && existing.change === found.name ? (existing.amendmentCount || 0) : 0;
       const bindingPath = os.writeChangeBinding(gitDir, {
         mode: 'openspec',
         change: found.name,
         specHash,
+        specHashScope,
         immutableTests: existingImmutableTests,
         strictTdd,
+        ...(adoptExisting ? { adoptedMidflight: true, adoptedReason: adoptReason } : {}),
         amendmentCount,
       });
       if (!bindingPath) fail('failed to write change binding', 1);
-      out = { ok: true, mode: 'openspec', change: found.name, specHash, strictTdd, amendmentCount, immutableTests: existingImmutableTests, bindingPath, binding: os.readChangeBinding(gitDir) };
+      if (adoptExisting) {
+        const { emitTelemetry } = await import('./lib/hook-core.mjs');
+        emitTelemetry({ event: 'spec_adopted_midflight', verdict: 'adopted', ok: true, cwd: targetCwd, change: found.name });
+      }
+      out = { ok: true, mode: 'openspec', change: found.name, specHash, specHashScope, strictTdd, ...(adoptExisting ? { adoptedMidflight: true } : {}), amendmentCount, immutableTests: existingImmutableTests, bindingPath, binding: os.readChangeBinding(gitDir) };
     }
-    emitOut(parsed.options.json, out, () => console.log(out.mode === 'cleared' ? `[bind-change] cleared (${gitDir})` : out.mode === 'none' ? `[bind-change] none: ${out.reason}` : `[bind-change] openspec: ${out.change}${out.strictTdd ? ' [strict-tdd]' : ''} (${out.bindingPath})`));
+    emitOut(parsed.options.json, out, () => console.log(out.mode === 'cleared' ? `[bind-change] cleared (${gitDir})` : out.mode === 'none' ? `[bind-change] none: ${out.reason}` : `[bind-change] openspec: ${out.change}${out.strictTdd ? ' [strict-tdd]' : ''}${out.adoptedMidflight ? ' [adopted-midflight]' : ''} (${out.bindingPath})`));
     return 0;
   }
   if (command === 'amend-change') {

@@ -116,11 +116,12 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         ...(newSpecDocs.length ? [`new docs/specs/*.md added: ${newSpecDocs.join(', ')}`] : []),
       ];
       const prepareCmd = `node "$PIPELINE_HOME/pipeline-run.mjs" prepare-author openspec/changes/<name> --repo ${JSON.stringify(ctx.root)} --schema paseo-tier2 --scaffold`;
+      const adoptCmd = 'node "$PIPELINE_HOME/pipeline-run.mjs" bind-change <name> --adopt-existing --reason "<why mid-flight>"';
       const bindNoneCmd = 'node "$PIPELINE_HOME/pipeline-run.mjs" bind-change --none "<reason>"';
       const escapeFlag = '--contract-none "<reason>"';
-      const error = `Tier 2-Spec contract gate: ${reasons.join('; ')} without a bound OpenSpec change or --contract-none. Recover with: 1) ${prepareCmd} and bind-change <name>; 2) opt out with ${bindNoneCmd} or re-run with ${escapeFlag}.`;
+      const error = `Tier 2-Spec contract gate: ${reasons.join('; ')} without a bound OpenSpec change or --contract-none. Recover with: 1) ${prepareCmd} && ${adoptCmd}; 2) opt out with ${bindNoneCmd} or re-run with ${escapeFlag}.`;
       const gateReport = {
-        verdict: 'FAIL', code: 45, stage: 'openspec', gate: 'tier2-spec', reasons, recovery: { prepareAuthor: prepareCmd, bindNone: bindNoneCmd, contractNone: escapeFlag }, error,
+        verdict: 'FAIL', code: 45, stage: 'openspec', gate: 'tier2-spec', reasons, recovery: { prepareAuthor: prepareCmd, adoptExisting: adoptCmd, bindNone: bindNoneCmd, contractNone: escapeFlag }, error,
         verifyLayer, mode: workingTreeMode ? 'working_tree' : 'committed', repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base, tip,
         contractChecked: false, openSpecChange: null, openSpecChangeSource: null, verifyCached: false, advisories, autoDiscoveredVerify: [], unprovableVerify: [], verifyResults: [],
         autoReview: null, worktreeOverlaps: [], reviewSignoff: null, risk: null, nextActions: [],
@@ -136,6 +137,11 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   }
   const gDir = gitDirOf(cwd);
   const activeBinding = gDir ? readChangeBinding(gDir) : null;
+  const amendmentCount = activeBinding?.mode === 'openspec' ? (activeBinding.amendmentCount || 0) : 0;
+  const adoptedMidflight = activeBinding?.mode === 'openspec' && activeBinding.adoptedMidflight === true;
+  if (amendmentCount > 2) {
+    advisories.push(`ADVISE_AMENDMENT_LIMIT: change ${activeBinding.change} has ${amendmentCount} amendments (>2); ship this minimal closed loop and open a new Change for further scope`);
+  }
   let [currentChangeName, openSpecStrictExit, openSpecStrictError] = [null, null, null];
   let structure = null;
   if (changeDir) {
@@ -271,7 +277,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const contractOk = !changeDir || (!openSpecStrictError && openSpecStrictExit === 0 && !(structure && !structure.ok));
   const prechecksOk = isolatedWorktree && (workingTreeMode || !dirty) && contractOk && verifyCommands.length > 0 && !unprovableVerify.length && unverifiedImmutableTests.length === 0;
   let [verifyResults, allVerifyPassed, verifyCached] = [[], prechecksOk, false];
-  const contractDigest = computeSpecHash(changeDir) || '';
+  const contractDigest = computeSpecHash(changeDir, { includeTasks: activeBinding?.specHashScope === 'specs+tasks' || activeBinding?.strictTdd === true }) || '';
   const treeRes = runGit(cwd, ['rev-parse', '--verify', 'HEAD^{tree}']);
   const treeSha = treeRes.status === 0 ? treeRes.stdout.trim() : null;
   const rFile = (workingTreeMode || verifyLayer === 'incremental' || !gDir) ? null : path.join(gDir, 'paseo-tier2-verify.json');
@@ -382,6 +388,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const report = {
     verdict, verifyLayer, mode: workingTreeMode ? 'working_tree' : 'committed', repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base: risk.base, tip,
     contractChecked: Boolean(changeDir), openSpecChange: currentChangeName, openSpecChangeSource, openSpecBoundNone: boundNone, openSpecBoundNoneReason: boundNoneReason,
+    amendmentCount, adoptedMidflight,
     verifyCached, openSpecStrictExit, openSpecStrictError, contractStructure: structure,
     contractNone: contractNoneReason || null, specClosure, reviewDeferred: Boolean(reviewDeferred),
     advisories, autoDiscoveredVerify, unprovableVerify, verifyResults,

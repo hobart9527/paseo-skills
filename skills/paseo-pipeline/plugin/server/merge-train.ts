@@ -9,7 +9,6 @@ export interface NextWaveInfo {
   allChecked?: boolean;
   ready?: string[];
   unchecked?: string[];
-  closureOnly?: boolean;
   cue?: string;
 }
 

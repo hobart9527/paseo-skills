@@ -1,0 +1,12 @@
+{
+  "taskBranchPattern": "^(?:task|slice)/[^/]+",
+  "ephemeralScratchFiles": ["handoff-progress.md", ".DS_Store"],
+  "providerFaultPattern": "(?:unexpected status\\s+(?:429|50[234])|503\\s+Service\\s+Unavailable|429\\s+Too\\s+Many\\s+Requests|Individual\\s+quota\\s+reached|quota\\s+(?:reached|exceeded)|rate[_\\s-]?limit(?:ed)?|overloaded_error|ECONNRESET|service\\s+unavailable)",
+  "quotaFaultPattern": "(?:Individual\\s+quota\\s+reached|quota\\s+(?:reached|exceeded))",
+  "maxConcurrentWritersDefault": 3,
+  "reviewBudgetBlockedMax": 2,
+  "maxAmendmentsBeforeSplit": 2,
+  "autoContinueMaxDefault": 3,
+  "telemetryMaxBytes": 5242880,
+  "agentGuardsDir": "paseo-task-guards"
+}

@@ -123,7 +123,7 @@ test('Plan A: tracked slice dispatch enforces notifyOnFinish: true and single-wr
     tool_input: { provider: 'gongbu', title: '[Slice] s3', labels: { 'pipeline.slice': 's3' }, initialPrompt: 'do work' },
   }, { PASEO_HOME: paseoHome });
   assert.equal(denied.permissionDecision, 'deny');
-  assert.match(denied.permissionDecisionReason || '', /Single-writer invariant/);
+  assert.match(denied.permissionDecisionReason || '', /wave_dispatch|pipeline\.lease|already running/);
 });
 
 test('Plan A + Phase 1: unified tool-guard-hook enforces Write/Edit scope lock in guarded slice worktree', (t) => {

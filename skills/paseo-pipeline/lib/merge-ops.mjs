@@ -6,7 +6,7 @@ import { parseTimeout, emitOut } from './cli.mjs';
 import { runGit, worktreeForBranch, primaryWorktree, gitDirOf, commonGitDir, repoTopLevel, repoContext, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw } from './git.mjs';
 import { realOrResolved, filterDirtyPorcelain } from './paths.mjs';
 import { CliFail, fail, parseOrFail, relInside, shaOf, headBranchOf, hydrateWorktree } from './worktree-ops.mjs';
-import { findOpenSpecChange, validateOpenSpecChange, clearChangeBinding, checkSpecClosure } from './openspec.mjs';
+import { findOpenSpecChange, validateOpenSpecChange, clearChangeBinding, writeChangeBinding, checkSpecClosure } from './openspec.mjs';
 
 function resolveTargetBaseWt({ root, baseBranch, commandName }) {
   const raw = worktreeForBranch(root, baseBranch) || (runGit(root, ['symbolic-ref', '--short', 'HEAD']).stdout.trim() === baseBranch ? root : null);
@@ -180,7 +180,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
 }
 
 export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quiet = false } = {}) {
-  const parsed = parseOrFail({ base: 'value', branch: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'no-fail-fast': 'boolean', 'auto-review': 'boolean', 'no-archive': 'boolean', 'defer-review': 'boolean', 'contract-none': 'value', closure: 'boolean', fast: 'boolean', incremental: 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', 'no-cache': 'boolean', json: 'boolean' }, argv);
+  const parsed = parseOrFail({ base: 'value', branch: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'no-fail-fast': 'boolean', 'auto-review': 'boolean', 'no-archive': 'boolean', cleanup: 'boolean', 'defer-review': 'boolean', 'contract-none': 'value', closure: 'boolean', fast: 'boolean', incremental: 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', 'no-cache': 'boolean', json: 'boolean' }, argv);
   if (parsed.positional.length > 1) fail('Usage: pipeline-run.mjs tier2-ship [<base>] [options]');
   const root = repoTopLevel(path.resolve(defaultCwd, parsed.options.cwd || '.'));
   if (!root) fail(`not a git repository: ${parsed.options.cwd || defaultCwd}`, 3);
@@ -251,8 +251,20 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
   }
   try {
     const mergeRes = await runTier2Merge([branch, '--base', baseBranch, ...shared, ...(parsed.options['skip-drift-verify'] ? ['--skip-drift-verify'] : []), ...(parsed.options['no-archive'] ? ['--no-archive'] : []), ...(parsed.options['defer-review'] ? ['--defer-review'] : []), '--cwd', wtCwd, '--json'], { cwd: wtCwd, quiet: true, precomputedRisk: verifyData.risk || null, precomputedVerify: verifyData });
-    const out = { ok: true, stage: 'shipped', branch, base: baseBranch, ...(preSyncedDrift ? { preSyncedDrift: true } : {}), verify: verifyData, merge: mergeRes.data };
-    if (!quiet) emitOut(parsed.options.json, out, () => console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict})`));
+    let cleanupInfo = null;
+    if (parsed.options.cleanup) {
+      const originRoot = primaryWorktree(wtCwd) || root;
+      const realOrigin = realOrResolved(originRoot);
+      const realWt = realOrResolved(wtCwd);
+      if (realWt !== realOrigin && runGit(realOrigin, ['merge-base', '--is-ancestor', branch, baseBranch]).status === 0) {
+        const rmWt = runGit(realOrigin, ['worktree', 'remove', realWt]);
+        cleanupInfo = { removedWorktree: rmWt.status === 0, ...(rmWt.status !== 0 ? { error: rmWt.stderr.trim() } : {}) };
+      } else {
+        cleanupInfo = { removedWorktree: false, skippedReason: realWt === realOrigin ? 'primary-worktree' : 'not-ancestor' };
+      }
+    }
+    const out = { ok: true, stage: 'shipped', branch, base: baseBranch, ...(preSyncedDrift ? { preSyncedDrift: true } : {}), ...(cleanupInfo ? { cleanup: cleanupInfo } : {}), verify: verifyData, merge: mergeRes.data };
+    if (!quiet) emitOut(parsed.options.json, out, () => console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict}${cleanupInfo?.removedWorktree ? ', worktree removed' : ''})`));
     return { status: 0, data: out };
   } catch (err) {
     const msg = err instanceof CliFail ? `[pipeline-run] ${err.message}` : (err.message || 'tier2-merge failed');
@@ -331,5 +343,37 @@ export async function runEscalateTier2(argv, { quiet = false } = {}) {
   const hydrated = parsed.options.hydrate ? hydrateWorktree(wtPath) : null;
   const result = { ok: true, ...(isInto ? { mode: 'into' } : {}), slug, branch, worktree: wtPath, primary: primaryRoot, baseSha, migratedFiles, deletedFiles, hydrated };
   if (!quiet) emitOut(parsed.options.json, result, () => console.log(`escalate-tier2${isInto ? ' --into' : ''} ok: ${isInto ? `${branch || wtPath} <- ${primaryRoot}` : `${branch} -> ${result.worktree}`} (base=${baseSha.slice(0, 7)}, migrated=${migratedFiles.length}, deleted=${deletedFiles.length})`));
+  return { status: 0, data: result };
+}
+
+export async function runQuickFix(argv, { quiet = false } = {}) {
+  const parsed = parseOrFail({ 'into-branch': 'value', path: 'value', cwd: 'value', hydrate: 'boolean', json: 'boolean' }, argv);
+  const [slug] = parsed.positional;
+  if (!slug || parsed.positional.length > 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug)) {
+    fail('Usage: pipeline-run.mjs quick-fix <slug> [--into-branch <feat>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]');
+  }
+  const cwd = path.resolve(parsed.options.cwd || process.cwd());
+  const ctx = repoContext(cwd);
+  if (!ctx) fail(`not a git repository: ${cwd}`, 3);
+  const primaryRoot = realOrResolved(primaryWorktree(ctx.root) || ctx.root);
+  const defBranch = defaultBranchOf(primaryRoot) || 'main';
+  const branch = `fix/${slug}`;
+  if (resolveCommit(primaryRoot, `refs/heads/${branch}`)) fail(`branch already exists: ${branch}`);
+  const wtPath = path.resolve(parsed.options.path || path.join(path.dirname(primaryRoot), `${path.basename(primaryRoot)}-fix-${slug}`));
+  if (fs.existsSync(wtPath)) fail(`worktree path already exists: ${wtPath}`);
+  const originatingBranch = parsed.options['into-branch'] || (!ctx.isPrimary && ctx.branch && ctx.branch !== defBranch ? ctx.branch : null);
+
+  const add = runGit(primaryRoot, ['worktree', 'add', '-q', '-b', branch, wtPath, defBranch]);
+  if (add.status !== 0) fail(`git worktree add failed: ${add.stderr || add.stdout}`, 1);
+  const realWt = fs.realpathSync(wtPath);
+  const bindingPath = writeChangeBinding(gitDirOf(realWt), { mode: 'none', reason: 'blocking-infra-hotfix' });
+  const hydrated = parsed.options.hydrate ? hydrateWorktree(realWt) : null;
+  const nextSteps = [
+    `1. Fix & test in ${realWt} (${branch}), commit cleanly.`,
+    `2. Ship to ${defBranch}: node "$PIPELINE_HOME/pipeline-run.mjs" tier2-ship ${defBranch} --cwd ${JSON.stringify(realWt)} --auto-verify --cleanup`,
+    ...(originatingBranch ? [`3. Sync ${defBranch} back into ${originatingBranch}: git merge ${defBranch}`] : []),
+  ];
+  const result = { ok: true, slug, branch, base: defBranch, worktree: realWt, primary: primaryRoot, originatingBranch, bindingPath, hydrated, nextSteps };
+  if (!quiet) emitOut(parsed.options.json, result, () => console.log(`[quick-fix] ${branch} ready at ${realWt} (base=${defBranch}, bound=none)\n${nextSteps.join('\n')}`));
   return { status: 0, data: result };
 }

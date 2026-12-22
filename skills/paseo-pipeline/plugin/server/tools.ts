@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { defineAgentTool, execCommand, type AgentToolDefinition, type PluginHookAgent } from "@getpaseo/plugin/server";
@@ -7,9 +8,12 @@ import {
   countActiveBlockedReviews,
   getActiveBlockedReviewState,
   emitTelemetry,
+  filterDirtyPorcelainText,
   inspectWorktreeFast,
   isProviderCoolingDown,
+  leaseScopesOverlap,
   maxConcurrentWriters,
+  normalizeLeaseScope,
   profilePair,
   readBoundChange,
   readProviderHealth,
@@ -17,6 +21,7 @@ import {
   resolveHealthyFallback,
   resolveProfileForRole,
   resolveProviderPair,
+  writeAgentGuardFile,
   type WorktreeInspection,
 } from "./config";
 import { runPipelineJson, type MergeTrain } from "./merge-train";
@@ -128,12 +133,53 @@ function canHandoffLandSlice(agent: PluginHookAgent, wt: WorktreeInspection, sli
   );
 }
 
-function collectImplementerPairs(
+const isTestFilePath = (rel: string): boolean =>
+  /(?:^|\/)(?:test|tests|__tests__|spec|e2e|fixtures?|testdata|__snapshots__)(?:\/|$)/i.test(rel) ||
+  /(?:^|\/)test_[^/]*\.py$/i.test(rel) ||
+  /(?:\.|_)(?:test|spec|e2e)\.[^.]+$/i.test(rel);
+
+function snapshotWorktreeFileHash(absPath: string): string | null {
+  try {
+    const st = fs.lstatSync(absPath);
+    if (!st.isFile()) return st.isSymbolicLink() ? `symlink:${fs.readlinkSync(absPath)}` : null;
+    return crypto.createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+async function captureDirtyBaseline(wtRoot: string): Promise<{ dirty: string[]; hashes: Record<string, string | null> }> {
+  const dirty: string[] = [];
+  const hashes: Record<string, string | null> = {};
+  try {
+    const { stdout } = await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], {
+      cwd: wtRoot,
+      timeout: 5_000,
+    });
+    const filtered = filterDirtyPorcelainText(stdout);
+    for (const line of filtered.realDirtyLines) {
+      let rel = line.slice(3).trim();
+      if (rel.includes(" -> ")) rel = rel.split(" -> ").at(-1)!.trim();
+      if (rel.startsWith('"') && rel.endsWith('"') && rel.length >= 2) {
+        rel = rel.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+      }
+      rel = rel.replace(/\\/g, "/");
+      if (!rel) continue;
+      dirty.push(rel);
+      hashes[rel] = snapshotWorktreeFileHash(path.join(wtRoot, rel));
+    }
+  } catch {}
+  return { dirty: [...new Set(dirty)].sort(), hashes };
+}
+
+async function collectImplementerPairs(
   store: ControlStateStore,
   repoRoot: string,
+  wtRoot: string,
   branchName: string,
+  baseRef: string | null,
   caller: PluginHookAgent,
-): string[] {
+): Promise<string[]> {
   const excluded = new Set<string>();
   const addPair = (pair: string | null | undefined) => {
     if (pair && pair.trim()) excluded.add(pair.trim());
@@ -145,23 +191,45 @@ function collectImplementerPairs(
     if (slice.agentId) addPair(store.getAgent(slice.agentId)?.providerPair);
   }
 
+  for (const lease of store.listLeases(wtRoot, true)) {
+    if (lease.branch !== branchName) continue;
+    addPair(profilePair(resolveProfileForRole(lease.role)));
+    addPair(store.getAgent(lease.agentId)?.providerPair);
+  }
+
   for (const tracked of store.listActiveAgents(repoRoot)) {
-    if (tracked.isOrchestrator || tracked.access !== "writer") continue;
     if (tracked.branch === branchName || (tracked.branch && TASK_BRANCH_RE.test(tracked.branch))) {
-      addPair(tracked.providerPair);
+      // Include direct-worktree writers AND shangshu when operating directly on the branch (ADR-0019).
+      if (tracked.access === "writer" || (!DEFAULT_BRANCHES.has(branchName) && tracked.isOrchestrator && tracked.wtRoot && realOr(tracked.wtRoot) === realOr(wtRoot))) {
+        addPair(tracked.providerPair);
+      }
     }
   }
 
   const callerTracked = store.getAgent(caller.id);
   const callerWt = caller.cwd ? inspectWorktreeFast(caller.cwd) : null;
   const callerBranch = callerTracked?.branch ?? callerWt?.branch ?? null;
-  const callerIsWriter = Boolean(callerTracked && !callerTracked.isOrchestrator && callerTracked.access === "writer");
-  if (callerIsWriter && callerBranch === branchName) {
-    addPair(callerTracked?.providerPair);
-    if (caller.provider) {
-      const model = (caller as { model?: string }).model;
-      addPair(resolveProviderPair(caller.provider, model, callerTracked?.role));
+  if (callerBranch === branchName && !DEFAULT_BRANCHES.has(branchName)) {
+    if (callerTracked?.access === "writer" || callerTracked?.isOrchestrator) {
+      addPair(callerTracked?.providerPair);
+      if (caller.provider) {
+        const model = (caller as { model?: string }).model;
+        addPair(resolveProviderPair(caller.provider, model, callerTracked?.role));
+      }
     }
+  }
+
+  if (baseRef) {
+    try {
+      const { stdout } = await execCommand("git", ["log", "--format=%(trailers:key=Pipeline-Role,valueonly=true)", `${baseRef}..HEAD`], {
+        cwd: wtRoot,
+        timeout: 5_000,
+      });
+      for (const line of stdout.split(/\r?\n/)) {
+        const role = line.trim().toLowerCase();
+        if (role) addPair(profilePair(resolveProfileForRole(role)));
+      }
+    } catch {}
   }
 
   return [...excluded];
@@ -189,11 +257,309 @@ function resolveRoleDispatchProfile(role: string, fallbackPair: string): {
 
 export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeTrain): AgentToolDefinition[] {
   const inFlightReviews = new Set<string>();
+
+  const changeStartTool = defineAgentTool({
+    name: "change_start",
+    title: "Start Direct-Worktree Change (ADR-0019 Step 1)",
+    description:
+      "Primary Step 1 entry point (ADR-0019): atomically creates a clean feat/<slug> linked worktree from the default branch (blocks accidental stacking on unmerged fix/* branches), hydrates node_modules, scaffolds/binds the contract (size='lite' -> bind-change --none; size='spec' -> prepare-author --scaffold), opens its Paseo workspace, and pins activeWorktree on the caller session.",
+    input: z.strictObject({
+      slug: z.string().min(1).max(48).describe("Short kebab-case feature/change identifier"),
+      goal: z.string().min(1).describe("One-sentence user-visible outcome for this Change"),
+      size: z.enum(["lite", "spec"]).optional().describe("lite: <=5 files / bugfix (auto bind-change --none); spec: multi-module / behavior change (prepare-author scaffold)"),
+      change: z.string().optional().describe("Optional OpenSpec change name (defaults to slug)"),
+      base: z.string().optional().describe("Base branch (defaults to repo default branch main/master)"),
+      allowNonDefaultBase: z.boolean().optional().describe("Set true only when intentionally stacking on a non-default branch"),
+      path: z.string().optional().describe("Optional explicit worktree path"),
+      cwd: z.string().optional().describe("Repository directory (default: caller agent cwd)"),
+    }),
+    async execute(input, { agent, paseo, signal }) {
+      const targetCwd = input.cwd || agent.cwd;
+      const wt = inspectWorktreeFast(targetCwd);
+      if (!wt) return { isError: true, text: `Not a git repository: ${targetCwd}` };
+      const primaryRoot = realOr(wt.primaryRoot);
+      const defBranch = (await resolveDefaultBaseBranch(primaryRoot)) || "main";
+      const baseBranch = input.base || defBranch;
+      if (baseBranch !== defBranch && !input.allowNonDefaultBase) {
+        return {
+          isError: true,
+          text: `Refusing to branch feat/${input.slug} off non-default branch "${baseBranch}" without allowNonDefaultBase: true (default: "${defBranch}").`,
+          structuredContent: { ok: false, stage: "validate", defaultBranch: defBranch, requestedBase: baseBranch },
+        };
+      }
+      const cleanSlug = input.slug.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+      if (!cleanSlug) return { isError: true, text: `Invalid slug: ${input.slug}` };
+      const branch = `feat/${cleanSlug}`;
+      const existingWtPath = await findWorktreeForBranch(primaryRoot, branch);
+      const targetWt = existingWtPath
+        ? realOr(existingWtPath)
+        : path.resolve(input.path || path.join(path.dirname(primaryRoot), `${path.basename(primaryRoot)}-wt-${cleanSlug}`));
+
+      if (!existingWtPath) {
+        try {
+          await execCommand("git", ["worktree", "add", "-q", "-b", branch, targetWt, baseBranch], {
+            cwd: primaryRoot,
+            timeout: 15_000,
+          });
+        } catch (err) {
+          return {
+            isError: true,
+            text: `git worktree add failed for ${branch}: ${err instanceof Error ? err.message : String(err)}`,
+            structuredContent: { ok: false, stage: "worktree" },
+          };
+        }
+      }
+      const realWt = realOr(targetWt);
+      const hydrateRes = await runPipelineJson(["hydrate", realWt, "--json"], { cwd: realWt, timeout: 120_000, signal });
+      const size = input.size || "spec";
+      const changeName = (input.change || cleanSlug).trim();
+      let contractInfo: Record<string, unknown>;
+      if (size === "lite") {
+        const bindRes = await runPipelineJson(["bind-change", "--none", input.goal, "--cwd", realWt, "--json"], { cwd: realWt, timeout: 30_000, signal });
+        contractInfo = { mode: "none", ok: bindRes.status === 0, reason: input.goal };
+      } else {
+        const prepRes = await runPipelineJson(
+          ["prepare-author", `openspec/changes/${changeName}`, "--repo", realWt, "--schema", "paseo-tier2", "--scaffold", "--json"],
+          { cwd: realWt, timeout: 60_000, signal },
+        );
+        contractInfo = {
+          mode: "openspec",
+          change: changeName,
+          ok: prepRes.status === 0,
+          baselineFactsPath: prepRes.data?.baselineFactsPath ?? null,
+          nextStep: `Fill ## Verified Code Facts in openspec/changes/${changeName}/baseline-facts.md, edit specs/tasks if needed, then run \`pipeline-run.mjs bind-change ${changeName} --cwd ${JSON.stringify(realWt)}\`.`,
+        };
+      }
+
+      let workspaceId: string | null = null;
+      try {
+        const ws = await paseo.workspaces.open(realWt);
+        workspaceId = ws.id;
+      } catch {}
+
+      store.touchAgent(agent.id, { activeWorktree: realWt, hasLocalEdits: false });
+      emitTelemetry({ event: "change_start", verdict: size, ok: true, branch, base: baseBranch, cwd: realWt });
+
+      return {
+        text: `Started Change \`${branch}\` (base \`${baseBranch}\`) at \`${realWt}\` [${size}]${hydrateRes.data?.ok ? " (hydrated)" : ""}.${size === "spec" ? ` Next: ${String(contractInfo.nextStep)}` : " Bound as Tier 2-Lite; ready to build and verify."}`,
+        structuredContent: {
+          ok: true,
+          branch,
+          base: baseBranch,
+          worktree: realWt,
+          workspaceId,
+          size,
+          hydrated: hydrateRes.data ?? null,
+          contract: contractInfo,
+        },
+      };
+    },
+  });
+
+  const waveDispatchTool = defineAgentTool({
+    name: "wave_dispatch",
+    title: "Dispatch Same-Worktree File-Lease Writer (ADR-0019 Default)",
+    description:
+      "Primary ADR-0019 concurrency primitive: dispatch a worker directly into the current feat/* worktree with an explicit disjoint file lease (no slice/* worktree or Merge Train overhead). Writes a per-agent guard slot, forbids git commit/reset/checkout inside the worker, runs a deterministic Post-Turn Lease Diff Audit, and wakes the coordinator when the wave completes.",
+    input: z.strictObject({
+      slug: z.string().min(1).max(48).describe("Short kebab-case lease identifier"),
+      goal: z.string().min(1).describe("Concrete objective for the leased worker"),
+      scope: z.array(z.string().min(1)).min(1).describe("Explicit non-overlapping relative file paths (no directories)"),
+      role: z.enum(["gongbu", "gaogong", "jiangzuo", "ceshi"]).optional().describe("Worker role (default: gongbu)"),
+      verify: z.array(z.string().min(1)).optional().describe("Targeted verification command(s) for the worker to run"),
+      change: z.string().optional().describe("Optional bound OpenSpec change name"),
+      task: z.string().optional().describe("Optional task ID inside the OpenSpec change"),
+      cwd: z.string().optional().describe("Target feature worktree directory (default: caller agent cwd)"),
+    }),
+    async execute(input, { agent, paseo }) {
+      const targetCwd = input.cwd || agent.cwd;
+      const wt = inspectWorktreeFast(targetCwd);
+      if (!wt) return { isError: true, text: `Not a git repository: ${targetCwd}` };
+      if (!wt.branch || DEFAULT_BRANCHES.has(wt.branch)) {
+        return { isError: true, text: `wave_dispatch requires a non-default feature branch worktree (got ${wt.branch || "detached"}).` };
+      }
+
+      const scopes = normalizeLeaseScope(input.scope);
+      if (!scopes.length) return { isError: true, text: "wave_dispatch requires at least one valid relative file path in scope." };
+      for (const s of scopes) {
+        if (s.startsWith("..") || path.isAbsolute(s)) {
+          return { isError: true, text: `Invalid lease scope path (must stay inside worktree): ${s}` };
+        }
+        try {
+          if (fs.existsSync(path.join(wt.wtRoot, s)) && fs.statSync(path.join(wt.wtRoot, s)).isDirectory()) {
+            return { isError: true, text: `wave_dispatch requires explicit file paths, not directory: ${s}` };
+          }
+        } catch {}
+        if (input.scope.some((raw) => raw.trim().endsWith("/"))) {
+          return { isError: true, text: "wave_dispatch requires explicit file paths (no trailing '/')." };
+        }
+      }
+
+      const role = input.role || "gongbu";
+      if (role === "ceshi") {
+        const nonTest = scopes.filter((s) => !isTestFilePath(s));
+        if (nonTest.length > 0) {
+          return { isError: true, text: `ceshi lease may only scope test files; rejected: ${nonTest.join(", ")}` };
+        }
+      }
+
+      const bound = readBoundChange(wt.gitDir);
+      const effectiveChange = input.change || (bound?.mode === "openspec" ? bound.change : null);
+      if (role !== "ceshi" && bound?.mode === "openspec" && Array.isArray(bound.immutableTests) && bound.immutableTests.length > 0) {
+        const overlapImm = leaseScopesOverlap(scopes, bound.immutableTests);
+        if (overlapImm.length > 0) {
+          return {
+            isError: true,
+            text: `IMMUTABLE_TEST_IN_SCOPE: lease scope overlaps locked immutable Red test(s): ${overlapImm.join(", ")}.`,
+            structuredContent: { ok: false, reasonCode: "IMMUTABLE_TEST_IN_SCOPE", overlap: overlapImm },
+          };
+        }
+      }
+
+      const cap = maxConcurrentWriters();
+      const activeWriters = store.countActiveWritersForRepo(wt.primaryRoot);
+      if (activeWriters.length >= cap) {
+        const names = activeWriters.map((a) => a.branch || a.agentId.slice(0, 8)).join(", ");
+        return {
+          isError: true,
+          text: `Concurrent writer cap (${cap}) reached for ${wt.primaryRoot} (active: ${names}). Wait for an active writer/lease to finish.`,
+          structuredContent: { ok: false, stage: "concurrency-cap", cap },
+        };
+      }
+
+      const activeLeases = store.listLeases(wt.wtRoot, false);
+      for (const existing of activeLeases) {
+        const hits = leaseScopesOverlap(scopes, existing.scopes);
+        if (hits.length > 0) {
+          return {
+            isError: true,
+            text: `File-lease overlap with active lease \`${existing.slug}\` (${existing.agentId.slice(0, 8)}): ${hits.join(", ")}. Choose disjoint file paths or wait for completion.`,
+            structuredContent: { ok: false, stage: "lease-overlap", conflictWith: existing.slug, hits },
+          };
+        }
+      }
+
+      const baseline = await captureDirtyBaseline(wt.wtRoot);
+      const { pair, modeId, thinkingOptionId } = resolveRoleDispatchProfile(role, "claude/flash");
+      const ws = await paseo.workspaces.open(wt.wtRoot);
+      const promptLines = [
+        `# Same-Worktree File-Lease Task: ${input.slug}`,
+        "",
+        `## Goal`,
+        input.goal,
+        "",
+        `## File Lease Rules (ADR-0019)`,
+        `- Worktree: \`${wt.wtRoot}\` (branch: \`${wt.branch}\`)`,
+        `- Leased Write scope (ONLY edit these files): ${scopes.join(", ")}`,
+        `- **Do NOT run \`git commit\`, \`git reset\`, \`git rebase\`, \`git checkout --\`, \`git clean\`, or \`git restore\`.**`,
+        `- Concurrent sibling workers may share this worktree on disjoint leases. When finished, run your targeted verification and report changed files + test output; the parent coordinator will integrate and commit the Phase checkpoint.`,
+        ...(effectiveChange ? [`- OpenSpec change: \`${effectiveChange}\`${input.task ? ` (task \`${input.task}\`)` : ""}`] : []),
+        ...(input.verify?.length ? [`- Verify commands:\n${input.verify.map((v) => `  - \`${v}\``).join("\n")}`] : []),
+      ];
+
+      let created;
+      try {
+        created = await ws.agents.create({
+          config: {
+            provider: pair,
+            ...(modeId ? { modeId } : {}),
+            ...(thinkingOptionId ? { thinkingOptionId } : {}),
+          },
+          parent: agent.id,
+          title: `[Lease] ${role} ${input.slug}`.slice(0, 60),
+          prompt: promptLines.join("\n"),
+          labels: {
+            "pipeline.role": role,
+            "pipeline.lease": scopes.join(","),
+            "pipeline.lease-slug": input.slug,
+            ...(effectiveChange ? { "openspec.change": effectiveChange } : {}),
+            ...(input.task ? { "openspec.task": input.task } : {}),
+          },
+          metadata: {
+            "pipeline.control": {
+              via: "wave_dispatch",
+              managed: true,
+              leaseSlug: input.slug,
+              role,
+              access: "writer",
+              isOrchestrator: false,
+              parentAgentId: agent.id,
+              providerPair: pair,
+              repoRoot: wt.primaryRoot,
+              wtRoot: wt.wtRoot,
+              branch: wt.branch,
+              writeScope: scopes,
+            },
+          },
+        });
+      } catch (err) {
+        return {
+          isError: true,
+          text: `Failed to create leased worker for \`${input.slug}\`: ${err instanceof Error ? err.message : String(err)}`,
+          structuredContent: { ok: false, stage: "agent-create" },
+        };
+      }
+
+      // Ensure per-agent guard file exists even if agent.open.before didn't run synchronously before return.
+      const guardPath = writeAgentGuardFile(wt.gitDir, created.id, {
+        taskId: `lease:${input.slug}`,
+        role,
+        ...(effectiveChange ? { change: effectiveChange } : {}),
+        sharedWorktree: true,
+        scopes,
+        immutablePaths: role !== "ceshi" && bound?.immutableTests ? [...bound.immutableTests] : [],
+      });
+      const key = store.leaseKey(wt.wtRoot, created.id);
+      const now = Date.now();
+      store.upsertLease({
+        key,
+        slug: input.slug,
+        repoRoot: wt.primaryRoot,
+        worktree: wt.wtRoot,
+        gitDir: wt.gitDir,
+        branch: wt.branch,
+        role,
+        agentId: created.id,
+        parentAgentId: agent.id,
+        scopes,
+        baselineHashes: baseline.hashes,
+        baselineDirty: baseline.dirty,
+        status: "running",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      emitTelemetry({
+        event: "tool_guard",
+        action: "allow",
+        reasonCode: "same_worktree_lease_admitted",
+        cwd: wt.wtRoot,
+        scopeCount: scopes.length,
+        activeLeases: activeLeases.length + 1,
+      });
+
+      return {
+        text: `Dispatched same-worktree file lease \`${input.slug}\` on \`${wt.branch}\` (${scopes.join(", ")}) to ${role} (${pair}), agentId=${created.id}. Coordinator will be woken when the wave completes.`,
+        structuredContent: {
+          ok: true,
+          leaseKey: key,
+          slug: input.slug,
+          branch: wt.branch,
+          worktree: wt.wtRoot,
+          agentId: created.id,
+          provider: pair,
+          scopes,
+          guardPath,
+          change: effectiveChange,
+        },
+      };
+    },
+  });
   const sliceDispatchTool = defineAgentTool({
     name: "slice_dispatch",
-    title: "Dispatch Isolated Slice Worktree (Optional)",
+    title: "[Fallback] Dispatch Isolated Slice Worktree",
     description:
-      "Optional isolated slice/* worktree dispatch (ADR-0019): use ONLY for mutually exclusive environments (conflicting builds/ports/DBs) or --strict-tdd ceshi Red slices. Default work stays in 1 feat/* worktree (single writer or same-worktree disjoint file-lease waves). Never split review-fix into parallel slices.",
+      "[Fallback] Optional isolated slice/* worktree dispatch: use ONLY for mutually exclusive environments (conflicting builds/ports/DBs) or --strict-tdd ceshi Red slices. Default work stays in 1 feat/* worktree (use change_start -> wave_dispatch). Never split review-fix into parallel slices.",
     input: z.strictObject({
       slug: z.string().min(1).max(48).describe("Short kebab-case slice identifier"),
       goal: z.string().min(1).describe("Concrete objective for the worker"),
@@ -375,9 +741,9 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
 
   const sliceLandTool = defineAgentTool({
     name: "slice_land",
-    title: "Land Tier 2 Slice via Merge Train",
+    title: "[Fallback] Land Isolated Slice via Merge Train",
     description:
-      "Queue a slice branch onto the per-repository serialized Merge Train: runs cross-provider diff-scope audit, drift-safe tier2-verify, --ff-only merge, only into the tracked linked feature branch. Never deletes branches.",
+      "[Fallback] Queue an isolated slice/* branch onto the per-repository serialized Merge Train (only for slices created via slice_dispatch). Default feat/* waves commit directly in the shared worktree.",
     input: z.strictObject({
       branch: z.string().min(1).describe("Slice branch name (e.g. slice/my-slice)"),
       base: z.string().optional().describe("Base branch to land into"),
@@ -523,11 +889,12 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           structuredContent: { ok: false, stage: "validate" },
         };
       }
-      if (statusOut.trim().length > 0) {
+      const dirtyState = filterDirtyPorcelainText(statusOut);
+      if (dirtyState.realDirtyLines.length > 0) {
         return {
           isError: true,
-          text: `Worktree ${sourceWt.wtRoot} is dirty. Commit or clean changes before dispatching slice_review.`,
-          structuredContent: { ok: false, stage: "dirty-worktree" },
+          text: `Worktree ${sourceWt.wtRoot} is dirty (${dirtyState.realDirtyLines.length} file(s)). Commit or clean changes before dispatching slice_review.`,
+          structuredContent: { ok: false, stage: "dirty-worktree", files: dirtyState.realDirtyLines.slice(0, 8) },
         };
       }
 
@@ -602,7 +969,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         };
       }
 
-      const excludedPairs = collectImplementerPairs(store, sourceWt.primaryRoot, branchName, agent);
+      const excludedPairs = await collectImplementerPairs(store, sourceWt.primaryRoot, sourceWt.wtRoot, branchName, baseRef, agent);
       const excludedSet = new Set(excludedPairs);
       const primaryProf = resolveProfileForRole("anchasi");
       const primaryPair = profilePair(primaryProf) || "codex/gpt-5";
@@ -775,12 +1142,22 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         .filter(([, v]) => typeof v.cooldownUntil === "number" && v.cooldownUntil > now)
         .map(([pair, v]) => ({ pair, remainingSec: Math.ceil((v.cooldownUntil - now) / 1000), reason: v.reason || "" }));
       const boundChange = wt?.gitDir ? readBoundChange(wt.gitDir) : null;
+      const leases = store.listLeases(wt?.wtRoot ?? null, Boolean(input.includeCompleted));
 
       const summary = {
         repoRoot,
         boundChange,
         concurrency: { activeWriters: activeWriters.length, maxConcurrentWriters: cap },
         mergeTrainPending: repoRoot ? mergeTrain.queueDepth(repoRoot) : 0,
+        leases: leases.map((l) => ({
+          slug: l.slug,
+          branch: l.branch,
+          role: l.role,
+          status: l.status,
+          agentId: l.agentId,
+          scopes: l.scopes,
+          ...(l.escapedFiles?.length ? { escapedFiles: l.escapedFiles } : {}),
+        })),
         slices: slices.map((s) => ({
           slug: s.slug,
           branch: s.branch,
@@ -802,6 +1179,8 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           branch: a.branch,
           provider: a.providerPair,
           ...(a.writeScope?.length ? { writeScope: a.writeScope } : {}),
+          ...(a.activeWorktree ? { activeWorktree: a.activeWorktree } : {}),
+          ...(a.hasLocalEdits ? { hasLocalEdits: true } : {}),
           elapsedSec: Math.round((now - a.lastActivityAt) / 1000),
         })),
         coolingDownProviders: coolingDown,
@@ -809,16 +1188,16 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
 
       const boundLabel = boundChange
         ? boundChange.mode === "openspec"
-          ? `${boundChange.change}${boundChange.strictTdd ? "[strict-tdd]" : ""}${boundChange.amendmentCount ? `(amend:${boundChange.amendmentCount})` : ""}`
+          ? `${boundChange.change}${boundChange.strictTdd ? "[strict-tdd]" : ""}${boundChange.adoptedMidflight ? "[adopted]" : ""}${boundChange.amendmentCount ? `(amend:${boundChange.amendmentCount})` : ""}`
           : "none"
         : "unbound";
-      const activeLeases = activeAgents.filter((a) => Array.isArray(a.writeScope) && a.writeScope.length > 0).length;
+      const activeLeaseCount = store.listLeases(wt?.wtRoot ?? null, false).length || activeAgents.filter((a) => Array.isArray(a.writeScope) && a.writeScope.length > 0).length;
       return {
-        text: `Wave status (${repoRoot || "global"}): writers ${activeWriters.length}/${cap}, activeLeases=${activeLeases}, mergeQueue=${summary.mergeTrainPending}, trackedSlices=${slices.length}, coolingDown=${coolingDown.length}, boundChange=${boundLabel}.`,
+        text: `Wave status (${repoRoot || "global"}): writers ${activeWriters.length}/${cap}, activeLeases=${activeLeaseCount}, mergeQueue=${summary.mergeTrainPending}, trackedSlices=${slices.length}, coolingDown=${coolingDown.length}, boundChange=${boundLabel}.`,
         structuredContent: summary,
       };
     },
   });
 
-  return [sliceDispatchTool, sliceLandTool, sliceReviewTool, waveStatusTool];
+  return [changeStartTool, waveDispatchTool, sliceReviewTool, waveStatusTool, sliceDispatchTool, sliceLandTool];
 }

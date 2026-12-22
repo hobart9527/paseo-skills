@@ -5,6 +5,26 @@ import { TASK_BRANCH_RE, paseoHome, readJsonObject, realOr } from "./config";
 export type AgentAccess = "writer" | "reviewer" | "reader";
 export type SliceStatus = "prepared" | "running" | "ready_to_land" | "landing" | "landed" | "failed" | "canceled";
 export type ReviewStatus = "running" | "completed" | "failed" | "canceled";
+export type LeaseStatus = "running" | "completed" | "violation" | "failed" | "canceled";
+
+export interface TrackedLeaseRecord {
+  key: string;
+  slug: string;
+  repoRoot: string;
+  worktree: string;
+  gitDir: string;
+  branch: string;
+  role: string;
+  agentId: string;
+  parentAgentId: string | null;
+  scopes: string[];
+  baselineHashes: Record<string, string | null>;
+  baselineDirty: string[];
+  status: LeaseStatus;
+  escapedFiles?: string[];
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface TrackedAgentRecord {
   agentId: string;
@@ -23,6 +43,9 @@ export interface TrackedAgentRecord {
   title: string | null;
   sliceKey: string | null;
   writeScope?: string[];
+  activeWorktree?: string | null;
+  lastTurnHead?: string | null;
+  hasLocalEdits?: boolean;
   startedAt: number;
   lastActivityAt: number;
   inTurn: boolean;
@@ -72,11 +95,20 @@ export interface TrackedReviewRecord {
   updatedAt: number;
 }
 
+export interface ContinuationRecord {
+  branch: string;
+  count: number;
+  lastSha: string | null;
+  updatedAt: number;
+}
+
 interface PersistedState {
   version: 1;
   agents: Record<string, TrackedAgentRecord>;
   slices: Record<string, TrackedSliceRecord>;
   reviews: Record<string, TrackedReviewRecord>;
+  leases: Record<string, TrackedLeaseRecord>;
+  continuations: Record<string, ContinuationRecord>;
 }
 
 const STALE_AGENT_MS = 60 * 60_000;
@@ -100,6 +132,8 @@ export class ControlStateStore {
       agents: raw?.agents && typeof raw.agents === "object" ? { ...raw.agents } : {},
       slices: raw?.slices && typeof raw.slices === "object" ? { ...raw.slices } : {},
       reviews: raw?.reviews && typeof raw.reviews === "object" ? { ...raw.reviews } : {},
+      leases: raw?.leases && typeof raw.leases === "object" ? { ...raw.leases } : {},
+      continuations: raw?.continuations && typeof raw.continuations === "object" ? { ...raw.continuations } : {},
     };
   }
 
@@ -120,6 +154,10 @@ export class ControlStateStore {
     return `${realOr(repoRoot)}::${branch}::${sha}`;
   }
 
+  leaseKey(wtRoot: string, agentId: string): string {
+    return `${realOr(wtRoot)}::${agentId}`;
+  }
+
   reconcileOnBoot(now = Date.now()): void {
     let changed = false;
     for (const s of Object.values(this.state.slices)) {
@@ -135,6 +173,13 @@ export class ControlStateStore {
         r.status = "failed";
         r.verdict = r.verdict || "INCOMPLETE";
         r.updatedAt = now;
+        changed = true;
+      }
+    }
+    for (const l of Object.values(this.state.leases)) {
+      if (l.status === "running") {
+        l.status = "failed";
+        l.updatedAt = now;
         changed = true;
       }
     }
@@ -158,6 +203,12 @@ export class ControlStateStore {
     for (const [k, r] of Object.entries(this.state.reviews)) {
       if (r.status !== "running" && now - r.updatedAt > STALE_REVIEW_MS) {
         delete this.state.reviews[k];
+        changed = true;
+      }
+    }
+    for (const [k, l] of Object.entries(this.state.leases)) {
+      if (l.status !== "running" && now - l.updatedAt > STALE_SLICE_MS) {
+        delete this.state.leases[k];
         changed = true;
       }
     }
@@ -206,8 +257,64 @@ export class ControlStateStore {
     this.prune();
     const norm = realOr(repoRoot);
     return Object.values(this.state.agents).filter(
-      (a) => !a.isOrchestrator && a.inTurn && a.access === "writer" && a.repoRoot === norm && TASK_BRANCH_RE.test(a.branch || ""),
+      (a) =>
+        !a.isOrchestrator &&
+        a.inTurn &&
+        a.access === "writer" &&
+        a.repoRoot === norm &&
+        (TASK_BRANCH_RE.test(a.branch || "") || (Array.isArray(a.writeScope) && a.writeScope.length > 0)),
     );
+  }
+
+  upsertLease(lease: TrackedLeaseRecord): void {
+    this.state.leases[lease.key] = lease;
+    this.save();
+  }
+
+  getLease(key: string | null | undefined): TrackedLeaseRecord | null {
+    if (!key) return null;
+    return this.state.leases[key] || null;
+  }
+
+  findLeaseByAgent(agentId: string): TrackedLeaseRecord | null {
+    return Object.values(this.state.leases).find((l) => l.agentId === agentId) || null;
+  }
+
+  updateLease(key: string, patch: Partial<TrackedLeaseRecord>): TrackedLeaseRecord | null {
+    const cur = this.state.leases[key];
+    if (!cur) return null;
+    const next = { ...cur, ...patch, updatedAt: Date.now() };
+    this.state.leases[key] = next;
+    this.save();
+    return next;
+  }
+
+  listLeases(wtRoot?: string | null, includeCompleted = false): TrackedLeaseRecord[] {
+    this.prune();
+    const norm = wtRoot ? realOr(wtRoot) : null;
+    return Object.values(this.state.leases)
+      .filter((l) => (!norm || realOr(l.worktree) === norm) && (includeCompleted || l.status === "running"))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  getContinuation(key: string): ContinuationRecord | null {
+    return this.state.continuations[key] || null;
+  }
+
+  recordContinuation(key: string, branch: string, sha: string): ContinuationRecord {
+    const prev = this.state.continuations[key];
+    const count = prev && prev.branch === branch ? prev.count + 1 : 1;
+    const next: ContinuationRecord = { branch, count, lastSha: sha, updatedAt: Date.now() };
+    this.state.continuations[key] = next;
+    this.save();
+    return next;
+  }
+
+  resetContinuation(key: string): void {
+    if (this.state.continuations[key]) {
+      delete this.state.continuations[key];
+      this.save();
+    }
   }
 
   upsertSlice(slice: TrackedSliceRecord): void {

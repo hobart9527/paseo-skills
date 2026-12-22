@@ -4,8 +4,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { emitTelemetry, inspectWorktreeAt, readLatestContextUsage, readStdinJson, readJsonObject, readTaskGuard, tierGateStateDir } from '../lib/hook-core.mjs';
+import { emitTelemetry, inspectWorktreeAt, readLatestContextUsage, readStdinJson, readJsonObject, readEffectiveTaskGuard, readSessionActiveWorktree, recordSessionActiveWorktree, readWorktreeBranch, tierGateStateDir } from '../lib/hook-core.mjs';
 
 const [DEFAULT_MAX_BYTES, READ_DEFAULT_MAX_BYTES, MIN_MAX_BYTES, MAX_MAX_BYTES] = [8192, 49152, 2048, 65536];
 const [SPILL_TTL_MS, COMPACT_RESET_TOKENS, READ_REPEAT_WARN_COUNT, BASH_SEARCH_WARN_COUNT] = [86400_000, 70_000, 4, 6];
@@ -13,6 +14,9 @@ const [DEFAULT_SOFT_STEP_BUDGET, DEFAULT_STRONG_STEP_BUDGET, DEFAULT_HARD_STEP_B
 const SUPPORTED_TOOLS = new Set(['Bash', 'Read', 'Grep']);
 const BASH_READ_CMD_RE = /(?:^|[;&|(\s])(?:sed|cat|rg|grep|head|tail)\b/;
 const BASH_SEARCH_LEAD_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(?:rg|grep|find)\b/;
+const BASH_RAW_READ_LEAD_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(?:sed\s+-n|cat|head|tail)\b/;
+const BASH_GIT_COMMIT_RE = /(?:^|[;&|\n])\s*(?:[A-Za-z_]\w*=\S*\s+)*git\b[^\n;&|]*\bcommit\b/;
+const BASH_RAW_READ_WARN_EVERY = 10;
 const FAILURE_LINE_RE = /(?:✖|✗|FAIL\b|FAILED\b|ERROR\b|AssertionError|TypeError|ReferenceError|SyntaxError|Traceback|panic:|error TS\d+|BLOCK\b|npm ERR!|ELIFECYCLE|exit code [1-9])/i;
 const PASSING_NOISE_RE = /^\s*(?:✔|✓|PASS\b|ok \d+|--- PASS:)/;
 
@@ -39,20 +43,23 @@ function resolveWatermark(name, model, ratio) {
   return Math.round(Math.max(80_000, win - 33_000) * ratio);
 }
 
-export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, toolInput, cwd } = {}) {
-  if (typeof sessionId !== 'string' || !sessionId || typeof transcriptPath !== 'string' || !transcriptPath) return { contexts: [] };
+export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, toolInput, toolResponse, cwd } = {}) {
+  if (typeof sessionId !== 'string' || !sessionId) return { contexts: [] };
   const [softSteps, strongSteps, hardSteps] = [
     parseEnvInt('PIPELINE_WORKER_SOFT_STEPS', DEFAULT_SOFT_STEP_BUDGET),
     parseEnvInt('PIPELINE_WORKER_STRONG_STEPS', DEFAULT_STRONG_STEP_BUDGET),
     parseEnvInt('PIPELINE_WORKER_HARD_STEPS', DEFAULT_HARD_STEP_BUDGET),
   ];
   const isRead = toolName === 'Read' && typeof toolInput?.file_path === 'string' && Boolean(toolInput.file_path.trim());
-  const isBashSearch = toolName === 'Bash' && typeof toolInput?.command === 'string' && toolInput.command.split(/&&|;|\n/).some((s) => BASH_SEARCH_LEAD_RE.test(s.trim()));
+  const bashCmd = toolName === 'Bash' && typeof toolInput?.command === 'string' ? toolInput.command : '';
+  const isBashSearch = Boolean(bashCmd) && bashCmd.split(/&&|;|\n/).some((s) => BASH_SEARCH_LEAD_RE.test(s.trim()));
+  const isBashRawRead = Boolean(bashCmd) && bashCmd.split(/&&|;|\n/).some((s) => BASH_RAW_READ_LEAD_RE.test(s.trim()));
+  const isGitCommit = Boolean(bashCmd) && BASH_GIT_COMMIT_RE.test(bashCmd);
   const trackStep = typeof toolName === 'string' && Boolean(toolName.trim());
-  const { tokens, model } = readLatestContextUsage(transcriptPath);
+  const { tokens, model } = transcriptPath ? readLatestContextUsage(transcriptPath) : { tokens: null, model: null };
   const [warnTokens, stopTokens] = [resolveWatermark('PIPELINE_IN_TURN_WARN_TOKENS', model, 0.72), resolveWatermark('PIPELINE_IN_TURN_STOP_TOKENS', model, 0.88)];
-  if (!warnTokens && !stopTokens && !isRead && !isBashSearch && !trackStep) return { contexts: [] };
-  if (!tokens && !isRead && !isBashSearch && !trackStep) return { contexts: [] };
+  if (!warnTokens && !stopTokens && !isRead && !isBashSearch && !isBashRawRead && !isGitCommit && !trackStep) return { contexts: [] };
+  if (!tokens && !isRead && !isBashSearch && !isBashRawRead && !isGitCommit && !trackStep) return { contexts: [] };
 
   const file = stateFileFor(sessionId);
   const loaded = readJsonObject(file) || {};
@@ -61,6 +68,7 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
   const state = compactDrop
     ? {
       warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, bashSearchCount: 0, bashSearchReminded: false,
+      bashRawReadCount: 0, unboundRadarReminded: {},
       toolCallCount: Number(loaded.toolCallCount) || 0,
       budgetSoftReminded: loaded.budgetSoftReminded === true, budgetStrongReminded: loaded.budgetStrongReminded === true, budgetHardReminded: loaded.budgetHardReminded === true,
       lastTokens: tokens,
@@ -70,12 +78,17 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
       readCounts: loaded.readCounts && typeof loaded.readCounts === 'object' ? loaded.readCounts : {},
       readReminded: loaded.readReminded && typeof loaded.readReminded === 'object' ? loaded.readReminded : {},
       bashSearchCount: Number(loaded.bashSearchCount) || 0, bashSearchReminded: loaded.bashSearchReminded === true,
+      bashRawReadCount: Number(loaded.bashRawReadCount) || 0,
+      unboundRadarReminded: loaded.unboundRadarReminded && typeof loaded.unboundRadarReminded === 'object' ? loaded.unboundRadarReminded : {},
       toolCallCount: Number(loaded.toolCallCount) || 0, budgetSoftReminded: loaded.budgetSoftReminded === true, budgetStrongReminded: loaded.budgetStrongReminded === true, budgetHardReminded: loaded.budgetHardReminded === true,
       lastTokens: tokens || prevTokens,
     };
 
-  const wt = cwd ? inspectWorktreeAt(cwd) : null;
-  const isWorkerScope = Boolean(wt?.isLinked && readTaskGuard(wt.gitDir));
+  const sessionWt = readSessionActiveWorktree(sessionId);
+  const cwdWt = cwd ? inspectWorktreeAt(cwd) : null;
+  const wt = (cwdWt?.isLinked ? cwdWt : null) || (sessionWt ? inspectWorktreeAt(sessionWt) : null) || cwdWt;
+  const activeGuard = wt?.isLinked ? readEffectiveTaskGuard(wt.gitDir) : null;
+  const isWorkerScope = Boolean(activeGuard);
   const contexts = [];
   let changed = compactDrop || (tokens && prevTokens !== tokens);
   const k = tokens ? Math.round(tokens / 1000) : 0;
@@ -88,19 +101,25 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
       ? `[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens。优先缩小读取范围并准备收敛输出结论（不要在受限切片内派生子代理）。`
       : `[context-watermark·turn] 当前单回合上下文已达 ~${k}K tokens。若还有独立模块待查，改用并行 Agent(Explore) 隔离上下文，或现在开始收敛并输出结论。`);
   }
-  if (trackStep && (isWorkerScope || !wt || wt.isLinked)) {
+  if (trackStep) {
     state.toolCallCount += 1;
     changed = true;
-    if (hardSteps > 0 && state.toolCallCount >= hardSteps && !state.budgetHardReminded) {
+    if (isWorkerScope || !wt) {
+      if (hardSteps > 0 && state.toolCallCount >= hardSteps && !state.budgetHardReminded) {
+        state.budgetHardReminded = state.budgetStrongReminded = state.budgetSoftReminded = true;
+        contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（触及强收敛预算 ${hardSteps}）：立即停止继续探索，对已验证增量做 checkpoint commit（同 worktree 租约 worker 仅汇报已改文件）并交回父编排者 handoff。`);
+        emitTelemetry({ event: 'step_budget_exceeded', count: state.toolCallCount, ...(cwd ? { cwd } : {}) });
+      } else if (strongSteps > 0 && state.toolCallCount >= strongSteps && !state.budgetStrongReminded) {
+        state.budgetStrongReminded = state.budgetSoftReminded = true;
+        contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（强预警线 ${strongSteps}）：立即对已验证增量做 checkpoint commit（租约 worker 不提交），准备收敛并交回父编排者。`);
+      } else if (softSteps > 0 && state.toolCallCount >= softSteps && !state.budgetSoftReminded) {
+        state.budgetSoftReminded = true;
+        contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（预警线 ${softSteps}）：切回仅跑变更直接影响的窄测试，收敛实现。`);
+      }
+    } else if (wt?.isLinked && hardSteps > 0 && state.toolCallCount >= hardSteps && !state.budgetHardReminded) {
+      // Main feat/* interactive session: gentle Phase checkpoint reminder, never tell it to hand back to a non-existent parent.
       state.budgetHardReminded = state.budgetStrongReminded = state.budgetSoftReminded = true;
-      contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（触及强收敛预算 ${hardSteps}）：立即停止继续探索，对已验证增量做 checkpoint commit 并交回父编排者 handoff。`);
-      emitTelemetry({ event: 'step_budget_exceeded', count: state.toolCallCount, ...(cwd ? { cwd } : {}) });
-    } else if (strongSteps > 0 && state.toolCallCount >= strongSteps && !state.budgetStrongReminded) {
-      state.budgetStrongReminded = state.budgetSoftReminded = true;
-      contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（强预警线 ${strongSteps}）：立即对已验证增量做 checkpoint commit，准备收敛并交回父编排者。`);
-    } else if (softSteps > 0 && state.toolCallCount >= softSteps && !state.budgetSoftReminded) {
-      state.budgetSoftReminded = true;
-      contexts.push(`[budget-guard] 本会话已累计执行 ${state.toolCallCount} 次工具调用（预警线 ${softSteps}）：切回仅跑变更直接影响的窄测试，收敛实现。`);
+      contexts.push(`[phase-checkpoint] 当前 feat/* 主会话已累计执行 ${state.toolCallCount} 次工具调用：建议做一次 Phase checkpoint commit 或运行窄测试确认进展。`);
     }
   }
   if (isRead) {
@@ -118,6 +137,41 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
     if (state.bashSearchCount >= BASH_SEARCH_WARN_COUNT && !state.bashSearchReminded) {
       state.bashSearchReminded = true;
       contexts.push(`[bash-search-guard] 本会话已通过 Bash 执行 ${state.bashSearchCount} 次检索；改用原生并行 Grep / Glob 工具。`);
+    }
+  }
+  if (isBashRawRead) {
+    state.bashRawReadCount += 1; changed = true;
+    if (state.bashRawReadCount % BASH_RAW_READ_WARN_EVERY === 0) {
+      contexts.push(`[bash-read-guard] 本会话已通过 Bash 读取文件 ${state.bashRawReadCount} 次；建议改用原生 Read(offset, limit)/Grep，测试命令优先复用 .paseo/harness.json。`);
+    }
+  }
+  if (isGitCommit) {
+    const outStr = typeof toolResponse === 'string' ? toolResponse : JSON.stringify(toolResponse || {});
+    const failedCommit = /(?:nothing to commit|fatal:|error:|aborting commit)/i.test(outStr);
+    if (!failedCommit) {
+      const cdMatch = bashCmd.match(/(?:^|[;&|\n])\s*cd\s+("[^"]+"|'[^']+'|\S+)/);
+      const explicitDir = cdMatch ? cdMatch[1].replace(/^['"]|['"]$/g, '') : '';
+      const targetDir = explicitDir ? path.resolve(cwd || process.cwd(), explicitDir) : (wt?.wtRoot || cwd || '');
+      const commitWt = targetDir ? inspectWorktreeAt(targetDir) : null;
+      if (commitWt?.isLinked) {
+        recordSessionActiveWorktree(sessionId, commitWt.wtRoot);
+        const branch = readWorktreeBranch(commitWt.gitDir) || '';
+        const hasBinding = Boolean(readJsonObject(path.join(commitWt.gitDir, 'paseo-change-binding.json')));
+        if (branch && !['main', 'master'].includes(branch) && !hasBinding && !state.unboundRadarReminded[branch]) {
+          const baseRes = spawnSync('git', ['-C', commitWt.wtRoot, 'rev-parse', '--verify', '--quiet', 'refs/heads/main'], { encoding: 'utf8', timeout: 2000 });
+          const baseBranch = baseRes.status === 0 ? 'main' : 'master';
+          const diffRes = spawnSync('git', ['-C', commitWt.wtRoot, 'diff', '--name-only', `${baseBranch}...HEAD`], { encoding: 'utf8', timeout: 2000 });
+          const srcFiles = diffRes.status === 0
+            ? diffRes.stdout.split(/\r?\n/).filter((f) => f && !/\.(?:md|mdx)$/i.test(f) && !f.startsWith('openspec/') && !/(?:^|\/)(?:test|tests|__tests__|spec|e2e)\//i.test(f))
+            : [];
+          if (srcFiles.length > 5) {
+            state.unboundRadarReminded[branch] = true;
+            changed = true;
+            contexts.push(`[contract-radar] 分支 ${branch} 已修改 ${srcFiles.length} 个源文件且未绑定契约。请补 run \`pipeline-run.mjs bind-change <name> --adopt-existing --reason "<text>"\`（或轻量豁免 \`bind-change --none "<reason>"\`），收口前跑 \`tier2-verify ${baseBranch} --auto-verify --closure\`。`);
+            emitTelemetry({ event: 'unbound_feature_drift', verdict: 'advisory', branch, sourceFiles: srcFiles.length, cwd: commitWt.wtRoot });
+          }
+        }
+      }
     }
   }
   if (changed) try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(state)); } catch {}
@@ -254,7 +308,7 @@ async function main() {
   const toolName = payload.tool_name;
   const command = toolName === 'Bash' && typeof payload.tool_input?.command === 'string' ? payload.tool_input.command : '';
   const { changed, output } = compactToolResponse(toolName, payload.tool_response, { command });
-  const contexts = typeof toolName === 'string' && toolName.trim() ? evaluateInTurnReminders({ sessionId: payload.session_id, transcriptPath: payload.transcript_path, toolName, toolInput: payload.tool_input, cwd: typeof payload.cwd === 'string' ? payload.cwd : undefined }).contexts : [];
+  const contexts = typeof toolName === 'string' && toolName.trim() ? evaluateInTurnReminders({ sessionId: payload.session_id, transcriptPath: payload.transcript_path, toolName, toolInput: payload.tool_input, toolResponse: payload.tool_response, cwd: typeof payload.cwd === 'string' ? payload.cwd : undefined }).contexts : [];
   if (!changed && !contexts.length) return;
   fs.writeSync(1, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', ...(changed ? { updatedToolOutput: output } : {}), ...(contexts.length ? { additionalContext: contexts.join('\n') } : {}) } })}\n`);
 }

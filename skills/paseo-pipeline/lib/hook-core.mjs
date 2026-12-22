@@ -3,7 +3,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const TASK_BRANCH_RE = /^(?:task|slice)\/[^/]+/i;
+let POLICY = {
+  taskBranchPattern: '^(?:task|slice)/[^/]+',
+  ephemeralScratchFiles: ['handoff-progress.md', '.DS_Store'],
+  providerFaultPattern: '(?:unexpected status\\s+(?:429|50[234])|503\\s+Service\\s+Unavailable|429\\s+Too\\s+Many\\s+Requests|Individual\\s+quota\\s+reached|quota\\s+(?:reached|exceeded)|rate[_\\s-]?limit(?:ed)?|overloaded_error|ECONNRESET|service\\s+unavailable)',
+  quotaFaultPattern: '(?:Individual\\s+quota\\s+reached|quota\\s+(?:reached|exceeded))',
+  maxConcurrentWritersDefault: 3,
+  reviewBudgetBlockedMax: 2,
+  maxAmendmentsBeforeSplit: 2,
+  telemetryMaxBytes: 5 * 1024 * 1024,
+  agentGuardsDir: 'paseo-task-guards',
+};
+try {
+  const loaded = JSON.parse(fs.readFileSync(new URL('../plugin/server/policy.json', import.meta.url), 'utf8'));
+  if (loaded && typeof loaded === 'object') POLICY = { ...POLICY, ...loaded };
+} catch {}
+export const SHARED_POLICY = POLICY;
+
+export const TASK_BRANCH_RE = new RegExp(POLICY.taskBranchPattern, 'i');
+export const AGENT_GUARDS_DIR = POLICY.agentGuardsDir || 'paseo-task-guards';
 export const ORCHESTRATOR_TITLE_RE = /\b(?:shangshu|orchestrator|coordinator)\b|尚书|协调|编排/i;
 export const READ_ONLY_AGENT_TITLE_RE = /(?:^|\b)(?:review|tier2-review|r0|final|recon|audit|anchasi|chanpin)(?:\b|$)|审查|评审|复审|复核|签注|按察司|中书|调研/i;
 export const WRITE_AGENT_TITLE_RE = /(?:^|\b)(?:handoff|implement|fix|refactor|migrate|feat|patch|repair|slice|gongbu|gaogong|jiangzuo|hanlin|ceshi)(?:\b|$)|修复|实现|重构|开发|切片|工部|高工|将作|翰林|测试/i;
@@ -77,6 +95,28 @@ export async function readStdinJson() {
 
 export const tierGateStateDir = () => process.env.PIPELINE_TIER_GATE_STATE || path.join(os.tmpdir(), 'paseo-tier-gate');
 
+function sessionWtStateFile(sessionId) {
+  const safe = sanitizeAgentId(sessionId);
+  return safe ? path.join(tierGateStateDir(), `session-worktree-${safe}.json`) : null;
+}
+
+export function recordSessionActiveWorktree(sessionId, wtRoot) {
+  const file = sessionWtStateFile(sessionId);
+  if (!file || !wtRoot) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ wtRoot: realOr(wtRoot), updatedAt: Date.now() }), 'utf8');
+  } catch {}
+}
+
+export function readSessionActiveWorktree(sessionId) {
+  const file = sessionWtStateFile(sessionId);
+  if (!file) return null;
+  const rec = readJsonObject(file);
+  if (!rec || typeof rec.wtRoot !== 'string' || !rec.wtRoot) return null;
+  return fs.existsSync(rec.wtRoot) ? rec.wtRoot : null;
+}
+
 export function inspectWorktreeAt(target) {
   if (!target) return null;
   let current = path.resolve(target);
@@ -141,6 +181,61 @@ export function primaryRootFromGitDir(gitDir) {
 
 export const readTaskGuard = (gitDir) => (gitDir ? readJsonObject(path.join(gitDir, 'paseo-task-guard.json')) : null);
 
+export const sanitizeAgentId = (agentId) => String(agentId || '').trim().replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 128);
+
+export function agentGuardPath(gitDir, agentId = String(process.env.PASEO_AGENT_ID || '').trim()) {
+  const safe = sanitizeAgentId(agentId);
+  return gitDir && safe ? path.join(gitDir, AGENT_GUARDS_DIR, `${safe}.json`) : null;
+}
+
+export function readAgentGuard(gitDir, agentId = String(process.env.PASEO_AGENT_ID || '').trim()) {
+  const p = agentGuardPath(gitDir, agentId);
+  return p ? readJsonObject(p) : null;
+}
+
+export function readEffectiveTaskGuard(gitDir, agentId = String(process.env.PASEO_AGENT_ID || '').trim()) {
+  const envFile = String(process.env.PIPELINE_AGENT_GUARD_FILE || '').trim();
+  if (envFile) {
+    const envGuard = readJsonObject(envFile);
+    if (envGuard) return envGuard;
+  }
+  const perAgent = readAgentGuard(gitDir, agentId);
+  if (perAgent) return perAgent;
+  return readTaskGuard(gitDir);
+}
+
+export function writeAgentGuard(gitDir, agentId, guard) {
+  const filePath = agentGuardPath(gitDir, agentId);
+  if (!filePath) return null;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, `${JSON.stringify({ version: 1, readOnly: false, sharedWorktree: true, agentId: String(agentId), ...guard, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8');
+  return filePath;
+}
+
+export function clearAgentGuard(gitDir, agentId) {
+  const filePath = agentGuardPath(gitDir, agentId);
+  if (filePath) try { fs.rmSync(filePath, { force: true }); } catch {}
+}
+
+export function listAgentGuards(gitDir) {
+  if (!gitDir) return [];
+  const dir = path.join(gitDir, AGENT_GUARDS_DIR);
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const out = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const g = readJsonObject(path.join(dir, name));
+    if (g) out.push(g);
+  }
+  return out;
+}
+
+export function parseLeaseScope(raw) {
+  const items = Array.isArray(raw) ? raw : (typeof raw === 'string' ? raw.split(',') : []);
+  return [...new Set(items.map((s) => normalizeRelPath(s)).filter((s) => s && s !== '.'))].sort();
+}
+
 export function writeTaskGuard(gitDir, guard) {
   if (!gitDir) return null;
   const filePath = path.join(gitDir, 'paseo-task-guard.json');
@@ -190,7 +285,7 @@ export function evaluateWriteBoundary({
     return { reasonCode: 'hanlin_outside_openspec', reason: `${prefix} Author role (hanlin) may only edit under openspec/; blocked: ${rel}` };
   }
   const callerWt = typeof callerCwd === 'string' && callerCwd ? inspectWorktreeAt(callerCwd) : null;
-  const callerGuard = callerWt?.isLinked ? readTaskGuard(callerWt.gitDir) : null;
+  const callerGuard = callerWt?.isLinked ? readEffectiveTaskGuard(callerWt.gitDir) : null;
   if (callerGuard) {
     const targetAbs = realOr(path.resolve(root, rel));
     if (!isInside(realOr(callerWt.wtRoot), targetAbs)) {
@@ -203,7 +298,7 @@ export function evaluateWriteBoundary({
       };
     }
   }
-  const guard = readTaskGuard(gitDir);
+  const guard = readEffectiveTaskGuard(gitDir);
   if (!guard) {
     if (gitDir) {
       const binding = readJsonObject(path.join(gitDir, 'paseo-change-binding.json'));
@@ -282,7 +377,9 @@ export function findActiveWorktreeAgents(targetDir, {
       const ts = Date.parse(meta.lastActivityAt || meta.updatedAt || '');
       if (staleMs > 0 && Number.isFinite(ts) && now - ts > staleMs) continue;
       seen.add(id);
-      active.push({ id, title: String(meta.title || meta.name || '').trim(), provider: String(meta.provider || '').trim(), labels: meta.labels && typeof meta.labels === 'object' ? meta.labels : {}, access: classifyAgentMetaAccess(meta), isOrchestrator: isOrchestratorMeta(meta) });
+      const leaseRaw = meta.labels?.['pipeline.lease'];
+      const writeScope = parseLeaseScope(leaseRaw);
+      active.push({ id, title: String(meta.title || meta.name || '').trim(), provider: String(meta.provider || '').trim(), labels: meta.labels && typeof meta.labels === 'object' ? meta.labels : {}, access: classifyAgentMetaAccess(meta), isOrchestrator: isOrchestratorMeta(meta), ...(writeScope.length ? { writeScope } : {}) });
     }
   }
   return active;
@@ -325,7 +422,7 @@ export function readLatestContextUsage(transcriptPath, maxTailBytes = 48 * 1024)
 
 export const readLatestContextTokens = (transcriptPath, maxTailBytes = 48 * 1024) => readLatestContextUsage(transcriptPath, maxTailBytes).tokens;
 
-const TELEMETRY_MAX_BYTES = 5 * 1024 * 1024;
+const TELEMETRY_MAX_BYTES = Number(POLICY.telemetryMaxBytes) || (5 * 1024 * 1024);
 
 export function emitTelemetry(record) {
   try {

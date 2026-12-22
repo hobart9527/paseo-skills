@@ -4,11 +4,9 @@
 
 Enforce strict Separation of Powers in Tier 2-Spec SDD (`Spec Author / Human Ratification` vs. `ceshi Immutable Red Oracle` vs. `Implementer` vs. `anchasi Reviewer`) so specification-to-delivery drift is closed mechanically inside the existing micro-slice engine without adding new tracks, hooks, schemas, or CLI subcommands.
 
-**Invariants & Non-Goals:**
-- **Zero-bloat pruning discipline (ADR-0015):** Keep 1 OpenSpec schema (`paseo-tier2`), 2 hard hooks (`tool-guard-hook.mjs`, `tool-output-hook.mjs`), and existing CLI/plugin tools (`bind-change`, `slice_dispatch`, `slice_land`, `tier2-verify`, `record-review`, `wave_status`). No new schemas, hooks, or subcommands.
-- **Ceremony asymmetry preserved:** `Tier 2-Lite` (`bind-change --none "<reason>"` / `--contract-none "<reason>"`) remains unaffected for single-slice mechanical refactors.
-- **Cross-provider enforcement:** Spec freeze, `ceshi` Red oracle, immutable test lock, hard SCEN closure, and `HUMAN_ACCEPT` protection are enforced in shared `lib/` and plugin layers (not only Claude Code hooks).
-- **Single ratified truth:** On `Tier 2-Spec`, the human ratifies `openspec/changes/<name>/` itself; no chat-to-Spec rewrite or post-hoc Spec backfill is permitted.
+**Invariants & Non-Goals (Updated by ADR-0019 — 2026-12-22):**
+- **Opt-in Separation of Powers (`--strict-tdd`):** Mandatory `ceshi` Red-first (`RED_ORACLE_REQUIRED`), `specs+tasks` hash freeze, and `orchestrator_direct_code_edit` lock apply **only** when opting in via `bind-change <name> --strict-tdd` (`strict_tdd: true`). By default, Direct-Worktree mode freezes `specs/` (WHAT) only, allows `tasks.md` (HOW) evolution, supports `amend-change` (`<=2` same-target refinements audited at the outer gate), `bind-change --adopt-existing` (mid-flight adoption flagged for reverse review), and `evidence.json` for UI `SCEN-*` closure.
+- **Always-on protections:** Locked `immutableTests` remain protected whenever present, `risk-scan` / `1+1` heterogeneous `anchasi` review, and non-vague human-confirmed `HUMAN_ACCEPT` always apply at the `feat/* -> main` outer gate.
 
 ## Requirements
 

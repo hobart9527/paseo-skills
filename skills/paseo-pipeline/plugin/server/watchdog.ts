@@ -1,19 +1,32 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execCommand, type PluginHookAgent, type PluginNotifications, type PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import {
   PROVIDER_FAULT_RE,
+  autoContinueMax,
+  clearAgentGuardFile,
   emitTelemetry,
+  filterDirtyPorcelainText,
+  inspectWorktreeFast,
+  isAutoContinueEnabled,
+  isPathWithinLeaseScopes,
   isPluginBypassed,
+  isReviewSatisfiedAtSha,
   markProviderUnhealthy,
+  readBoundChange,
+  readRiskState,
+  readTasksSummary,
+  readVerifyReceipt,
+  realOr,
   resolveHealthyFallback,
   resolvePipelineHome,
   reviewStallMs,
   writerStallMs,
 } from "./config";
 import { notifyParentQueued, runPipelineJson, type MergeTrain } from "./merge-train";
-import type { ControlStateStore, TrackedAgentRecord, TrackedReviewRecord } from "./state";
+import type { ControlStateStore, TrackedAgentRecord, TrackedLeaseRecord, TrackedReviewRecord } from "./state";
 
 async function inspectSliceCommits(worktree: string, baseBranch: string): Promise<{ clean: boolean; ahead: number }> {
   try {
@@ -244,6 +257,232 @@ async function handleReviewTurnCompleted(
   }
 }
 
+function fileSha256(absPath: string): string | null {
+  try {
+    const st = fs.lstatSync(absPath);
+    if (!st.isFile()) return st.isSymbolicLink() ? `symlink:${fs.readlinkSync(absPath)}` : null;
+    return crypto.createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+export async function auditLeaseTurn(
+  lease: TrackedLeaseRecord,
+  outcome: PluginTurnOutcome,
+  paseo: PaseoApi,
+  store: ControlStateStore,
+): Promise<void> {
+  clearAgentGuardFile(lease.gitDir, lease.agentId);
+  const currentDirty: string[] = [];
+  try {
+    const status = await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], {
+      cwd: lease.worktree,
+      timeout: 5_000,
+    });
+    const filtered = filterDirtyPorcelainText(status.stdout);
+    for (const line of filtered.realDirtyLines) {
+      let rel = line.slice(3).trim();
+      if (rel.includes(" -> ")) rel = rel.split(" -> ").at(-1)!.trim();
+      if (rel.startsWith('"') && rel.endsWith('"') && rel.length >= 2) {
+        rel = rel.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+      }
+      if (rel) currentDirty.push(rel.replace(/\\/g, "/"));
+    }
+  } catch {}
+
+  // Exclude scopes owned by other sibling leases in the same wave so concurrent in-scope edits are never misattributed.
+  const siblingScopes = store
+    .listLeases(lease.worktree, true)
+    .filter((other) => other.key !== lease.key && other.createdAt >= lease.createdAt - 60 * 60_000 && other.status !== "canceled")
+    .flatMap((other) => other.scopes);
+
+  const escapedFiles: string[] = [];
+  for (const rel of [...new Set(currentDirty)]) {
+    if (isPathWithinLeaseScopes(rel, lease.scopes)) continue;
+    if (siblingScopes.length > 0 && isPathWithinLeaseScopes(rel, siblingScopes)) continue;
+    const beforeHash = lease.baselineHashes[rel];
+    const nowHash = fileSha256(path.join(lease.worktree, rel));
+    if (lease.baselineDirty.includes(rel) && beforeHash !== undefined && beforeHash === nowHash) continue;
+    escapedFiles.push(rel);
+  }
+  escapedFiles.sort();
+
+  const nextStatus =
+    escapedFiles.length > 0
+      ? "violation"
+      : outcome.kind === "failed"
+        ? "failed"
+        : outcome.kind === "canceled"
+          ? "canceled"
+          : "completed";
+  store.updateLease(lease.key, { status: nextStatus, escapedFiles });
+
+  if (escapedFiles.length > 0) {
+    emitTelemetry({
+      event: "lease_diff_violation",
+      verdict: "violation",
+      slug: lease.slug,
+      agentId: lease.agentId,
+      escapedCount: escapedFiles.length,
+      cwd: lease.worktree,
+    });
+    await notifyParentQueued(
+      paseo,
+      lease.parentAgentId,
+      `[pipeline-control] File-lease VIOLATION on \`${lease.slug}\` (agent ${lease.agentId.slice(0, 8)}): modified out-of-scope file(s) outside [${lease.scopes.join(", ")}]: ${escapedFiles.join(", ")}. Review or revert before committing Phase checkpoint.`,
+    );
+  } else if (outcome.kind === "failed") {
+    await notifyParentQueued(
+      paseo,
+      lease.parentAgentId,
+      `[pipeline-control] File-lease worker \`${lease.slug}\` (${lease.agentId.slice(0, 8)}) failed: ${outcome.error?.message?.slice(0, 160) || "unknown error"}.`,
+    );
+  } else if (outcome.kind === "canceled") {
+    await notifyParentQueued(
+      paseo,
+      lease.parentAgentId,
+      `[pipeline-control] File-lease worker \`${lease.slug}\` (${lease.agentId.slice(0, 8)}) canceled${outcome.reason ? `: ${outcome.reason}` : ""}.`,
+    );
+  }
+
+  const remaining = store.listLeases(lease.worktree, false);
+  if (remaining.length === 0 && lease.parentAgentId) {
+    const waveLeases = store
+      .listLeases(lease.worktree, true)
+      .filter((l) => l.createdAt >= lease.createdAt - 60 * 60_000 && l.branch === lease.branch);
+    const okCount = waveLeases.filter((l) => l.status === "completed").length;
+    const violCount = waveLeases.filter((l) => l.status === "violation").length;
+    const failCount = waveLeases.filter((l) => l.status === "failed" || l.status === "canceled").length;
+    await notifyParentQueued(
+      paseo,
+      lease.parentAgentId,
+      `[pipeline-control] Wave complete on \`${lease.branch}\`: 0 active leases (${okCount} completed, ${violCount} violation, ${failCount} failed/canceled). Integrate, run targeted verification, and commit a single Phase checkpoint.`,
+    );
+  }
+}
+
+const STOP_SIGNAL_RE =
+  /(?:[?？]\s*$|\bBLOCKED\b|\bINCOMPLETE\b|等待确认|等待你确认|请确认|是否继续|需要你|需要确认|选项\s*[AB]|选\s*[AB]|(?!\s)A\s*\/\s*B)/im;
+
+export async function auditMainSessionTurn(
+  agent: PluginHookAgent,
+  tracked: TrackedAgentRecord | null,
+  turnStartedAt: number | null,
+  paseo: PaseoApi,
+  store: ControlStateStore,
+): Promise<{ audited: boolean; continued: boolean; reason?: string }> {
+  const candidatePath = tracked?.activeWorktree || tracked?.wtRoot || agent.cwd;
+  const wt = candidatePath ? inspectWorktreeFast(candidatePath) : null;
+  if (!wt || !wt.isLinked || !wt.branch || ["main", "master"].includes(wt.branch) || /^(?:slice|task)\//i.test(wt.branch)) {
+    return { audited: false, continued: false };
+  }
+  // Never auto-continue if active child leases/slices/reviews are already running.
+  if (store.listLeases(wt.wtRoot, false).length > 0 || store.listReviews(wt.primaryRoot, false).some((r) => r.branch === wt.branch)) {
+    return { audited: false, continued: false };
+  }
+
+  let headSha = "";
+  let commitsAhead = 0;
+  let sourceFilesAhead = 0;
+  let defaultBranch = "main";
+  try {
+    try {
+      await execCommand("git", ["rev-parse", "--verify", "--quiet", "refs/heads/main"], { cwd: wt.wtRoot, timeout: 3_000 });
+    } catch {
+      defaultBranch = "master";
+    }
+    headSha = (await execCommand("git", ["rev-parse", "--verify", "HEAD^{commit}"], { cwd: wt.wtRoot, timeout: 3_000 })).stdout.trim();
+    const revOut = (await execCommand("git", ["rev-list", "--count", `${defaultBranch}..HEAD`], { cwd: wt.wtRoot, timeout: 3_000 })).stdout.trim();
+    commitsAhead = Number(revOut) || 0;
+    const diffOut = (await execCommand("git", ["diff", "--name-only", `${defaultBranch}...HEAD`], { cwd: wt.wtRoot, timeout: 3_000 })).stdout;
+    sourceFilesAhead = diffOut
+      .split(/\r?\n/)
+      .filter((f) => f && !/\.(?:md|mdx)$/i.test(f) && !f.startsWith("openspec/") && !/(?:^|\/)(?:test|tests|__tests__|spec|e2e)\//i.test(f)).length;
+  } catch {
+    return { audited: false, continued: false };
+  }
+
+  const prevHead = tracked?.lastTurnHead ?? null;
+  const madeNewCommit = Boolean(headSha && prevHead !== headSha && commitsAhead > 0);
+  const bound = readBoundChange(wt.gitDir);
+  const riskState = readRiskState(wt.gitDir);
+  const receipt = readVerifyReceipt(wt.gitDir);
+  const verifiedAtHead = Boolean(receipt && receipt.allVerifyPassed === true && receipt.tip === headSha);
+  const reviewRequired = Boolean(riskState?.reviewRequired === true);
+  const reviewSatisfied = !reviewRequired || isReviewSatisfiedAtSha(wt, headSha);
+  const tasksSummary = bound?.mode === "openspec" && bound.change ? readTasksSummary(wt.wtRoot, bound.change) : null;
+
+  store.touchAgent(agent.id, {
+    activeWorktree: wt.wtRoot,
+    lastTurnHead: headSha,
+    ...(madeNewCommit ? { hasLocalEdits: true } : {}),
+  });
+
+  if (madeNewCommit || tracked?.hasLocalEdits) {
+    emitTelemetry({
+      event: "change_turn_audit",
+      branch: wt.branch,
+      commitsAhead,
+      sourceFilesAhead,
+      boundMode: bound?.mode ?? "unbound",
+      verifiedAtHead,
+      reviewRequired,
+      reviewSatisfied,
+      uncheckedTasks: tasksSummary?.unchecked.length ?? 0,
+      hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits),
+      cwd: wt.wtRoot,
+    });
+  }
+
+  // Only consider auto-continue when this turn actually committed code and auto-continue is enabled.
+  if (!isAutoContinueEnabled() || !madeNewCommit) {
+    return { audited: true, continued: false, reason: !madeNewCommit ? "no_new_commit" : "disabled" };
+  }
+  const maxCont = autoContinueMax();
+  if (maxCont <= 0) return { audited: true, continued: false, reason: "cap_zero" };
+
+  const contKey = `${realOr(wt.primaryRoot)}::${wt.branch}`;
+  const contRec = store.getContinuation(contKey);
+  if (contRec && contRec.lastSha === headSha) {
+    return { audited: true, continued: false, reason: "same_sha_already_continued" };
+  }
+  if (contRec && contRec.count >= maxCont) {
+    return { audited: true, continued: false, reason: "max_continuations_reached" };
+  }
+
+  const tailText = await fetchTailAssistantText(paseo, agent.id, turnStartedAt);
+  if (STOP_SIGNAL_RE.test(tailText)) {
+    return { audited: true, continued: false, reason: "stop_or_question_signal" };
+  }
+
+  const needsOuterGate = bound?.mode === "openspec" || sourceFilesAhead > 5 || reviewRequired;
+  let directive: string | null = null;
+  if (tasksSummary && tasksSummary.ready.length > 0) {
+    directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): commit \`${headSha.slice(0, 7)}\` landed on \`${wt.branch}\`, and ready task(s) remain in \`tasks.md\`: ${tasksSummary.ready.join(", ")}. Continue executing directly to closure without waiting for "继续".`;
+  } else if (needsOuterGate && !verifiedAtHead) {
+    directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): commit \`${headSha.slice(0, 7)}\` landed on \`${wt.branch}\` (${sourceFilesAhead} src files), but HEAD has no \`tier2-verify\` PASS receipt${bound ? "" : " and no contract binding (use `bind-change <name> --adopt-existing --reason ...` or `--none` if appropriate)"}. Run \`pipeline-run.mjs tier2-verify ${defaultBranch} --auto-verify --closure\` (and \`slice_review\` if high-risk) before stopping for merge confirmation.`;
+  } else if (reviewRequired && !reviewSatisfied) {
+    directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): \`risk-scan\` flagged high-risk changes on \`${wt.branch}\` @ \`${headSha.slice(0, 7)}\` without a recorded \`PASS\`/\`HUMAN_ACCEPT\` signoff. Dispatch \`slice_review\` now before stopping for merge confirmation.`;
+  }
+
+  if (!directive) {
+    store.resetContinuation(contKey);
+    return { audited: true, continued: false, reason: "closed" };
+  }
+
+  store.recordContinuation(contKey, wt.branch, headSha);
+  emitTelemetry({
+    event: "auto_continue",
+    verdict: "queued",
+    branch: wt.branch,
+    sha: headSha.slice(0, 12),
+    count: (contRec?.count ?? 0) + 1,
+    cwd: wt.wtRoot,
+  });
+  await notifyParentQueued(paseo, agent.id, directive);
+  return { audited: true, continued: true, reason: "queued" };
+}
 export async function handleTurnAfter(
   { agent, outcome }: { agent: PluginHookAgent; outcome: PluginTurnOutcome },
   paseo: PaseoApi,
@@ -255,6 +494,20 @@ export async function handleTurnAfter(
   const turnStartedAt = existing?.lastActivityAt ?? existing?.startedAt ?? null;
   const tracked = store.touchAgent(agent.id, { inTurn: false });
   const review = store.findReviewByAgent(agent.id);
+  const lease = store.findLeaseByAgent(agent.id);
+
+  if (lease && lease.status === "running") {
+    await auditLeaseTurn(lease, outcome, paseo, store);
+    if (outcome.kind === "failed") {
+      const errMsg = outcome.error?.message || "";
+      const pair = tracked?.providerPair || agent.provider;
+      if (pair && PROVIDER_FAULT_RE.test(errMsg)) {
+        markProviderUnhealthy(pair, { reason: errMsg });
+        emitTelemetry({ event: "provider_circuit_breaker", action: "trip", pair, reason: errMsg.slice(0, 120), cwd: agent.cwd });
+      }
+    }
+    return;
+  }
 
   if (outcome.kind === "failed") {
     const errMsg = outcome.error?.message || "";
@@ -305,7 +558,11 @@ export async function handleTurnAfter(
   }
 
   const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
-  if (!slice || slice.status === "landed" || slice.status === "landing") return;
+  if (!slice) {
+    await auditMainSessionTurn(agent, tracked, turnStartedAt, paseo, store);
+    return;
+  }
+  if (slice.status === "landed" || slice.status === "landing") return;
 
   const commits = await inspectSliceCommits(slice.worktree, slice.baseBranch);
   if (commits.clean && commits.ahead === 0 && await isSilentEmptyExit(paseo, agent.id, turnStartedAt)) {
@@ -509,6 +766,14 @@ export async function checkStaleWriters(store: ControlStateStore, paseo: PaseoAp
       reconcileReason = "not_found";
     }
     if (!reconcileReason) continue;
+    const lease = store.findLeaseByAgent(rec.agentId);
+    if (lease) {
+      clearAgentGuardFile(lease.gitDir, rec.agentId);
+      if (lease.status === "running") store.updateLease(lease.key, { status: "failed" });
+    } else if (rec.cwd) {
+      const wt = inspectWorktreeFast(rec.cwd);
+      if (wt?.gitDir) clearAgentGuardFile(wt.gitDir, rec.agentId);
+    }
     store.touchAgent(rec.agentId, { inTurn: false });
     emitTelemetry({
       event: "watchdog",

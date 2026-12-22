@@ -29,15 +29,21 @@ export function readChangeBinding(gitDir) {
       const change = cleanChangeName(parsed.change);
       if (!change) return null;
       const specHash = typeof parsed.specHash === 'string' && parsed.specHash.trim() ? parsed.specHash.trim() : null;
+      const specHashScope = parsed.specHashScope === 'specs+tasks' || parsed.specHashScope === 'specs' ? parsed.specHashScope : null;
       const immutableTests = normalizePathList(parsed.immutableTests);
       const strictTdd = parsed.strictTdd === true;
+      const adoptedMidflight = parsed.adoptedMidflight === true;
+      const adoptedReason = typeof parsed.adoptedReason === 'string' && parsed.adoptedReason.trim() ? parsed.adoptedReason.trim() : null;
       const amendmentCount = Number.isInteger(parsed.amendmentCount) && parsed.amendmentCount > 0 ? parsed.amendmentCount : 0;
       return {
         mode: 'openspec',
         change,
         ...(specHash ? { specHash } : {}),
+        ...(specHashScope ? { specHashScope } : {}),
         immutableTests,
         ...(strictTdd ? { strictTdd: true } : {}),
+        ...(adoptedMidflight ? { adoptedMidflight: true } : {}),
+        ...(adoptedReason ? { adoptedReason } : {}),
         ...(amendmentCount ? { amendmentCount } : {}),
         ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {}),
       };
@@ -56,14 +62,20 @@ export function writeChangeBinding(gitDir, binding) {
     const change = cleanChangeName(binding?.change);
     if (!change) return null;
     const specHash = typeof binding?.specHash === 'string' && binding.specHash.trim() ? binding.specHash.trim() : null;
+    const specHashScope = binding?.specHashScope === 'specs+tasks' || binding?.specHashScope === 'specs' ? binding.specHashScope : null;
     const strictTdd = binding?.strictTdd === true;
+    const adoptedMidflight = binding?.adoptedMidflight === true;
+    const adoptedReason = typeof binding?.adoptedReason === 'string' && binding.adoptedReason.trim() ? binding.adoptedReason.trim() : null;
     const amendmentCount = Number.isInteger(binding?.amendmentCount) && binding.amendmentCount > 0 ? binding.amendmentCount : 0;
     entry = {
       mode: 'openspec',
       change,
       ...(specHash ? { specHash } : {}),
+      ...(specHashScope ? { specHashScope } : {}),
       immutableTests: normalizePathList(binding?.immutableTests),
       ...(strictTdd ? { strictTdd: true } : {}),
+      ...(adoptedMidflight ? { adoptedMidflight: true } : {}),
+      ...(adoptedReason ? { adoptedReason } : {}),
       ...(amendmentCount ? { amendmentCount } : {}),
     };
   }
@@ -73,18 +85,22 @@ export function writeChangeBinding(gitDir, binding) {
   return filePath;
 }
 
-export function computeSpecHash(dir) {
+// ADR-0019: WHAT vs HOW separation — default mode freezes specs/**/*.md only;
+// strictTdd (--strict-tdd) freezes both specs/**/*.md and checkbox-normalized tasks.md.
+export function computeSpecHash(dir, { includeTasks = false } = {}) {
   if (!dir || !fs.existsSync(dir)) return null;
   const specFiles = walkMarkdown(path.join(dir, 'specs')).map((full) => ({
     rel: path.relative(dir, full).replace(/\\/g, '/'),
     content: fs.readFileSync(full, 'utf8').replace(/\r\n/g, '\n'),
   }));
-  const tasksPath = path.join(dir, 'tasks.md');
-  if (fs.existsSync(tasksPath)) {
-    const normalizedTasks = fs.readFileSync(tasksPath, 'utf8')
-      .replace(/\r\n/g, '\n')
-      .replace(/^\s*-\s*\[[ xX]\]/gm, '- [ ]');
-    specFiles.push({ rel: 'tasks.md', content: normalizedTasks });
+  if (includeTasks) {
+    const tasksPath = path.join(dir, 'tasks.md');
+    if (fs.existsSync(tasksPath)) {
+      const normalizedTasks = fs.readFileSync(tasksPath, 'utf8')
+        .replace(/\r\n/g, '\n')
+        .replace(/^\s*-\s*\[[ xX]\]/gm, '- [ ]');
+      specFiles.push({ rel: 'tasks.md', content: normalizedTasks });
+    }
   }
   specFiles.sort((a, b) => a.rel.localeCompare(b.rel));
   const hash = crypto.createHash('sha256');
@@ -99,7 +115,8 @@ export function checkSpecIntegrity({ dir, binding = null, changeName = null } = 
   if (!binding || binding.mode !== 'openspec' || !binding.specHash || (targetName && binding.change !== targetName)) {
     return { ok: true, checked: false };
   }
-  const actual = computeSpecHash(dir);
+  const includeTasks = binding.specHashScope === 'specs+tasks' || binding.strictTdd === true;
+  const actual = computeSpecHash(dir, { includeTasks });
   if (!actual || actual !== binding.specHash) {
     return {
       ok: false,
@@ -108,10 +125,25 @@ export function checkSpecIntegrity({ dir, binding = null, changeName = null } = 
       reasonCode: 'SPEC_DRIFT',
       expected: binding.specHash,
       actual,
-      error: `SPEC_DRIFT: frozen specHash (${binding.specHash.slice(0, 12)}) diverges from live ${targetName} (${actual ? actual.slice(0, 12) : 'missing'}); restore specs/tasks or explicitly re-bind.`,
+      error: `SPEC_DRIFT: frozen specHash (${binding.specHash.slice(0, 12)}) diverges from live ${targetName} (${actual ? actual.slice(0, 12) : 'missing'}); use amend-change for <=2 same-target refinements, restore specs, or explicitly re-bind.`,
     };
   }
   return { ok: true, checked: true, specHash: actual };
+}
+
+export function readProposalAmendments(dir, maxBytes = 2400) {
+  if (!dir) return '';
+  const proposalPath = path.join(dir, 'proposal.md');
+  let raw = '';
+  try { raw = fs.readFileSync(proposalPath, 'utf8').replace(/\r\n/g, '\n'); } catch { return ''; }
+  const lines = raw.split('\n');
+  const start = lines.findIndex((l) => /^##\s+Amendments\b/i.test(l));
+  if (start < 0) return '';
+  let end = start + 1;
+  while (end < lines.length && !/^##\s+/.test(lines[end])) end += 1;
+  const body = lines.slice(start + 1, end).join('\n').trim();
+  if (!body) return '';
+  return capUtf8(body, maxBytes);
 }
 
 export function findPreExistingNonSpecChanges({ cwd, base } = {}) {
@@ -147,7 +179,7 @@ export function isStrictTddEnabled(dir, binding = null) {
 
 const MAX_AMENDMENTS_BEFORE_SPLIT = 2;
 
-export function amendChange({ cwd = process.cwd(), dir, binding = null, reason = '' } = {}) {
+export function amendChange({ cwd = process.cwd(), dir, binding = null, reason = '', skipStrictValidate = false } = {}) {
   const cleanReason = String(reason || '').replace(/\s+/g, ' ').trim();
   if (cleanReason.length < 10) {
     return { ok: false, code: 2, error: 'amend-change requires --reason with at least 10 characters explaining the same-target adjustment.' };
@@ -160,6 +192,31 @@ export function amendChange({ cwd = process.cwd(), dir, binding = null, reason =
   const existing = binding || readChangeBinding(gitDir);
   if (!existing || existing.mode !== 'openspec' || existing.change !== changeName) {
     return { ok: false, code: 2, error: `Change "${changeName}" is not bound in ${cwd}; run bind-change ${changeName} first.` };
+  }
+  const rootDir = repoTopLevel(cwd) || cwd;
+  const includeTasks = existing.specHashScope === 'specs+tasks' || existing.strictTdd === true;
+  if (!skipStrictValidate) {
+    const validated = validateOpenSpecChange({ cwd, name: changeName });
+    if (!validated.ok) {
+      return { ok: false, code: 44, reasonCode: 'STRICT_VALIDATE_FAILED', error: `amend-change aborted: OpenSpec validate --strict failed for ${changeName}: ${validated.error}` };
+    }
+    const structure = checkContractStructure({
+      dir,
+      repoRoot: rootDir,
+      binding: existing,
+      requireFilledFacts: false,
+      checkImmutableOverlap: true,
+      requireExplicitFileScopes: existing.strictTdd === true,
+    });
+    if (!structure.ok) {
+      return {
+        ok: false,
+        code: 46,
+        reasonCode: 'CONTRACT_CHECK_FAILED',
+        errors: structure.errors,
+        error: `amend-change aborted: contract-check failed for ${changeName}: ${structure.errors.map((e) => e.message).join('; ')}`,
+      };
+    }
   }
   const proposalPath = path.join(dir, 'proposal.md');
   const today = new Date().toISOString().slice(0, 10);
@@ -180,14 +237,18 @@ export function amendChange({ cwd = process.cwd(), dir, binding = null, reason =
   } else {
     fs.writeFileSync(proposalPath, `# Proposal: ${changeName}\n\n## Amendments\n\n${bullet}\n`, 'utf8');
   }
-  const specHash = computeSpecHash(dir);
+  const specHash = computeSpecHash(dir, { includeTasks });
+  const specHashScope = includeTasks ? 'specs+tasks' : 'specs';
   const amendmentCount = (Number.isInteger(existing.amendmentCount) ? existing.amendmentCount : 0) + 1;
   const bindingPath = writeChangeBinding(gitDir, {
     mode: 'openspec',
     change: changeName,
     specHash,
+    specHashScope,
     immutableTests: existing.immutableTests || [],
     strictTdd: existing.strictTdd === true,
+    adoptedMidflight: existing.adoptedMidflight === true,
+    adoptedReason: existing.adoptedReason || null,
     amendmentCount,
   });
   const warned = amendmentCount > MAX_AMENDMENTS_BEFORE_SPLIT;
@@ -198,6 +259,7 @@ export function amendChange({ cwd = process.cwd(), dir, binding = null, reason =
     proposalPath,
     bindingPath,
     specHash,
+    specHashScope,
     amendmentCount,
     warned,
     ...(warned ? { warning: `Change "${changeName}" has ${amendmentCount} amendments (>${MAX_AMENDMENTS_BEFORE_SPLIT}); ship this minimal closed loop to main and open a new Change for further scope.` } : {}),
@@ -426,7 +488,7 @@ function hasEmptyVerifiedCodeFacts(absDir) {
   return !lines.slice(start + 1, end).some((l) => l.trim().length > 0);
 }
 
-export function checkContractStructure({ dir, repoRoot = null, binding = null, requireFilledFacts = false, checkImmutableOverlap = false } = {}) {
+export function checkContractStructure({ dir, repoRoot = null, binding = null, requireFilledFacts = false, checkImmutableOverlap = false, requireExplicitFileScopes = true } = {}) {
   const errors = [];
   const advisories = [];
   const absDir = dir ? path.resolve(dir) : '';
@@ -469,7 +531,11 @@ export function checkContractStructure({ dir, repoRoot = null, binding = null, r
   for (const t of tasks) {
     const dirScopes = t.writeScope.filter((s) => s.endsWith('/') || isExistingDir(root, s));
     if (dirScopes.length) {
-      errors.push({ code: 'ERR_DIR_SCOPE', scenarios: t.scenarios, message: `task ${t.id} uses directory-level Write scope (${dirScopes.join(', ')}); list explicit files instead` });
+      if (requireExplicitFileScopes) {
+        errors.push({ code: 'ERR_DIR_SCOPE', scenarios: t.scenarios, message: `task ${t.id} uses directory-level Write scope (${dirScopes.join(', ')}); list explicit files instead` });
+      } else {
+        advisories.push(`ADVISORY_DIR_SCOPE: task ${t.id} uses directory-level Write scope (${dirScopes.join(', ')}); list explicit files before using parallel leases or slice_dispatch`);
+      }
     }
     const src = t.writeScope.filter((s) => !isTestPath(s) && !isDocPath(s));
     for (const s of src) allSrcFiles.add(s);
@@ -822,6 +888,26 @@ export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir
     if (show.status === 0) traceText.push(show.stdout);
   }
   const traced = new Set(scanScenarios(traceText.join('\n')));
+  const evidenceScenarios = [];
+  const evidenceFile = path.join(dir, 'evidence.json');
+  const strictTdd = effectiveBinding?.mode === 'openspec' && effectiveBinding.change === changeName && effectiveBinding.strictTdd === true;
+  if (!strictTdd && fs.existsSync(evidenceFile)) {
+    try {
+      const ev = JSON.parse(fs.readFileSync(evidenceFile, 'utf8'));
+      const map = ev?.scenarios && typeof ev.scenarios === 'object' ? ev.scenarios : {};
+      for (const [rawId, entry] of Object.entries(map)) {
+        const id = String(rawId || '').trim().toUpperCase();
+        if (!id || !entry || typeof entry !== 'object') continue;
+        if (String(entry.status || '').toUpperCase() !== 'PASS') continue;
+        const hasCmd = typeof entry.command === 'string' && entry.command.trim().length > 0;
+        const hasArtifact = typeof entry.artifact === 'string' && entry.artifact.trim().length > 0 && fs.existsSync(path.resolve(cwd, entry.artifact.trim()));
+        if (hasCmd || hasArtifact) {
+          traced.add(id);
+          evidenceScenarios.push(id);
+        }
+      }
+    } catch {}
+  }
   const untracedScenarios = declaredScenarios.filter((id) => !traced.has(id));
   const integrity = checkSpecIntegrity({ dir, binding: effectiveBinding, changeName });
   const specHashValid = integrity.ok;
@@ -842,6 +928,7 @@ export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir
     untracedScenarios,
     declaredScenarios,
     tracedScenarios: [...traced].sort(),
+    ...(evidenceScenarios.length ? { evidenceScenarios: [...new Set(evidenceScenarios)].sort() } : {}),
     missingImmutableTests,
     specHashValid,
     advisories: [],
