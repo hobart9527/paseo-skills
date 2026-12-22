@@ -9,11 +9,13 @@ done
 PIPELINE_HOME="$(cd "$(dirname "$SOURCE")" && pwd -P)"
 ZSHENV="${HOME:-}/.zshenv"
 MODE=apply
+HOOK_REPO=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) MODE=dry ;;
     --check) MODE=check ;;
-    *) echo "usage: install.sh [--dry-run|--check]" >&2; exit 2 ;;
+    --install-git-hook) MODE=git-hook; HOOK_REPO="${2:-}"; shift ;;
+    *) echo "usage: install.sh [--dry-run|--check|--install-git-hook <repo>]" >&2; exit 2 ;;
   esac; shift
 done
 BLOCK="# >>> paseo-pipeline >>>\nexport PIPELINE_HOME=\"$PIPELINE_HOME\"\n# <<< paseo-pipeline <<<"
@@ -90,6 +92,26 @@ openspec_ready() {
     process.exit(a > 2 || (a === 2 && (b > 4 || (b === 4 && c >= 1))) ? 0 : 1);
   ' 2>/dev/null
 }
+
+if [ "$MODE" = git-hook ]; then
+  [ -n "$HOOK_REPO" ] || { echo "usage: install.sh --install-git-hook <repo>" >&2; exit 2; }
+  common_dir="$(git -C "$HOOK_REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || { echo "not a git repository: $HOOK_REPO" >&2; exit 3; }
+  hook_dest="$common_dir/hooks/prepare-commit-msg"
+  if [ -e "$hook_dest" ] && ! grep -q 'paseo-pipeline-managed' "$hook_dest" 2>/dev/null; then
+    echo "Refusing to overwrite non-paseo hook: $hook_dest" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$hook_dest")"
+  cat > "$hook_dest" <<EOF
+#!/usr/bin/env bash
+# paseo-pipeline-managed
+exec node "$PIPELINE_HOME/hooks/pre-merge-commit-gate.mjs" "\$@"
+EOF
+  chmod +x "$hook_dest"
+  chmod +x "$PIPELINE_HOME/hooks/pre-merge-commit-gate.mjs"
+  echo "Installed Git prepare-commit-msg merge gate: $hook_dest"
+  exit 0
+fi
 
 if [ "$MODE" = check ]; then
   plugin_ready || { echo 'DEGRADED: pipeline plugin missing, disabled, unhealthy or from another checkout; only local hooks available.' >&2; exit 1; }

@@ -393,10 +393,10 @@ test('ADR-0019 closure: wave_dispatch writes per-agent guards, exempts parent, c
   assert.ok(sent.some((s) => /Wave complete/.test(s.msg)));
 });
 
-test('Anti-escape 5 pillars: dirty-base block, default-branch merge gate, risk-scan state, commit radar, change_start & bounded auto-continue', async (t) => {
+test('Anti-escape 5 pillars: dirty-base block, native git pre-merge-commit gate, risk-scan state, commit radar, change_start & bounded auto-continue', async (t) => {
   const { createRequire } = await import('node:module');
   const { tmp, repo, featWt } = makeFixture(t);
-  const { assessDirtyFeatureBranchOff, assessDefaultBranchMergeBypass } = await import('../lib/bash-guard.mjs');
+  const { assessDirtyFeatureBranchOff } = await import('../lib/bash-guard.mjs');
   const { evaluateInTurnReminders } = await import('../hooks/tool-output-hook.mjs');
 
   git(repo, 'config', 'user.name', 't');
@@ -426,17 +426,30 @@ test('Anti-escape 5 pillars: dirty-base block, default-branch merge gate, risk-s
   assert.equal(JSON.parse(fs.readFileSync(riskStatePath, 'utf8')).reviewRequired, true);
   assert.match(fs.readFileSync(telFile, 'utf8'), /"event":"risk_scan"/);
 
-  // Pillar 4: default-branch merge gate blocks unverified/unsigned feat/* -> main
-  const gateDeny = assessDefaultBranchMergeBypass('git merge feat/ux', repo);
-  assert.equal(gateDeny?.reasonCode, 'default_branch_merge_gate');
-  assert.match(gateDeny.reason, /tier2-verify PASS receipt/);
-  assert.match(gateDeny.reason, /anchasi PASS/);
+  // Pillar 4: native Git pre-merge-commit gate (works across ALL providers and human terminal!)
+  const installScript = path.resolve(HERE, '..', 'install.sh');
+  const inst = spawnSync('bash', [installScript, '--install-git-hook', repo], { encoding: 'utf8' });
+  assert.equal(inst.status, 0, inst.stderr + inst.stdout);
+  const hookMergeBlocked = spawnSync('git', ['merge', '--no-ff', '--no-edit', 'feat/ux'], {
+    cwd: repo, encoding: 'utf8',
+    env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' },
+  });
+  assert.notEqual(hookMergeBlocked.status, 0);
+  assert.match(hookMergeBlocked.stderr, /tier2-verify PASS receipt/);
+  assert.match(hookMergeBlocked.stderr, /anchasi PASS/);
+  spawnSync('git', ['merge', '--abort'], { cwd: repo });
 
-  // Once PASS receipt + PASS signoff match tip SHA, raw merge gate allows it
+  // Once PASS receipt + PASS signoff match tip SHA, real git merge passes the hook cleanly
   fs.writeFileSync(path.join(gitDirOf(featWt), 'paseo-tier2-verify.json'), JSON.stringify({ tip: headSha, allVerifyPassed: true }));
   const ledgerPath = path.join(gitDirOf(repo), 'paseo-reviews.jsonl');
   fs.writeFileSync(ledgerPath, `${JSON.stringify({ ts: Date.now(), mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-1', sha: headSha, branch: 'feat/ux' })}\n`);
-  assert.equal(assessDefaultBranchMergeBypass('git merge feat/ux', repo), null);
+  const preMergeMain = git(repo, 'rev-parse', 'main');
+  const hookMergeOk = spawnSync('git', ['merge', '--no-ff', '--no-edit', 'feat/ux'], {
+    cwd: repo, encoding: 'utf8',
+    env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' },
+  });
+  assert.equal(hookMergeOk.status, 0, hookMergeOk.stderr + hookMergeOk.stdout);
+  git(repo, 'reset', '--hard', preMergeMain);
 
   // Pillar 2b: passive commit radar fires once for >5 unbound source files
   const prevStateDir = process.env.PIPELINE_TIER_GATE_STATE;

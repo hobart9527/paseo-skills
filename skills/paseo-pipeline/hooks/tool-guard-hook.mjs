@@ -12,7 +12,7 @@ import {
   parseLeaseScope, pathsOverlap, recordSessionActiveWorktree,
   evaluateWriteBoundary, emitTelemetry, TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
 } from '../lib/hook-core.mjs';
-import { assessBashWriteEscape, assessSliceMergeBypass, assessDirtyFeatureBranchOff, assessDefaultBranchMergeBypass, assessAiHumanAccept, isBusyWaitPolling } from '../lib/bash-guard.mjs';
+import { assessBashWriteEscape, assessSliceMergeBypass, assessDirtyFeatureBranchOff, assessAiHumanAccept, isBusyWaitPolling } from '../lib/bash-guard.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const BRANCH_OFF_EXTRAS = ['branch', 'prNumber', 'forge'];
@@ -260,8 +260,6 @@ async function main() {
     if (mergeBypass) return deny(mergeBypass.reason, mergeBypass.reasonCode, hookCwd);
     const dirtyBase = assessDirtyFeatureBranchOff(input.command, hookCwd);
     if (dirtyBase) return deny(dirtyBase.reason, dirtyBase.reasonCode, hookCwd);
-    const mainMergeGate = assessDefaultBranchMergeBypass(input.command, hookCwd);
-    if (mainMergeGate) return deny(mainMergeGate.reason, mainMergeGate.reasonCode, hookCwd);
     return;
   }
   if (typeof name !== 'string' || !name.startsWith('mcp__')) return;
