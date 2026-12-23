@@ -285,14 +285,21 @@ async function main() {
     const dirtyBase = assessDirtyFeatureBranchOff(input.command, hookCwd);
     if (dirtyBase) return deny(dirtyBase.reason, dirtyBase.reasonCode, hookCwd);
     if (/\bgit\b[^\n;&|]*\bcommit\b/.test(input.command)) {
-      const cdMatch = input.command.match(/(?:^|[;&|\n])\s*cd\s+("[^"]+"|'[^']+'|\S+)/);
-      const explicitCd = cdMatch ? path.resolve(hookCwd || process.cwd(), cdMatch[1].replace(/^['"]|['"]$/g, '')) : '';
-      const gitCMatch = input.command.match(/\bgit\s+(?:[^\n;&|]*?\s)?-C\s+("[^"]+"|'[^']+'|\S+)(?=[^\n;&|]*\bcommit\b)/);
-      const targetDir = gitCMatch ? path.resolve(explicitCd || hookCwd || process.cwd(), gitCMatch[1].replace(/^['"]|['"]$/g, '')) : (explicitCd || hookCwd || '');
-      const commitWt = targetDir ? inspectWorktreeAt(targetDir) : null;
-      const activeRev = commitWt ? findRunningReviewForWorktree(commitWt.wtRoot) : null;
-      if (activeRev) {
-        return deny(`[tool-guard] Active slice_review (${String(activeRev.agentId || '').slice(0, 8)} @ ${String(activeRev.sha || '').slice(0, 7)}) is running on ${commitWt.wtRoot}. Wait for the async verdict callback (or cancel_agent first) before committing on this branch.`, 'review_in_progress_commit', hookCwd);
+      let curDir = hookCwd || process.cwd();
+      for (const seg of input.command.split(/(?:&&|\|\||[;\n])/)) {
+        const cdSeg = seg.match(/^\s*cd\s+("[^"]+"|'[^']+'|\S+)/);
+        if (cdSeg) {
+          const nextDir = cdSeg[1].replace(/^['"]|['"]$/g, '');
+          curDir = path.isAbsolute(nextDir) ? nextDir : path.resolve(curDir, nextDir);
+        }
+        if (!/\bgit\b[^\n;&|]*\bcommit\b/.test(seg)) continue;
+        const gitCMatch = seg.match(/\bgit\s+(?:[^\n;&|]*?\s)?-C\s+("[^"]+"|'[^']+'|\S+)(?=[^\n;&|]*\bcommit\b)/);
+        const targetDir = gitCMatch ? path.resolve(curDir, gitCMatch[1].replace(/^['"]|['"]$/g, '')) : curDir;
+        const commitWt = targetDir ? inspectWorktreeAt(targetDir) : null;
+        const activeRev = commitWt ? findRunningReviewForWorktree(commitWt.wtRoot) : null;
+        if (activeRev) {
+          return deny(`[tool-guard] Active slice_review (${String(activeRev.agentId || '').slice(0, 8)} @ ${String(activeRev.sha || '').slice(0, 7)}) is running on ${commitWt.wtRoot}. Wait for the async verdict callback (or cancel_agent first) before committing on this branch.`, 'review_in_progress_commit', hookCwd);
+        }
       }
     }
     return;

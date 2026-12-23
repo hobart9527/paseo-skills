@@ -235,6 +235,7 @@ export function isNonBehavioralReviewDescendant(root, recordedSha, targetFullSha
     const scanned = scanRepo({ cwd: root, base: recordedSha, head: targetFullSha, trackedOnly: true });
     return scanned.sourceFiles.length === 0
       && scanned.testMutations.length === 0
+      && scanned.advisoryHits.length === 0
       && scanned.caveatRemovals.length === 0
       && scanned.hits.length === 0;
   } catch {

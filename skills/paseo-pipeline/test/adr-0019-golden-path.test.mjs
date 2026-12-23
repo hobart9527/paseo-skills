@@ -876,7 +876,23 @@ test('Review anti-waste: moving-target write/commit blocked during running slice
   assert.equal(JSON.parse(commitBlocked.stdout).hookSpecificOutput.permissionDecision, 'deny');
   assert.match(JSON.parse(commitBlocked.stdout).hookSpecificOutput.permissionDecisionReason, /Active slice_review/);
 
-  // 2. PASS carry-forward across non-behavioral test-label commit, NOT across assertion weakening or prod code edit
+  // Compound cd commands: resolve directory per segment (block commit in reviewed S, allow commit in unrelated U)
+  const unrelatedWt = path.join(tmp, 'wt-unrelated');
+  git(repo, 'worktree', 'add', '-q', '-b', 'fix/unrelated', unrelatedWt, 'main');
+  const compoundBlock = spawnSync(process.execPath, [guardHook], {
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: `cd "${unrelatedWt}" && git status --short; cd "${featWt}" && git commit -m "wip"` }, cwd: repo }),
+    env: hookEnv,
+    encoding: 'utf8',
+  });
+  assert.equal(JSON.parse(compoundBlock.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  const compoundAllow = spawnSync(process.execPath, [guardHook], {
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: `cd "${featWt}" && git status --short; cd "${unrelatedWt}" && git commit -m "label"` }, cwd: repo }),
+    env: hookEnv,
+    encoding: 'utf8',
+  });
+  assert.equal(compoundAllow.stdout.trim(), '');
+
+  // 2. PASS carry-forward across non-behavioral test-label commit, NOT across assertion weakening, tautology, or prod code edit
   write(featWt, 'test/a.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("old", () => { assert.equal(1, 1); });\n');
   git(featWt, 'add', '.');
   git(featWt, 'commit', '-qm', 'feat: initial');
@@ -890,6 +906,14 @@ test('Review anti-waste: moving-target write/commit blocked during running slice
   const labelSha = git(featWt, 'rev-parse', 'HEAD');
   assert.equal(isNonBehavioralReviewDescendant(featWt, reviewedSha, labelSha), true);
   assert.equal(findReviewSignoff({ cwd: featWt, sha: labelSha, mode: 'tier2' })?.verdict, 'PASS');
+
+  // Same-method assertion tautology (assert.equal(1, 1) -> assert.equal(403, 403)) -> MUST invalidate PASS
+  write(featWt, 'test/a.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("SCEN-EBVU-02 old", () => { assert.equal(403, 403); });\n');
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'test: tautology assertion');
+  const tautSha = git(featWt, 'rev-parse', 'HEAD');
+  assert.equal(isNonBehavioralReviewDescendant(featWt, reviewedSha, tautSha), false);
+  assert.equal(findReviewSignoff({ cwd: featWt, sha: tautSha, mode: 'tier2' }), null);
 
   // Production edit -> MUST invalidate PASS
   write(featWt, 'src/a.mjs', 'export const a = 42;\n');
