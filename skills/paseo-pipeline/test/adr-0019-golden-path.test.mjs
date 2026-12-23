@@ -893,22 +893,31 @@ test('Review anti-waste: moving-target write/commit blocked during running slice
   assert.equal(compoundAllow.stdout.trim(), '');
 
   // 2. PASS carry-forward across non-behavioral test-label commit, NOT across assertion weakening, tautology, or prod code edit
-  write(featWt, 'test/a.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("old", () => { assert.equal(1, 1); });\n');
+  const makeTest = (title, assertion) => [
+    'import test from "node:test";',
+    'import assert from "node:assert/strict";',
+    `test(${JSON.stringify(title)}, () => {`,
+    '  const result = { status: 403 };',
+    `  ${assertion}`,
+    '});',
+    '',
+  ].join('\n');
+  write(featWt, 'test/a.test.mjs', makeTest('old', 'assert.equal(result.status, 403);'));
   git(featWt, 'add', '.');
   git(featWt, 'commit', '-qm', 'feat: initial');
   const reviewedSha = git(featWt, 'rev-parse', 'HEAD');
   recordReview({ cwd: featWt, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-x', sha: reviewedSha });
 
-  // Non-behavioral test title tag (mirrors SCEN-EBVU-02 1-line rename) -> PASS carries forward!
-  write(featWt, 'test/a.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("SCEN-EBVU-02 old", () => { assert.equal(1, 1); });\n');
+  // Non-behavioral test title tag (mirrors SCEN-EBVU-02 multi-line rename) -> PASS carries forward!
+  write(featWt, 'test/a.test.mjs', makeTest('SCEN-EBVU-02 old', 'assert.equal(result.status, 403);'));
   git(featWt, 'add', '.');
   git(featWt, 'commit', '-qm', 'test: tag scenario');
   const labelSha = git(featWt, 'rev-parse', 'HEAD');
   assert.equal(isNonBehavioralReviewDescendant(featWt, reviewedSha, labelSha), true);
   assert.equal(findReviewSignoff({ cwd: featWt, sha: labelSha, mode: 'tier2' })?.verdict, 'PASS');
 
-  // Same-method assertion tautology (assert.equal(1, 1) -> assert.equal(403, 403)) -> MUST invalidate PASS
-  write(featWt, 'test/a.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("SCEN-EBVU-02 old", () => { assert.equal(403, 403); });\n');
+  // Same-method assertion tautology (assert.equal(result.status, 403) -> assert.equal(403, 403)) -> MUST invalidate PASS
+  write(featWt, 'test/a.test.mjs', makeTest('SCEN-EBVU-02 old', 'assert.equal(403, 403);'));
   git(featWt, 'add', '.');
   git(featWt, 'commit', '-qm', 'test: tautology assertion');
   const tautSha = git(featWt, 'rev-parse', 'HEAD');
@@ -925,7 +934,7 @@ test('Review anti-waste: moving-target write/commit blocked during running slice
 
   // Assertion weakening on top of a new PASS -> MUST invalidate PASS
   recordReview({ cwd: featWt, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-y', sha: prodSha });
-  write(featWt, 'test/a.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("SCEN-EBVU-02 old", () => { assert.ok(true); });\n');
+  write(featWt, 'test/a.test.mjs', makeTest('SCEN-EBVU-02 old', 'assert.ok(true);'));
   git(featWt, 'add', '.');
   git(featWt, 'commit', '-qm', 'test: weaken assertion');
   const weakSha = git(featWt, 'rev-parse', 'HEAD');
