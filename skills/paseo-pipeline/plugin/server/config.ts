@@ -117,13 +117,16 @@ export function clearAgentGuardFile(gitDir: string | null | undefined, agentId: 
   try { fs.rmSync(filePath, { force: true }); } catch {}
 }
 
-export function readSharedAgentActiveWorktree(agentId: string | null | undefined): string | null {
+export function readSharedAgentActiveWorktree(agentId: string | null | undefined): { wtRoot: string; updatedAt: number } | null {
   const safe = agentId ? sanitizeAgentId(agentId) : "";
   if (!safe) return null;
   const stateDir = process.env.PIPELINE_TIER_GATE_STATE || path.join(os.tmpdir(), "paseo-tier-gate");
-  const rec = readJsonObject<{ wtRoot?: unknown }>(path.join(stateDir, `agent-worktree-${safe}.json`));
+  const rec = readJsonObject<{ wtRoot?: unknown; updatedAt?: unknown }>(path.join(stateDir, `agent-worktree-${safe}.json`));
   if (!rec || typeof rec.wtRoot !== "string" || !rec.wtRoot) return null;
-  try { return fs.existsSync(rec.wtRoot) ? rec.wtRoot : null; } catch { return null; }
+  try {
+    if (!fs.existsSync(rec.wtRoot)) return null;
+    return { wtRoot: rec.wtRoot, updatedAt: typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0 };
+  } catch { return null; }
 }
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

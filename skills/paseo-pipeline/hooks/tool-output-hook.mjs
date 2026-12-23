@@ -153,8 +153,12 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
     const failedCommit = /(?:nothing to commit|fatal:|error:|aborting commit)/i.test(outStr);
     if (!failedCommit) {
       const cdMatch = bashCmd.match(/(?:^|[;&|\n])\s*cd\s+("[^"]+"|'[^']+'|\S+)/);
-      const explicitDir = cdMatch ? cdMatch[1].replace(/^['"]|['"]$/g, '') : '';
-      const targetDir = explicitDir ? path.resolve(cwd || process.cwd(), explicitDir) : (wt?.wtRoot || cwd || '');
+      const explicitCd = cdMatch ? path.resolve(cwd || process.cwd(), cdMatch[1].replace(/^['"]|['"]$/g, '')) : '';
+      const gitCMatch = bashCmd.match(/\bgit\s+(?:[^\n;&|]*?\s)?-C\s+("[^"]+"|'[^']+'|\S+)(?=[^\n;&|]*\bcommit\b)/);
+      const gitCDir = gitCMatch ? gitCMatch[1].replace(/^['"]|['"]$/g, '') : '';
+      const targetDir = gitCDir
+        ? path.resolve(explicitCd || cwd || process.cwd(), gitCDir)
+        : (explicitCd || wt?.wtRoot || cwd || '');
       const commitWt = targetDir ? inspectWorktreeAt(targetDir) : null;
       if (commitWt?.isLinked) {
         recordSessionActiveWorktree(sessionId, commitWt.wtRoot);

@@ -178,24 +178,20 @@ function handlePrePush(cwd, defBranch) {
     if (!remoteSha || ZERO_SHA_RE.test(remoteSha)) continue;
     if (localSha === remoteSha) continue;
 
-    // If the pushed tip is a merge commit (2 parents), validate the merged feature tip (^2) against ^1 (or remoteSha).
+    // Always scan the complete pushed update (remoteSha..localSha) so first-parent and merge-resolution changes never escape.
+    // Only enrich candidateShas (for receipt/signoff matching) with merge ^2 or archive-parent SHAs.
     const parents = runGit(cwd, ['rev-list', '--parents', '-n', '1', localSha]).stdout.trim().split(/\s+/).slice(1);
-    let baseSha = remoteSha;
-    let targetSha = localSha;
+    const baseSha = remoteSha;
+    const targetSha = localSha;
     let candidateShas = [localSha];
     let mergeBranch = inferBranchName(cwd, defBranch, localSha);
     if (parents.length === 2) {
-      baseSha = parents[0];
-      targetSha = parents[1];
       candidateShas = [localSha, parents[1]];
       const msg = runGit(cwd, ['log', '-1', '--format=%s', localSha]).stdout.trim();
       mergeBranch = inferBranchName(cwd, defBranch, parents[1], msg) || mergeBranch;
     } else if (parents.length === 1 && isArchiveOnlyDescendant(cwd, parents[0], localSha)) {
-      // Allow tier2-ship's chore(openspec): archive commit atop an already-verified/signed merge or feature commit.
       const prevParents = runGit(cwd, ['rev-list', '--parents', '-n', '1', parents[0]]).stdout.trim().split(/\s+/).slice(1);
       if (prevParents.length === 2) {
-        baseSha = prevParents[0];
-        targetSha = prevParents[1];
         candidateShas = [localSha, parents[0], prevParents[1]];
         const msg = runGit(cwd, ['log', '-1', '--format=%s', parents[0]]).stdout.trim();
         mergeBranch = inferBranchName(cwd, defBranch, prevParents[1], msg) || mergeBranch;

@@ -766,4 +766,59 @@ test('P0/P1 closure: live risk-scan gate (merge + pre-push), shared activeWorktr
   const hookRes = ensureManagedGitHooks(unmanagedDir);
   assert.ok(hookRes.skipped.includes('pre-push:unmanaged'));
   assert.equal(fs.readFileSync(customHook, 'utf8'), '#!/bin/sh\nexit 0\n');
+
+  // 8. Finding 1 regression: pre-push scans FULL remoteSha..localSha (catches high-risk first-parent commit behind a low-risk merge)
+  const bareRemote = path.join(tmp, 'remote.git');
+  git(tmp, 'init', '--bare', '-q', '-b', 'main', bareRemote);
+  git(repo, 'remote', 'add', 'origin', bareRemote);
+  git(repo, 'push', '--no-verify', '-q', 'origin', 'main');
+  const remoteBaseSha = git(repo, 'rev-parse', 'main');
+  // Add high-risk first-parent commit directly on main (not in side branch)
+  write(repo, 'src/auth/direct.mjs', 'export const authenticate = () => false;\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'chore: direct auth on main');
+  // Merge a low-risk side branch on top (so ^1..^2 is low-risk, while remoteSha..localSha has auth!)
+  const sideWt = path.join(tmp, 'wt-side');
+  git(repo, 'worktree', 'add', '-q', '-b', 'fix/side-low', sideWt, remoteBaseSha);
+  write(sideWt, 'src/side.mjs', 'export const side = 2;\n');
+  git(sideWt, 'add', '.');
+  git(sideWt, 'commit', '-qm', 'fix: low risk side');
+  git(repo, 'merge', '--no-verify', '--no-ff', 'fix/side-low', '-m', "Merge branch 'fix/side-low'");
+  // Native git push (exercises installed pre-push hook!) must BLOCK due to first-parent auth change
+  const nativePush = spawnSync('git', ['-C', repo, 'push', 'origin', 'main'], { encoding: 'utf8' });
+  assert.notEqual(nativePush.status, 0);
+  assert.match(nativePush.stderr, /risk: auth/);
+
+  // 9. Finding 2 regression: newer shared bridge overrides stale tracked.activeWorktree (and recovers from deleted path)
+  const staleDir = path.join(tmp, 'wt-deleted-gone');
+  const olderWt = path.join(tmp, 'wt-older');
+  git(repo, 'worktree', 'add', '-q', '-b', 'feat/older', olderWt, remoteBaseSha);
+  const switchAgentId = 'agent-switch-wt';
+  store.upsertAgent({
+    agentId: switchAgentId, parentAgentId: null, workspaceId: 'ws-repo', cwd: repo,
+    repoRoot: fs.realpathSync(repo), wtRoot: fs.realpathSync(repo), branch: 'main',
+    role: 'shangshu', access: 'reader', isOrchestrator: true, providerPair: 'claude/flash',
+    title: 'main', sliceKey: null, activeWorktree: staleDir, activeWorktreeUpdatedAt: 1000,
+    startedAt: Date.now(), lastActivityAt: Date.now(), inTurn: false, stallHandled: false,
+  });
+  recordSessionActiveWorktree('sess-switch', featWt, switchAgentId);
+  const recovered = await auditMainSessionTurn({ id: switchAgentId, cwd: repo }, store.getAgent(switchAgentId), null, paseo, store);
+  assert.equal(recovered.audited, true);
+  assert.equal(store.getAgent(switchAgentId).activeWorktree, fs.realpathSync(featWt));
+  // Even when tracked.activeWorktree EXISTS, a newer shared bridge timestamp wins
+  store.touchAgent(switchAgentId, { activeWorktree: fs.realpathSync(olderWt), activeWorktreeUpdatedAt: 1000 });
+  recordSessionActiveWorktree('sess-switch', featWt, switchAgentId);
+  const switched = await auditMainSessionTurn({ id: switchAgentId, cwd: repo }, store.getAgent(switchAgentId), null, paseo, store);
+  assert.equal(switched.audited, true);
+  assert.equal(store.getAgent(switchAgentId).activeWorktree, fs.realpathSync(featWt));
+
+  // 10. Finding 3 regression: `git -C <linked-wt> commit` triggers [gate-radar] from primary cwd
+  const remGitC = evaluateInTurnReminders({
+    sessionId: 'sess-git-c',
+    toolName: 'Bash',
+    toolInput: { command: `git -C "${featWt}" commit -m "feat: auth via -C"` },
+    toolResponse: { stdout: `[feat/ux ${authSha.slice(0, 7)}] feat: auth via -C` },
+    cwd: repo,
+  });
+  assert.ok(remGitC.contexts.some((c) => /\[gate-radar\].*auth.*slice_review/.test(c)), remGitC.contexts.join('\n'));
 });

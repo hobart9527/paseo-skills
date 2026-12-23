@@ -373,9 +373,13 @@ export async function auditMainSessionTurn(
   paseo: PaseoApi,
   store: ControlStateStore,
 ): Promise<{ audited: boolean; continued: boolean; reason?: string }> {
-  const sharedWt = readSharedAgentActiveWorktree(agent.id);
-  const candidatePath = tracked?.activeWorktree || sharedWt || tracked?.wtRoot || agent.cwd;
-  const wt = candidatePath ? inspectWorktreeFast(candidatePath) : null;
+  const shared = readSharedAgentActiveWorktree(agent.id);
+  const trackedWt = tracked?.activeWorktree && fs.existsSync(tracked.activeWorktree) ? tracked.activeWorktree : null;
+  const trackedUpdatedAt = tracked?.activeWorktreeUpdatedAt ?? 0;
+  const useShared = Boolean(shared && (!trackedWt || shared.updatedAt > trackedUpdatedAt));
+  const selectedWtPath = useShared ? shared!.wtRoot : (trackedWt || tracked?.wtRoot || agent.cwd);
+  const selectedWtUpdatedAt = useShared ? shared!.updatedAt : trackedUpdatedAt;
+  const wt = selectedWtPath ? inspectWorktreeFast(selectedWtPath) : null;
   if (!wt || !wt.isLinked || !wt.branch || ["main", "master"].includes(wt.branch) || /^(?:slice|task)\//i.test(wt.branch)) {
     return { audited: false, continued: false };
   }
@@ -428,6 +432,7 @@ export async function auditMainSessionTurn(
 
   store.touchAgent(agent.id, {
     activeWorktree: wt.wtRoot,
+    ...(selectedWtUpdatedAt > 0 ? { activeWorktreeUpdatedAt: selectedWtUpdatedAt } : {}),
     lastTurnHead: headSha,
     ...(madeNewCommit ? { hasLocalEdits: true } : {}),
   });

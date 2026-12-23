@@ -44,6 +44,7 @@ export interface TrackedAgentRecord {
   sliceKey: string | null;
   writeScope?: string[];
   activeWorktree?: string | null;
+  activeWorktreeUpdatedAt?: number;
   lastTurnHead?: string | null;
   hasLocalEdits?: boolean;
   startedAt: number;
