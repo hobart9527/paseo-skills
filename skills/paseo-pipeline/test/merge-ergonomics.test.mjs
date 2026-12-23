@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { extractFailingTestNames } from '../lib/verify-runner.mjs';
 import { recordReview, findReviewSignoff, inspectCleanDriftMerge, isCleanDisjointDriftMerge } from '../lib/review-record.mjs';
 import { runTier2Verify } from '../tier2-verify.mjs';
@@ -247,4 +248,57 @@ test('recordReview exposes hardCapReached without magic numbers', (t) => {
   assert.equal(r2.converging, true);
   assert.equal(r3.hardCapReached, true);
   assert.equal(r3.budgetExhausted, true);
+});
+
+test('pre-push gate avoids receipt/scale deadlocks while keeping hard-risk and BLOCKED checks strict', (t) => {
+  const { repo } = initRepoWithWorktree(t, 'pipe-gate-deadlock-');
+  const gateScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'hooks', 'pre-merge-commit-gate.mjs');
+  const baseSha = git(repo, 'rev-parse', 'HEAD');
+
+  // 1) Pure scale-only commit (6 plain files, no hard risk) -> WARN and allow push
+  for (let i = 1; i <= 6; i += 1) {
+    fs.writeFileSync(path.join(repo, `src/scale${i}.js`), `export const s${i} = ${i};\n`);
+  }
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'chore: 6 plain helper files');
+  const scaleSha = git(repo, 'rev-parse', 'HEAD');
+  const scaleRes = spawnSync(process.execPath, [gateScript, '--hook=pre-push'], {
+    cwd: repo,
+    input: `refs/heads/main ${scaleSha} refs/heads/main ${baseSha}\n`,
+    encoding: 'utf8',
+  });
+  assert.equal(scaleRes.status, 0, scaleRes.stderr);
+  assert.match(scaleRes.stderr, /WARN.*scale-only/);
+
+  // 2) Unsigned high-risk auth commit -> still blocked
+  fs.mkdirSync(path.join(repo, 'src/auth'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'src/auth/check.js'), 'export const authorize = () => true;\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'feat(auth): add authorize');
+  const authSha = git(repo, 'rev-parse', 'HEAD');
+  const authBlocked = spawnSync(process.execPath, [gateScript, '--hook=pre-push'], {
+    cwd: repo,
+    input: `refs/heads/main ${authSha} refs/heads/main ${scaleSha}\n`,
+    encoding: 'utf8',
+  });
+  assert.equal(authBlocked.status, 1);
+  assert.match(authBlocked.stderr, /risk: auth/);
+
+  // 3) Signed-off high-risk commit WITHOUT paseo-tier2-verify.json -> allowed (Deadlock 1 fixed)
+  recordReview({ cwd: repo, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-gate', sha: authSha });
+  const authSigned = spawnSync(process.execPath, [gateScript, '--hook=pre-push'], {
+    cwd: repo,
+    input: `refs/heads/main ${authSha} refs/heads/main ${scaleSha}\n`,
+    encoding: 'utf8',
+  });
+  assert.equal(authSigned.status, 0, authSigned.stderr);
+
+  // 4) Subsequent BLOCKED verdict on the same branch -> blocked again
+  recordReview({ cwd: repo, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'anchasi-gate', sha: authSha });
+  const reBlocked = spawnSync(process.execPath, [gateScript, '--hook=pre-push'], {
+    cwd: repo,
+    input: `refs/heads/main ${authSha} refs/heads/main ${scaleSha}\n`,
+    encoding: 'utf8',
+  });
+  assert.equal(reBlocked.status, 1);
 });

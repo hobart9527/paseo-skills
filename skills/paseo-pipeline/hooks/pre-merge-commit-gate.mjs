@@ -10,9 +10,10 @@ import { runGit, gitDirOf, commonGitDir, defaultBranchOf, listWorktreesMaybe, di
 import { readJsonObject } from '../lib/hook-core.mjs';
 import { isDocPath, isTestPath } from '../lib/paths.mjs';
 import { scanRepo } from '../lib/risk-scan.mjs';
-import { isNonBehavioralReviewDescendant } from '../lib/review-record.mjs';
+import { isNonBehavioralReviewDescendant, isCleanDisjointDriftMerge } from '../lib/review-record.mjs';
 
 const ZERO_SHA_RE = /^0+$/;
+const SCALE_ONLY_TRIGGERS = new Set(['blast-radius', 'cross-scope', 'risk-light-cluster']);
 
 function readReviewSummary(commonDir, fallbackGitDir, mergeBranch) {
   const dirs = [...new Set([commonDir, fallbackGitDir].filter(Boolean))];
@@ -106,25 +107,47 @@ function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, 
 
   const cDir = commonGitDir(cwd) || gDir;
   const { activeBlocked, signedShas } = readReviewSummary(cDir, branchGitDir, mergeBranch || null);
-  const signedAtTip = [...signedShas].some((s) => matchesShaOrArchive(cwd, s, candidateShas) || candidateShas.some((cand) => isNonBehavioralReviewDescendant(cwd, s, cand)));
+  const signedAtTip = [...signedShas].some((s) =>
+    matchesShaOrArchive(cwd, s, candidateShas)
+    || candidateShas.some((cand) => isNonBehavioralReviewDescendant(cwd, s, cand) || isCleanDisjointDriftMerge(cwd, s, cand, { baseRef: baseSha }))
+  );
 
-  const reviewNeeded = liveRisk.reviewRequired || activeBlocked > 0;
-  const needsGate = binding?.mode === 'openspec' || reviewNeeded || srcCount > 5;
-  if (!needsGate) return 0;
+  const isPush = contextLabel === 'Push';
+  const hardRiskClasses = liveRisk.classes.filter((c) => !SCALE_ONLY_TRIGGERS.has(c));
+  const hasHardRisk = hardRiskClasses.length > 0 || liveRisk.testMutations.length > 0;
+  const reviewNeeded = isPush ? (hasHardRisk || activeBlocked > 0) : (liveRisk.reviewRequired || activeBlocked > 0);
+  const scaleOnly = !hasHardRisk && activeBlocked === 0 && binding?.mode !== 'openspec' && (liveRisk.reviewRequired || srcCount > 5);
 
   const verifyOk = Boolean(receipt && receipt.allVerifyPassed === true && matchesShaOrArchive(cwd, receipt.tip, candidateShas));
   // For pre-push after a verified tier2-ship archive commit, also accept matching receipt inside primary/branch gitDir
   const altReceipt = branchGitDir !== gDir ? readJsonObject(path.join(gDir, 'paseo-tier2-verify.json')) : null;
   const verifyOkFinal = verifyOk || Boolean(altReceipt && altReceipt.allVerifyPassed === true && matchesShaOrArchive(cwd, altReceipt.tip, candidateShas));
 
-  if (verifyOkFinal && (!reviewNeeded || signedAtTip)) return 0;
-
   const tipShort = targetSha.slice(0, 7);
   const riskNote = liveRisk.classes.length
     ? ` (risk: ${liveRisk.classes.join(',')}${liveRisk.testMutations.length && !liveRisk.classes.includes('oracle') ? '+oracle' : ''}, src=${srcCount})`
     : (srcCount > 5 ? ` (src=${srcCount})` : '');
+
+  if (isPush) {
+    // Deadlock 1: once independent review (or HUMAN_ACCEPT) is signed off with no active BLOCKED,
+    // pre-push does not demand a separate tier2-verify JSON receipt file.
+    if (signedAtTip && activeBlocked === 0) return 0;
+    // Deadlock 2: pure scale/scope triggers (blast-radius, cross-scope, >5 files) without hard risk
+    // warn instead of hard-blocking direct pushes to <default>.
+    if (scaleOnly) {
+      console.error(`[paseo-gate] WARN ${contextLabel} of ${mergeBranch || tipShort} into ${defBranch}${riskNote}: scale-only change with no hard risk surface; allowing push.`);
+      return 0;
+    }
+    if (!reviewNeeded && binding?.mode !== 'openspec') return 0;
+    if (verifyOkFinal && !reviewNeeded) return 0;
+  } else {
+    const needsGate = binding?.mode === 'openspec' || reviewNeeded || srcCount > 5;
+    if (!needsGate) return 0;
+    if (verifyOkFinal && (!reviewNeeded || signedAtTip)) return 0;
+  }
+
   const missing = [
-    ...(!verifyOkFinal ? [`tier2-verify PASS receipt at ${tipShort}`] : []),
+    ...(!verifyOkFinal && !(isPush && reviewNeeded && signedAtTip) ? [`tier2-verify PASS receipt at ${tipShort}`] : []),
     ...(reviewNeeded && !signedAtTip ? [`valid anchasi PASS / HUMAN_ACCEPT signoff at ${tipShort}`] : []),
   ].join(' and ');
 
