@@ -11,13 +11,14 @@ import { scanRepo } from '../lib/risk-scan.mjs';
 import { readReviewLedger } from '../lib/review-record.mjs';
 
 const [DEFAULT_MAX_BYTES, READ_DEFAULT_MAX_BYTES, MIN_MAX_BYTES, MAX_MAX_BYTES] = [8192, 49152, 2048, 65536];
-const [SPILL_TTL_MS, COMPACT_RESET_TOKENS, READ_REPEAT_WARN_COUNT, BASH_SEARCH_WARN_COUNT] = [86400_000, 70_000, 4, 6];
+const [SPILL_TTL_MS, COMPACT_RESET_TOKENS, READ_REPEAT_WARN_COUNT, BASH_SEARCH_WARN_COUNT, SESSION_HYGIENE_TOKENS] = [86400_000, 70_000, 4, 6, 220_000];
 const [DEFAULT_SOFT_STEP_BUDGET, DEFAULT_STRONG_STEP_BUDGET, DEFAULT_HARD_STEP_BUDGET] = [60, 90, 120];
 const SUPPORTED_TOOLS = new Set(['Bash', 'Read', 'Grep']);
 const BASH_READ_CMD_RE = /(?:^|[;&|(\s])(?:sed|cat|rg|grep|head|tail)\b/;
 const BASH_SEARCH_LEAD_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(?:rg|grep|find)\b/;
 const BASH_RAW_READ_LEAD_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(?:sed\s+-n|cat|head|tail)\b/;
 const BASH_GIT_COMMIT_RE = /(?:^|[;&|\n])\s*(?:[A-Za-z_]\w*=\S*\s+)*git\b[^\n;&|]*\bcommit\b/;
+const BASH_TIER2_SHIP_RE = /\btier2-ship\b/;
 const BASH_RAW_READ_WARN_EVERY = 10;
 const FAILURE_LINE_RE = /(?:✖|✗|FAIL\b|FAILED\b|ERROR\b|AssertionError|TypeError|ReferenceError|SyntaxError|Traceback|panic:|error TS\d+|BLOCK\b|npm ERR!|ELIFECYCLE|exit code [1-9])/i;
 const PASSING_NOISE_RE = /^\s*(?:✔|✓|PASS\b|ok \d+|--- PASS:)/;
@@ -57,20 +58,25 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
   const isBashSearch = Boolean(bashCmd) && bashCmd.split(/&&|;|\n/).some((s) => BASH_SEARCH_LEAD_RE.test(s.trim()));
   const isBashRawRead = Boolean(bashCmd) && bashCmd.split(/&&|;|\n/).some((s) => BASH_RAW_READ_LEAD_RE.test(s.trim()));
   const isGitCommit = Boolean(bashCmd) && BASH_GIT_COMMIT_RE.test(bashCmd);
+  const isTier2Ship = Boolean(bashCmd) && BASH_TIER2_SHIP_RE.test(bashCmd);
   const trackStep = typeof toolName === 'string' && Boolean(toolName.trim());
   const { tokens, model } = transcriptPath ? readLatestContextUsage(transcriptPath) : { tokens: null, model: null };
   const [warnTokens, stopTokens] = [resolveWatermark('PIPELINE_IN_TURN_WARN_TOKENS', model, 0.72), resolveWatermark('PIPELINE_IN_TURN_STOP_TOKENS', model, 0.88)];
-  if (!warnTokens && !stopTokens && !isRead && !isBashSearch && !isBashRawRead && !isGitCommit && !trackStep) return { contexts: [] };
-  if (!tokens && !isRead && !isBashSearch && !isBashRawRead && !isGitCommit && !trackStep) return { contexts: [] };
+  if (!warnTokens && !stopTokens && !isRead && !isBashSearch && !isBashRawRead && !isGitCommit && !isTier2Ship && !trackStep) return { contexts: [] };
+  if (!tokens && !isRead && !isBashSearch && !isBashRawRead && !isGitCommit && !isTier2Ship && !trackStep) return { contexts: [] };
 
   const file = stateFileFor(sessionId);
   const loaded = readJsonObject(file) || {};
   const prevTokens = typeof loaded.lastTokens === 'number' ? loaded.lastTokens : null;
   const compactDrop = Boolean(tokens) && (loaded.warnEmitted === true || loaded.stopEmitted === true || (prevTokens !== null && prevTokens >= COMPACT_RESET_TOKENS)) && (tokens < COMPACT_RESET_TOKENS || (prevTokens !== null && prevTokens - tokens >= 60_000));
+  const compactionCount = (Number(loaded.compactionCount) || 0) + (compactDrop ? 1 : 0);
   const state = compactDrop
     ? {
       warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, bashSearchCount: 0, bashSearchReminded: false,
       bashRawReadCount: 0, unboundRadarReminded: {}, gateRadarReminded: {},
+      compactionCount,
+      lastBranch: typeof loaded.lastBranch === 'string' ? loaded.lastBranch : '',
+      sessionHygieneReminded: loaded.sessionHygieneReminded === true,
       toolCallCount: Number(loaded.toolCallCount) || 0,
       budgetSoftReminded: loaded.budgetSoftReminded === true, budgetStrongReminded: loaded.budgetStrongReminded === true, budgetHardReminded: loaded.budgetHardReminded === true,
       lastTokens: tokens,
@@ -83,6 +89,9 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
       bashRawReadCount: Number(loaded.bashRawReadCount) || 0,
       unboundRadarReminded: loaded.unboundRadarReminded && typeof loaded.unboundRadarReminded === 'object' ? loaded.unboundRadarReminded : {},
       gateRadarReminded: loaded.gateRadarReminded && typeof loaded.gateRadarReminded === 'object' ? loaded.gateRadarReminded : {},
+      compactionCount,
+      lastBranch: typeof loaded.lastBranch === 'string' ? loaded.lastBranch : '',
+      sessionHygieneReminded: loaded.sessionHygieneReminded === true,
       toolCallCount: Number(loaded.toolCallCount) || 0, budgetSoftReminded: loaded.budgetSoftReminded === true, budgetStrongReminded: loaded.budgetStrongReminded === true, budgetHardReminded: loaded.budgetHardReminded === true,
       lastTokens: tokens || prevTokens,
     };
@@ -189,16 +198,32 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
                 if (!signed) {
                   state.gateRadarReminded[headSha] = true;
                   changed = true;
-                  const clsLabel = [...(scanned.classes || []), ...(scanned.testMutations?.length ? ['oracle'] : [])].join(',');
-                  contexts.push(`[gate-radar] 分支 ${branch} tip ${headSha.slice(0, 7)} 命中高风险 (${clsLabel || 'high-risk'}, ${srcFiles.length} src) 且未通过 anchasi 审查；合入前请调用 \`slice_review\`（切勿直接汇报就绪或裸 merge）。`);
-                  emitTelemetry({ event: 'gate_radar', verdict: 'review_required', branch, sha: headSha.slice(0, 12), classes: scanned.classes || [], sourceFiles: srcFiles.length, cwd: commitWt.wtRoot });
+                  const clsLabel = scanned.reviewTriggers?.length
+                    ? scanned.reviewTriggers.join(',')
+                    : [...(scanned.classes || []), ...(scanned.testMutations?.length ? ['oracle'] : [])].join(',');
+                  contexts.push(`[gate-radar] 分支 ${branch} tip ${headSha.slice(0, 7)} 命中审查触发 (${clsLabel || 'review-required'}, ${srcFiles.length} src) 且未通过 anchasi 审查；合入前请调用 \`slice_review\`（切勿直接汇报就绪或裸 merge）。`);
+                  emitTelemetry({ event: 'gate_radar', verdict: 'review_required', branch, sha: headSha.slice(0, 12), classes: scanned.classes || [], reviewTriggers: scanned.reviewTriggers || [], sourceFiles: srcFiles.length, cwd: commitWt.wtRoot });
                 }
               }
             } catch {}
           }
+          if (state.lastBranch !== branch) {
+            const branchSwitched = Boolean(state.lastBranch && !['main', 'master'].includes(branch));
+            state.lastBranch = branch;
+            changed = true;
+            if (!isWorkerScope && !state.sessionHygieneReminded && branchSwitched && ((tokens && tokens >= SESSION_HYGIENE_TOKENS) || state.compactionCount >= 1)) {
+              state.sessionHygieneReminded = true;
+              contexts.push(`[session-hygiene] 当前会话上下文已膨胀（~${k}K tokens，压缩 ${state.compactionCount} 次）且已切至新分支 ${branch}，建议新开会话开始下一项 Change，避免压缩忘规则与高额缓存重播。`);
+            }
+          }
         }
       }
     }
+  }
+  if (!isWorkerScope && !state.sessionHygieneReminded && ((tokens && tokens >= SESSION_HYGIENE_TOKENS) || state.compactionCount >= 1) && (isTier2Ship || (isGitCommit && state.compactionCount >= 1))) {
+    state.sessionHygieneReminded = true;
+    changed = true;
+    contexts.push(`[session-hygiene] 当前会话上下文已膨胀（~${k}K tokens，压缩 ${state.compactionCount} 次），本 Change 收口后建议新开会话做下一项，避免压缩忘规则与高额缓存重播。`);
   }
   if (changed) try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(state)); } catch {}
   return { contexts };

@@ -297,6 +297,34 @@ test('auto watermark resolves per-model autoCompactWindow and counts Write/Edit 
   assert.match(stopKimi?.additionalContext || '', /立即停止大范围读文件/);
 });
 
+test('session-hygiene emits one-shot non-blocking reminder after high tokens + tier2-ship or compaction drop', (t) => {
+  const { root, env, transcript } = setup(t);
+  const writeTokens = (tokens) => {
+    fs.writeFileSync(transcript, `${JSON.stringify({
+      type: 'assistant',
+      message: { model: 'flash', usage: { input_tokens: tokens, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } },
+    })}\n`);
+  };
+  const hyEnv = { ...env, PIPELINE_IN_TURN_WARN_TOKENS: '0', PIPELINE_IN_TURN_STOP_TOKENS: '0' };
+
+  // Below threshold -> silent
+  writeTokens(100000);
+  assert.equal(runHook({ tool_name: 'Bash', tool_input: { command: 'node pipeline-run.mjs tier2-ship main' }, tool_response: 'ok', session_id: 'hy-1', transcript_path: transcript, cwd: root }, hyEnv), null);
+
+  // >= 220K tokens + tier2-ship -> emits once, then stays silent
+  writeTokens(240000);
+  const first = runHook({ tool_name: 'Bash', tool_input: { command: 'node pipeline-run.mjs tier2-ship main --cleanup' }, tool_response: 'ok', session_id: 'hy-1', transcript_path: transcript, cwd: root }, hyEnv);
+  assert.match(first?.additionalContext || '', /\[session-hygiene\].*240K/);
+  assert.equal(runHook({ tool_name: 'Bash', tool_input: { command: 'node pipeline-run.mjs tier2-ship main --cleanup' }, tool_response: 'ok', session_id: 'hy-1', transcript_path: transcript, cwd: root }, hyEnv), null);
+
+  // Compaction drop (250K -> 40K) + git commit -> emits once
+  writeTokens(250000);
+  runHook({ tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: 'ok', session_id: 'hy-2', transcript_path: transcript, cwd: root }, hyEnv);
+  writeTokens(40000);
+  const afterCompact = runHook({ tool_name: 'Bash', tool_input: { command: 'git commit -m "chore: x"' }, tool_response: 'ok', session_id: 'hy-2', transcript_path: transcript, cwd: root }, hyEnv);
+  assert.match(afterCompact?.additionalContext || '', /\[session-hygiene\].*压缩 1 次/);
+});
+
 test('emitTelemetry writes compact JSONL records and respects PIPELINE_TELEMETRY=off', async (t) => {
   const { root } = setup(t);
   const { emitTelemetry } = await import('../lib/hook-core.mjs');

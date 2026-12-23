@@ -153,7 +153,9 @@ test('SCEN-SDD-03: Tier 2-Spec gate blocks silent bypass and honors contract-non
   assert.match(vGate.error, /bind-change --none/);
   const v2 = run(feat2, ['tier2-verify', 'main', '--verify', 'node --test test/a.test.mjs', '--contract-none', 'mechanical rename', '--json']);
   assert.equal(v2.status, 0, v2.stderr + v2.stdout);
-  assert.equal(JSON.parse(v2.stdout).verdict, 'PASS');
+  const v2Json = JSON.parse(v2.stdout);
+  assert.equal(v2Json.verdict, 'REVIEW_REQUIRED');
+  assert.ok(v2Json.risk?.reviewTriggers?.includes('blast-radius'));
 
   const featDocs = addWorktree(t, repo2, 'feat/docs-specs');
   write(featDocs, 'docs/specs/feature.md', '# Feature Spec\n');
@@ -665,5 +667,7 @@ test('SCEN-SDD-03 regression: dispatch-slice --contract-none persists none bindi
   git(slice.worktree, 'commit', '-qm', 'refactor: mechanical rename');
   const verify = run(slice.worktree, ['tier2-verify', 'feat/mech', '--verify', 'node --test test/a.test.mjs', '--json']);
   assert.equal(verify.status, 0, verify.stderr + verify.stdout);
-  assert.equal(JSON.parse(verify.stdout).verdict, 'PASS');
+  const verifyJson = JSON.parse(verify.stdout);
+  assert.equal(verifyJson.verdict, 'REVIEW_REQUIRED');
+  assert.ok(verifyJson.risk?.reviewTriggers?.includes('blast-radius'));
 });

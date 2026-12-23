@@ -98,7 +98,7 @@ function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, 
     const scanned = scanRepo({ cwd, base: baseSha, head: targetSha, trackedOnly: true });
     liveRisk = {
       reviewRequired: Boolean(scanned.reviewRequired),
-      classes: scanned.classes || [],
+      classes: scanned.reviewTriggers?.length ? scanned.reviewTriggers : (scanned.classes || []),
       testMutations: scanned.testMutations || [],
     };
   } catch {}
@@ -120,7 +120,7 @@ function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, 
 
   const tipShort = targetSha.slice(0, 7);
   const riskNote = liveRisk.classes.length
-    ? ` (risk: ${liveRisk.classes.join(',')}${liveRisk.testMutations.length ? '+oracle' : ''}, src=${srcCount})`
+    ? ` (risk: ${liveRisk.classes.join(',')}${liveRisk.testMutations.length && !liveRisk.classes.includes('oracle') ? '+oracle' : ''}, src=${srcCount})`
     : (srcCount > 5 ? ` (src=${srcCount})` : '');
   const missing = [
     ...(!verifyOkFinal ? [`tier2-verify PASS receipt at ${tipShort}`] : []),

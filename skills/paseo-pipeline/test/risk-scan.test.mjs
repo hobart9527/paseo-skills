@@ -482,3 +482,55 @@ test('Phase 3: risk-scan skips openspec-schema YAML & import type false positive
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('tri-trigger review policy: blast-radius (>=6), cross-scope (>=2), risk-light-cluster (>=4), and asset exclusion', () => {
+  // 5 behavioral files in 1 scope, no risk -> clean (reviewRequired=false)
+  const smallClean = scanChanges({
+    entries: ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts'].map((file) => ({ status: 'M', file })),
+  });
+  assert.equal(smallClean.reviewRequired, false);
+  assert.deepEqual(smallClean.reviewTriggers, []);
+
+  // 5 behavioral + 3 CSS/SVG assets -> still clean (assets excluded from blast-radius)
+  const withAssets = scanChanges({
+    entries: [
+      ...['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts'].map((file) => ({ status: 'M', file })),
+      { status: 'M', file: 'packages/web/src/styles/app.css' },
+      { status: 'M', file: 'packages/web/src/styles/theme.scss' },
+      { status: 'M', file: 'packages/web/src/assets/icon.svg' },
+    ],
+  });
+  assert.equal(withAssets.reviewRequired, false);
+  assert.deepEqual(withAssets.reviewTriggers, []);
+
+  // 6 behavioral files in 1 scope -> blast-radius triggers reviewRequired=true
+  const blast = scanChanges({
+    entries: ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts'].map((file) => ({ status: 'M', file })),
+  });
+  assert.equal(blast.reviewRequired, true);
+  assert.ok(blast.reviewTriggers.includes('blast-radius'));
+
+  // 2 behavioral files across 2 scopes (server <-> web) -> cross-scope triggers reviewRequired=true
+  const cross = scanChanges({
+    entries: [
+      { status: 'M', file: 'packages/server/src/handler.ts' },
+      { status: 'M', file: 'packages/web/src/view.tsx' },
+    ],
+  });
+  assert.equal(cross.reviewRequired, true);
+  assert.ok(cross.reviewTriggers.includes('cross-scope'));
+
+  // 4 behavioral files with risk-light advisory -> risk-light-cluster triggers reviewRequired=true
+  const lightCluster = scanChanges({
+    entries: [
+      { status: 'M', file: 'packages/web/src/invoice-parse.ts' },
+      { status: 'M', file: 'packages/web/src/a.ts' },
+      { status: 'M', file: 'packages/web/src/b.ts' },
+      { status: 'M', file: 'packages/web/src/c.ts' },
+    ],
+    diffText: 'diff --git a/packages/web/src/invoice-parse.ts b/packages/web/src/invoice-parse.ts\n--- a/packages/web/src/invoice-parse.ts\n+++ b/packages/web/src/invoice-parse.ts\n@@ -1 +1 @@\n-const x = 1;\n+const x = 2;',
+  });
+  assert.equal(lightCluster.reviewRequired, true);
+  assert.ok(lightCluster.reviewTriggers.includes('risk-light-cluster'));
+  assert.deepEqual(lightCluster.classes, []);
+});

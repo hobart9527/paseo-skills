@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runGit, repoTopLevel, resolveCommit, parseNameStatusZ } from './git.mjs';
 import { DEFAULT_LIMIT, EXEMPT, UNCOUNTED, FIXTURE_DIR, isTestPath, scopeKey } from './paths.mjs';
-import { normalizeRelPath } from './hook-core.mjs';
+import { normalizeRelPath, SHARED_POLICY } from './hook-core.mjs';
 import { loadHarnessConfig, matchHarnessRiskPaths } from './harness-config.mjs';
 
 export const RISK_CLASSES = ['auth', 'concurrency', 'persistence', 'money', 'external-write'];
+const NON_BEHAVIORAL_ASSET_RE = /\.(?:css|scss|sass|less|styl|svg|png|jpe?g|webp|gif|ico|woff2?|ttf|eot|otf)$/i;
 export { parseNameStatusZ };
 export const isTestFile = isTestPath;
 
@@ -76,7 +77,7 @@ export function parseUnifiedDiff(diffText) {
 export function scanChanges({ entries = [], diffText = '', untrackedContents = new Map(), harnessConfig = null } = {}) {
   const hunks = parseUnifiedDiff(diffText);
   const [hits, advisoryHits, testMutations, caveatRemovals, sourceFiles] = [[], [], [], [], []];
-  const [untrackedFiles, seenHits, seenHardFileClass, seenAdvisories] = [new Set(), new Set(), new Set(), new Set()];
+  const [untrackedFiles, seenHits, seenHardFileClass, seenAdvisories, passiveOnlyFiles] = [new Set(), new Set(), new Set(), new Set(), new Set()];
   const addUnique = (list, seen, obj, key) => { if (!seen.has(key)) { seen.add(key); list.push(obj); } };
   const recordHit = (cls, file, reason, untracked = false) => {
     seenHardFileClass.add(`${cls}:${file}`);
@@ -136,6 +137,7 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
     const nonBehavioralOnly = modNoHunk && nonEmpty.every((l) => STRICT_NON_BEHAVIORAL.test(l));
     const presentationOnly = !nonBehavioralOnly && modNoHunk && nonEmpty.length <= 20 && nonEmpty.every((l) => STRICT_NON_BEHAVIORAL.test(l) || SIMPLE_LOG_CALL.test(l) || PRESENTATION_PROP_LINE.test(l));
     const skipDomainPathOnly = UI_ONLY_PATH.test(file) || PASSIVE_DOMAIN_PATH.test(file);
+    if (PASSIVE_DOMAIN_PATH.test(file) && !hasHunkRuleMatch) passiveOnlyFiles.add(file);
 
     for (const [cls, pattern, reason] of HARD_PATH_RULES) {
       if ((skipDomainPathOnly && UI_PATH_RULE_SKIP.has(cls)) || !pattern.test(file)) continue;
@@ -156,13 +158,27 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
 
   const uniqueSources = [...new Set(sourceFiles)].sort();
   const scopes = [...new Set(uniqueSources.map(scopeKey))].sort();
+  const behavioralSources = uniqueSources.filter((f) => !NON_BEHAVIORAL_ASSET_RE.test(f));
+  const behavioralScopes = [...new Set(behavioralSources.filter((f) => !passiveOnlyFiles.has(f)).map(scopeKey))].sort();
   const classes = [...new Set(hits.map((h) => h.class))].sort();
   const advisoryClasses = [...new Set(advisoryHits.map((h) => h.class))].sort();
+
+  const reviewTriggers = [...classes];
+  if (testMutations.length > 0) reviewTriggers.push('oracle');
+  if (caveatRemovals.length > 0) reviewTriggers.push('caveat-removal');
+  const minSources = Number(SHARED_POLICY.reviewSourceThreshold) || 0;
+  const minCrossScope = Number(SHARED_POLICY.reviewCrossScopeMin) || 0;
+  const minLightRiskSources = Number(SHARED_POLICY.reviewLightRiskSourceMin) || 0;
+  if (minSources > 0 && behavioralSources.length >= minSources) reviewTriggers.push('blast-radius');
+  if (minCrossScope > 0 && behavioralScopes.length >= minCrossScope) reviewTriggers.push('cross-scope');
+  if (minLightRiskSources > 0 && advisoryClasses.length > 0 && behavioralSources.length >= minLightRiskSources) reviewTriggers.push('risk-light-cluster');
+
   return {
-    reviewRequired: classes.length > 0 || testMutations.length > 0 || caveatRemovals.length > 0,
+    reviewRequired: reviewTriggers.length > 0,
+    reviewTriggers,
     tierRequired: uniqueSources.length > DEFAULT_LIMIT || scopes.length >= 2 ? 2 : 1,
     classes, hits, advisoryClasses, advisoryHits, testMutations, caveatRemovals,
-    sourceFiles: uniqueSources, scopes, untrackedFiles: [...untrackedFiles].sort(),
+    sourceFiles: uniqueSources, behavioralSources, scopes, behavioralScopes, untrackedFiles: [...untrackedFiles].sort(),
     untrackedOnlyRisk: hits.length > 0 && hits.every((h) => h.untracked) && !testMutations.length && !caveatRemovals.length,
   };
 }

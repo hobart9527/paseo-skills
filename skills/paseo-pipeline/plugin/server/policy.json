@@ -7,6 +7,9 @@
   "reviewBudgetBlockedMax": 2,
   "maxAmendmentsBeforeSplit": 2,
   "autoContinueMaxDefault": 3,
+  "reviewSourceThreshold": 6,
+  "reviewCrossScopeMin": 2,
+  "reviewLightRiskSourceMin": 4,
   "telemetryMaxBytes": 5242880,
   "agentGuardsDir": "paseo-task-guards"
 }

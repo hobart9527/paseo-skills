@@ -35,6 +35,7 @@ export function runRiskScan(args = process.argv.slice(2), { quiet = false } = {}
         tip: tipSha,
         workingTree: Boolean(report.workingTree),
         reviewRequired: Boolean(report.reviewRequired),
+        reviewTriggers: report.reviewTriggers || [],
         classes: report.classes || [],
         testMutationsCount: (report.testMutations || []).length,
         caveatRemovalsCount: (report.caveatRemovals || []).length,
@@ -47,6 +48,7 @@ export function runRiskScan(args = process.argv.slice(2), { quiet = false } = {}
     verdict: report.reviewRequired ? 'review_required' : 'clean',
     ok: true,
     riskClasses: report.classes || [],
+    reviewTriggers: report.reviewTriggers || [],
     sourceFiles: (report.sourceFiles || []).length,
     cwd: report.repo || targetCwd,
   });
@@ -55,6 +57,7 @@ export function runRiskScan(args = process.argv.slice(2), { quiet = false } = {}
       console.log(`[risk-scan] ${report.base.slice(0, 7)}..${report.head ? report.head.slice(0, 7) : 'working-tree'}`);
       console.log(`tierRequired=${report.tierRequired} reviewRequired=${report.reviewRequired} sources=${report.sourceFiles.length} scopes=${report.scopes.length}`);
       if (report.classes.length) console.log(`classes: ${report.classes.join(', ')}`);
+      if (report.reviewTriggers?.length) console.log(`triggers: ${report.reviewTriggers.join(', ')}`);
       for (const h of report.hits) console.log(`RISK [${h.class}] ${h.untracked ? '(untracked) ' : ''}${h.file}: ${h.reason}`);
       for (const a of report.advisoryHits || []) console.log(`ADVISE [risk-light] [${a.class}] ${a.untracked ? '(untracked) ' : ''}${a.file}: ${a.reason}`);
       for (const m of report.testMutations) console.log(`ORACLE ${m.file}: ${m.reason}`);

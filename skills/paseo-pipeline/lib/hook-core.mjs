@@ -11,6 +11,9 @@ let POLICY = {
   maxConcurrentWritersDefault: 3,
   reviewBudgetBlockedMax: 2,
   maxAmendmentsBeforeSplit: 2,
+  reviewSourceThreshold: 6,
+  reviewCrossScopeMin: 2,
+  reviewLightRiskSourceMin: 4,
   telemetryMaxBytes: 5 * 1024 * 1024,
   agentGuardsDir: 'paseo-task-guards',
 };
