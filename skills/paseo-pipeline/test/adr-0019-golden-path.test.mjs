@@ -768,6 +768,12 @@ test('P0/P1 closure: live risk-scan gate (merge + pre-push), shared activeWorktr
   assert.ok(hookRes.skipped.includes('pre-push:unmanaged'));
   assert.equal(fs.readFileSync(customHook, 'utf8'), '#!/bin/sh\nexit 0\n');
 
+  // 7b. ensureManagedGitHooks prefers canonical primary script path (never a linked worktree)
+  const { resolveCanonicalGateScript } = await import('../lib/git.mjs');
+  const resolvedGate = resolveCanonicalGateScript();
+  assert.ok(resolvedGate && fs.existsSync(resolvedGate));
+  assert.ok(!resolvedGate.includes('-wt-'), `hook script must not point at linked worktree: ${resolvedGate}`);
+
   // 8. Finding 1 regression: pre-push scans FULL remoteSha..localSha (catches high-risk first-parent commit behind a low-risk merge)
   const bareRemote = path.join(tmp, 'remote.git');
   git(tmp, 'init', '--bare', '-q', '-b', 'main', bareRemote);

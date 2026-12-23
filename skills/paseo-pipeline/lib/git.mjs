@@ -232,6 +232,26 @@ export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targe
   return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: checked, overlaps, rwDependencies };
 }
 
+export function resolveCanonicalGateScript() {
+  const selfScript = path.resolve(new URL('../hooks/pre-merge-commit-gate.mjs', import.meta.url).pathname);
+  const candidates = [];
+  const envHome = String(process.env.PIPELINE_HOME || '').trim();
+  if (envHome) candidates.push(path.resolve(envHome, 'hooks', 'pre-merge-commit-gate.mjs'));
+  const selfWt = inspectWorktreeAt(selfScript);
+  if (selfWt?.isLinked) {
+    const primaryRoot = primaryRootFromGitDir(selfWt.gitDir);
+    if (primaryRoot) candidates.push(path.resolve(primaryRoot, 'skills', 'paseo-pipeline', 'hooks', 'pre-merge-commit-gate.mjs'));
+  }
+  candidates.push(selfScript);
+  for (const cand of candidates) {
+    if (!fs.existsSync(cand)) continue;
+    const wt = inspectWorktreeAt(cand);
+    if (wt?.isLinked && cand !== selfScript) continue;
+    if (!wt?.isLinked) return cand;
+  }
+  return fs.existsSync(selfScript) ? selfScript : null;
+}
+
 export function ensureManagedGitHooks(cwd) {
   try {
     if (['1', 'true', 'yes'].includes(String(process.env.PIPELINE_SKIP_GIT_HOOKS ?? '').trim().toLowerCase())) {
@@ -239,8 +259,9 @@ export function ensureManagedGitHooks(cwd) {
     }
     const cDir = commonGitDir(cwd);
     if (!cDir) return { ok: false, skipped: 'not-git', installed: [] };
-    const gateScript = path.resolve(new URL('../hooks/pre-merge-commit-gate.mjs', import.meta.url).pathname);
-    if (!fs.existsSync(gateScript)) return { ok: false, skipped: 'missing-gate-script', installed: [] };
+    const gateScript = resolveCanonicalGateScript();
+    if (!gateScript) return { ok: false, skipped: 'missing-gate-script', installed: [] };
+    const gateInLinkedWt = Boolean(inspectWorktreeAt(gateScript)?.isLinked);
     const hooksDir = path.join(cDir, 'hooks');
     fs.mkdirSync(hooksDir, { recursive: true });
     const installed = [];
@@ -255,6 +276,13 @@ export function ensureManagedGitHooks(cwd) {
           continue;
         }
         if (current === desired) continue;
+        if (gateInLinkedWt) {
+          const m = current.match(/exec node "([^"]+)"/);
+          if (m && fs.existsSync(m[1]) && !inspectWorktreeAt(m[1])?.isLinked) {
+            skipped.push(`${hookName}:keep-primary`);
+            continue;
+          }
+        }
       }
       fs.writeFileSync(dest, desired, { encoding: 'utf8', mode: 0o755 });
       try { fs.chmodSync(dest, 0o755); } catch {}
