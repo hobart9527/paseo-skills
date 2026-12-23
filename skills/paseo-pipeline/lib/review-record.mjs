@@ -3,13 +3,61 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { runGit, gitDirOf, commonGitDir, resolveCommit, diffNamesZ, repoTopLevel } from './git.mjs';
-import { withDirLock, emitTelemetry, isValidHumanAcceptReason, readTaskGuard, writeTaskGuard } from './hook-core.mjs';
+import { withDirLock, emitTelemetry, isValidHumanAcceptReason, readTaskGuard, writeTaskGuard, SHARED_POLICY } from './hook-core.mjs';
 import { scanRepo } from './risk-scan.mjs';
 export { isValidHumanAcceptReason };
 import { archiveLocalWorkspaceForPath } from './paseo.mjs';
 
 export const REVIEW_MODES = ['tier2', 'tier1'];
 export const REVIEW_VERDICTS = ['PASS', 'BLOCKED', 'INCOMPLETE', 'HUMAN_ACCEPT'];
+export const REVIEW_BUDGET_BLOCKED_MAX = Number(SHARED_POLICY.reviewBudgetBlockedMax) || 2;
+export const REVIEW_BUDGET_CONVERGED_HARD_CAP = Math.max(REVIEW_BUDGET_BLOCKED_MAX, Number(SHARED_POLICY.reviewBudgetConvergedHardCap) || 3);
+
+export function normalizeReviewCounts(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const parsePart = (v) => {
+    if (v === undefined || v === null || v === '') return 0;
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 0) return null;
+    return n;
+  };
+  if (raw.p0 === undefined && raw.p1 === undefined && raw.p2 === undefined) return null;
+  const [p0, p1, p2] = [parsePart(raw.p0), parsePart(raw.p1), parsePart(raw.p2)];
+  if (p0 === null || p1 === null || p2 === null) return null;
+  return { p0, p1, p2 };
+}
+
+export function isConvergingBlockedCounts(blockedCounts) {
+  if (!Array.isArray(blockedCounts) || blockedCounts.length !== REVIEW_BUDGET_BLOCKED_MAX) return false;
+  const [r1, r2] = blockedCounts;
+  if (!r1 || !r2) return false;
+  const b1 = r1.p0 + r1.p1;
+  const b2 = r2.p0 + r2.p1;
+  return r2.p0 === 0 && r2.p1 <= 1 && b2 < b1;
+}
+
+export function canAllowNextReviewRound(state, { sha = null, extraRound = false } = {}) {
+  const count = Number(state?.count) || 0;
+  const maxBase = REVIEW_BUDGET_BLOCKED_MAX;
+  const hardCap = REVIEW_BUDGET_CONVERGED_HARD_CAP;
+  const converging = Boolean(state?.converging);
+  const shas = state?.shas instanceof Set ? state.shas : new Set();
+  const normSha = sha ? String(sha).trim().toLowerCase() : '';
+  const distinctSha = Boolean(normSha && !shas.has(normSha));
+  if (count < maxBase) {
+    return { allowed: true, mode: 'base', effectiveMax: maxBase, converging };
+  }
+  if (count >= hardCap) {
+    return { allowed: false, mode: 'exhausted', effectiveMax: hardCap, converging: false };
+  }
+  if (count === maxBase && converging && distinctSha) {
+    return { allowed: true, mode: 'converged', effectiveMax: hardCap, converging: true };
+  }
+  if (count === maxBase && extraRound === true && distinctSha) {
+    return { allowed: true, mode: 'extra', effectiveMax: hardCap, converging };
+  }
+  return { allowed: false, mode: 'exhausted', effectiveMax: converging ? hardCap : maxBase, converging };
+}
 
 function appendLine(filePath, line) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -48,18 +96,30 @@ function activeBlockedState(entries, mode, branch) {
   const target = branch || 'detached';
   let blocked = 0;
   let shas = new Set();
+  let blockedCounts = [];
   for (const e of entries) {
     if (e.mode !== mode || (e.branch || 'detached') !== target) continue;
     const v = String(e.verdict || '').toUpperCase();
     if (v === 'PASS' || v === 'HUMAN_ACCEPT') {
       blocked = 0;
       shas = new Set();
+      blockedCounts = [];
     } else if (v === 'BLOCKED') {
       blocked += 1;
       if (e.sha) shas.add(String(e.sha).toLowerCase());
+      blockedCounts.push(normalizeReviewCounts(e.counts));
     }
   }
-  return { count: blocked, shas };
+  const converging = isConvergingBlockedCounts(blockedCounts);
+  const effectiveMax = converging ? REVIEW_BUDGET_CONVERGED_HARD_CAP : REVIEW_BUDGET_BLOCKED_MAX;
+  return { count: blocked, shas, blockedCounts, converging, effectiveMax };
+}
+
+export function activeBlockedStateInfo({ cwd = process.cwd(), mode = 'tier2', branch = null, gitDirs = null } = {}) {
+  const root = path.resolve(cwd);
+  const dirs = gitDirs || [commonGitDir(root), gitDirOf(root)];
+  const activeBranch = branch !== null ? branch : (runGit(root, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim() || null);
+  return activeBlockedState(readReviewLedger(dirs), String(mode || 'tier2').trim().toLowerCase(), activeBranch);
 }
 
 function countActiveBlocked(entries, mode, branch) {
@@ -94,14 +154,14 @@ export function prepareReviewSnapshot(source, sha, { extraRound = false } = {}) 
   if (!branch || !sha) throw new Error('Review snapshot requires a committed source branch');
   checkReviewTree(source, sha, branch);
   const state = activeBlockedState(readReviewLedger([commonGitDir(source), gitDirOf(source)]), 'tier2', branch);
-  let allowExtra = false;
-  if (state.count >= 2) {
-    allowExtra = extraRound === true && state.count === 2 && !state.shas.has(String(sha).toLowerCase());
-    if (!allowExtra) {
-      throw new Error(extraRound
+  const roundCheck = canAllowNextReviewRound(state, { sha, extraRound });
+  const allowExtra = roundCheck.mode === 'extra';
+  if (!roundCheck.allowed) {
+    throw new Error(state.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP
+      ? `Tier 2 review absolute hard cap (${REVIEW_BUDGET_CONVERGED_HARD_CAP} BLOCKED rounds) reached.`
+      : extraRound
         ? 'Extra review round requires exactly 2 prior BLOCKED verdicts and a new commit SHA distinct from prior BLOCKED commits.'
-        : 'Tier 2 review 1+1 budget exhausted');
-    }
+        : 'Tier 2 review budget exhausted (non-converging or P0 remaining after 2 BLOCKED rounds)');
   }
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'paseo-review-'));
   const add = runGit(source, ['worktree', 'add', '--quiet', '--detach', dir, sha]);
@@ -133,12 +193,16 @@ export function releaseReviewSnapshot(dir, { excludeAgentId = null } = {}) {
 }
 
 export function recordReview({
-  cwd = process.cwd(), mode = 'tier2', verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false, extraRound = false,
+  cwd = process.cwd(), mode = 'tier2', verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false, extraRound = false, counts = null,
 } = {}) {
   const rawMode = String(mode || '').trim().toLowerCase();
   const normVerdict = String(verdict || '').trim().toUpperCase();
   if (!REVIEW_MODES.includes(rawMode)) throw new Error(`--mode must be one of ${REVIEW_MODES.join(', ')}, got "${mode || ''}"`);
   if (!REVIEW_VERDICTS.includes(normVerdict)) throw new Error(`--verdict must be one of ${REVIEW_VERDICTS.join(', ')}, got "${verdict || ''}"`);
+  const normCounts = counts === null || counts === undefined ? null : normalizeReviewCounts(counts);
+  if (counts !== null && counts !== undefined && !normCounts) {
+    throw new Error('review --p0/--p1/--p2 counts must be non-negative integers');
+  }
   const cleanReason = reason ? String(reason).trim().replace(/\r?\n+/g, ' ') : '';
   if (normVerdict === 'HUMAN_ACCEPT' && !isValidHumanAcceptReason(cleanReason)) {
     throw new Error('HUMAN_ACCEPT requires explicit --reason (>=10 chars) quoting the user\'s explicit acceptance decision; bare "继续"/"ok" or empty reasons are forbidden.');
@@ -174,15 +238,19 @@ export function recordReview({
 
   const targets = [];
   let existingBlocked = 0;
+  let nextState = { count: 0, converging: false, effectiveMax: REVIEW_BUDGET_BLOCKED_MAX };
   const lockRes = withDirLock(path.join(ledgerDir, 'paseo-reviews.lock'), () => {
-    const blockedState = activeBlockedState(readReviewLedger([commonGitDir(root), gitDirOf(root)]), rawMode, branch);
+    const entries = readReviewLedger([commonGitDir(root), gitDirOf(root)]);
+    const blockedState = activeBlockedState(entries, rawMode, branch);
     existingBlocked = blockedState.count;
-    if (existingBlocked >= 2 && normVerdict !== 'HUMAN_ACCEPT') {
-      const canExtra = extraRound === true && existingBlocked === 2 && !blockedState.shas.has(fullSha.toLowerCase());
-      if (!canExtra) {
-        throw new Error(extraRound
-          ? `Extra review round requires exactly 2 prior BLOCKED verdicts and a new commit SHA distinct from prior BLOCKED commits (active BLOCKED=${existingBlocked} on ${branch || 'detached'}).`
-          : `${upper} review 1+1 budget (max 2 rounds) exhausted (${existingBlocked} prior BLOCKED rounds on ${branch || 'detached'}). Ask the user to choose: (A) explicit HUMAN_ACCEPT with --reason, (B) +1 extra review round on a new repair SHA (--extra-round), or (C) abort.`);
+    if (normVerdict !== 'HUMAN_ACCEPT') {
+      const roundCheck = canAllowNextReviewRound(blockedState, { sha: fullSha, extraRound });
+      if (!roundCheck.allowed) {
+        throw new Error(existingBlocked >= REVIEW_BUDGET_CONVERGED_HARD_CAP
+          ? `${upper} review hard cap (${REVIEW_BUDGET_CONVERGED_HARD_CAP} BLOCKED rounds) reached on ${branch || 'detached'}. Further automated/extra review rounds are forbidden; ask the user to choose: (A) explicit HUMAN_ACCEPT with --reason, or (B) abort/re-scope.`
+          : extraRound
+            ? `Extra review round requires exactly 2 prior BLOCKED verdicts and a new commit SHA distinct from prior BLOCKED commits (active BLOCKED=${existingBlocked} on ${branch || 'detached'}).`
+            : `${upper} review budget exhausted (${existingBlocked} prior BLOCKED rounds on ${branch || 'detached'}; not strictly converging to 0 P0 and <=1 P1). Ask the user to choose: (A) explicit HUMAN_ACCEPT with --reason, (B) +1 extra review round on a new repair SHA (--extra-round), or (C) abort.`);
       }
     }
     if (pinned) {
@@ -191,10 +259,13 @@ export function recordReview({
       if (branch !== guard.reviewBranch) throw new Error('Review branch changed');
     }
     const ledger = path.join(ledgerDir, 'paseo-reviews.jsonl');
-    appendLine(ledger, JSON.stringify({
+    const record = {
       ts: Date.now(), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
       ...(branch ? { branch } : {}), ...(cleanReason ? { reason: cleanReason.slice(0, 240) } : {}),
-    }));
+      ...(normCounts ? { counts: normCounts } : {}),
+    };
+    appendLine(ledger, JSON.stringify(record));
+    nextState = activeBlockedState([...entries, record], rawMode, branch);
     targets.push(ledger);
     if (resolvedChangeDir && writeReviewMd) {
       const reviewFile = path.join(resolvedChangeDir, 'review.md');
@@ -204,9 +275,15 @@ export function recordReview({
   });
   if (!lockRes.acquired) throw new Error('Could not acquire review ledger lock; retry.');
   const snapshotReleased = pinned && releaseReviewSnapshot(snapshot, { excludeAgentId: cleanReviewer || null });
-  const blockedRounds = existingBlocked + (normVerdict === 'BLOCKED' ? 1 : 0);
-  emitTelemetry({ event: 'review_verdict', tier: rawMode === 'tier1' ? '1' : '2', verdict: normVerdict.toLowerCase(), blockedRounds, cwd: root });
-  return { ok: true, ...(pinned ? { snapshotReleased } : {}), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha, ...(branch ? { branch } : {}), line, targets, blockedRounds, budgetExhausted: blockedRounds >= 2 };
+  const blockedRounds = normVerdict === 'PASS' || normVerdict === 'HUMAN_ACCEPT' ? 0 : nextState.count;
+  const budgetExhausted = normVerdict === 'BLOCKED'
+    && (nextState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP || (nextState.count >= REVIEW_BUDGET_BLOCKED_MAX && !nextState.converging));
+  emitTelemetry({ event: 'review_verdict', tier: rawMode === 'tier1' ? '1' : '2', verdict: normVerdict.toLowerCase(), blockedRounds, ...(normCounts ? { counts: normCounts } : {}), cwd: root });
+  return {
+    ok: true, ...(pinned ? { snapshotReleased } : {}), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
+    ...(branch ? { branch } : {}), ...(normCounts ? { counts: normCounts } : {}), line, targets,
+    blockedRounds, converging: nextState.converging, effectiveMaxRounds: nextState.effectiveMax, budgetExhausted,
+  };
 }
 
 const shaMatches = (a, b) => {

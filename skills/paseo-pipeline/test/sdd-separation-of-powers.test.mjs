@@ -139,6 +139,7 @@ function transpilePluginModules(t) {
     state: req(path.join(outDir, 'server', 'state.js')),
     guards: req(path.join(outDir, 'server', 'guards.js')),
     mergeTrain: req(path.join(outDir, 'server', 'merge-train.js')),
+    watchdog: req(path.join(outDir, 'server', 'watchdog.js')),
     tools: req(path.join(outDir, 'server', 'tools.js')),
   };
 }
@@ -666,7 +667,7 @@ test('SCEN-SOP-06: HUMAN_ACCEPT requires explicit non-vague reason (no bare 继�
   const tip3 = git(repo, 'rev-parse', 'HEAD');
   assert.throws(
     () => recordReview({ cwd: repo, mode: 'tier2', verdict: 'PASS', reviewer: 'a4', sha: tip3, extraRound: true }),
-    /exhausted|exactly 2/i,
+    /hard cap|exhausted|exactly 2/i,
   );
 
   // Explicit HUMAN_ACCEPT works directly from non-TTY chat/agent CLI when reason is explicit (>=10 chars, non-vague)
@@ -695,7 +696,7 @@ test('SCEN-SOP-06 admission: extraRound snapshot passes plugin checkAdmission an
   // Without extraRound snapshot guard, checkAdmission MUST reject reviewer on featWt
   assert.throws(
     () => guards.checkAdmission(featWt, { access: 'reviewer', isOrchestrator: false }, store),
-    /review_budget_exceeded|1\+1 budget/i,
+    /review_budget_exceeded|review budget exhausted/i,
   );
 
   // prepareReviewSnapshot with extraRound: true writes extraRound: true into snapshot guard
@@ -728,10 +729,10 @@ test('SCEN-SOP-06 admission: extraRound snapshot passes plugin checkAdmission an
   git(featWt, 'add', 'src/calc.mjs');
   git(featWt, 'commit', '-qm', 'fix: attempt 4');
   const tip3 = git(featWt, 'rev-parse', 'HEAD');
-  assert.throws(() => prepareReviewSnapshot(featWt, tip3, { extraRound: true }), /exactly 2|exhausted/i);
+  assert.throws(() => prepareReviewSnapshot(featWt, tip3, { extraRound: true }), /hard cap|exactly 2|exhausted/i);
   assert.throws(
     () => guards.checkAdmission(featWt, { access: 'reviewer', isOrchestrator: false }, store),
-    /1\+1 budget/i,
+    /hard cap|review_budget_exceeded|review budget exhausted/i,
   );
   // Hook on featWt without extraRound snapshot denies reviewer
   write(paseoHome, 'projects/workspaces.json', JSON.stringify([{ workspaceId: 'wks_feat', cwd: featWt, worktreeRoot: featWt }]));
@@ -779,4 +780,109 @@ test('SCEN-SOP-07: plugin slice_dispatch accepts role ceshi and wave_status expo
   const bound = cfg.readBoundChange(gitDirOf(featWt));
   assert.equal(bound.specFrozen, true);
   assert.deepEqual(bound.immutableTests, []);
+});
+
+test('severity-gated 2->3 hard cap: P2-only PASS, fail-safe escalation, convergence auto round 3, and absolute cap at 3', async (t) => {
+  const { parseReviewVerdict } = await import('../lib/paseo.mjs');
+  const { state, guards, watchdog } = transpilePluginModules(t);
+
+  // 1. Parser checks across JS (lib/paseo.mjs) and TS (plugin/server/watchdog.ts)
+  const p2OnlyText = [
+    'PASS',
+    "Advisory evidence for the human's merge decision, not an autonomous loop; an unresolved BLOCKED verdict requires explicit human acceptance or fix before merge.",
+    'Counts: P0=0 P1=0 P2=2',
+    'P2 Advisories (non-blocking): minor hint wording.',
+  ].join('\n');
+  for (const fn of [parseReviewVerdict, watchdog.parseReviewVerdictText]) {
+    const rPass = fn(p2OnlyText);
+    assert.equal(rPass.verdict, 'PASS');
+    assert.deepEqual(rPass.counts, { p0: 0, p1: 0, p2: 2 });
+
+    // Fail-safe: reviewer says PASS while declaring P1=1 -> escalated to BLOCKED
+    const rEsc = fn('PASS\nAdvisory...\nCounts: P0=0 P1=1 P2=0\n');
+    assert.equal(rEsc.verdict, 'BLOCKED');
+    assert.deepEqual(rEsc.counts, { p0: 0, p1: 1, p2: 0 });
+
+    // Fenced code blocks must not hijack Counts parsing
+    const rFence = fn('PASS\nAdvisory...\n```\nCounts: P0=9 P1=9 P2=9\n```\nCounts: P0=0 P1=0 P2=1\n');
+    assert.equal(rFence.verdict, 'PASS');
+    assert.deepEqual(rFence.counts, { p0: 0, p1: 0, p2: 1 });
+  }
+
+  // 2. Non-converging / P0 / P1>1 sequences MUST stop at 2 rounds
+  const { repo } = makeRepo(t);
+  const store = new state.ControlStateStore(path.join(path.dirname(repo), 'sev-state.json'));
+
+  const makeBranch = (name) => {
+    const wt = addFeatureWorktree(repo, name);
+    const s1 = git(wt, 'rev-parse', 'HEAD');
+    const advance = (tag) => {
+      write(wt, 'src/calc.mjs', `export const v = '${name}-${tag}';\n`);
+      git(wt, 'add', '.'); git(wt, 'commit', '-qm', `fix ${tag}`);
+      return git(wt, 'rev-parse', 'HEAD');
+    };
+    return { wt, s1, advance };
+  };
+
+  for (const [slug, c1, c2] of [
+    ['feat/non-conv', { p0: 0, p1: 2, p2: 0 }, { p0: 0, p1: 2, p2: 0 }],
+    ['feat/p0-left', { p0: 0, p1: 2, p2: 0 }, { p0: 1, p1: 0, p2: 0 }],
+    ['feat/p1-gt1', { p0: 0, p1: 3, p2: 0 }, { p0: 0, p1: 2, p2: 0 }],
+  ]) {
+    const b = makeBranch(slug);
+    assert.equal(recordReview({ cwd: b.wt, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a1', sha: b.s1, counts: c1 }).budgetExhausted, false);
+    const s2 = b.advance('2');
+    const r2 = recordReview({ cwd: b.wt, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a2', sha: s2, counts: c2 });
+    assert.equal(r2.budgetExhausted, true, `${slug} must exhaust at round 2`);
+    assert.equal(r2.converging, false, `${slug} must not be converging`);
+    const s3 = b.advance('3');
+    assert.throws(() => prepareReviewSnapshot(b.wt, s3), /budget exhausted/i);
+  }
+
+  // 3. Converging sequence (0 P0, P1 2->1) unlocks auto round 3 on NEW SHA across CLI, plugin, and hook
+  const conv = makeBranch('feat/converging-pass');
+  assert.equal(recordReview({ cwd: conv.wt, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a1', sha: conv.s1, counts: { p0: 0, p1: 2, p2: 1 } }).budgetExhausted, false);
+  const convS2 = conv.advance('2');
+  const convR2 = recordReview({ cwd: conv.wt, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a2', sha: convS2, counts: { p0: 0, p1: 1, p2: 0 } });
+  assert.equal(convR2.converging, true);
+  assert.equal(convR2.effectiveMaxRounds, 3);
+  assert.equal(convR2.budgetExhausted, false);
+
+  // Same SHA cannot reuse round 3
+  assert.throws(() => prepareReviewSnapshot(conv.wt, convS2), /budget exhausted/i);
+
+  // New SHA auto-allows round 3 without extraRound flag
+  const convS3 = conv.advance('3');
+  const snap3 = prepareReviewSnapshot(conv.wt, convS3);
+  t.after(() => { try { releaseReviewSnapshot(snap3); } catch {} });
+  assert.equal(readTaskGuard(gitDirOf(snap3))?.extraRound, undefined, 'auto converged round 3 must not need manual extraRound flag');
+  assert.doesNotThrow(() => guards.checkAdmission(snap3, { access: 'reviewer', isOrchestrator: false }, store));
+
+  const paseoHome = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-conv-home-'));
+  t.after(() => fs.rmSync(paseoHome, { recursive: true, force: true }));
+  write(paseoHome, 'projects/workspaces.json', JSON.stringify([{ workspaceId: 'wks_conv', cwd: snap3, worktreeRoot: snap3 }]));
+  write(paseoHome, 'config.json', JSON.stringify({ daemon: { agentProfiles: [{ id: 'agent_profile_anchasi', name: '审查（按察司）', provider: 'codex', model: 'gpt', modeId: 'full-access' }] } }));
+  const hookAllow = runHook({
+    tool_name: 'mcp__paseo__create_agent',
+    cwd: conv.wt,
+    tool_input: { provider: 'anchasi', title: '[Review] converged round 3', initialPrompt: 'review', workspaceId: 'wks_conv' },
+  }, { PASEO_HOME: paseoHome });
+  assert.notEqual(hookAllow.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // Round 3 PASS resets active blocked count
+  const convPass = recordReview({ cwd: snap3, mode: 'tier2', verdict: 'PASS', reviewer: 'a3', sha: convS3, counts: { p0: 0, p1: 0, p2: 1 } });
+  assert.equal(convPass.blockedRounds, 0);
+  assert.equal(convPass.budgetExhausted, false);
+
+  // 4. Hard cap at 3: if converged round 3 is still BLOCKED, round 4 is forbidden even with extraRound: true
+  const cap = makeBranch('feat/hard-cap-3');
+  recordReview({ cwd: cap.wt, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a1', sha: cap.s1, counts: { p0: 0, p1: 2, p2: 0 } });
+  const capS2 = cap.advance('2');
+  recordReview({ cwd: cap.wt, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a2', sha: capS2, counts: { p0: 0, p1: 1, p2: 0 } });
+  const capS3 = cap.advance('3');
+  const capR3 = recordReview({ cwd: cap.wt, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'a3', sha: capS3, counts: { p0: 0, p1: 1, p2: 0 } });
+  assert.equal(capR3.budgetExhausted, true);
+  const capS4 = cap.advance('4');
+  assert.throws(() => prepareReviewSnapshot(cap.wt, capS4, { extraRound: true }), /hard cap/i);
+  assert.throws(() => recordReview({ cwd: cap.wt, mode: 'tier2', verdict: 'PASS', reviewer: 'a4', sha: capS4, extraRound: true }), /hard cap/i);
 });

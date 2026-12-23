@@ -4,7 +4,9 @@ import path from "node:path";
 import { defineAgentTool, execCommand, type AgentToolDefinition, type PluginHookAgent } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  REVIEW_BUDGET_CONVERGED_HARD_CAP,
   TASK_BRANCH_RE,
+  canAllowNextReviewRound,
   countActiveBlockedReviews,
   getActiveBlockedReviewState,
   emitTelemetry,
@@ -958,14 +960,17 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
 
       const blockedState = getActiveBlockedReviewState({ ...sourceWt, branch: branchName }, "tier2");
       const blockedRounds = blockedState.count;
-      const allowExtra = input.extraRound === true && blockedRounds === 2 && !blockedState.shas.has(tip.toLowerCase());
-      if (blockedRounds >= 2 && !allowExtra) {
+      const roundCheck = canAllowNextReviewRound(blockedState, { sha: tip, extraRound: input.extraRound === true });
+      const allowExtra = roundCheck.mode === "extra";
+      if (!roundCheck.allowed) {
         return {
           isError: true,
-          text: input.extraRound === true
-            ? `Cannot run extra review round on \`${branchName}\` @ \`${tip.slice(0, 7)}\`: requires exactly 2 prior BLOCKED verdicts and a new commit SHA distinct from prior BLOCKED commits (active BLOCKED=${blockedRounds}). Ask the user to choose Accept (HUMAN_ACCEPT with explicit --reason) or Abort.`
-            : `Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on \`${branchName}\` (${blockedRounds} recorded BLOCKED verdicts). Ask the user to choose: (A) Accept & merge (explicit HUMAN_ACCEPT with --reason quoting user approval), (B) +1 extra review round on a new repair SHA (extraRound: true), or (C) Abort.`,
-          structuredContent: { ok: false, stage: "review-budget", branch: branchName, blockedRounds },
+          text: blockedRounds >= REVIEW_BUDGET_CONVERGED_HARD_CAP
+            ? `Tier 2 review hard cap (${REVIEW_BUDGET_CONVERGED_HARD_CAP} BLOCKED rounds) reached on \`${branchName}\` (${blockedRounds} recorded BLOCKED verdicts). Ask the user to choose Accept (HUMAN_ACCEPT with explicit --reason) or Abort/re-scope.`
+            : input.extraRound === true
+              ? `Cannot run extra review round on \`${branchName}\` @ \`${tip.slice(0, 7)}\`: requires exactly 2 prior BLOCKED verdicts and a new commit SHA distinct from prior BLOCKED commits (active BLOCKED=${blockedRounds}). Ask the user to choose Accept (HUMAN_ACCEPT with explicit --reason) or Abort.`
+              : `Tier 2 review budget exhausted on \`${branchName}\` (${blockedRounds} recorded BLOCKED verdicts; not strictly converging to 0 P0 and <=1 P1). Ask the user to choose: (A) Accept & merge (explicit HUMAN_ACCEPT with --reason quoting user approval), (B) +1 extra review round on a new repair SHA (extraRound: true), or (C) Abort.`,
+          structuredContent: { ok: false, stage: "review-budget", branch: branchName, blockedRounds, converging: blockedState.converging, effectiveMax: blockedState.effectiveMax },
         };
       }
 

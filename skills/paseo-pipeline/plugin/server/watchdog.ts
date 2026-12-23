@@ -145,28 +145,54 @@ const FIRST_LINE_VERDICT_RE =
   /^(?:[-*#>]+\s*)?(?:\*{0,2})(?:(?:VERDICT|RESULT|Decision)\s*:?\s*)?\*{0,2}\s*\b(PASS|BLOCKED|INCOMPLETE)\b\*{0,2}(?:\s*[-—:]\s*(.+))?$/i;
 const EXPLICIT_VERDICT_LINE_RE =
   /^(?:[-*#>]+\s*)?(?:\*{0,2})(?:VERDICT|RESULT|Decision)\s*:\s*\*{0,2}\s*\b(PASS|BLOCKED|INCOMPLETE)\b\*{0,2}(?:\s*[-—:]\s*(.+))?$/i;
+const REVIEW_COUNTS_RE = /\bP0\s*=\s*(\d+)\b[\s,;]+P1\s*=\s*(\d+)\b(?:[\s,;]+P2\s*=\s*(\d+)\b)?/i;
 
-export function parseReviewVerdictText(text: string): { verdict: "PASS" | "BLOCKED" | "INCOMPLETE" | null; reason: string } {
+function parseReviewCountsText(text: string): { p0: number; p1: number; p2: number } | null {
+  const m = REVIEW_COUNTS_RE.exec(text);
+  if (!m) return null;
+  return { p0: Number(m[1]), p1: Number(m[2]), p2: m[3] !== undefined ? Number(m[3]) : 0 };
+}
+
+export function parseReviewVerdictText(text: string): {
+  verdict: "PASS" | "BLOCKED" | "INCOMPLETE" | null;
+  reason: string;
+  counts?: { p0: number; p1: number; p2: number } | null;
+} {
   const raw = String(text || "").trim();
-  if (!raw) return { verdict: null, reason: "empty reviewer output" };
+  if (!raw) return { verdict: null, reason: "empty reviewer output", counts: null };
   try {
-    const j = JSON.parse(raw) as { verdict?: unknown; reason?: unknown };
+    const j = JSON.parse(raw) as { verdict?: unknown; reason?: unknown; counts?: { p0?: unknown; p1?: unknown; p2?: unknown } };
     if (j && typeof j.verdict === "string") {
       const v = j.verdict.trim().toUpperCase();
       if (v === "PASS" || v === "BLOCKED" || v === "INCOMPLETE") {
-        return { verdict: v, reason: typeof j.reason === "string" ? j.reason.trim() : "" };
+        const c = j.counts && typeof j.counts === "object"
+          ? { p0: Number(j.counts.p0) || 0, p1: Number(j.counts.p1) || 0, p2: Number(j.counts.p2) || 0 }
+          : null;
+        if (v === "PASS" && c && (c.p0 > 0 || c.p1 > 0)) {
+          return {
+            verdict: "BLOCKED",
+            reason: typeof j.reason === "string" && j.reason.trim() ? j.reason.trim() : `escalated from PASS due to P0=${c.p0} P1=${c.p1}`,
+            counts: c,
+          };
+        }
+        return { verdict: v, reason: typeof j.reason === "string" ? j.reason.trim() : "", counts: c };
       }
     }
   } catch {}
   const stripped = stripFencedCodeBlocks(raw);
   const lines = stripped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (!lines.length) return { verdict: null, reason: "empty reviewer output" };
+  if (!lines.length) return { verdict: null, reason: "empty reviewer output", counts: null };
+  const counts = parseReviewCountsText(stripped);
+  const finalize = (verdict: "PASS" | "BLOCKED" | "INCOMPLETE", reason: string) =>
+    verdict === "PASS" && counts && (counts.p0 > 0 || counts.p1 > 0)
+      ? { verdict: "BLOCKED" as const, reason: reason || `escalated from PASS due to P0=${counts.p0} P1=${counts.p1}`, counts }
+      : { verdict, reason, counts };
   const firstMatch = FIRST_LINE_VERDICT_RE.exec(lines[0]);
   if (firstMatch) {
-    return {
-      verdict: firstMatch[1].toUpperCase() as "PASS" | "BLOCKED" | "INCOMPLETE",
-      reason: (firstMatch[2] || "").trim(),
-    };
+    return finalize(
+      firstMatch[1].toUpperCase() as "PASS" | "BLOCKED" | "INCOMPLETE",
+      (firstMatch[2] || "").trim(),
+    );
   }
   let firstBlocked: { verdict: "BLOCKED"; reason: string } | null = null;
   let firstIncomplete: { verdict: "INCOMPLETE"; reason: string } | null = null;
@@ -180,10 +206,10 @@ export function parseReviewVerdictText(text: string): { verdict: "PASS" | "BLOCK
     else if (v === "INCOMPLETE" && !firstIncomplete) firstIncomplete = { verdict: v, reason };
     else if (v === "PASS" && !firstPass) firstPass = { verdict: v, reason };
   }
-  if (firstBlocked) return firstBlocked;
-  if (firstIncomplete) return firstIncomplete;
-  if (firstPass) return firstPass;
-  return { verdict: null, reason: lines.slice(-3).join(" ").slice(0, 200) };
+  if (firstBlocked) return finalize(firstBlocked.verdict, firstBlocked.reason);
+  if (firstIncomplete) return finalize(firstIncomplete.verdict, firstIncomplete.reason);
+  if (firstPass) return finalize(firstPass.verdict, firstPass.reason);
+  return { verdict: null, reason: lines.slice(-3).join(" ").slice(0, 200), counts };
 }
 
 async function handleReviewTurnCompleted(
@@ -208,6 +234,9 @@ async function handleReviewTurnCompleted(
     "--reviewer", agent.id,
     "--verdict", verdict,
   ];
+  if (parsed.counts) {
+    args.push("--p0", String(parsed.counts.p0), "--p1", String(parsed.counts.p1), "--p2", String(parsed.counts.p2));
+  }
   if (reason) args.push("--reason", reason);
   if (review.extraRound === true) args.push("--extra-round");
   if (review.change && fs.existsSync(path.join(review.sourceWorktree, "openspec", "changes", review.change))) {
@@ -230,15 +259,18 @@ async function handleReviewTurnCompleted(
 
   store.updateReview(review.key, { status: "completed", verdict });
   const released = recRes.data?.snapshotReleased === true ? " (snapshot released)" : "";
+  const countsLabel = parsed.counts ? ` [P0=${parsed.counts.p0} P1=${parsed.counts.p1} P2=${parsed.counts.p2}]` : "";
   const budgetNote = recRes.data?.budgetExhausted === true && verdict === "BLOCKED"
-    ? " TIER2 1+1 budget exhausted; escalate unresolved items verbatim to human for HUMAN_ACCEPT."
-    : "";
+    ? " TIER2 review budget exhausted; escalate unresolved items verbatim to human for HUMAN_ACCEPT or abort."
+    : verdict === "BLOCKED" && recRes.data?.converging === true
+      ? " Converging (0 P0, <=1 P1); 1 final auto-recheck round allowed on a new SHA (hard cap 3)."
+      : "";
 
   if (verdict === "PASS") {
     await notifyParentQueued(
       paseo,
       parentId,
-      `[pipeline-control] Async review PASS for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)})${released}.`,
+      `[pipeline-control] Async review PASS for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`${countsLabel} (reviewer ${agent.id.slice(0, 8)})${released}.`,
     );
   } else if (verdict === "BLOCKED") {
     const excerpt = (text || reason).trim().slice(0, 400);
@@ -247,7 +279,7 @@ async function handleReviewTurnCompleted(
     await notifyParentQueued(
       paseo,
       parentId,
-      `[pipeline-control] Async review BLOCKED for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)})${released}.${budgetNote}\nFindings excerpt:\n${excerpt}\nRepair brief: \`${repairCmd}\``,
+      `[pipeline-control] Async review BLOCKED for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`${countsLabel} (reviewer ${agent.id.slice(0, 8)})${released}.${budgetNote}\nFindings excerpt:\n${excerpt}\nRepair brief: \`${repairCmd}\``,
     );
   } else {
     await notifyParentQueued(

@@ -6,6 +6,11 @@ import sharedPolicy from "./policy.json";
 
 export const SHARED_POLICY = sharedPolicy;
 export const AGENT_GUARDS_DIR = sharedPolicy.agentGuardsDir || "paseo-task-guards";
+export const REVIEW_BUDGET_BLOCKED_MAX = Number(sharedPolicy.reviewBudgetBlockedMax) || 2;
+export const REVIEW_BUDGET_CONVERGED_HARD_CAP = Math.max(
+  REVIEW_BUDGET_BLOCKED_MAX,
+  Number((sharedPolicy as { reviewBudgetConvergedHardCap?: number }).reviewBudgetConvergedHardCap) || 3,
+);
 
 export class PolicyError extends Error {
   readonly code: string;
@@ -537,10 +542,72 @@ export function readBoundChange(gitDir: string | null | undefined): {
   return null;
 }
 
-export function getActiveBlockedReviewState(wt: WorktreeInspection, mode = "tier2"): { count: number; shas: Set<string> } {
+export interface ReviewCounts {
+  p0: number;
+  p1: number;
+  p2: number;
+}
+
+export interface ActiveBlockedReviewState {
+  count: number;
+  shas: Set<string>;
+  blockedCounts: Array<ReviewCounts | null>;
+  converging: boolean;
+  effectiveMax: number;
+}
+
+export function normalizeReviewCounts(raw: unknown): ReviewCounts | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as { p0?: unknown; p1?: unknown; p2?: unknown };
+  if (obj.p0 === undefined && obj.p1 === undefined && obj.p2 === undefined) return null;
+  const parsePart = (v: unknown): number | null => {
+    if (v === undefined || v === null || v === "") return 0;
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 0 ? n : null;
+  };
+  const p0 = parsePart(obj.p0);
+  const p1 = parsePart(obj.p1);
+  const p2 = parsePart(obj.p2);
+  return p0 === null || p1 === null || p2 === null ? null : { p0, p1, p2 };
+}
+
+export function isConvergingBlockedCounts(blockedCounts: Array<ReviewCounts | null>): boolean {
+  if (blockedCounts.length !== REVIEW_BUDGET_BLOCKED_MAX) return false;
+  const [r1, r2] = blockedCounts;
+  if (!r1 || !r2) return false;
+  return r2.p0 === 0 && r2.p1 <= 1 && r2.p0 + r2.p1 < r1.p0 + r1.p1;
+}
+
+export function canAllowNextReviewRound(
+  state: ActiveBlockedReviewState,
+  opts: { sha?: string | null; extraRound?: boolean } = {},
+): { allowed: boolean; mode: "base" | "converged" | "extra" | "exhausted"; effectiveMax: number; converging: boolean } {
+  const normSha = opts.sha ? opts.sha.trim().toLowerCase() : "";
+  const distinctSha = Boolean(normSha && !state.shas.has(normSha));
+  if (state.count < REVIEW_BUDGET_BLOCKED_MAX) {
+    return { allowed: true, mode: "base", effectiveMax: REVIEW_BUDGET_BLOCKED_MAX, converging: state.converging };
+  }
+  if (state.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP) {
+    return { allowed: false, mode: "exhausted", effectiveMax: REVIEW_BUDGET_CONVERGED_HARD_CAP, converging: false };
+  }
+  if (state.count === REVIEW_BUDGET_BLOCKED_MAX && state.converging && distinctSha) {
+    return { allowed: true, mode: "converged", effectiveMax: REVIEW_BUDGET_CONVERGED_HARD_CAP, converging: true };
+  }
+  if (state.count === REVIEW_BUDGET_BLOCKED_MAX && opts.extraRound === true && distinctSha) {
+    return { allowed: true, mode: "extra", effectiveMax: REVIEW_BUDGET_CONVERGED_HARD_CAP, converging: state.converging };
+  }
+  return {
+    allowed: false,
+    mode: "exhausted",
+    effectiveMax: state.converging ? REVIEW_BUDGET_CONVERGED_HARD_CAP : REVIEW_BUDGET_BLOCKED_MAX,
+    converging: state.converging,
+  };
+}
+
+export function getActiveBlockedReviewState(wt: WorktreeInspection, mode = "tier2"): ActiveBlockedReviewState {
   const dirs = [...new Set([wt.commonDir, wt.gitDir].filter(Boolean))];
   const seen = new Set<string>();
-  const rows: Array<{ ts: number; verdict: string; sha: string }> = [];
+  const rows: Array<{ ts: number; verdict: string; sha: string; counts: ReviewCounts | null }> = [];
   const targetBranch = wt.branch || "detached";
   for (const d of dirs) {
     const file = path.join(d, "paseo-reviews.jsonl");
@@ -549,29 +616,39 @@ export function getActiveBlockedReviewState(wt: WorktreeInspection, mode = "tier
     try { raw = fs.readFileSync(file, "utf8"); } catch { continue; }
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
-      let rec: { mode?: string; branch?: string; verdict?: string; sha?: string; reviewer?: string; ts?: number };
+      let rec: { mode?: string; branch?: string; verdict?: string; sha?: string; reviewer?: string; ts?: number; counts?: unknown };
       try { rec = JSON.parse(line); } catch { continue; }
       if (rec.mode !== mode) continue;
       if ((rec.branch || "detached") !== targetBranch) continue;
       const key = `${rec.ts || 0}:${rec.verdict}:${rec.sha || ""}:${rec.reviewer || ""}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      rows.push({ ts: Number(rec.ts) || 0, verdict: String(rec.verdict || "").toUpperCase(), sha: String(rec.sha || "").toLowerCase() });
+      rows.push({
+        ts: Number(rec.ts) || 0,
+        verdict: String(rec.verdict || "").toUpperCase(),
+        sha: String(rec.sha || "").toLowerCase(),
+        counts: normalizeReviewCounts(rec.counts),
+      });
     }
   }
   rows.sort((a, b) => a.ts - b.ts);
   let blocked = 0;
   let shas = new Set<string>();
+  let blockedCounts: Array<ReviewCounts | null> = [];
   for (const r of rows) {
     if (r.verdict === "PASS" || r.verdict === "HUMAN_ACCEPT") {
       blocked = 0;
       shas = new Set<string>();
+      blockedCounts = [];
     } else if (r.verdict === "BLOCKED") {
       blocked += 1;
       if (r.sha) shas.add(r.sha);
+      blockedCounts.push(r.counts);
     }
   }
-  return { count: blocked, shas };
+  const converging = isConvergingBlockedCounts(blockedCounts);
+  const effectiveMax = converging ? REVIEW_BUDGET_CONVERGED_HARD_CAP : REVIEW_BUDGET_BLOCKED_MAX;
+  return { count: blocked, shas, blockedCounts, converging, effectiveMax };
 }
 
 export function countActiveBlockedReviews(wt: WorktreeInspection, mode = "tier2"): number {

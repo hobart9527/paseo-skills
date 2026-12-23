@@ -8,10 +8,12 @@ import {
   ORCHESTRATOR_TITLE_RE,
   PolicyError,
   READ_ONLY_TITLE_RE,
+  REVIEW_BUDGET_CONVERGED_HARD_CAP,
   REVIEW_TITLE_RE,
   ROLE_META,
   TASK_BRANCH_RE,
   WRITE_TITLE_RE,
+  canAllowNextReviewRound,
   getActiveBlockedReviewState,
   emitTelemetry,
   inspectWorktreeFast,
@@ -303,18 +305,18 @@ export function checkAdmission(
     }
     if (intent.access === "reviewer") {
       const blockedState = getActiveBlockedReviewState(wt, "tier2");
-      const allowExtra = Boolean(
-        blockedState.count === 2 &&
-          guard?.taskId?.startsWith("review:") &&
-          guard.extraRound === true &&
-          guard.reviewSha &&
-          !blockedState.shas.has(guard.reviewSha.toLowerCase()),
-      );
-      if (blockedState.count >= 2 && !allowExtra) {
+      const isSnapshot = Boolean(guard?.taskId?.startsWith("review:"));
+      const roundCheck = canAllowNextReviewRound(blockedState, {
+        sha: isSnapshot ? guard?.reviewSha : null,
+        extraRound: isSnapshot && guard?.extraRound === true,
+      });
+      if (!roundCheck.allowed) {
         emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "review_budget_exceeded", cwd });
         throw new PolicyError(
           "review_budget_exceeded",
-          `[pipeline-control] Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on ${wt.branch || "detached"} (${blockedState.count} recorded BLOCKED verdicts). Ask the user to choose: (A) Accept & merge (explicit HUMAN_ACCEPT with --reason), (B) +1 extra review round on a new repair SHA (extraRound: true), or (C) Abort.`,
+          blockedState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP
+            ? `[pipeline-control] Tier 2 review hard cap (${REVIEW_BUDGET_CONVERGED_HARD_CAP} BLOCKED rounds) reached on ${wt.branch || "detached"} (${blockedState.count} recorded BLOCKED verdicts). Ask the user to choose: (A) Accept & merge (explicit HUMAN_ACCEPT with --reason), or (B) Abort/re-scope.`
+            : `[pipeline-control] Tier 2 review budget exhausted on ${wt.branch || "detached"} (${blockedState.count} recorded BLOCKED verdicts; not strictly converging to 0 P0 and <=1 P1). Ask the user to choose: (A) Accept & merge (explicit HUMAN_ACCEPT with --reason), (B) +1 extra review round on a new repair SHA (extraRound: true), or (C) Abort.`,
         );
       }
     }

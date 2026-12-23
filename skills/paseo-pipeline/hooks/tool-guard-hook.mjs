@@ -372,21 +372,24 @@ async function main() {
       if (callIsReviewer && targetDir) {
         const revWt = inspectWorktreeAt(targetDir);
         if (revWt) {
-          const { countActiveBlockedReviews, activeBlockedShas } = await import('../lib/review-record.mjs');
+          const { activeBlockedStateInfo, canAllowNextReviewRound, REVIEW_BUDGET_CONVERGED_HARD_CAP } = await import('../lib/review-record.mjs');
           const revGuard = revWt.isLinked ? readTaskGuard(revWt.gitDir) : null;
           const isSnapshot = Boolean(revGuard?.taskId?.startsWith('review:') && revGuard.reviewBranch);
           const revBranch = isSnapshot ? revGuard.reviewBranch : readWorktreeBranch(revWt.gitDir);
           const gitDirs = [revWt.commonDir, revWt.gitDir];
-          const blockedRounds = countActiveBlockedReviews({ cwd: revWt.wtRoot, mode: 'tier2', branch: revBranch, gitDirs });
-          const allowExtra = Boolean(
-            blockedRounds === 2 &&
-              isSnapshot &&
-              revGuard?.extraRound === true &&
-              revGuard?.reviewSha &&
-              !activeBlockedShas({ cwd: revWt.wtRoot, mode: 'tier2', branch: revBranch, gitDirs }).has(revGuard.reviewSha.toLowerCase()),
-          );
-          if (blockedRounds >= 2 && !allowExtra) {
-            return deny(`[tool-guard] Tier 2 review 1+1 budget (max 2 BLOCKED rounds) exhausted on ${revBranch || 'detached'} (${blockedRounds} recorded BLOCKED verdicts). Ask the user to choose: (A) Accept & merge (explicit HUMAN_ACCEPT with --reason), (B) +1 extra review round on a new repair SHA (--extra-round), or (C) Abort.`, 'review_budget_exceeded', hookCwd);
+          const blockedState = activeBlockedStateInfo({ cwd: revWt.wtRoot, mode: 'tier2', branch: revBranch, gitDirs });
+          const roundCheck = canAllowNextReviewRound(blockedState, {
+            sha: isSnapshot ? revGuard?.reviewSha : null,
+            extraRound: isSnapshot && revGuard?.extraRound === true,
+          });
+          if (!roundCheck.allowed) {
+            return deny(
+              blockedState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP
+                ? `[tool-guard] Tier 2 review hard cap (${REVIEW_BUDGET_CONVERGED_HARD_CAP} BLOCKED rounds) reached on ${revBranch || 'detached'} (${blockedState.count} recorded BLOCKED verdicts). Ask the user to choose: (A) Accept & merge (explicit HUMAN_ACCEPT with --reason), or (B) Abort/re-scope.`
+                : `[tool-guard] Tier 2 review budget exhausted on ${revBranch || 'detached'} (${blockedState.count} recorded BLOCKED verdicts; not strictly converging to 0 P0 and <=1 P1). Ask the user to choose: (A) Accept & merge (explicit HUMAN_ACCEPT with --reason), (B) +1 extra review round on a new repair SHA (--extra-round), or (C) Abort.`,
+              'review_budget_exceeded',
+              hookCwd,
+            );
           }
         }
       }

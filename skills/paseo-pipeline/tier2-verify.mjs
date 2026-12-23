@@ -9,7 +9,7 @@ import { filterDirtyPorcelain, isTestPath, isDocPath } from './lib/paths.mjs';
 import { proveVerifyCommand, isBroadVerifyCommand, isStaticVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest } from './lib/verify-runner.mjs';
 import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
-import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews, releaseReviewSnapshot } from './lib/review-record.mjs';
+import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews, activeBlockedStateInfo, canAllowNextReviewRound, REVIEW_BUDGET_CONVERGED_HARD_CAP, releaseReviewSnapshot } from './lib/review-record.mjs';
 import { emitTelemetry } from './lib/hook-core.mjs';
 import { findOpenSpecChange, validateOpenSpecChange, checkContractStructure, findStaleChanges, checkSpecClosure, readChangeBinding, checkSpecIntegrity, computeSpecHash } from './lib/openspec.mjs';
 
@@ -326,9 +326,16 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   let autoReview = null;
 
   if (verdict === 'REVIEW_REQUIRED' && parsed.options['auto-review'] && !workingTreeMode) {
-    const priorBlocked = countActiveBlockedReviews({ cwd: ctx.root, mode: 'tier2', branch: ctx.branch || null });
-    if (priorBlocked >= 2) {
-      autoReview = { ok: false, reviewer: 'anchasi-auto', verdict: null, error: `TIER2 review 1+1 budget (max 2 BLOCKED rounds) exhausted (${priorBlocked} prior BLOCKED verdicts); ask user to choose: (A) explicit HUMAN_ACCEPT with --reason, (B) +1 extra review round on a new repair SHA (--extra-round), or (C) abort` };
+    const blockedState = activeBlockedStateInfo({ cwd: ctx.root, mode: 'tier2', branch: ctx.branch || null });
+    const priorBlocked = blockedState.count;
+    const roundCheck = canAllowNextReviewRound(blockedState, { sha: tip, extraRound: false });
+    if (!roundCheck.allowed) {
+      autoReview = {
+        ok: false, reviewer: 'anchasi-auto', verdict: null,
+        error: priorBlocked >= REVIEW_BUDGET_CONVERGED_HARD_CAP
+          ? `TIER2 review hard cap (${REVIEW_BUDGET_CONVERGED_HARD_CAP} BLOCKED rounds) reached (${priorBlocked} prior BLOCKED verdicts); ask user to choose: (A) explicit HUMAN_ACCEPT with --reason, or (B) abort/re-scope`
+          : `TIER2 review budget exhausted (${priorBlocked} prior BLOCKED verdicts; not strictly converging to 0 P0 and <=1 P1); ask user to choose: (A) explicit HUMAN_ACCEPT with --reason, (B) +1 extra review round on a new repair SHA (--extra-round), or (C) abort`,
+      };
     } else {
       const [{ ensureLocalWorkspace, dispatchPaseoAgent, waitPaseoAgent, getPaseoAgentLogs, parseAutoReviewOutput }, { runBrief }] = await Promise.all([import('./lib/paseo.mjs'), import('./brief.mjs')]);
       const briefRes = await runBrief(['tier2-review', '--snapshot', '--sha', tip, ...(currentChangeName ? ['--change', currentChangeName] : []), '--base', risk.base, '--repo', ctx.root, '--json'], { cwd: ctx.root, quiet: true });
@@ -359,8 +366,8 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         const parsedRev = parseAutoReviewOutput(rawText, reviewerId);
         reviewerId = parsedRev.reviewerId;
         if (!dispatchErr && ['PASS', 'BLOCKED', 'INCOMPLETE'].includes(parsedRev.verdict)) {
-          recordReview({ cwd: reviewWorktree, mode: 'tier2', verdict: parsedRev.verdict, reviewer: reviewerId, sha: tip, changeDir: changeDir || undefined, reason: parsedRev.reason || undefined, writeReviewMd: false });
-          autoReview = { ok: true, reviewer: reviewerId, verdict: parsedRev.verdict, reason: parsedRev.reason || '' };
+          recordReview({ cwd: reviewWorktree, mode: 'tier2', verdict: parsedRev.verdict, reviewer: reviewerId, sha: tip, changeDir: changeDir || undefined, reason: parsedRev.reason || undefined, counts: parsedRev.counts || null, writeReviewMd: false });
+          autoReview = { ok: true, reviewer: reviewerId, verdict: parsedRev.verdict, reason: parsedRev.reason || '', ...(parsedRev.counts ? { counts: parsedRev.counts } : {}) };
           ({ reviewSignoff, reviewBlocked, reviewSatisfied, reviewDeferred, ok, verdict } = evalReview());
         } else autoReview = { ok: false, reviewer: reviewerId, verdict: parsedRev.verdict, error: dispatchErr || `unparseable reviewer verdict: ${rawText.slice(0, 120)}` };
       } catch (error) {
@@ -377,8 +384,14 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
     verdict = 'FAIL'; ok = false;
     advisories.push('Source HEAD changed during verification or review; verify the new commit.');
   }
-  const exhausted = verdict === 'REVIEW_REQUIRED' && countActiveBlockedReviews({ cwd: ctx.root, branch: ctx.branch }) >= 2;
-  const nextActions = exhausted ? [{ kind: 'human_decision', reason: '1+1 budget exhausted; ask user to choose: (A) explicit HUMAN_ACCEPT with --reason, (B) +1 extra review round on a new repair SHA (--extra-round), or (C) abort.' }] : verdict === 'REVIEW_REQUIRED' ? [{
+  const postBlockedState = activeBlockedStateInfo({ cwd: ctx.root, branch: ctx.branch });
+  const exhausted = verdict === 'REVIEW_REQUIRED' && !canAllowNextReviewRound(postBlockedState, { sha: tip }).allowed;
+  const nextActions = exhausted ? [{
+    kind: 'human_decision',
+    reason: postBlockedState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP
+      ? `Review hard cap (${REVIEW_BUDGET_CONVERGED_HARD_CAP} BLOCKED rounds) reached; ask user to choose: (A) explicit HUMAN_ACCEPT with --reason, or (B) abort/re-scope.`
+      : 'Review budget exhausted (non-converging or P0 remaining); ask user to choose: (A) explicit HUMAN_ACCEPT with --reason, (B) +1 extra review round on a new repair SHA (--extra-round), or (C) abort.',
+  }] : verdict === 'REVIEW_REQUIRED' ? [{
     kind: 'independent_review',
     briefCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" brief tier2-review ${currentChangeName ? `--change ${currentChangeName} ` : ''}--base ${risk.base} --repo ${JSON.stringify(ctx.root)} --snapshot --sha ${tip} --json`,
     dispatchHint: 'create_agent(provider: "anchasi", workspaceId: local workspace for reviewWorktree)',

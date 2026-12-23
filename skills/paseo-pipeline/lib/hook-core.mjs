@@ -10,6 +10,7 @@ let POLICY = {
   quotaFaultPattern: '(?:Individual\\s+quota\\s+reached|quota\\s+(?:reached|exceeded))',
   maxConcurrentWritersDefault: 3,
   reviewBudgetBlockedMax: 2,
+  reviewBudgetConvergedHardCap: 3,
   maxAmendmentsBeforeSplit: 2,
   reviewSourceThreshold: 6,
   reviewCrossScopeMin: 2,

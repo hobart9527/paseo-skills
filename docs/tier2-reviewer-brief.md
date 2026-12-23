@@ -20,7 +20,7 @@ Tier 2 delivery gate (applies to delegated `/tier2-handoff` and main-session-in-
 
 ## Review Craft & Scope
 Read-only: leave files, commits, and workspace state untouched (report any external write; it never voids verdict).
-**Strict 1+1 budget per delivery:** 1 initial verdict + at most 1 delta recheck (earlier blockers and fix-diff regressions only).
+**Severity-gated budget (default 2 rounds, hard cap 3 on strict convergence):** 1 initial verdict + 1 delta recheck (earlier blockers and fix-diff regressions only). A 3rd final round is allowed on a new repair SHA **only** when round 2 has `P0=0` and strictly fewer total blockers ending at `P1<=1`. Round 3 is the absolute hard cap — never exceed 3 rounds.
 When the target branch binds or contains an OpenSpec change, `brief.mjs tier2-review` appends `## Spec Contract & Scenarios` (change name, shared Purpose/Invariants, declared `SCEN-*`, and `tasks.md` checklist). Audit **Spec-Conformance** against those scenarios/invariants alongside safety and the fixed standards below; report mismatches as blockers at `path:line`.
 
 **Fast Risk-First Audit & Adversarial Falsification:**
@@ -30,9 +30,15 @@ When the target branch binds or contains an OpenSpec change, `brief.mjs tier2-re
 4. Audit **Oracle fidelity**: verify tests exercise the real entry (not source-text regex or mocked-out core logic) and fail if the production fix is reverted, with zero silent assertion weakening.
 5. If the target patch is unreadable, answer `INCOMPLETE` immediately (caller follow-up, not a code blocker).
 
+## Severity Classification (hard consequences, never speculative)
+- **P0 (blocking):** Baseline 1–2 (data loss / wrong external write / money semantics error; security / auth / privacy bypass) or unrecoverable main-path crash/deadlock.
+- **P1 (blocking):** Requirement/`SCEN-*` `NOT_MET` on realistic caller input, Baseline 3–4 (main-path crash/dead end; concurrency/idempotency race), or Oracle fidelity `NOT_MET`.
+- **P2 (advisory, non-blocking):** Non-main-path edge case, hint/message/one-shot UX quirk with zero correctness, data, money, security, or concurrency impact.
+
 ## Output
 First line: `PASS` | `BLOCKED` | `INCOMPLETE`.
 Second line exactly: `Advisory evidence for the human's merge decision, not an autonomous loop; an unresolved BLOCKED verdict requires explicit human acceptance or fix before merge.`
+Third line exactly: `Counts: P0=<n> P1=<n> P2=<n>`
 Requirement matrix (primary): one row per R: `MET` | `NOT_MET` | `UNVERIFIABLE` + `path:line` evidence.
 Oracle fidelity: confirm real entry exercised and no silent assertion weakening (`OK` | `NOT_MET` + `path:line`).
 Baseline (fixed 4 rows — with Oracle fidelity above, forms the 5 fixed review standards):
@@ -41,8 +47,8 @@ Baseline (fixed 4 rows — with Oracle fidelity above, forms the 5 fixed review 
 3. Main-path crash or dead end without recovery
 4. Concurrency / idempotency race
 
-Verdict rule: `PASS` = all R `MET`, Oracle fidelity `OK`, and all 4 baseline rows `OK`; else `BLOCKED`. `INCOMPLETE` only if target unreadable.
+Verdict rule: `PASS` = **0 P0 and 0 P1** (even if `P2 > 0`; list P2 items under `P2 Advisories (non-blocking)`); `BLOCKED` = `P0 > 0` or `P1 > 0`. `INCOMPLETE` only if target unreadable.
 Spec questions: undefined behavior for human (informational only). Limitations (only if target unreadable/unverified).
 **Out of scope:** Do not emit `Followups`, `ENHANCEMENT` lists, style nits, or speculative edge-case hunting outside Requirements, Oracle fidelity, and the 4 baseline rows.
 
-Recheck checks earlier blockers and fix-diff regressions only. If still `BLOCKED` after the single allowed recheck, stop immediately and return the matrix verbatim for human decision.
+Recheck checks earlier P0/P1 blockers and fix-diff regressions only. If still `BLOCKED` after round 2 with `P0 > 0` or non-converging `P1` (or after round 3 hard cap), stop immediately and return the matrix verbatim for human decision.
