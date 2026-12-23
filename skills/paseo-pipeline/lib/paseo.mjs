@@ -231,26 +231,64 @@ export function resolveHealthyProfileForRole(roleQuery, { configPath = null, hom
 
 const REVIEW_COUNTS_RE = /\bP0\s*=\s*(\d+)\b[\s,;]+P1\s*=\s*(\d+)\b(?:[\s,;]+P2\s*=\s*(\d+)\b)?/i;
 
+function stripFencedCodeBlocks(raw) {
+  const out = [];
+  let fenceChar = null;
+  let fenceLen = 0;
+  for (const line of String(raw || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!fenceChar) {
+      const open = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (open) {
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+        continue;
+      }
+      out.push(line);
+    } else {
+      const close = fenceChar === '`' ? /^`+\s*$/ : /^~+\s*$/;
+      if (close.test(trimmed) && trimmed.length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+  return out.join('\n');
+}
+
 export function parseReviewCounts(text) {
   const m = REVIEW_COUNTS_RE.exec(String(text || ''));
   if (!m) return null;
   return { p0: Number(m[1]), p1: Number(m[2]), p2: m[3] !== undefined ? Number(m[3]) : 0 };
 }
 
+function finalizeReviewVerdict(verdict, reason, counts) {
+  return verdict === 'PASS' && counts && (counts.p0 > 0 || counts.p1 > 0)
+    ? { verdict: 'BLOCKED', reason: reason || `escalated from PASS due to P0=${counts.p0} P1=${counts.p1}`, counts }
+    : { verdict, reason, counts };
+}
+
 export function parseReviewVerdict(text) {
   const raw = String(text || '').trim();
   if (!raw) return { verdict: null, reason: 'empty reviewer output', counts: null };
-  const stripped = raw.replace(/(?:^|\n)[ \t]*(`{3,}|~{3,})[\s\S]*?(?:\n[ \t]*\1[ \t]*(?=\n|$)|$)/g, '\n');
+  try {
+    const j = JSON.parse(raw);
+    if (j && typeof j.verdict === 'string') {
+      const v = j.verdict.trim().toUpperCase();
+      if (v === 'PASS' || v === 'BLOCKED' || v === 'INCOMPLETE') {
+        const c = j.counts && typeof j.counts === 'object'
+          ? { p0: Number(j.counts.p0) || 0, p1: Number(j.counts.p1) || 0, p2: Number(j.counts.p2) || 0 }
+          : null;
+        return finalizeReviewVerdict(v, typeof j.reason === 'string' ? j.reason.trim() : '', c);
+      }
+    }
+  } catch {}
+  const stripped = stripFencedCodeBlocks(raw);
   const lines = stripped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (!lines.length) return { verdict: null, reason: raw.slice(0, 200), counts: null };
   const counts = parseReviewCounts(stripped);
-  const finalize = (verdict, reason) => (
-    verdict === 'PASS' && counts && (counts.p0 > 0 || counts.p1 > 0)
-      ? { verdict: 'BLOCKED', reason: reason || `escalated from PASS due to P0=${counts.p0} P1=${counts.p1}`, counts }
-      : { verdict, reason, counts }
-  );
   const first = /^[*#>`\s-]*(BLOCKED|INCOMPLETE|PASS)\b[*`]*[\s—:-]*(.*)$/.exec(lines[0]);
-  if (first) return finalize(first[1], (first[2] || '').trim());
+  if (first) return finalizeReviewVerdict(first[1], (first[2] || '').trim(), counts);
   const explicit = [];
   for (const line of lines) {
     const m = /^(?:[-*#>]+\s*)?\*{0,2}(?:VERDICT|RESULT|Decision)\s*:\s*\*{0,2}(BLOCKED|INCOMPLETE|PASS)\b\*{0,2}(?:\s*[-—:]\s*(.+))?$/i.exec(line);
@@ -259,7 +297,7 @@ export function parseReviewVerdict(text) {
   if (explicit.length) {
     for (const v of ['BLOCKED', 'INCOMPLETE', 'PASS']) {
       const hit = explicit.find((e) => e.verdict === v);
-      if (hit) return finalize(hit.verdict, hit.reason);
+      if (hit) return finalizeReviewVerdict(hit.verdict, hit.reason, counts);
     }
   }
   return { verdict: null, reason: lines.slice(-3).join(' ').slice(0, 200), counts };
@@ -267,19 +305,10 @@ export function parseReviewVerdict(text) {
 
 export function parseAutoReviewOutput(rawText, defaultReviewer = 'anchasi-auto') {
   let reviewerId = defaultReviewer;
-  let parsed = parseReviewVerdict(rawText);
+  const parsed = parseReviewVerdict(rawText);
   try {
-    const j = JSON.parse(rawText);
-    if (j && typeof j.verdict === 'string') {
-      const c = j.counts && typeof j.counts === 'object'
-        ? { p0: Number(j.counts.p0) || 0, p1: Number(j.counts.p1) || 0, p2: Number(j.counts.p2) || 0 }
-        : null;
-      const v = j.verdict.toUpperCase();
-      parsed = v === 'PASS' && c && (c.p0 > 0 || c.p1 > 0)
-        ? { verdict: 'BLOCKED', reason: String(j.reason || `escalated from PASS due to P0=${c.p0} P1=${c.p1}`), counts: c }
-        : { verdict: v, reason: String(j.reason || ''), counts: c };
-      if (j.reviewer) reviewerId = String(j.reviewer);
-    }
+    const j = JSON.parse(String(rawText || '').trim());
+    if (j && j.reviewer) reviewerId = String(j.reviewer);
   } catch {}
   return { ...parsed, reviewerId };
 }

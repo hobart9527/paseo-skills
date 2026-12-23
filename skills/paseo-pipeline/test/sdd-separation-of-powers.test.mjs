@@ -803,10 +803,23 @@ test('severity-gated 2->3 hard cap: P2-only PASS, fail-safe escalation, converge
     assert.equal(rEsc.verdict, 'BLOCKED');
     assert.deepEqual(rEsc.counts, { p0: 0, p1: 1, p2: 0 });
 
-    // Fenced code blocks must not hijack Counts parsing
+    // Fenced code blocks must not hijack Counts parsing (including longer closing fences)
     const rFence = fn('PASS\nAdvisory...\n```\nCounts: P0=9 P1=9 P2=9\n```\nCounts: P0=0 P1=0 P2=1\n');
     assert.equal(rFence.verdict, 'PASS');
     assert.deepEqual(rFence.counts, { p0: 0, p1: 0, p2: 1 });
+
+    const rUnequalFence = fn('PASS\n```text\nexample\n````\nCounts: P0=0 P1=1 P2=0\n');
+    assert.equal(rUnequalFence.verdict, 'BLOCKED');
+    assert.deepEqual(rUnequalFence.counts, { p0: 0, p1: 1, p2: 0 });
+
+    // JSON verdict + counts supported identically in JS and TS parsers
+    const rJsonPass = fn(JSON.stringify({ verdict: 'PASS', counts: { p0: 0, p1: 0, p2: 2 } }));
+    assert.equal(rJsonPass.verdict, 'PASS');
+    assert.deepEqual(rJsonPass.counts, { p0: 0, p1: 0, p2: 2 });
+
+    const rJsonEsc = fn(JSON.stringify({ verdict: 'PASS', counts: { p0: 0, p1: 1, p2: 0 } }));
+    assert.equal(rJsonEsc.verdict, 'BLOCKED');
+    assert.deepEqual(rJsonEsc.counts, { p0: 0, p1: 1, p2: 0 });
   }
 
   // 2. Non-converging / P0 / P1>1 sequences MUST stop at 2 rounds
