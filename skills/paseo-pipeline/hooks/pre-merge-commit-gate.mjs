@@ -1,53 +1,25 @@
 #!/usr/bin/env node
-// Native Git prepare-commit-msg outer gate for merges (cross-provider + human terminal).
-// Enforces tier2-verify PASS receipt and anchasi PASS/HUMAN_ACCEPT signoff for risky/Tier 2-Spec merges into <default>.
+// Native Git outer gate for merges & pushes into <default> (cross-provider + human terminal).
+// Supports:
+//   prepare-commit-msg (blocks raw `git merge --no-ff` into <default>)
+//   pre-push (blocks `--ff-only` / direct pushes into refs/heads/<default>)
+// Runs live risk-scan so skipping risk-scan.mjs never bypasses the outer gate.
 import fs from 'node:fs';
 import path from 'node:path';
 import { runGit, gitDirOf, commonGitDir, defaultBranchOf, listWorktreesMaybe, diffNamesZ } from '../lib/git.mjs';
 import { readJsonObject } from '../lib/hook-core.mjs';
 import { isDocPath, isTestPath } from '../lib/paths.mjs';
+import { scanRepo } from '../lib/risk-scan.mjs';
 
-function main() {
-  const [msgFile = '', commitSource = ''] = process.argv.slice(2);
-  if (commitSource && commitSource !== 'merge') return 0;
-  if (String(process.env.PIPELINE_ALLOW_RAW_MAIN_MERGE ?? '').trim() === '1') return 0;
-  const cwd = process.cwd();
-  const defBranch = defaultBranchOf(cwd) || 'main';
-  const curBranch = runGit(cwd, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
-  if (curBranch !== defBranch) return 0;
+const ZERO_SHA_RE = /^0+$/;
 
-  const gDir = gitDirOf(cwd);
-  if (!gDir) return 0;
-  let mergeHead = '';
-  try { mergeHead = fs.readFileSync(path.join(gDir, 'MERGE_HEAD'), 'utf8').trim().split(/\r?\n/)[0]?.trim() || ''; } catch { return 0; }
-  if (!mergeHead) return 0;
-
-  let mergeBranch = '';
-  try {
-    const msgPath = msgFile ? path.resolve(cwd, msgFile) : path.join(gDir, 'MERGE_MSG');
-    const msg = fs.readFileSync(msgPath, 'utf8');
-    const m = msg.match(/^Merge branch '([^']+)'/);
-    if (m) mergeBranch = m[1].trim();
-  } catch {}
-  if (!mergeBranch) {
-    const refs = runGit(cwd, ['for-each-ref', '--points-at', mergeHead, '--format=%(refname:short)', 'refs/heads/']).stdout.trim().split(/\r?\n/).filter(Boolean);
-    mergeBranch = refs.find((r) => r !== defBranch) || '';
-  }
-
-  const wt = mergeBranch ? listWorktreesMaybe(cwd).find((w) => !w.prunable && w.branch === mergeBranch) : null;
-  const branchGitDir = (wt?.path ? gitDirOf(wt.path) : null) || gDir;
-  const binding = readJsonObject(path.join(branchGitDir, 'paseo-change-binding.json'));
-  const riskState = readJsonObject(path.join(branchGitDir, 'paseo-risk-state.json'));
-  const receipt = readJsonObject(path.join(branchGitDir, 'paseo-tier2-verify.json'));
-
-  const changedFiles = diffNamesZ(cwd, [`HEAD...${mergeHead}`]);
-  const srcCount = changedFiles.filter((f) => f && !f.startsWith('openspec/') && !isDocPath(f) && !isTestPath(f)).length;
-
-  let activeBlocked = 0;
-  let signedAtTip = false;
-  const cDir = commonGitDir(cwd) || gDir;
-  const ledgerPath = path.join(cDir, 'paseo-reviews.jsonl');
-  if (fs.existsSync(ledgerPath)) {
+function readReviewSummary(commonDir, fallbackGitDir, mergeBranch) {
+  const dirs = [...new Set([commonDir, fallbackGitDir].filter(Boolean))];
+  const seen = new Set();
+  const rows = [];
+  for (const d of dirs) {
+    const ledgerPath = path.join(d, 'paseo-reviews.jsonl');
+    if (!fs.existsSync(ledgerPath)) continue;
     try {
       for (const line of fs.readFileSync(ledgerPath, 'utf8').split('\n')) {
         if (!line.trim()) continue;
@@ -55,32 +27,209 @@ function main() {
         try { rec = JSON.parse(line); } catch { continue; }
         if (rec.mode !== 'tier2') continue;
         if (mergeBranch && rec.branch && rec.branch !== mergeBranch) continue;
-        const v = String(rec.verdict || '').toUpperCase();
-        if (v === 'PASS' || v === 'HUMAN_ACCEPT') {
-          activeBlocked = 0;
-          if (rec.sha && String(rec.sha).toLowerCase() === mergeHead.toLowerCase()) signedAtTip = true;
-        } else if (v === 'BLOCKED') {
-          activeBlocked += 1;
-        }
+        const key = `${rec.ts || 0}:${rec.verdict}:${rec.sha || ''}:${rec.reviewer || ''}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push(rec);
       }
     } catch {}
   }
+  rows.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+  let activeBlocked = 0;
+  const signedShas = new Set();
+  for (const rec of rows) {
+    const v = String(rec.verdict || '').toUpperCase();
+    if (v === 'PASS' || v === 'HUMAN_ACCEPT') {
+      activeBlocked = 0;
+      if (rec.sha) signedShas.add(String(rec.sha).toLowerCase());
+    } else if (v === 'BLOCKED') {
+      activeBlocked += 1;
+    }
+  }
+  return { activeBlocked, signedShas };
+}
 
-  const needsGate = binding?.mode === 'openspec' || riskState?.reviewRequired === true || activeBlocked > 0 || srcCount > 5;
+function isArchiveOnlyDescendant(cwd, recordedSha, targetSha) {
+  if (!recordedSha || !targetSha || recordedSha.toLowerCase() === targetSha.toLowerCase()) return false;
+  if (runGit(cwd, ['merge-base', '--is-ancestor', recordedSha, targetSha]).status !== 0) return false;
+  const files = diffNamesZ(cwd, [recordedSha, targetSha]);
+  if (!files.length) return false;
+  return files.every((f) => {
+    const norm = f.replace(/\\/g, '/');
+    return norm.startsWith('openspec/') && !norm.endsWith('.ts') && !norm.endsWith('.js') && !norm.endsWith('.mjs');
+  });
+}
+
+function matchesShaOrArchive(cwd, recordedSha, candidateShas) {
+  if (!recordedSha) return false;
+  const rec = String(recordedSha).toLowerCase();
+  for (const cand of candidateShas) {
+    const c = String(cand || '').toLowerCase();
+    if (!c) continue;
+    if (rec === c) return true;
+    if (isArchiveOnlyDescendant(cwd, rec, c)) return true;
+  }
+  return false;
+}
+
+function inferBranchName(cwd, defBranch, sha, explicitMsg = '') {
+  if (explicitMsg) {
+    const m = explicitMsg.match(/^Merge branch '([^']+)'/);
+    if (m) return m[1].trim();
+  }
+  const refs = runGit(cwd, ['for-each-ref', '--points-at', sha, '--format=%(refname:short)', 'refs/heads/']).stdout.trim().split(/\r?\n/).filter(Boolean);
+  return refs.find((r) => r !== defBranch) || '';
+}
+
+function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, mergeBranch, contextLabel }) {
+  const gDir = gitDirOf(cwd);
+  if (!gDir) return 0;
+  const wt = mergeBranch ? listWorktreesMaybe(cwd).find((w) => !w.prunable && w.branch === mergeBranch) : null;
+  const branchGitDir = (wt?.path ? gitDirOf(wt.path) : null) || gDir;
+  const binding = readJsonObject(path.join(branchGitDir, 'paseo-change-binding.json'));
+  const riskState = readJsonObject(path.join(branchGitDir, 'paseo-risk-state.json'));
+  const receipt = readJsonObject(path.join(branchGitDir, 'paseo-tier2-verify.json'));
+
+  const changedFiles = diffNamesZ(cwd, [`${baseSha}...${targetSha}`]);
+  const srcCount = changedFiles.filter((f) => f && !f.startsWith('openspec/') && !isDocPath(f) && !isTestPath(f)).length;
+
+  let liveRisk = { reviewRequired: Boolean(riskState?.reviewRequired), classes: Array.isArray(riskState?.classes) ? riskState.classes : [], testMutations: [] };
+  try {
+    const scanned = scanRepo({ cwd, base: baseSha, head: targetSha, trackedOnly: true });
+    liveRisk = {
+      reviewRequired: Boolean(scanned.reviewRequired),
+      classes: scanned.classes || [],
+      testMutations: scanned.testMutations || [],
+    };
+  } catch {}
+
+  const cDir = commonGitDir(cwd) || gDir;
+  const { activeBlocked, signedShas } = readReviewSummary(cDir, branchGitDir, mergeBranch || null);
+  const signedAtTip = [...signedShas].some((s) => matchesShaOrArchive(cwd, s, candidateShas));
+
+  const reviewNeeded = liveRisk.reviewRequired || activeBlocked > 0;
+  const needsGate = binding?.mode === 'openspec' || reviewNeeded || srcCount > 5;
   if (!needsGate) return 0;
 
-  const verifyOk = Boolean(receipt && receipt.allVerifyPassed === true && receipt.tip === mergeHead);
-  const reviewNeeded = riskState?.reviewRequired === true || activeBlocked > 0;
-  if (verifyOk && (!reviewNeeded || signedAtTip)) return 0;
+  const verifyOk = Boolean(receipt && receipt.allVerifyPassed === true && matchesShaOrArchive(cwd, receipt.tip, candidateShas));
+  // For pre-push after a verified tier2-ship archive commit, also accept matching receipt inside primary/branch gitDir
+  const altReceipt = branchGitDir !== gDir ? readJsonObject(path.join(gDir, 'paseo-tier2-verify.json')) : null;
+  const verifyOkFinal = verifyOk || Boolean(altReceipt && altReceipt.allVerifyPassed === true && matchesShaOrArchive(cwd, altReceipt.tip, candidateShas));
 
+  if (verifyOkFinal && (!reviewNeeded || signedAtTip)) return 0;
+
+  const tipShort = targetSha.slice(0, 7);
+  const riskNote = liveRisk.classes.length
+    ? ` (risk: ${liveRisk.classes.join(',')}${liveRisk.testMutations.length ? '+oracle' : ''}, src=${srcCount})`
+    : (srcCount > 5 ? ` (src=${srcCount})` : '');
   const missing = [
-    ...(!verifyOk ? [`tier2-verify PASS receipt at ${mergeHead.slice(0, 7)}`] : []),
-    ...(reviewNeeded && !signedAtTip ? [`valid anchasi PASS / HUMAN_ACCEPT signoff at ${mergeHead.slice(0, 7)}`] : []),
+    ...(!verifyOkFinal ? [`tier2-verify PASS receipt at ${tipShort}`] : []),
+    ...(reviewNeeded && !signedAtTip ? [`valid anchasi PASS / HUMAN_ACCEPT signoff at ${tipShort}`] : []),
   ].join(' and ');
-  console.error(`[paseo-gate] Merge of ${mergeBranch || mergeHead.slice(0, 7)} into ${defBranch} blocked: missing ${missing}.`);
-  console.error(`Run: pipeline-run.mjs tier2-ship ${defBranch}${mergeBranch ? ` --branch ${mergeBranch}` : ''} --auto-verify --closure`);
-  console.error('Emergency override: git merge --no-verify (or PIPELINE_ALLOW_RAW_MAIN_MERGE=1).');
+
+  console.error(`[paseo-gate] ${contextLabel} of ${mergeBranch || tipShort} into ${defBranch}${riskNote} blocked: missing ${missing}.`);
+  if (reviewNeeded && !signedAtTip) {
+    console.error(`Review: use plugin \`slice_review\` (or \`pipeline-run.mjs brief tier2-review\`).`);
+  }
+  console.error(`Ship:   pipeline-run.mjs tier2-ship ${defBranch}${mergeBranch ? ` --branch ${mergeBranch}` : ''} --auto-verify --closure --cleanup`);
+  console.error('Emergency override: --no-verify (or PIPELINE_ALLOW_RAW_MAIN_MERGE=1).');
   return 1;
+}
+
+function handlePrepareCommitMsg(cwd, defBranch, positional) {
+  const [msgFile = '', commitSource = ''] = positional;
+  if (commitSource && commitSource !== 'merge') return 0;
+  const curBranch = runGit(cwd, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
+  if (curBranch !== defBranch) return 0;
+  const gDir = gitDirOf(cwd);
+  if (!gDir) return 0;
+  let mergeHead = '';
+  try { mergeHead = fs.readFileSync(path.join(gDir, 'MERGE_HEAD'), 'utf8').trim().split(/\r?\n/)[0]?.trim() || ''; } catch { return 0; }
+  if (!mergeHead) return 0;
+  let msg = '';
+  try {
+    const msgPath = msgFile ? path.resolve(cwd, msgFile) : path.join(gDir, 'MERGE_MSG');
+    msg = fs.readFileSync(msgPath, 'utf8');
+  } catch {}
+  const mergeBranch = inferBranchName(cwd, defBranch, mergeHead, msg);
+  const headSha = runGit(cwd, ['rev-parse', '--verify', 'HEAD^{commit}']).stdout.trim();
+  if (!headSha) return 0;
+  return evaluateRangeGate({
+    cwd,
+    defBranch,
+    baseSha: headSha,
+    targetSha: mergeHead,
+    candidateShas: [mergeHead],
+    mergeBranch,
+    contextLabel: 'Merge',
+  });
+}
+
+function handlePrePush(cwd, defBranch) {
+  let stdinText = '';
+  try { stdinText = fs.readFileSync(0, 'utf8'); } catch { return 0; }
+  const targetRef = `refs/heads/${defBranch}`;
+  for (const line of stdinText.split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 4) continue;
+    const [, localSha, remoteRef, remoteSha] = parts;
+    if (remoteRef !== targetRef) continue;
+    if (!localSha || ZERO_SHA_RE.test(localSha)) continue;
+    if (!remoteSha || ZERO_SHA_RE.test(remoteSha)) continue;
+    if (localSha === remoteSha) continue;
+
+    // If the pushed tip is a merge commit (2 parents), validate the merged feature tip (^2) against ^1 (or remoteSha).
+    const parents = runGit(cwd, ['rev-list', '--parents', '-n', '1', localSha]).stdout.trim().split(/\s+/).slice(1);
+    let baseSha = remoteSha;
+    let targetSha = localSha;
+    let candidateShas = [localSha];
+    let mergeBranch = inferBranchName(cwd, defBranch, localSha);
+    if (parents.length === 2) {
+      baseSha = parents[0];
+      targetSha = parents[1];
+      candidateShas = [localSha, parents[1]];
+      const msg = runGit(cwd, ['log', '-1', '--format=%s', localSha]).stdout.trim();
+      mergeBranch = inferBranchName(cwd, defBranch, parents[1], msg) || mergeBranch;
+    } else if (parents.length === 1 && isArchiveOnlyDescendant(cwd, parents[0], localSha)) {
+      // Allow tier2-ship's chore(openspec): archive commit atop an already-verified/signed merge or feature commit.
+      const prevParents = runGit(cwd, ['rev-list', '--parents', '-n', '1', parents[0]]).stdout.trim().split(/\s+/).slice(1);
+      if (prevParents.length === 2) {
+        baseSha = prevParents[0];
+        targetSha = prevParents[1];
+        candidateShas = [localSha, parents[0], prevParents[1]];
+        const msg = runGit(cwd, ['log', '-1', '--format=%s', parents[0]]).stdout.trim();
+        mergeBranch = inferBranchName(cwd, defBranch, prevParents[1], msg) || mergeBranch;
+      } else {
+        candidateShas = [localSha, parents[0]];
+      }
+    }
+    const rc = evaluateRangeGate({
+      cwd,
+      defBranch,
+      baseSha,
+      targetSha,
+      candidateShas,
+      mergeBranch,
+      contextLabel: 'Push',
+    });
+    if (rc !== 0) return rc;
+  }
+  return 0;
+}
+
+function main() {
+  if (String(process.env.PIPELINE_ALLOW_RAW_MAIN_MERGE ?? '').trim() === '1') return 0;
+  const rawArgs = process.argv.slice(2);
+  let hook = 'prepare-commit-msg';
+  const positional = [];
+  for (const a of rawArgs) {
+    if (a.startsWith('--hook=')) hook = a.slice('--hook='.length).trim();
+    else positional.push(a);
+  }
+  const cwd = process.cwd();
+  const defBranch = defaultBranchOf(cwd) || 'main';
+  if (hook === 'pre-push') return handlePrePush(cwd, defBranch);
+  return handlePrepareCommitMsg(cwd, defBranch, positional);
 }
 
 process.exit(main());

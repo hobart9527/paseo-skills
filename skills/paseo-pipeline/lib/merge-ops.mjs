@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseTimeout, emitOut } from './cli.mjs';
-import { runGit, worktreeForBranch, primaryWorktree, gitDirOf, commonGitDir, repoTopLevel, repoContext, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw } from './git.mjs';
+import { runGit, worktreeForBranch, primaryWorktree, gitDirOf, commonGitDir, repoTopLevel, repoContext, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw, listWorktreesMaybe, ensureManagedGitHooks } from './git.mjs';
 import { realOrResolved, filterDirtyPorcelain } from './paths.mjs';
 import { CliFail, fail, parseOrFail, relInside, shaOf, headBranchOf, hydrateWorktree } from './worktree-ops.mjs';
 import { findOpenSpecChange, validateOpenSpecChange, clearChangeBinding, writeChangeBinding, checkSpecClosure } from './openspec.mjs';
@@ -168,6 +168,10 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   const ff = runGit(targetBaseWt, ['merge', '--ff-only', mergeTip]);
   if (ff.status !== 0) fail(`fast-forward merge into ${baseBranch} failed: ${ff.stderr}`, 1);
   const mergedSha = shaOf(targetBaseWt, 'HEAD');
+  // Persist verified receipt in commonGitDir so pre-push can verify even after --cleanup removes the branch worktree.
+  if (!nonDefaultBase && gitCommon && receipt) {
+    try { fs.writeFileSync(path.join(gitCommon, 'paseo-tier2-verify.json'), JSON.stringify({ ...receipt, tip: mergedSha, at: Date.now() })); } catch {}
+  }
   const archiveTarget = activeChange?.name || changeName || (() => { const names = new Set(); for (const rel of diffNamesZ(targetBaseWt, [`${baseShaBefore}..${mergedSha}`])) { const m = rel.replace(/\\/g, '/').match(/^openspec\/changes\/([^/]+)\//); if (m && m[1] !== 'archive') names.add(m[1]); } return names.size === 1 ? [...names][0] : null; })();
   const skipArchive = Boolean(parsed.options['no-archive']) || isSliceOntoFeature;
   const archive = tryArchiveOpenSpecChange(targetBaseWt, archiveTarget, { skipArchive, skipReason: isSliceOntoFeature ? 'slice-to-feature' : 'opt-out' });
@@ -256,15 +260,35 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
       const originRoot = primaryWorktree(wtCwd) || root;
       const realOrigin = realOrResolved(originRoot);
       const realWt = realOrResolved(wtCwd);
+      let removedSnapshots = 0;
+      if (!nonDefaultBase) {
+        for (const wt of listWorktreesMaybe(realOrigin)) {
+          if (wt.branch || !wt.path || realOrResolved(wt.path) === realOrigin) continue;
+          const snapGitDir = gitDirOf(wt.path);
+          if (!snapGitDir) continue;
+          let g = null;
+          try { g = JSON.parse(fs.readFileSync(path.join(snapGitDir, 'paseo-task-guard.json'), 'utf8')); } catch {}
+          if (g?.readOnly === true && g?.taskId?.startsWith('review:') && g?.reviewBranch === branch) {
+            if (wt.prunable || filterDirtyPorcelain(porcelainRaw(wt.path)).realDirtyLines.length === 0) {
+              const rmSnap = runGit(realOrigin, ['worktree', 'remove', wt.path]);
+              if (rmSnap.status === 0) removedSnapshots += 1;
+            }
+          }
+        }
+      }
       if (realWt !== realOrigin && runGit(realOrigin, ['merge-base', '--is-ancestor', branch, baseBranch]).status === 0) {
         const rmWt = runGit(realOrigin, ['worktree', 'remove', realWt]);
-        cleanupInfo = { removedWorktree: rmWt.status === 0, ...(rmWt.status !== 0 ? { error: rmWt.stderr.trim() } : {}) };
+        cleanupInfo = { removedWorktree: rmWt.status === 0, ...(removedSnapshots ? { removedSnapshots } : {}), ...(rmWt.status !== 0 ? { error: rmWt.stderr.trim() } : {}) };
       } else {
-        cleanupInfo = { removedWorktree: false, skippedReason: realWt === realOrigin ? 'primary-worktree' : 'not-ancestor' };
+        cleanupInfo = { removedWorktree: false, ...(removedSnapshots ? { removedSnapshots } : {}), skippedReason: realWt === realOrigin ? 'primary-worktree' : 'not-ancestor' };
       }
     }
-    const out = { ok: true, stage: 'shipped', branch, base: baseBranch, ...(preSyncedDrift ? { preSyncedDrift: true } : {}), ...(cleanupInfo ? { cleanup: cleanupInfo } : {}), verify: verifyData, merge: mergeRes.data };
-    if (!quiet) emitOut(parsed.options.json, out, () => console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict}${cleanupInfo?.removedWorktree ? ', worktree removed' : ''})`));
+    const resetHint = !nonDefaultBase ? 'Change closed; start a fresh session for the next Change.' : null;
+    const out = { ok: true, stage: 'shipped', branch, base: baseBranch, ...(preSyncedDrift ? { preSyncedDrift: true } : {}), ...(cleanupInfo ? { cleanup: cleanupInfo } : {}), ...(resetHint ? { resetHint } : {}), verify: verifyData, merge: mergeRes.data };
+    if (!quiet) emitOut(parsed.options.json, out, () => {
+      console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict}${cleanupInfo?.removedWorktree ? ', worktree removed' : ''}${cleanupInfo?.removedSnapshots ? `, snapshots removed=${cleanupInfo.removedSnapshots}` : ''})`);
+      if (resetHint) console.log(resetHint);
+    });
     return { status: 0, data: out };
   } catch (err) {
     const msg = err instanceof CliFail ? `[pipeline-run] ${err.message}` : (err.message || 'tier2-merge failed');
@@ -367,6 +391,7 @@ export async function runQuickFix(argv, { quiet = false } = {}) {
   if (add.status !== 0) fail(`git worktree add failed: ${add.stderr || add.stdout}`, 1);
   const realWt = fs.realpathSync(wtPath);
   const bindingPath = writeChangeBinding(gitDirOf(realWt), { mode: 'none', reason: 'blocking-infra-hotfix' });
+  ensureManagedGitHooks(primaryRoot);
   const hydrated = parsed.options.hydrate ? hydrateWorktree(realWt) : null;
   const nextSteps = [
     `1. Fix & test in ${realWt} (${branch}), commit cleanly.`,

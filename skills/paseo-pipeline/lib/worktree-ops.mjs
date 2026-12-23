@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseOptions, emitOut } from './cli.mjs';
-import { runGit, primaryWorktree, commonGitDir, repoTopLevel, defaultBranchOf, porcelainRaw } from './git.mjs';
+import { runGit, primaryWorktree, commonGitDir, repoTopLevel, defaultBranchOf, porcelainRaw, ensureManagedGitHooks } from './git.mjs';
 import { realOrResolved, existingAncestor, walkFiles } from './paths.mjs';
 import { loadHarnessConfig } from './harness-config.mjs';
 import { listExistingCapabilities, matchCapabilitiesForQuery, readProjectConstitution } from './openspec.mjs';
@@ -245,6 +245,7 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
     upsertGeneratedBaselineSections(factsPath, { existingCapabilities, constitution, matchedIds });
   }
 
+  ensureManagedGitHooks(root);
   const payload = { change, changeDir: dir, schema, repo: root, head, branch, dirtyCount, base: baseCand, ...(hydration ? { hydration } : {}), baselineFactsPath: factsPath, existingCapabilities, ...(strongMatches.length ? { matchedCapabilities: strongMatches } : {}), hasConstitution: Boolean(constitution), ...(repoMapPath ? { repoMapPath } : {}), ...(scaffolded.length ? { scaffolded } : {}) };
   if (!quiet) emitOut(parsed.options.json, payload, () => {
     console.log(`[prepare-author] ${change} (${schema}) @ ${head.slice(0, 7)} (${branch}, dirty=${dirtyCount})\n- baseline-facts: ${factsPath}`);

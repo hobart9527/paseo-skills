@@ -85,7 +85,19 @@ async function dispatch() {
       if (!reason) fail('bind-change --none requires a non-empty reason', 2);
       const bindingPath = os.writeChangeBinding(gitDir, { mode: 'none', reason });
       if (!bindingPath) fail('failed to write change binding', 1);
-      out = { ok: true, mode: 'none', reason, bindingPath, binding: os.readChangeBinding(gitDir) };
+      g.ensureManagedGitHooks(targetCwd);
+      let liteHighRisk = false;
+      try {
+        const defBranch = g.defaultBranchOf(targetCwd) || 'main';
+        const rs = (await import('./lib/risk-scan.mjs')).scanRepo({ cwd: targetCwd, base: defBranch, head: 'HEAD', trackedOnly: true });
+        if (rs.reviewRequired && rs.sourceFiles.length > 5) {
+          liteHighRisk = true;
+          const { emitTelemetry } = await import('./lib/hook-core.mjs');
+          emitTelemetry({ event: 'lite_high_risk', verdict: 'advisory', sourceFiles: rs.sourceFiles.length, classes: rs.classes, cwd: targetCwd });
+        }
+      } catch {}
+      const reminder = 'Tier 2-Lite (--none) skips heavy OpenSpec only; outer tier2-verify and high-risk anchasi review (slice_review) still apply before shipping to default branch.';
+      out = { ok: true, mode: 'none', reason, bindingPath, reminder, ...(liteHighRisk ? { liteHighRisk: true } : {}), binding: os.readChangeBinding(gitDir) };
     } else {
       const rootDir = g.repoTopLevel(targetCwd) || targetCwd;
       const found = os.findOpenSpecChange({ cwd: targetCwd, root: rootDir, change: name });
@@ -168,13 +180,17 @@ async function dispatch() {
         amendmentCount,
       });
       if (!bindingPath) fail('failed to write change binding', 1);
+      g.ensureManagedGitHooks(targetCwd);
       if (adoptExisting) {
         const { emitTelemetry } = await import('./lib/hook-core.mjs');
         emitTelemetry({ event: 'spec_adopted_midflight', verdict: 'adopted', ok: true, cwd: targetCwd, change: found.name });
       }
       out = { ok: true, mode: 'openspec', change: found.name, specHash, specHashScope, strictTdd, ...(adoptExisting ? { adoptedMidflight: true } : {}), amendmentCount, immutableTests: existingImmutableTests, bindingPath, binding: os.readChangeBinding(gitDir) };
     }
-    emitOut(parsed.options.json, out, () => console.log(out.mode === 'cleared' ? `[bind-change] cleared (${gitDir})` : out.mode === 'none' ? `[bind-change] none: ${out.reason}` : `[bind-change] openspec: ${out.change}${out.strictTdd ? ' [strict-tdd]' : ''}${out.adoptedMidflight ? ' [adopted-midflight]' : ''} (${out.bindingPath})`));
+    emitOut(parsed.options.json, out, () => {
+      console.log(out.mode === 'cleared' ? `[bind-change] cleared (${gitDir})` : out.mode === 'none' ? `[bind-change] none: ${out.reason}` : `[bind-change] openspec: ${out.change}${out.strictTdd ? ' [strict-tdd]' : ''}${out.adoptedMidflight ? ' [adopted-midflight]' : ''} (${out.bindingPath})`);
+      if (out.reminder) console.log(`NOTE: ${out.reminder}`);
+    });
     return 0;
   }
   if (command === 'amend-change') {

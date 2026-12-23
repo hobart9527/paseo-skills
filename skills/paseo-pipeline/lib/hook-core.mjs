@@ -100,13 +100,36 @@ function sessionWtStateFile(sessionId) {
   return safe ? path.join(tierGateStateDir(), `session-worktree-${safe}.json`) : null;
 }
 
-export function recordSessionActiveWorktree(sessionId, wtRoot) {
+function agentWtStateFile(agentId) {
+  const safe = sanitizeAgentId(agentId);
+  return safe ? path.join(tierGateStateDir(), `agent-worktree-${safe}.json`) : null;
+}
+
+export function recordSessionActiveWorktree(sessionId, wtRoot, agentId = String(process.env.PASEO_AGENT_ID || '').trim()) {
+  if (!wtRoot) return;
+  const payload = JSON.stringify({ wtRoot: realOr(wtRoot), updatedAt: Date.now() });
   const file = sessionWtStateFile(sessionId);
-  if (!file || !wtRoot) return;
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ wtRoot: realOr(wtRoot), updatedAt: Date.now() }), 'utf8');
-  } catch {}
+  if (file) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, payload, 'utf8');
+    } catch {}
+  }
+  const agentFile = agentWtStateFile(agentId);
+  if (agentFile) {
+    try {
+      fs.mkdirSync(path.dirname(agentFile), { recursive: true });
+      fs.writeFileSync(agentFile, payload, 'utf8');
+    } catch {}
+  }
+}
+
+export function readSharedAgentActiveWorktree(agentId = String(process.env.PASEO_AGENT_ID || '').trim()) {
+  const file = agentWtStateFile(agentId);
+  if (!file) return null;
+  const rec = readJsonObject(file);
+  if (!rec || typeof rec.wtRoot !== 'string' || !rec.wtRoot) return null;
+  return fs.existsSync(rec.wtRoot) ? rec.wtRoot : null;
 }
 
 export function readSessionActiveWorktree(sessionId) {

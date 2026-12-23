@@ -7,6 +7,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { emitTelemetry, inspectWorktreeAt, readLatestContextUsage, readStdinJson, readJsonObject, readEffectiveTaskGuard, readSessionActiveWorktree, recordSessionActiveWorktree, readWorktreeBranch, tierGateStateDir } from '../lib/hook-core.mjs';
+import { scanRepo } from '../lib/risk-scan.mjs';
+import { readReviewLedger } from '../lib/review-record.mjs';
 
 const [DEFAULT_MAX_BYTES, READ_DEFAULT_MAX_BYTES, MIN_MAX_BYTES, MAX_MAX_BYTES] = [8192, 49152, 2048, 65536];
 const [SPILL_TTL_MS, COMPACT_RESET_TOKENS, READ_REPEAT_WARN_COUNT, BASH_SEARCH_WARN_COUNT] = [86400_000, 70_000, 4, 6];
@@ -68,7 +70,7 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
   const state = compactDrop
     ? {
       warnEmitted: false, stopEmitted: false, readCounts: {}, readReminded: {}, bashSearchCount: 0, bashSearchReminded: false,
-      bashRawReadCount: 0, unboundRadarReminded: {},
+      bashRawReadCount: 0, unboundRadarReminded: {}, gateRadarReminded: {},
       toolCallCount: Number(loaded.toolCallCount) || 0,
       budgetSoftReminded: loaded.budgetSoftReminded === true, budgetStrongReminded: loaded.budgetStrongReminded === true, budgetHardReminded: loaded.budgetHardReminded === true,
       lastTokens: tokens,
@@ -80,6 +82,7 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
       bashSearchCount: Number(loaded.bashSearchCount) || 0, bashSearchReminded: loaded.bashSearchReminded === true,
       bashRawReadCount: Number(loaded.bashRawReadCount) || 0,
       unboundRadarReminded: loaded.unboundRadarReminded && typeof loaded.unboundRadarReminded === 'object' ? loaded.unboundRadarReminded : {},
+      gateRadarReminded: loaded.gateRadarReminded && typeof loaded.gateRadarReminded === 'object' ? loaded.gateRadarReminded : {},
       toolCallCount: Number(loaded.toolCallCount) || 0, budgetSoftReminded: loaded.budgetSoftReminded === true, budgetStrongReminded: loaded.budgetStrongReminded === true, budgetHardReminded: loaded.budgetHardReminded === true,
       lastTokens: tokens || prevTokens,
     };
@@ -157,18 +160,37 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
         recordSessionActiveWorktree(sessionId, commitWt.wtRoot);
         const branch = readWorktreeBranch(commitWt.gitDir) || '';
         const hasBinding = Boolean(readJsonObject(path.join(commitWt.gitDir, 'paseo-change-binding.json')));
-        if (branch && !['main', 'master'].includes(branch) && !hasBinding && !state.unboundRadarReminded[branch]) {
+        if (branch && !['main', 'master'].includes(branch)) {
           const baseRes = spawnSync('git', ['-C', commitWt.wtRoot, 'rev-parse', '--verify', '--quiet', 'refs/heads/main'], { encoding: 'utf8', timeout: 2000 });
           const baseBranch = baseRes.status === 0 ? 'main' : 'master';
+          const headRes = spawnSync('git', ['-C', commitWt.wtRoot, 'rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf8', timeout: 2000 });
+          const headSha = headRes.status === 0 ? headRes.stdout.trim() : '';
           const diffRes = spawnSync('git', ['-C', commitWt.wtRoot, 'diff', '--name-only', `${baseBranch}...HEAD`], { encoding: 'utf8', timeout: 2000 });
           const srcFiles = diffRes.status === 0
             ? diffRes.stdout.split(/\r?\n/).filter((f) => f && !/\.(?:md|mdx)$/i.test(f) && !f.startsWith('openspec/') && !/(?:^|\/)(?:test|tests|__tests__|spec|e2e)\//i.test(f))
             : [];
-          if (srcFiles.length > 5) {
+          if (!hasBinding && !state.unboundRadarReminded[branch] && srcFiles.length > 5) {
             state.unboundRadarReminded[branch] = true;
             changed = true;
             contexts.push(`[contract-radar] 分支 ${branch} 已修改 ${srcFiles.length} 个源文件且未绑定契约。请补 run \`pipeline-run.mjs bind-change <name> --adopt-existing --reason "<text>"\`（或轻量豁免 \`bind-change --none "<reason>"\`），收口前跑 \`tier2-verify ${baseBranch} --auto-verify --closure\`。`);
             emitTelemetry({ event: 'unbound_feature_drift', verdict: 'advisory', branch, sourceFiles: srcFiles.length, cwd: commitWt.wtRoot });
+          }
+          // ADR-0019 outer gate radar: always scan risk on commit (even when bound --none!) and warn if tip is unsigned.
+          if (headSha && !state.gateRadarReminded[headSha] && !/^(?:slice|task)\//i.test(branch)) {
+            try {
+              const scanned = scanRepo({ cwd: commitWt.wtRoot, base: baseBranch, head: headSha, trackedOnly: true });
+              if (scanned.reviewRequired) {
+                const entries = readReviewLedger([commitWt.commonDir, commitWt.gitDir]);
+                const signed = entries.some((e) => e.mode === 'tier2' && ['PASS', 'HUMAN_ACCEPT'].includes(String(e.verdict || '').toUpperCase()) && (!e.branch || e.branch === branch) && String(e.sha || '').toLowerCase() === headSha.toLowerCase());
+                if (!signed) {
+                  state.gateRadarReminded[headSha] = true;
+                  changed = true;
+                  const clsLabel = [...(scanned.classes || []), ...(scanned.testMutations?.length ? ['oracle'] : [])].join(',');
+                  contexts.push(`[gate-radar] 分支 ${branch} tip ${headSha.slice(0, 7)} 命中高风险 (${clsLabel || 'high-risk'}, ${srcFiles.length} src) 且未通过 anchasi 审查；合入前请调用 \`slice_review\`（切勿直接汇报就绪或裸 merge）。`);
+                  emitTelemetry({ event: 'gate_radar', verdict: 'review_required', branch, sha: headSha.slice(0, 12), classes: scanned.classes || [], sourceFiles: srcFiles.length, cwd: commitWt.wtRoot });
+                }
+              }
+            } catch {}
           }
         }
       }

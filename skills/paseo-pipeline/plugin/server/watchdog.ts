@@ -17,6 +17,7 @@ import {
   markProviderUnhealthy,
   readBoundChange,
   readRiskState,
+  readSharedAgentActiveWorktree,
   readTasksSummary,
   readVerifyReceipt,
   realOr,
@@ -372,7 +373,8 @@ export async function auditMainSessionTurn(
   paseo: PaseoApi,
   store: ControlStateStore,
 ): Promise<{ audited: boolean; continued: boolean; reason?: string }> {
-  const candidatePath = tracked?.activeWorktree || tracked?.wtRoot || agent.cwd;
+  const sharedWt = readSharedAgentActiveWorktree(agent.id);
+  const candidatePath = tracked?.activeWorktree || sharedWt || tracked?.wtRoot || agent.cwd;
   const wt = candidatePath ? inspectWorktreeFast(candidatePath) : null;
   if (!wt || !wt.isLinked || !wt.branch || ["main", "master"].includes(wt.branch) || /^(?:slice|task)\//i.test(wt.branch)) {
     return { audited: false, continued: false };
@@ -409,7 +411,18 @@ export async function auditMainSessionTurn(
   const riskState = readRiskState(wt.gitDir);
   const receipt = readVerifyReceipt(wt.gitDir);
   const verifiedAtHead = Boolean(receipt && receipt.allVerifyPassed === true && receipt.tip === headSha);
-  const reviewRequired = Boolean(riskState?.reviewRequired === true);
+  let reviewRequired = Boolean(riskState?.reviewRequired === true);
+  if (madeNewCommit && (!riskState || riskState.tip !== headSha)) {
+    try {
+      const liveRs = await runPipelineJson(["risk-scan", defaultBranch, headSha, "--cwd", wt.wtRoot, "--tracked-only", "--json"], {
+        cwd: wt.wtRoot,
+        timeout: 10_000,
+      });
+      if (liveRs.data && typeof liveRs.data.reviewRequired === "boolean") {
+        reviewRequired = liveRs.data.reviewRequired;
+      }
+    } catch {}
+  }
   const reviewSatisfied = !reviewRequired || isReviewSatisfiedAtSha(wt, headSha);
   const tasksSummary = bound?.mode === "openspec" && bound.change ? readTasksSummary(wt.wtRoot, bound.change) : null;
 

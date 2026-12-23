@@ -565,3 +565,205 @@ test('Anti-escape 5 pillars: dirty-base block, native git pre-merge-commit gate,
   // Verify change_turn_audit telemetry was written
   assert.match(fs.readFileSync(telFile, 'utf8'), /"event":"change_turn_audit"/);
 });
+
+test('P0/P1 closure: live risk-scan gate (merge + pre-push), shared activeWorktree, self-discovery prompt, gate-radar, bareProvider modeId fold, status poll throttle & ship snapshot cleanup', async (t) => {
+  const { createRequire } = await import('node:module');
+  const { tmp, repo, featWt } = makeFixture(t);
+  const { ensureManagedGitHooks } = await import('../lib/git.mjs');
+  const { recordSessionActiveWorktree } = await import('../lib/hook-core.mjs');
+  const { evaluateInTurnReminders } = await import('../hooks/tool-output-hook.mjs');
+  const gateScript = path.resolve(HERE, '..', 'hooks', 'pre-merge-commit-gate.mjs');
+  const guardHook = path.resolve(HERE, '..', 'hooks', 'tool-guard-hook.mjs');
+
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@t');
+
+  // 1. Auto-install managed git hooks via bind-change --none & test live risk-scan even WITHOUT paseo-risk-state.json
+  const bindRes = spawnSync(process.execPath, [CLI, 'bind-change', '--none', 'lite test', '--cwd', featWt, '--json'], { encoding: 'utf8' });
+  assert.equal(bindRes.status, 0, bindRes.stderr + bindRes.stdout);
+  const bindJson = JSON.parse(bindRes.stdout);
+  assert.match(bindJson.reminder, /only|never|still apply/i);
+  const hooksDir = path.join(gitDirOf(repo), 'hooks');
+  assert.equal(fs.existsSync(path.join(hooksDir, 'prepare-commit-msg')), true);
+  assert.equal(fs.existsSync(path.join(hooksDir, 'pre-push')), true);
+
+  // Add a small (2-file) high-risk auth change WITHOUT running risk-scan.mjs -> no paseo-risk-state.json!
+  write(featWt, 'src/auth/guard.mjs', 'export const authorize = (u) => Boolean(u);\n');
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'feat: auth guard');
+  const authSha = git(featWt, 'rev-parse', 'HEAD');
+  const mainSha = git(repo, 'rev-parse', 'HEAD');
+  assert.equal(fs.existsSync(path.join(gitDirOf(featWt), 'paseo-risk-state.json')), false);
+
+  // 1a. pre-push blocks --ff-only push of un-scanned high-risk auth commit into refs/heads/main
+  const ppBlock = spawnSync(process.execPath, [gateScript, '--hook=pre-push'], {
+    cwd: repo,
+    input: `refs/heads/main ${authSha} refs/heads/main ${mainSha}\n`,
+    encoding: 'utf8',
+  });
+  assert.equal(ppBlock.status, 1);
+  assert.match(ppBlock.stderr, /risk: auth/);
+  assert.match(ppBlock.stderr, /slice_review/);
+
+  // 1b. prepare-commit-msg blocks raw --no-ff merge of un-scanned high-risk commit
+  const mNoFf = spawnSync('git', ['-C', repo, 'merge', '--no-ff', 'feat/ux', '-m', "Merge branch 'feat/ux'"], { encoding: 'utf8' });
+  assert.notEqual(mNoFf.status, 0);
+  assert.match(mNoFf.stderr, /\[paseo-gate\]/);
+  spawnSync('git', ['-C', repo, 'merge', '--abort']);
+
+  // 1c. Low-risk <=5-file commit passes pre-push without friction
+  const lowWt = path.join(tmp, 'wt-low');
+  git(repo, 'worktree', 'add', '-q', '-b', 'fix/typo', lowWt, 'main');
+  write(lowWt, 'src/a.mjs', 'export const a = 2;\n');
+  git(lowWt, 'add', '.');
+  git(lowWt, 'commit', '-qm', 'fix: typo');
+  const lowSha = git(lowWt, 'rev-parse', 'HEAD');
+  const ppLow = spawnSync(process.execPath, [gateScript, '--hook=pre-push'], {
+    cwd: repo,
+    input: `refs/heads/main ${lowSha} refs/heads/main ${mainSha}\n`,
+    encoding: 'utf8',
+  });
+  assert.equal(ppLow.status, 0, ppLow.stderr);
+
+  // 2. [gate-radar] fires after git commit on high-risk branch even when bound --none
+  const stateDir = path.join(tmp, 'gate-state');
+  const prevStateDir = process.env.PIPELINE_TIER_GATE_STATE;
+  const prevAgentId = process.env.PASEO_AGENT_ID;
+  process.env.PIPELINE_TIER_GATE_STATE = stateDir;
+  process.env.PASEO_AGENT_ID = 'agent-bridge-test';
+  t.after(() => {
+    if (prevStateDir === undefined) delete process.env.PIPELINE_TIER_GATE_STATE;
+    else process.env.PIPELINE_TIER_GATE_STATE = prevStateDir;
+    if (prevAgentId === undefined) delete process.env.PASEO_AGENT_ID;
+    else process.env.PASEO_AGENT_ID = prevAgentId;
+  });
+  const rem = evaluateInTurnReminders({
+    sessionId: 'sess-gate-radar',
+    toolName: 'Bash',
+    toolInput: { command: `cd ${featWt} && git commit -m "feat: auth"` },
+    toolResponse: { stdout: `[feat/ux ${authSha.slice(0, 7)}] feat: auth` },
+    cwd: repo,
+  });
+  assert.ok(rem.contexts.some((c) => /\[gate-radar\].*auth.*slice_review/.test(c)), rem.contexts.join('\n'));
+
+  // 3. Shared activeWorktree bridge feeds plugin auditMainSessionTurn + self-discovery prompt
+  const req = createRequire(path.join(PLUGIN_DIR, 'package.json'));
+  const ts = req('typescript');
+  const outDir = path.join(tmp, 'plugin-p1');
+  fs.mkdirSync(path.join(outDir, 'server'), { recursive: true });
+  fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
+  for (const name of ['config', 'state', 'guards', 'merge-train', 'watchdog']) {
+    const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
+    const out = ts.transpileModule(src, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    });
+    fs.writeFileSync(path.join(outDir, 'server', `${name}.js`), out.outputText, 'utf8');
+  }
+  const prevCtrlFile = process.env.PIPELINE_CONTROL_STATE_FILE;
+  process.env.PIPELINE_CONTROL_STATE_FILE = path.join(tmp, 'p1-state.json');
+  t.after(() => {
+    if (prevCtrlFile === undefined) delete process.env.PIPELINE_CONTROL_STATE_FILE;
+    else process.env.PIPELINE_CONTROL_STATE_FILE = prevCtrlFile;
+  });
+  const { ControlStateStore } = req(path.join(outDir, 'server', 'state.js'));
+  const { evaluateAgentOpenBefore } = req(path.join(outDir, 'server', 'guards.js'));
+  const { auditMainSessionTurn } = req(path.join(outDir, 'server', 'watchdog.js'));
+
+  const openRes = evaluateAgentOpenBefore(
+    {
+      purpose: 'interactive',
+      background: false,
+      cwd: repo,
+      agentId: 'main-x',
+      labels: {},
+      metadata: {},
+      tools: [],
+      appendSystemPrompt: [],
+      capabilities: { tools: true, appendSystemPrompt: true, disabledTools: [] },
+    },
+    [{ name: 'change_start' }, { name: 'wave_dispatch' }, { name: 'slice_review' }, { name: 'wave_status' }],
+  );
+  assert.ok(openRes.appendSystemPrompt.some((p) => /change_start.*wave_dispatch.*slice_review/.test(p)));
+
+  recordSessionActiveWorktree('sess-gate-radar', featWt, 'agent-bridge-test');
+  const store = new ControlStateStore(tmp);
+  const sent = [];
+  const paseo = {
+    agents: {
+      ref: (id) => ({
+        send: async (msg) => { sent.push({ id, msg }); },
+        timeline: { refetch: async () => ({ entries: [{ item: { type: 'assistant_message', text: '已提交 auth guard。' } }] }) },
+      }),
+    },
+  };
+  const bridgeRes = await auditMainSessionTurn({ id: 'agent-bridge-test', cwd: repo }, null, null, paseo, store);
+  assert.equal(bridgeRes.audited, true);
+  assert.equal(bridgeRes.continued, true);
+  assert.ok(sent.length === 1);
+
+  // 4. tool-guard-hook: resolvedBareProvider folds top-level modeId into settings.modeId
+  const fakeHome = path.join(tmp, 'paseo-home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, 'config.json'), JSON.stringify({
+    agents: { profiles: [{ id: 'agent_profile_anchasi', name: 'anchasi', provider: 'codex', model: 'gpt', modeId: 'read-only' }] },
+  }));
+  const foldOut = spawnSync(process.execPath, [guardHook], {
+    input: JSON.stringify({
+      tool_name: 'mcp__paseo__create_agent',
+      cwd: repo,
+      tool_input: { provider: 'codex', model: 'gpt', modeId: 'read-only', title: 'Review test', initialPrompt: 'review' },
+    }),
+    env: { ...process.env, PASEO_HOME: fakeHome, PIPELINE_TELEMETRY: 'off' },
+    encoding: 'utf8',
+  });
+  const foldJson = JSON.parse(foldOut.stdout);
+  assert.equal(foldJson.hookSpecificOutput.updatedInput.provider, 'codex/gpt');
+  assert.equal('modeId' in foldJson.hookSpecificOutput.updatedInput, false);
+  assert.equal(foldJson.hookSpecificOutput.updatedInput.settings.modeId, 'read-only');
+
+  // 5. tool-guard-hook: throttle >=4 consecutive get_agent_status calls for same agentId
+  const transcriptPath = path.join(tmp, 'transcript.jsonl');
+  const statusInput = { agentId: '96824723-e676-45e5-acba-b63c0b423de3' };
+  const lines = [];
+  for (let i = 0; i < 4; i += 1) {
+    lines.push(JSON.stringify({ timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_use', id: `c${i}`, name: 'mcp__paseo__get_agent_status', input: statusInput }] } }));
+    lines.push(JSON.stringify({ timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: `c${i}`, is_error: false, content: 'running' }] } }));
+  }
+  fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`);
+  const pollOut = spawnSync(process.execPath, [guardHook], {
+    input: JSON.stringify({ tool_name: 'mcp__paseo__get_agent_status', tool_input: statusInput, transcript_path: transcriptPath, cwd: repo }),
+    env: { ...process.env, PASEO_HOME: fakeHome, PIPELINE_TELEMETRY: 'off' },
+    encoding: 'utf8',
+  });
+  const pollJson = JSON.parse(pollOut.stdout);
+  assert.equal(pollJson.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(pollJson.hookSpecificOutput.permissionDecisionReason, /slice_review/);
+
+  // 6. tier2-ship --cleanup removes matching clean detached review snapshot & returns resetHint
+  write(lowWt, 'test/a.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; import { a } from "../src/a.mjs"; test("a", () => assert.equal(a, 2));\n');
+  git(lowWt, 'add', '.');
+  git(lowWt, 'commit', '-qm', 'test: cover a');
+  const snapRes = spawnSync(process.execPath, [CLI, 'brief', 'tier2-review', '--repo', lowWt, '--base', 'main', '--snapshot', '--json'], { encoding: 'utf8' });
+  assert.equal(snapRes.status, 0, snapRes.stderr + snapRes.stdout);
+  const snapWt = JSON.parse(snapRes.stdout).reviewWorktree;
+  assert.ok(fs.existsSync(snapWt));
+  const shipLow = spawnSync(process.execPath, [CLI, 'tier2-ship', 'main', '--verify', 'node --test test/a.test.mjs', '--cleanup', '--cwd', lowWt, '--json'], { encoding: 'utf8' });
+  assert.equal(shipLow.status, 0, shipLow.stderr + shipLow.stdout);
+  const shipLowData = JSON.parse(shipLow.stdout);
+  assert.equal(shipLowData.cleanup.removedWorktree, true);
+  assert.equal(shipLowData.cleanup.removedSnapshots, 1);
+  assert.equal(fs.existsSync(snapWt), false);
+  assert.match(shipLowData.resetHint, /fresh session/i);
+
+  // 7. ensureManagedGitHooks refuses to overwrite unmanaged hook
+  const unmanagedDir = path.join(tmp, 'unmanaged-repo');
+  fs.mkdirSync(unmanagedDir, { recursive: true });
+  git(unmanagedDir, 'init', '-q', '-b', 'main');
+  const customHook = path.join(unmanagedDir, '.git', 'hooks', 'pre-push');
+  fs.writeFileSync(customHook, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const hookRes = ensureManagedGitHooks(unmanagedDir);
+  assert.ok(hookRes.skipped.includes('pre-push:unmanaged'));
+  assert.equal(fs.readFileSync(customHook, 'utf8'), '#!/bin/sh\nexit 0\n');
+});

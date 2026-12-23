@@ -75,10 +75,11 @@ function resolvedBareProvider(input, profiles, { profilePair }) {
   const targetPair = `${provider}/${explicitModel}`;
   const matched = profiles.find((p) => profilePair(p)?.toLowerCase() === targetPair.toLowerCase());
   if (profiles.length > 0 && !matched) return null;
-  const next = { ...input, provider: matched ? profilePair(matched) : targetPair };
+  const { next, nextSettings } = foldSettings(input, nested);
+  next.provider = matched ? profilePair(matched) : targetPair;
   delete next.model;
-  if (nested && 'model' in nested) { const ns = { ...nested }; delete ns.model; finalizeSettings(next, ns); }
-  return next;
+  delete nextSettings.model;
+  return finalizeSettings(next, nextSettings);
 }
 
 function reconcileProfileMode(input, profiles, pinnedProfile, { profilePair }) {
@@ -352,6 +353,13 @@ async function main() {
   }
 
   const calls = getTranscriptCalls();
+  if (name === 'mcp__paseo__get_agent_status' && isPlainObject(input) && typeof input.agentId === 'string' && input.agentId.trim()) {
+    const targetCanon = canonical(input);
+    const tail4 = calls.slice(-4);
+    if (tail4.length >= 4 && tail4.every((c) => c.name === 'mcp__paseo__get_agent_status' && c.input === targetCanon && c.result !== true)) {
+      return deny(`Avoid polling get_agent_status in a loop (${tail4.length}+ consecutive calls for ${input.agentId.slice(0, 8)}). End your turn so Paseo delivers the completion callback, or use plugin \`slice_review\` for 1-hop async reviews.`, 'status_poll_throttle', hookCwd);
+    }
+  }
   const candidates = new Set([canonical(input), ...(changed ? [canonical(updated)] : [])]);
   if (calls.length >= 3 && calls.slice(-3).every((c) => c.name === name && candidates.has(c.input) && c.result === true)) {
     return deny('This exact tool call failed 3 times. Read the error text and change the failing field before retrying.', 'repeated_mcp_error', hookCwd);

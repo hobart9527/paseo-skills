@@ -96,20 +96,22 @@ openspec_ready() {
 if [ "$MODE" = git-hook ]; then
   [ -n "$HOOK_REPO" ] || { echo "usage: install.sh --install-git-hook <repo>" >&2; exit 2; }
   common_dir="$(git -C "$HOOK_REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || { echo "not a git repository: $HOOK_REPO" >&2; exit 3; }
-  hook_dest="$common_dir/hooks/prepare-commit-msg"
-  if [ -e "$hook_dest" ] && ! grep -q 'paseo-pipeline-managed' "$hook_dest" 2>/dev/null; then
-    echo "Refusing to overwrite non-paseo hook: $hook_dest" >&2
-    exit 1
-  fi
-  mkdir -p "$(dirname "$hook_dest")"
-  cat > "$hook_dest" <<EOF
+  mkdir -p "$common_dir/hooks"
+  chmod +x "$PIPELINE_HOME/hooks/pre-merge-commit-gate.mjs"
+  for hook_name in prepare-commit-msg pre-push; do
+    hook_dest="$common_dir/hooks/$hook_name"
+    if [ -e "$hook_dest" ] && ! grep -q 'paseo-pipeline-managed' "$hook_dest" 2>/dev/null; then
+      echo "Refusing to overwrite non-paseo hook: $hook_dest" >&2
+      continue
+    fi
+    cat > "$hook_dest" <<EOF
 #!/usr/bin/env bash
 # paseo-pipeline-managed
-exec node "$PIPELINE_HOME/hooks/pre-merge-commit-gate.mjs" "\$@"
+exec node "$PIPELINE_HOME/hooks/pre-merge-commit-gate.mjs" --hook=$hook_name "\$@"
 EOF
-  chmod +x "$hook_dest"
-  chmod +x "$PIPELINE_HOME/hooks/pre-merge-commit-gate.mjs"
-  echo "Installed Git prepare-commit-msg merge gate: $hook_dest"
+    chmod +x "$hook_dest"
+    echo "Installed Git $hook_name gate: $hook_dest"
+  done
   exit 0
 fi
 

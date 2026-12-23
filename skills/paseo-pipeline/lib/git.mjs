@@ -231,3 +231,37 @@ export function detectWorktreeOverlaps({ cwd = process.cwd(), base = null, targe
   }
   return { base: baseRef, currentWorktree: currentRoot, checkedWorktrees: checked, overlaps, rwDependencies };
 }
+
+export function ensureManagedGitHooks(cwd) {
+  try {
+    if (['1', 'true', 'yes'].includes(String(process.env.PIPELINE_SKIP_GIT_HOOKS ?? '').trim().toLowerCase())) {
+      return { ok: true, skipped: 'env-skip', installed: [] };
+    }
+    const cDir = commonGitDir(cwd);
+    if (!cDir) return { ok: false, skipped: 'not-git', installed: [] };
+    const gateScript = path.resolve(new URL('../hooks/pre-merge-commit-gate.mjs', import.meta.url).pathname);
+    if (!fs.existsSync(gateScript)) return { ok: false, skipped: 'missing-gate-script', installed: [] };
+    const hooksDir = path.join(cDir, 'hooks');
+    fs.mkdirSync(hooksDir, { recursive: true });
+    const installed = [];
+    const skipped = [];
+    for (const hookName of ['prepare-commit-msg', 'pre-push']) {
+      const dest = path.join(hooksDir, hookName);
+      const desired = `#!/usr/bin/env bash\n# paseo-pipeline-managed\nexec node "${gateScript}" --hook=${hookName} "$@"\n`;
+      if (fs.existsSync(dest)) {
+        const current = fs.readFileSync(dest, 'utf8');
+        if (!current.includes('paseo-pipeline-managed')) {
+          skipped.push(`${hookName}:unmanaged`);
+          continue;
+        }
+        if (current === desired) continue;
+      }
+      fs.writeFileSync(dest, desired, { encoding: 'utf8', mode: 0o755 });
+      try { fs.chmodSync(dest, 0o755); } catch {}
+      installed.push(hookName);
+    }
+    return { ok: true, installed, skipped };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err), installed: [] };
+  }
+}

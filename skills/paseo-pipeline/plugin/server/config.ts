@@ -117,6 +117,15 @@ export function clearAgentGuardFile(gitDir: string | null | undefined, agentId: 
   try { fs.rmSync(filePath, { force: true }); } catch {}
 }
 
+export function readSharedAgentActiveWorktree(agentId: string | null | undefined): string | null {
+  const safe = agentId ? sanitizeAgentId(agentId) : "";
+  if (!safe) return null;
+  const stateDir = process.env.PIPELINE_TIER_GATE_STATE || path.join(os.tmpdir(), "paseo-tier-gate");
+  const rec = readJsonObject<{ wtRoot?: unknown }>(path.join(stateDir, `agent-worktree-${safe}.json`));
+  if (!rec || typeof rec.wtRoot !== "string" || !rec.wtRoot) return null;
+  try { return fs.existsSync(rec.wtRoot) ? rec.wtRoot : null; } catch { return null; }
+}
+
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const EPHEMERAL_SCRATCH_RE = new RegExp(
   `(?:^|/)(?:${(sharedPolicy.ephemeralScratchFiles || ["handoff-progress.md", ".DS_Store"]).map(escapeRe).join("|")})$`,

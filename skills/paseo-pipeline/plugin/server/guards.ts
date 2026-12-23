@@ -486,9 +486,18 @@ export function evaluateAgentOpenBefore(
     const toAttach = orchestratorTools.filter((t) => !disabled.has(t.name) && !existing.has(t.name));
     if (!toAttach.length) return undefined;
 
+    const toolReminder = [
+      "[pipeline-control] ADR-0019 Golden Path 1-hop tools are mounted on this session: `change_start`, `wave_dispatch`, `slice_review`, `wave_status` (plus fallback `slice_dispatch`/`slice_land`).",
+      "If tools are deferred behind ToolSearch (e.g. Claude), load and use these tools instead of hand-rolling `git worktree add`, manual reviewer `create_agent`, or polling `get_agent_status`.",
+      "Note: `Tier 2-Lite (--none)` only skips heavy OpenSpec — outer `tier2-verify`, live `risk-scan`, and high-risk `anchasi` review remain required before shipping to main via `tier2-ship --auto-verify --closure --cleanup`.",
+    ].join("\n");
+
     return {
       ...request,
       tools: [...(request.tools ?? []), ...toAttach],
+      ...(request.capabilities.appendSystemPrompt
+        ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), toolReminder] }
+        : {}),
     };
   } catch (err) {
     console.error("[pipeline-control] agent.open.before fail-open:", err);
