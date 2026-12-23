@@ -159,7 +159,7 @@ test('pre-dispatch 1+1 review budget denies 3rd anchasi dispatch after 2 BLOCKED
   ].join('\n') + '\n');
   const blocked3 = guard({ tool_name: 'mcp__paseo__create_agent', tool_input: { provider: 'anchasi', workspaceId: 'ws-wt', title: '[Review] tier2 r3', initialPrompt: 'review' } }, { PASEO_HOME: home });
   assert.equal(blocked3.permissionDecision, 'deny');
-  assert.match(blocked3.permissionDecisionReason, /1\+1 budget/);
+  assert.match(blocked3.permissionDecisionReason, /review budget exhausted/);
 
   // HUMAN_ACCEPT resets active BLOCKED count
   fs.appendFileSync(ledger, JSON.stringify({ ts: 3, mode: 'tier2', verdict: 'HUMAN_ACCEPT', reviewer: 'human', sha: '1'.repeat(40), branch: 'slice/s1' }) + '\n');

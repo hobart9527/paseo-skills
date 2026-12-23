@@ -178,7 +178,7 @@ test('end-to-end: risky diff requires review signoff, enforces 1+1 budget, and d
   assert.equal(runCli(wt, 'record-review', '--mode', 'tier2', '--verdict', 'BLOCKED', '--reviewer', 'anchasi-1', '--sha', tip, '--reason', 'r2').status, 0);
   const b3 = runCli(wt, 'record-review', '--mode', 'tier2', '--verdict', 'PASS', '--reviewer', 'anchasi-1', '--sha', tip);
   assert.notEqual(b3.status, 0);
-  assert.match(b3.stderr, /1\+1 budget/);
+  assert.match(b3.stderr, /review budget exhausted/);
 
   fs.writeFileSync(path.join(wt, 'src/auth/token.mjs'), 'export const verifyToken = (s) => typeof s === "string" && s.trim().length > 0;\n');
   git(wt, 'add', '.');
@@ -192,7 +192,7 @@ test('end-to-end: risky diff requires review signoff, enforces 1+1 budget, and d
   const autoData = JSON.parse(autoBlocked.stdout);
   assert.equal(autoData.verdict, 'REVIEW_REQUIRED');
   assert.equal(autoData.autoReview?.ok, false);
-  assert.match(autoData.autoReview?.error || '', /1\+1 budget/);
+  assert.match(autoData.autoReview?.error || '', /review budget exhausted/);
   assert.equal(fs.existsSync(markerFile), false, 'auto-review must not dispatch reviewer after 1+1 budget exhaustion');
 
   // 3) HUMAN_ACCEPT overrides exhausted budget (rejects vague/short reason; accepts explicit user decision from chat/CLI) -> tier2-verify PASS -> main drifts -> tier2-merge syncs drift, verifies, and --ff-only merges
