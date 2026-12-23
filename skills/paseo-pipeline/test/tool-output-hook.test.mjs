@@ -328,10 +328,12 @@ test('session-hygiene emits one-shot non-blocking reminder after high tokens + t
   writeTokens(35000);
   assert.equal(runHook({ tool_name: 'Bash', tool_input: { command: 'git commit -m "chore: y"' }, tool_response: 'ok', session_id: 'hy-2', transcript_path: transcript, cwd: root }, hyEnv), null);
 
-  // Plain `git switch feat/next` after compaction triggers [session-hygiene] outside git commit
+  // Plain `git switch feat/next` after compaction triggers [session-hygiene] outside git commit,
+  // while `git checkout HEAD -- README.md` must NOT consume the one-shot reminder.
   writeTokens(250000);
   runHook({ tool_name: 'Bash', tool_input: { command: 'git switch feat/first' }, tool_response: 'ok', session_id: 'hy-3', transcript_path: transcript, cwd: root }, hyEnv);
   writeTokens(40000);
+  assert.equal(runHook({ tool_name: 'Bash', tool_input: { command: 'git checkout HEAD -- README.md' }, tool_response: 'ok', session_id: 'hy-3', transcript_path: transcript, cwd: root }, hyEnv), null);
   const switched = runHook({ tool_name: 'Bash', tool_input: { command: 'git switch feat/next' }, tool_response: 'ok', session_id: 'hy-3', transcript_path: transcript, cwd: root }, hyEnv);
   assert.match(switched?.additionalContext || '', /\[session-hygiene\].*feat\/next/);
 });

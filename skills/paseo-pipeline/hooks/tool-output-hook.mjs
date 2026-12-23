@@ -212,9 +212,12 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
     }
   }
   const activeBranch = wt?.gitDir ? (readWorktreeBranch(wt.gitDir) || '') : '';
-  const switchMatch = bashCmd ? bashCmd.match(/\bgit\s+(?:[^\n;&|]*?\s)?(?:switch|checkout)\s+(?:-[cCbB]\s+)?("[^"]+"|'[^']+'|[^\s;&|]+)/) : null;
+  const isFileCheckout = Boolean(bashCmd) && /\bgit\s+(?:[^\n;&|]*?\s)?checkout\b[^\n;&|]*\s--\s/.test(bashCmd);
+  const switchMatch = (!activeBranch && bashCmd && !isFileCheckout)
+    ? bashCmd.match(/\bgit\s+(?:[^\n;&|]*?\s)?(?:switch|checkout)\s+(?:-[cCbB]\s+)?("[^"]+"|'[^']+'|[^\s;&|]+)/)
+    : null;
   const switchedTarget = switchMatch && !switchMatch[1].startsWith('-') ? switchMatch[1].replace(/^['"]|['"]$/g, '') : '';
-  const observedBranch = switchedTarget && switchedTarget !== '--' ? switchedTarget : activeBranch;
+  const observedBranch = activeBranch || (switchedTarget && !['--', 'HEAD'].includes(switchedTarget) ? switchedTarget : '');
   if (observedBranch && observedBranch !== state.lastBranch) {
     const branchSwitched = Boolean(state.lastBranch && !['main', 'master'].includes(observedBranch));
     state.lastBranch = observedBranch;
