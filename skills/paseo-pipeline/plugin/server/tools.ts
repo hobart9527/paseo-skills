@@ -337,7 +337,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         workspaceId = ws.id;
       } catch {}
 
-      store.touchAgent(agent.id, { activeWorktree: realWt, hasLocalEdits: false });
+      store.touchAgent(agent.id, { activeWorktree: realWt, activeWorktreeUpdatedAt: Date.now(), hasLocalEdits: false });
       emitTelemetry({ event: "change_start", verdict: size, ok: true, branch, base: baseBranch, cwd: realWt });
 
       return {

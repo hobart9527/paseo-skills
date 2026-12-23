@@ -539,6 +539,7 @@ test('Anti-escape 5 pillars: dirty-base block, native git pre-merge-commit gate,
   assert.equal(Boolean(started.isError), false, started.text);
   const cleanWt = started.structuredContent.worktree;
   assert.equal(readChangeBinding(gitDirOf(cleanWt)).mode, 'none');
+  assert.ok(store.getAgent('main-orch').activeWorktreeUpdatedAt > 0, 'change_start must stamp activeWorktreeUpdatedAt');
 
   // Remove verify receipt on featWt to test auto-continue on unverified >5-file commit
   fs.rmSync(path.join(gitDirOf(featWt), 'paseo-tier2-verify.json'), { force: true });
@@ -811,6 +812,12 @@ test('P0/P1 closure: live risk-scan gate (merge + pre-push), shared activeWorktr
   const switched = await auditMainSessionTurn({ id: switchAgentId, cwd: repo }, store.getAgent(switchAgentId), null, paseo, store);
   assert.equal(switched.audited, true);
   assert.equal(store.getAgent(switchAgentId).activeWorktree, fs.realpathSync(featWt));
+  // Conversely, a fresh change_start pin (newer activeWorktreeUpdatedAt) beats an older shared bridge
+  const freshNow = Date.now() + 5000;
+  store.touchAgent(switchAgentId, { activeWorktree: fs.realpathSync(olderWt), activeWorktreeUpdatedAt: freshNow });
+  const keptFresh = await auditMainSessionTurn({ id: switchAgentId, cwd: repo }, store.getAgent(switchAgentId), null, paseo, store);
+  assert.equal(keptFresh.audited, true);
+  assert.equal(store.getAgent(switchAgentId).activeWorktree, fs.realpathSync(olderWt));
 
   // 10. Finding 3 regression: `git -C <linked-wt> commit` triggers [gate-radar] from primary cwd
   const remGitC = evaluateInTurnReminders({
