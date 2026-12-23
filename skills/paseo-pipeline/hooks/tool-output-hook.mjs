@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { emitTelemetry, inspectWorktreeAt, readLatestContextUsage, readStdinJson, readJsonObject, readEffectiveTaskGuard, readSessionActiveWorktree, recordSessionActiveWorktree, readWorktreeBranch, tierGateStateDir } from '../lib/hook-core.mjs';
 import { scanRepo } from '../lib/risk-scan.mjs';
-import { readReviewLedger } from '../lib/review-record.mjs';
+import { readReviewLedger, isNonBehavioralReviewDescendant } from '../lib/review-record.mjs';
 
 const [DEFAULT_MAX_BYTES, READ_DEFAULT_MAX_BYTES, MIN_MAX_BYTES, MAX_MAX_BYTES] = [8192, 49152, 2048, 65536];
 const [SPILL_TTL_MS, COMPACT_RESET_TOKENS, READ_REPEAT_WARN_COUNT, BASH_SEARCH_WARN_COUNT, SESSION_HYGIENE_TOKENS] = [86400_000, 70_000, 4, 6, 220_000];
@@ -194,7 +194,10 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
               const scanned = scanRepo({ cwd: commitWt.wtRoot, base: baseBranch, head: headSha, trackedOnly: true });
               if (scanned.reviewRequired) {
                 const entries = readReviewLedger([commitWt.commonDir, commitWt.gitDir]);
-                const signed = entries.some((e) => e.mode === 'tier2' && ['PASS', 'HUMAN_ACCEPT'].includes(String(e.verdict || '').toUpperCase()) && (!e.branch || e.branch === branch) && String(e.sha || '').toLowerCase() === headSha.toLowerCase());
+                const signed = entries.some((e) => e.mode === 'tier2'
+                  && ['PASS', 'HUMAN_ACCEPT'].includes(String(e.verdict || '').toUpperCase())
+                  && (!e.branch || e.branch === branch)
+                  && (String(e.sha || '').toLowerCase() === headSha.toLowerCase() || isNonBehavioralReviewDescendant(commitWt.wtRoot, e.sha, headSha)));
                 if (!signed) {
                   state.gateRadarReminded[headSha] = true;
                   changed = true;

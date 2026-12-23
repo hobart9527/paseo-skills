@@ -992,6 +992,23 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
 
       const bound = readBoundChange(sourceWt.gitDir);
       const effectiveChange = input.change || (bound?.mode === "openspec" ? bound.change : null);
+      if (effectiveChange) {
+        const ccRes = await runPipelineJson(
+          ["contract-check", "--change", effectiveChange, "--base", baseRef, "--closure", "--cwd", sourceWt.wtRoot, "--json"],
+          { cwd: sourceWt.wtRoot, timeout: 15_000, signal },
+        );
+        const closureObj = ccRes.data?.closure && typeof ccRes.data.closure === "object"
+          ? (ccRes.data.closure as { untracedScenarios?: unknown })
+          : null;
+        const untraced = Array.isArray(closureObj?.untracedScenarios) ? (closureObj!.untracedScenarios as string[]) : [];
+        if (untraced.length > 0) {
+          return {
+            isError: true,
+            text: `Static closure check failed before slice_review: untraced SCEN ID(s): ${untraced.join(", ")}. Trace them in test files (commit cleanly) before dispatching anchasi so PASS is not invalidated later.`,
+            structuredContent: { ok: false, stage: "pre-review-closure", untracedScenarios: untraced },
+          };
+        }
+      }
       const briefArgs = [
         "brief",
         "tier2-review",

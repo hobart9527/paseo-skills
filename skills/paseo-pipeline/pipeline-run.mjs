@@ -213,7 +213,7 @@ async function dispatch() {
     return out.ok ? 0 : (out.code ?? 1);
   }
   if (command === 'contract-check') {
-    const parsed = parseOrFail({ change: 'value', cwd: 'value', json: 'boolean' }, rest);
+    const parsed = parseOrFail({ change: 'value', base: 'value', closure: 'boolean', cwd: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length) fail(`Usage: pipeline-run.mjs ${USAGE['contract-check']}`, 2);
     const targetCwd = path.resolve(parsed.options.cwd || process.cwd());
     const g = await git();
@@ -229,13 +229,20 @@ async function dispatch() {
     }
     const startedAt = Date.now();
     const result = os.checkContractStructure({ dir: found.dir, repoRoot: rootDir, requireFilledFacts: true, checkImmutableOverlap: true });
-    const out = { ...result, ok: result.ok, change: found.name, source: found.source, durationMs: Date.now() - startedAt };
+    let closure = null;
+    if (parsed.options.closure) {
+      const baseRef = parsed.options.base || g.defaultBranchOf(rootDir) || 'main';
+      closure = os.checkSpecClosure({ cwd: targetCwd, base: baseRef, head: 'HEAD', dir: found.dir });
+    }
+    const ok = result.ok && (!closure || closure.ok);
+    const out = { ...result, ...(closure ? { closure } : {}), ok, change: found.name, source: found.source, durationMs: Date.now() - startedAt };
     emitOut(parsed.options.json, out, () => {
-      console.log(`[contract-check] ${found.name} (${found.source}): ${result.ok ? 'PASS' : 'FAIL'} errors=${result.errors.length} advisories=${result.advisories.length} (${out.durationMs}ms)`);
+      console.log(`[contract-check] ${found.name} (${found.source}): ${ok ? 'PASS' : 'FAIL'} errors=${result.errors.length} advisories=${result.advisories.length}${closure ? ` untracedScenarios=${closure.untracedScenarios?.length || 0}` : ''} (${out.durationMs}ms)`);
       for (const e of result.errors) console.error(`FAIL: ${e.code}: ${e.message}`);
+      if (closure && !closure.ok) console.error(`FAIL: closure: ${closure.error || `untraced SCEN ID(s): ${(closure.untracedScenarios || []).join(', ')}`}`);
       for (const a of result.advisories) console.log(`ADVISE: ${a}`);
     });
-    return result.ok ? 0 : 1;
+    return ok ? 0 : 1;
   }
   if (command === 'record-review') {
     const parsed = parseOrFail({ mode: 'value', verdict: 'value', reviewer: 'value', sha: 'value', 'change-dir': 'value', 'write-review-md': 'boolean', reason: 'value', 'extra-round': 'boolean', cwd: 'value', json: 'boolean' }, rest);

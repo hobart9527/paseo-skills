@@ -5,9 +5,10 @@
 // 3) Agent built-in independent review block
 // 4) Paseo MCP single-writer lock, worker nested-spawn block, role binding & 429/503 failover
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
-  realOr, readStdinJson, readTranscriptTail, inspectWorktreeAt, readWorktreeBranch,
+  realOr, readStdinJson, readTranscriptTail, readJsonObject, inspectWorktreeAt, readWorktreeBranch,
   primaryRootFromGitDir, findPaseoAgentMeta, isSpawnedWorkerMeta, findActiveWorktreeAgents, readTaskGuard, readEffectiveTaskGuard,
   parseLeaseScope, pathsOverlap, recordSessionActiveWorktree,
   evaluateWriteBoundary, emitTelemetry, TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
@@ -235,6 +236,23 @@ function builtinAgentReviewReason(input) {
   return 'Do NOT use the built-in Agent tool for independent code/contract review: dispatch external heterogeneous anchasi via mcp__paseo__create_agent (`pipeline-run.mjs brief tier2-review`), or return risk-scan/tier2-verify evidence to the user.';
 }
 
+function findRunningReviewForWorktree(wtRoot, stateFile = null) {
+  if (!wtRoot) return null;
+  const pHome = process.env.PASEO_HOME || path.join(os.homedir(), '.paseo');
+  const file = stateFile || process.env.PIPELINE_CONTROL_STATE_FILE || path.join(pHome, 'pipeline-control-state.json');
+  const state = readJsonObject(file);
+  if (!state?.reviews || typeof state.reviews !== 'object') return null;
+  const want = realOr(wtRoot);
+  const now = Date.now();
+  for (const r of Object.values(state.reviews)) {
+    if (!r || r.status !== 'running' || !r.sourceWorktree) continue;
+    const age = now - (Number(r.updatedAt || r.createdAt) || 0);
+    if (age > 30 * 60_000) continue;
+    if (realOr(r.sourceWorktree) === want) return r;
+  }
+  return null;
+}
+
 async function main() {
   const payload = await readStdinJson();
   if (!payload) return;
@@ -247,6 +265,11 @@ async function main() {
     if (!wt) return;
     const violation = evaluateWriteBoundary({ root: wt.wtRoot, rel: wt.rel, gitDir: wt.isLinked ? wt.gitDir : null, callerCwd: hookCwd || '' });
     if (violation) { deny(violation.reason, violation.reasonCode, hookCwd); return; }
+    const activeRev = findRunningReviewForWorktree(wt.wtRoot);
+    if (activeRev) {
+      deny(`[tool-guard] Active slice_review (${String(activeRev.agentId || '').slice(0, 8)} @ ${String(activeRev.sha || '').slice(0, 7)}) is running on ${wt.wtRoot}. Wait for the async verdict callback (or cancel_agent first) before editing on this branch.`, 'review_in_progress_write', hookCwd);
+      return;
+    }
     if (wt.isLinked && payload.session_id) recordSessionActiveWorktree(payload.session_id, wt.wtRoot);
     return;
   }
@@ -261,6 +284,17 @@ async function main() {
     if (mergeBypass) return deny(mergeBypass.reason, mergeBypass.reasonCode, hookCwd);
     const dirtyBase = assessDirtyFeatureBranchOff(input.command, hookCwd);
     if (dirtyBase) return deny(dirtyBase.reason, dirtyBase.reasonCode, hookCwd);
+    if (/\bgit\b[^\n;&|]*\bcommit\b/.test(input.command)) {
+      const cdMatch = input.command.match(/(?:^|[;&|\n])\s*cd\s+("[^"]+"|'[^']+'|\S+)/);
+      const explicitCd = cdMatch ? path.resolve(hookCwd || process.cwd(), cdMatch[1].replace(/^['"]|['"]$/g, '')) : '';
+      const gitCMatch = input.command.match(/\bgit\s+(?:[^\n;&|]*?\s)?-C\s+("[^"]+"|'[^']+'|\S+)(?=[^\n;&|]*\bcommit\b)/);
+      const targetDir = gitCMatch ? path.resolve(explicitCd || hookCwd || process.cwd(), gitCMatch[1].replace(/^['"]|['"]$/g, '')) : (explicitCd || hookCwd || '');
+      const commitWt = targetDir ? inspectWorktreeAt(targetDir) : null;
+      const activeRev = commitWt ? findRunningReviewForWorktree(commitWt.wtRoot) : null;
+      if (activeRev) {
+        return deny(`[tool-guard] Active slice_review (${String(activeRev.agentId || '').slice(0, 8)} @ ${String(activeRev.sha || '').slice(0, 7)}) is running on ${commitWt.wtRoot}. Wait for the async verdict callback (or cancel_agent first) before committing on this branch.`, 'review_in_progress_commit', hookCwd);
+      }
+    }
     return;
   }
   if (typeof name !== 'string' || !name.startsWith('mcp__')) return;

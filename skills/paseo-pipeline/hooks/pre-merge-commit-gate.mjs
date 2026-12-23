@@ -10,6 +10,7 @@ import { runGit, gitDirOf, commonGitDir, defaultBranchOf, listWorktreesMaybe, di
 import { readJsonObject } from '../lib/hook-core.mjs';
 import { isDocPath, isTestPath } from '../lib/paths.mjs';
 import { scanRepo } from '../lib/risk-scan.mjs';
+import { isNonBehavioralReviewDescendant } from '../lib/review-record.mjs';
 
 const ZERO_SHA_RE = /^0+$/;
 
@@ -105,7 +106,7 @@ function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, 
 
   const cDir = commonGitDir(cwd) || gDir;
   const { activeBlocked, signedShas } = readReviewSummary(cDir, branchGitDir, mergeBranch || null);
-  const signedAtTip = [...signedShas].some((s) => matchesShaOrArchive(cwd, s, candidateShas));
+  const signedAtTip = [...signedShas].some((s) => matchesShaOrArchive(cwd, s, candidateShas) || candidateShas.some((cand) => isNonBehavioralReviewDescendant(cwd, s, cand)));
 
   const reviewNeeded = liveRisk.reviewRequired || activeBlocked > 0;
   const needsGate = binding?.mode === 'openspec' || reviewNeeded || srcCount > 5;

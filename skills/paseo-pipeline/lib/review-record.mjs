@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { runGit, gitDirOf, commonGitDir, resolveCommit, diffNamesZ, repoTopLevel } from './git.mjs';
 import { withDirLock, emitTelemetry, isValidHumanAcceptReason, readTaskGuard, writeTaskGuard } from './hook-core.mjs';
+import { scanRepo } from './risk-scan.mjs';
 export { isValidHumanAcceptReason };
 import { archiveLocalWorkspaceForPath } from './paseo.mjs';
 
@@ -224,6 +225,23 @@ export function isSignoffOnlyDescendant(root, recordedSha, targetFullSha, change
   return files.every((f) => signoffOnly.test(f.replace(/\\/g, '/')));
 }
 
+export function isNonBehavioralReviewDescendant(root, recordedSha, targetFullSha) {
+  if (!recordedSha || !targetFullSha || !/^[a-f0-9]{40,64}$/i.test(recordedSha) || !/^[a-f0-9]{40,64}$/i.test(targetFullSha)) return false;
+  if (recordedSha.toLowerCase() === targetFullSha.toLowerCase()) return false;
+  if (runGit(root, ['merge-base', '--is-ancestor', recordedSha, targetFullSha]).status !== 0) return false;
+  // Merge commits (drift syncs) must stay invalidated per SCEN-HH-01.
+  if (runGit(root, ['rev-list', '--merges', `${recordedSha}..${targetFullSha}`]).stdout.trim()) return false;
+  try {
+    const scanned = scanRepo({ cwd: root, base: recordedSha, head: targetFullSha, trackedOnly: true });
+    return scanned.sourceFiles.length === 0
+      && scanned.testMutations.length === 0
+      && scanned.caveatRemovals.length === 0
+      && scanned.hits.length === 0;
+  } catch {
+    return false;
+  }
+}
+
 export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, ref = null, mode = 'tier2' } = {}) {
   const targetInput = sha || ref;
   if (!targetInput) return null;
@@ -236,7 +254,10 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
 
   const pushRecord = (record, entrySha, resolvedEntrySha) => {
     if (shaMatches(resolvedEntrySha || entrySha, targetSha)) exactMatches.push(record);
-    else if (!(targetMode === 'tier2' && record.verdict === 'PASS') && resolvedTargetSha && resolvedEntrySha && isSignoffOnlyDescendant(root, resolvedEntrySha, resolvedTargetSha, changeName)) ancestorMatches.push(record);
+    else if (resolvedTargetSha && resolvedEntrySha && (
+      (!(targetMode === 'tier2' && record.verdict === 'PASS') && isSignoffOnlyDescendant(root, resolvedEntrySha, resolvedTargetSha, changeName))
+      || (['PASS', 'HUMAN_ACCEPT'].includes(record.verdict) && isNonBehavioralReviewDescendant(root, resolvedEntrySha, resolvedTargetSha))
+    )) ancestorMatches.push(record);
   };
 
   if (changeDir) {

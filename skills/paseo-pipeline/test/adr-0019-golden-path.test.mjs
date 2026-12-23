@@ -835,3 +835,76 @@ test('P0/P1 closure: live risk-scan gate (merge + pre-push), shared activeWorktr
   });
   assert.ok(remGitC.contexts.some((c) => /\[gate-radar\].*auth.*slice_review/.test(c)), remGitC.contexts.join('\n'));
 });
+
+test('Review anti-waste: moving-target write/commit blocked during running slice_review; PASS carries over non-behavioral test-label commit but invalidates on prod edit or oracle weakening', async (t) => {
+  const { tmp, repo, featWt } = makeFixture(t);
+  const { recordReview, findReviewSignoff, isNonBehavioralReviewDescendant } = await import('../lib/review-record.mjs');
+  const guardHook = path.resolve(HERE, '..', 'hooks', 'tool-guard-hook.mjs');
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@t');
+
+  // 1. Moving-target guard blocks Write/Edit and git commit while slice_review is running on sourceWorktree
+  const ctrlFile = path.join(tmp, 'ctrl-state.json');
+  fs.writeFileSync(ctrlFile, JSON.stringify({
+    version: 1,
+    reviews: {
+      r1: {
+        key: 'r1',
+        sourceWorktree: fs.realpathSync(featWt),
+        agentId: 'rev-12345678',
+        sha: 'abcdef123456',
+        status: 'running',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+    },
+  }));
+  const hookEnv = { ...process.env, PIPELINE_CONTROL_STATE_FILE: ctrlFile, PIPELINE_TELEMETRY: 'off' };
+  const writeBlocked = spawnSync(process.execPath, [guardHook], {
+    input: JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: path.join(featWt, 'src/a.mjs') }, cwd: featWt }),
+    env: hookEnv,
+    encoding: 'utf8',
+  });
+  assert.equal(JSON.parse(writeBlocked.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(JSON.parse(writeBlocked.stdout).hookSpecificOutput.permissionDecisionReason, /Active slice_review/);
+
+  const commitBlocked = spawnSync(process.execPath, [guardHook], {
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: `git -C "${featWt}" commit -m "wip"` }, cwd: repo }),
+    env: hookEnv,
+    encoding: 'utf8',
+  });
+  assert.equal(JSON.parse(commitBlocked.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(JSON.parse(commitBlocked.stdout).hookSpecificOutput.permissionDecisionReason, /Active slice_review/);
+
+  // 2. PASS carry-forward across non-behavioral test-label commit, NOT across assertion weakening or prod code edit
+  write(featWt, 'test/a.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("old", () => { assert.equal(1, 1); });\n');
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'feat: initial');
+  const reviewedSha = git(featWt, 'rev-parse', 'HEAD');
+  recordReview({ cwd: featWt, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-x', sha: reviewedSha });
+
+  // Non-behavioral test title tag (mirrors SCEN-EBVU-02 1-line rename) -> PASS carries forward!
+  write(featWt, 'test/a.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("SCEN-EBVU-02 old", () => { assert.equal(1, 1); });\n');
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'test: tag scenario');
+  const labelSha = git(featWt, 'rev-parse', 'HEAD');
+  assert.equal(isNonBehavioralReviewDescendant(featWt, reviewedSha, labelSha), true);
+  assert.equal(findReviewSignoff({ cwd: featWt, sha: labelSha, mode: 'tier2' })?.verdict, 'PASS');
+
+  // Production edit -> MUST invalidate PASS
+  write(featWt, 'src/a.mjs', 'export const a = 42;\n');
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'feat: change prod');
+  const prodSha = git(featWt, 'rev-parse', 'HEAD');
+  assert.equal(isNonBehavioralReviewDescendant(featWt, reviewedSha, prodSha), false);
+  assert.equal(findReviewSignoff({ cwd: featWt, sha: prodSha, mode: 'tier2' }), null);
+
+  // Assertion weakening on top of a new PASS -> MUST invalidate PASS
+  recordReview({ cwd: featWt, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-y', sha: prodSha });
+  write(featWt, 'test/a.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("SCEN-EBVU-02 old", () => { assert.ok(true); });\n');
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'test: weaken assertion');
+  const weakSha = git(featWt, 'rev-parse', 'HEAD');
+  assert.equal(isNonBehavioralReviewDescendant(featWt, prodSha, weakSha), false);
+  assert.equal(findReviewSignoff({ cwd: featWt, sha: weakSha, mode: 'tier2' }), null);
+});
