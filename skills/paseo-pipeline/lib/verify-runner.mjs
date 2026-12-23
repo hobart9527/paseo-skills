@@ -162,6 +162,54 @@ export function parseTestOutput(output) {
   return null;
 }
 
+export function extractFailingTestNames(output) {
+  const raw = String(output || '').replace(/\x1b\[[0-9;]*m/g, '');
+  if (!raw.trim()) return [];
+  const names = new Set();
+  const cleanName = (s) => String(s || '')
+    .replace(/\s+\(\d+(?:\.\d+)?\s*(?:ms|s)\)\s*$/i, '')
+    .replace(/\s+#.*$/, '')
+    .trim();
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    let m = t.match(/^[✖✗]\s+(.+)$/);
+    if (m) {
+      const name = cleanName(m[1]);
+      if (name && !/^failing tests:?$/i.test(name) && !/^subtests?$/i.test(name)) names.add(name);
+      continue;
+    }
+    m = t.match(/^not ok\s+\d+\s*(?:-\s*)?(.+)$/i);
+    if (m) {
+      const name = cleanName(m[1]);
+      if (name) names.add(name);
+      continue;
+    }
+    m = t.match(/^---\s+FAIL:\s+(.+)$/);
+    if (m) {
+      const name = cleanName(m[1]);
+      if (name) names.add(name);
+      continue;
+    }
+    m = t.match(/^FAILED\s+(\S+)(?:\s+-.*)?$/);
+    if (m) {
+      names.add(m[1].trim());
+      continue;
+    }
+    m = t.match(/^FAIL\s+(\S+\.(?:test|spec|e2e)\.\S+)\s*$/);
+    if (m) {
+      names.add(m[1].trim());
+      continue;
+    }
+    m = t.match(/^●\s+(.+)$/);
+    if (m) {
+      const name = cleanName(m[1]);
+      if (name) names.add(name);
+    }
+  }
+  return [...names].sort();
+}
+
 export function extractFailureDigest(output, { maxLines = 15, maxBytes = 2048 } = {}) {
   const raw = String(output || '');
   if (!raw.trim()) return '';
@@ -192,6 +240,53 @@ export function extractFailureDigest(output, { maxLines = 15, maxBytes = 2048 } 
   }
   if (!kept.length) for (const t of lines.filter((l) => l.trim()).slice(-5)) if (!tryPush(t)) break;
   return kept.join('\n');
+}
+
+function symlinkMatchingWorkspaceNodeModules(sourceRoot, targetRoot) {
+  const linkIfMatching = (relPkgDir) => {
+    const [srcPkg, dstPkg] = [path.join(sourceRoot, relPkgDir), path.join(targetRoot, relPkgDir)];
+    const [srcNm, dstNm] = [path.join(srcPkg, 'node_modules'), path.join(dstPkg, 'node_modules')];
+    if (fs.existsSync(dstNm)) return;
+    try {
+      if (!fs.statSync(srcNm).isDirectory()) return;
+      if (fs.readFileSync(path.join(srcPkg, 'package.json'), 'utf8') !== fs.readFileSync(path.join(dstPkg, 'package.json'), 'utf8')) return;
+      fs.symlinkSync(srcNm, dstNm, 'dir');
+    } catch {}
+  };
+  for (const wsRoot of ['packages', 'apps', 'services']) {
+    const abs = path.join(targetRoot, wsRoot);
+    if (!fs.existsSync(abs)) continue;
+    let ents = [];
+    try { ents = fs.readdirSync(abs, { withFileTypes: true }); } catch { continue; }
+    for (const ent of ents) if (ent.isDirectory()) linkIfMatching(path.join(wsRoot, ent.name));
+  }
+}
+
+export async function verifyFailuresMatchBase({ root, baseSha, command, timeout, currentFailing, hydrate = null }) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-baseline-'));
+  const add = runGit(root, ['worktree', 'add', '--quiet', '--detach', tmpDir, baseSha]);
+  if (add.status !== 0) {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    return { matched: false, reason: `baseline-worktree-failed: ${(add.stderr || '').trim().slice(0, 120)}`, baseFailing: [], newFailures: currentFailing };
+  }
+  try {
+    if (typeof hydrate === 'function') hydrate(tmpDir);
+    symlinkMatchingWorkspaceNodeModules(root, tmpDir);
+    const baseRes = await runVerifyCommand(command, { cwd: tmpDir, timeout, streamToStdout: false, checkDirty: false });
+    if (baseRes.timedOut || baseRes.memoryExceeded || baseRes.overflow || baseRes.missingDependency) {
+      return { matched: false, reason: baseRes.missingDependency ? 'baseline-missing-dependency' : 'baseline-run-aborted', baseFailing: [], newFailures: currentFailing };
+    }
+    const baseFailing = extractFailingTestNames(baseRes.output);
+    if (!baseFailing.length) {
+      return { matched: false, reason: baseRes.ok ? 'baseline-passed' : 'baseline-unparseable-failures', baseFailing: [], newFailures: currentFailing };
+    }
+    const baseSet = new Set(baseFailing);
+    const newFailures = currentFailing.filter((n) => !baseSet.has(n));
+    return { matched: newFailures.length === 0, reason: newFailures.length === 0 ? 'all-matched' : 'new-failures', baseFailing, newFailures };
+  } finally {
+    runGit(root, ['worktree', 'remove', '--force', tmpDir]);
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
 }
 
 export async function runVerifyCommand(command, { cwd = process.cwd(), timeout = 120_000, streamToStdout = false, checkDirty = true, maxRssMB = DEFAULT_MAX_RSS_MB, rssPollMs = DEFAULT_RSS_POLL_MS } = {}) {

@@ -4,16 +4,72 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseTimeout, emitOut } from './cli.mjs';
 import { runGit, worktreeForBranch, primaryWorktree, gitDirOf, commonGitDir, repoTopLevel, repoContext, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw, listWorktreesMaybe, ensureManagedGitHooks } from './git.mjs';
-import { realOrResolved, filterDirtyPorcelain } from './paths.mjs';
+import { realOrResolved, filterDirtyPorcelain, isEphemeralScratch } from './paths.mjs';
 import { CliFail, fail, parseOrFail, relInside, shaOf, headBranchOf, hydrateWorktree } from './worktree-ops.mjs';
 import { findOpenSpecChange, validateOpenSpecChange, clearChangeBinding, writeChangeBinding, checkSpecClosure } from './openspec.mjs';
 
-function resolveTargetBaseWt({ root, baseBranch, commandName }) {
+const UNMERGED_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
+
+function inspectBaseDirtyOverlap(target, { baseSha, branchTip, archiveChangeName = null, skipArchive = false } = {}) {
+  const stRes = runGit(target, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  if (stRes.status !== 0) return { ok: false, dirtyFiles: [], overlaps: [], unmerged: false };
+  const parts = (stRes.stdout || '').split('\0').filter(Boolean);
+  const dirtyPaths = [];
+  let unmerged = false;
+  for (let i = 0; i < parts.length; i += 1) {
+    const code = parts[i].slice(0, 2);
+    const rel = parts[i].slice(3).replace(/\\/g, '/');
+    const isUntracked = code === '??';
+    if (isUntracked && isEphemeralScratch(rel)) continue;
+    if (UNMERGED_CODES.has(code)) unmerged = true;
+    dirtyPaths.push(rel);
+    if (code[0] === 'R' || code[0] === 'C' || code[1] === 'R' || code[1] === 'C') {
+      const fromRel = parts[++i];
+      if (fromRel) dirtyPaths.push(fromRel.replace(/\\/g, '/'));
+    }
+  }
+  const uniqueDirty = [...new Set(dirtyPaths.filter(Boolean))].sort();
+  if (!uniqueDirty.length) return { ok: true, dirtyFiles: [], overlaps: [], unmerged: false };
+  if (unmerged || !baseSha || !branchTip) {
+    return { ok: false, dirtyFiles: uniqueDirty, overlaps: uniqueDirty, unmerged };
+  }
+  const incomingFiles = new Set(diffNamesZ(target, [`${baseSha}..${branchTip}`]).map((f) => f.replace(/\\/g, '/')));
+  const archivePrefixes = (!skipArchive && archiveChangeName)
+    ? [`openspec/changes/${archiveChangeName}/`, 'openspec/changes/archive/', 'openspec/specs/']
+    : [];
+  const overlaps = uniqueDirty.filter((d) => incomingFiles.has(d) || archivePrefixes.some((p) => d.startsWith(p)));
+  return { ok: overlaps.length === 0, dirtyFiles: uniqueDirty, overlaps, unmerged: false };
+}
+
+function checkBaseWorktreeForMerge({ root, baseBranch, branch, branchTip, wtCwd, changeDir = null, skipArchive = false, commandName = 'tier2-merge', requireCheckout = true }) {
   const raw = worktreeForBranch(root, baseBranch) || (runGit(root, ['symbolic-ref', '--short', 'HEAD']).stdout.trim() === baseBranch ? root : null);
   const target = raw ? realOrResolved(raw) : null;
-  if (!target) fail(`checkout ${baseBranch} in a clean worktree before ${commandName}`, 3);
-  if (filterDirtyPorcelain(porcelainRaw(target)).realDirtyLines.length > 0) fail(`${baseBranch} worktree ${target} has uncommitted changes; aborting merge`, 3);
-  return target;
+  if (!target) {
+    if (requireCheckout) fail(`checkout ${baseBranch} in a clean worktree before ${commandName}`, 3);
+    return { ok: true, target: null, untouchedDirtyFiles: [], overlaps: [] };
+  }
+  const effectiveChange = changeDir
+    ? { name: path.basename(path.resolve(wtCwd, changeDir)) }
+    : findOpenSpecChange({ cwd: wtCwd, root, base: baseBranch });
+  const baseSha = shaOf(target, baseBranch);
+  const dirtyCheck = inspectBaseDirtyOverlap(target, {
+    baseSha,
+    branchTip,
+    archiveChangeName: effectiveChange && !effectiveChange.error ? effectiveChange.name : null,
+    skipArchive,
+  });
+  if (!dirtyCheck.ok) {
+    const detail = dirtyCheck.unmerged
+      ? 'contains unmerged/conflicted entries'
+      : `has overlapping uncommitted changes (${dirtyCheck.overlaps.slice(0, 8).join(', ')})`;
+    const nextAction = `Commit, stash, or revert overlapping file(s) on ${baseBranch} (${dirtyCheck.overlaps.slice(0, 5).join(', ')}) before re-running ${commandName}.`;
+    return {
+      ok: false, target, baseSha, untouchedDirtyFiles: dirtyCheck.dirtyFiles, overlaps: dirtyCheck.overlaps,
+      reasonCode: 'MAIN_DIRTY_OVERLAP', nextAction,
+      error: `MAIN_DIRTY_OVERLAP: ${baseBranch} worktree ${target} ${detail}; aborting merge`,
+    };
+  }
+  return { ok: true, target, baseSha, untouchedDirtyFiles: dirtyCheck.dirtyFiles, overlaps: [] };
 }
 
 function readDriftMarker(p) {
@@ -23,8 +79,8 @@ function readDriftMarker(p) {
   try { const o = JSON.parse(raw); return o && typeof o === 'object' ? o : { baseSha: raw }; } catch { return { baseSha: raw }; }
 }
 
-function resolveDriftSignoff({ signoffCwd, root, relChangeDir, tipSha, tipRef, driftMarker, mode, findReviewSignoff, branchWt = null, branch = null }) {
-  const lookup = (sha, ref) => findReviewSignoff({ cwd: signoffCwd, changeDir: relChangeDir, sha, ref, mode }) || (branchWt && branchWt !== root ? findReviewSignoff({ cwd: root, changeDir: relChangeDir, sha, ref: ref || branch, mode }) : null);
+function resolveDriftSignoff({ signoffCwd, root, relChangeDir, tipSha, tipRef, driftMarker, mode, findReviewSignoff, branchWt = null, branch = null, baseRef = null }) {
+  const lookup = (sha, ref) => findReviewSignoff({ cwd: signoffCwd, changeDir: relChangeDir, sha, ref, mode, baseRef }) || (branchWt && branchWt !== root ? findReviewSignoff({ cwd: root, changeDir: relChangeDir, sha, ref: ref || branch, mode, baseRef }) : null);
   const tipSignoff = lookup(tipSha, tipRef);
   let validSha = ['PASS', 'HUMAN_ACCEPT'].includes(tipSignoff?.verdict) ? tipSha : null;
   if (!validSha && driftMarker?.signedPreSyncSha && runGit(root, ['merge-base', '--is-ancestor', driftMarker.signedPreSyncSha, tipSha]).status === 0 && lookup(driftMarker.signedPreSyncSha, driftMarker.signedPreSyncSha)?.verdict === 'HUMAN_ACCEPT') validSha = driftMarker.signedPreSyncSha;
@@ -82,12 +138,18 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   if (!resolveCommit(root, `refs/heads/${branch}`)) fail(`missing branch ${branch}`, 3);
   const branchWt = (() => { const r = worktreeForBranch(root, branch); return r ? fs.realpathSync(r) : null; })();
   if (branchWt && filterDirtyPorcelain(porcelainRaw(branchWt)).realDirtyLines.length > 0) fail(`branch worktree ${branchWt} has uncommitted changes; commit/clean and re-run tier2-verify`, 3);
-  const targetBaseWt = resolveTargetBaseWt({ root, baseBranch, commandName: 'tier2-merge' });
-  const [branchTip, baseShaBefore, checkCwd] = [shaOf(root, branch), shaOf(targetBaseWt, baseBranch), branchWt || root];
+  const [branchTip, checkCwd] = [shaOf(root, branch), branchWt || root];
   const absChange = parsed.options['change-dir'] ? path.resolve(checkCwd, parsed.options['change-dir']) : null;
   const relChangeDir = absChange ? relInside(checkCwd, absChange) : null;
   if (absChange && !relChangeDir) fail(`change directory ${absChange} is outside repository ${checkCwd}`, 3);
   const changeName = absChange ? path.basename(absChange) : null;
+  const skipArchivePlanned = Boolean(parsed.options['no-archive']) || isSliceOntoFeature;
+  const baseCheck = checkBaseWorktreeForMerge({
+    root, baseBranch, branch, branchTip, wtCwd: checkCwd,
+    changeDir: parsed.options['change-dir'] || null, skipArchive: skipArchivePlanned, commandName: 'tier2-merge',
+  });
+  if (!baseCheck.ok) fail(baseCheck.error, 3);
+  const { target: targetBaseWt, baseSha: baseShaBefore, untouchedDirtyFiles } = baseCheck;
 
   const [{ findReviewSignoff, isSignoffOnlyDescendant, countActiveBlockedReviews }, { scanRepo }, { proveVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands }] = await Promise.all([import('./review-record.mjs'), import('./risk-scan.mjs'), import('./verify-runner.mjs')]);
   const gitCommon = commonGitDir(root);
@@ -106,7 +168,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   if (!validVerify && driftMarker?.verifiedPreSyncSha && runGit(root, ['merge-base', '--is-ancestor', driftMarker.verifiedPreSyncSha, branchTip]).status === 0 && shaOk(receipt, driftMarker.verifiedPreSyncSha)) { validVerify = true; verifiedPreSyncSha = driftMarker.verifiedPreSyncSha; }
   if (!validVerify) fail(`refusing tier2-merge: missing or stale tier2-verify PASS receipt for ${branch} @ ${branchTip.slice(0, 7)}; run \`pipeline-run.mjs tier2-verify ${baseBranch}\` in its worktree first`, 3);
 
-  const { tipSignoff, validSha: validReviewSha } = resolveDriftSignoff({ signoffCwd: checkCwd, root, relChangeDir, tipSha: branchTip, tipRef: branchWt ? null : branch, driftMarker, mode: 'tier2', findReviewSignoff, branchWt, branch });
+  const { tipSignoff, validSha: validReviewSha } = resolveDriftSignoff({ signoffCwd: checkCwd, root, relChangeDir, tipSha: branchTip, tipRef: branchWt ? null : branch, driftMarker, mode: 'tier2', findReviewSignoff, branchWt, branch, baseRef: baseBranch });
   if (tipSignoff?.verdict === 'BLOCKED') fail(`Tier 2 review is BLOCKED on ${branch} (${branchTip.slice(0, 7)})`, 3);
   const risk = precomputedRisk || scanRepo({ cwd: checkCwd, base: baseBranch, head: branchTip });
   const activeBlocked = countActiveBlockedReviews({ cwd: checkCwd, branch });
@@ -178,13 +240,13 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   if (archive.attempted && archive.ok) {
     for (const dir of [targetBaseWt, checkCwd, branchWt].filter(Boolean)) clearChangeBinding(gitDirOf(dir));
   }
-  const payload = { ok: true, branch, base: baseBranch, rollbackSha: baseShaBefore, mergedSha, driftedSynced, driftVerified, driftVerifyResults, ...(reviewDeferred ? { reviewDeferred: true } : {}), archive };
-  if (!quiet) emitOut(parsed.options.json, payload, () => console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${driftedSynced ? `, synced drift & verified (${driftVerifyResults.length} cmd)` : ''}${archive.attempted ? `, archive=${archive.ok ? 'ok' : 'warn'}` : ''})`));
+  const payload = { ok: true, branch, base: baseBranch, rollbackSha: baseShaBefore, mergedSha, driftedSynced, driftVerified, driftVerifyResults, ...(untouchedDirtyFiles.length ? { untouchedBaseDirtyFiles: untouchedDirtyFiles } : {}), ...(reviewDeferred ? { reviewDeferred: true } : {}), archive };
+  if (!quiet) emitOut(parsed.options.json, payload, () => console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${driftedSynced ? `, synced drift & verified (${driftVerifyResults.length} cmd)` : ''}${untouchedDirtyFiles.length ? `, preserved ${untouchedDirtyFiles.length} unrelated dirty file(s)` : ''}${archive.attempted ? `, archive=${archive.ok ? 'ok' : 'warn'}` : ''})`));
   return { status: 0, data: payload };
 }
 
 export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quiet = false } = {}) {
-  const parsed = parseOrFail({ base: 'value', branch: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'no-fail-fast': 'boolean', 'auto-review': 'boolean', 'no-archive': 'boolean', cleanup: 'boolean', 'defer-review': 'boolean', 'contract-none': 'value', closure: 'boolean', fast: 'boolean', incremental: 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', 'no-cache': 'boolean', json: 'boolean' }, argv);
+  const parsed = parseOrFail({ base: 'value', branch: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'no-fail-fast': 'boolean', 'auto-review': 'boolean', 'no-archive': 'boolean', cleanup: 'boolean', 'defer-review': 'boolean', 'contract-none': 'value', 'allow-preexisting-baseline-fail': 'value', closure: 'boolean', fast: 'boolean', incremental: 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', 'no-cache': 'boolean', json: 'boolean' }, argv);
   if (parsed.positional.length > 1) fail('Usage: pipeline-run.mjs tier2-ship [<base>] [options]');
   const root = repoTopLevel(path.resolve(defaultCwd, parsed.options.cwd || '.'));
   if (!root) fail(`not a git repository: ${parsed.options.cwd || defaultCwd}`, 3);
@@ -196,6 +258,25 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
 
   const nonDefaultBase = ![defBranch, 'main', 'master'].includes(baseBranch);
   const isSliceOntoFeature = branch.startsWith('slice/') && nonDefaultBase;
+
+  // Fail-fast: reuse the single base worktree overlap guard before spending time on verify.
+  const preCheck = checkBaseWorktreeForMerge({
+    root, baseBranch, branch,
+    branchTip: shaOf(wtCwd, branch) || shaOf(wtCwd, 'HEAD'),
+    wtCwd, changeDir: parsed.options['change-dir'] || null,
+    skipArchive: Boolean(parsed.options['no-archive']) || isSliceOntoFeature,
+    commandName: 'tier2-ship', requireCheckout: false,
+  });
+  if (!preCheck.ok) {
+    const out = {
+      ok: false, stage: 'precheck', reasonCode: preCheck.reasonCode, nextAction: preCheck.nextAction,
+      branch, base: baseBranch, overlappingFiles: preCheck.overlaps, verify: null, merge: null,
+      error: `[pipeline-run] ${preCheck.error}`,
+    };
+    if (!quiet) emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] stopped at precheck: reasonCode=${preCheck.reasonCode}\n${out.error}\nNEXT: ${preCheck.nextAction}`));
+    return { status: 3, data: out };
+  }
+
   let preSyncedDrift = false;
   if (isSliceOntoFeature && headBranchOf(wtCwd) === branch) {
     const wtCtx = repoContext(wtCwd);
@@ -217,7 +298,7 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
         const relChangeDir = foundChange && !foundChange.error && foundChange.dir ? (explicitRelChange || relInside(wtCwd, foundChange.dir)) : null;
         if (!foundChange?.error) {
           const { findReviewSignoff } = await import('./review-record.mjs');
-          const { tipSignoff } = resolveDriftSignoff({ signoffCwd: wtCwd, root, relChangeDir, tipSha: branchTip, tipRef: null, driftMarker: null, mode: 'tier2', findReviewSignoff, branchWt: wtCwd, branch });
+          const { tipSignoff } = resolveDriftSignoff({ signoffCwd: wtCwd, root, relChangeDir, tipSha: branchTip, tipRef: null, driftMarker: null, mode: 'tier2', findReviewSignoff, branchWt: wtCwd, branch, baseRef: baseBranch });
           if (!['PASS', 'HUMAN_ACCEPT', 'BLOCKED'].includes(tipSignoff?.verdict)) {
             if (shaOf(wtCwd, 'HEAD') !== branchTip) {
               const out = { ok: false, stage: 'tier2-merge', branch, base: baseBranch, verify: null, merge: null, error: '[pipeline-run] Source changed before drift sync; verify again' };
@@ -240,6 +321,7 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
   const shared = [...(parsed.options['change-dir'] ? ['--change-dir', parsed.options['change-dir']] : []), ...((parsed.options.verify ?? []).flatMap((v) => ['--verify', v])), ...(parsed.options['auto-verify'] ? ['--auto-verify'] : []), ...(parsed.options.timeout !== undefined ? ['--timeout', String(parsed.options.timeout)] : [])];
   const verifyOnly = [
     ...(parsed.options['contract-none'] !== undefined ? ['--contract-none', String(parsed.options['contract-none'])] : []),
+    ...(parsed.options['allow-preexisting-baseline-fail'] !== undefined ? ['--allow-preexisting-baseline-fail', String(parsed.options['allow-preexisting-baseline-fail'])] : []),
     ...(parsed.options.closure ? ['--closure'] : []),
     ...(parsed.options.fast ? ['--fast'] : []),
     ...(parsed.options.incremental ? ['--incremental'] : []),
@@ -249,8 +331,17 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
   const verifyRes = await (await import('../tier2-verify.mjs')).runTier2Verify(verifyArgs, { cwd: wtCwd, quiet: true });
   const verifyData = verifyRes.data;
   if (verifyRes.status !== 0 || verifyData?.verdict !== 'PASS') {
-    const out = { ok: false, stage: 'tier2-verify', branch, base: baseBranch, verdict: verifyData?.verdict || 'FAIL', verify: verifyData, ...(preSyncedDrift ? { preSyncedDrift: true } : {}), ...(verifyRes.stderr ? { error: verifyRes.stderr } : {}) };
-    if (!quiet) emitOut(parsed.options.json, out, () => { console.error(`[tier2-ship] stopped at tier2-verify: verdict=${out.verdict}`); if (verifyRes.stderr) console.error(verifyRes.stderr); for (const a of verifyData?.nextActions || []) if (a.briefCmd) console.error(`NEXT: ${a.briefCmd} -> ${a.recordCmd}`); });
+    const reasonCode = verifyData?.reasonCode || (verifyData?.verdict === 'REVIEW_REQUIRED' ? 'REVIEW_REQUIRED' : 'VERIFY_FAILED');
+    const nextAction = verifyData?.nextAction || null;
+    const out = { ok: false, stage: 'tier2-verify', reasonCode, ...(nextAction ? { nextAction } : {}), branch, base: baseBranch, verdict: verifyData?.verdict || 'FAIL', verify: verifyData, ...(preSyncedDrift ? { preSyncedDrift: true } : {}), ...(verifyRes.stderr ? { error: verifyRes.stderr } : {}) };
+    if (!quiet) emitOut(parsed.options.json, out, () => {
+      console.error(`[tier2-ship] stopped at tier2-verify: verdict=${out.verdict} reasonCode=${reasonCode}`);
+      if (verifyRes.stderr) console.error(verifyRes.stderr);
+      if (verifyData?.specClosure && !verifyData.specClosure.ok) console.error(`  closure: ${verifyData.specClosure.error}`);
+      for (const r of verifyData?.verifyResults || []) if (!r.ok) console.error(`  failed cmd: ${r.command}${r.failingTests?.length ? ` (${r.failingTests.length} failing test(s): ${r.failingTests.slice(0, 5).join(', ')})` : ''}`);
+      if (nextAction) console.error(`NEXT: ${nextAction}`);
+      for (const a of verifyData?.nextActions || []) if (a.briefCmd) console.error(`NEXT: ${a.briefCmd} -> ${a.recordCmd}`);
+    });
     return { status: verifyRes.status || 1, data: out };
   }
   try {
@@ -394,7 +485,7 @@ export async function runQuickFix(argv, { quiet = false } = {}) {
   ensureManagedGitHooks(primaryRoot);
   const hydrated = parsed.options.hydrate ? hydrateWorktree(realWt) : null;
   const nextSteps = [
-    `1. Fix & test in ${realWt} (${branch}), commit cleanly.`,
+    `1. Fix & test in ${realWt} (${branch}), commit cleanly (for stale test alignment after UI/spec changes, update tests to match current behavior rather than adding legacy product hacks).`,
     `2. Ship to ${defBranch}: node "$PIPELINE_HOME/pipeline-run.mjs" tier2-ship ${defBranch} --cwd ${JSON.stringify(realWt)} --auto-verify --cleanup`,
     ...(originatingBranch ? [`3. Sync ${defBranch} back into ${originatingBranch}: git merge ${defBranch}`] : []),
   ];

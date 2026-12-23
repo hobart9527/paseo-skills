@@ -282,7 +282,8 @@ export function recordReview({
   return {
     ok: true, ...(pinned ? { snapshotReleased } : {}), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
     ...(branch ? { branch } : {}), ...(normCounts ? { counts: normCounts } : {}), line, targets,
-    blockedRounds, converging: nextState.converging, effectiveMaxRounds: nextState.effectiveMax, budgetExhausted,
+    blockedRounds, converging: nextState.converging, effectiveMaxRounds: nextState.effectiveMax,
+    hardCapReached: nextState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP, budgetExhausted,
   };
 }
 
@@ -320,7 +321,77 @@ export function isNonBehavioralReviewDescendant(root, recordedSha, targetFullSha
   }
 }
 
-export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, ref = null, mode = 'tier2' } = {}) {
+export function inspectCleanDriftMerge(root, recordedSha, targetFullSha, { baseRef = null } = {}) {
+  if (!recordedSha || !targetFullSha || !/^[a-f0-9]{40,64}$/i.test(recordedSha) || !/^[a-f0-9]{40,64}$/i.test(targetFullSha)) {
+    return { clean: false, reason: 'invalid-sha' };
+  }
+  if (recordedSha.toLowerCase() === targetFullSha.toLowerCase()) {
+    return { clean: false, reason: 'same-sha' };
+  }
+  const parentsRes = runGit(root, ['rev-list', '--parents', '-1', targetFullSha]);
+  if (parentsRes.status !== 0) return { clean: false, reason: 'missing-commit' };
+  const parts = parentsRes.stdout.trim().split(/\s+/).filter(Boolean);
+  if (parts.length !== 3) return { clean: false, reason: 'not-two-parent-merge' };
+  const [, p1, p2] = parts;
+  if (p1.toLowerCase() !== recordedSha.toLowerCase()) return { clean: false, reason: 'first-parent-mismatch' };
+
+  // Fail closed unless the merged second parent is proven to be an ancestor of the target base branch.
+  if (baseRef) {
+    const baseSha = resolveCommit(root, baseRef);
+    if (!baseSha || runGit(root, ['merge-base', '--is-ancestor', p2, baseSha]).status !== 0) {
+      return { clean: false, reason: 'non-base-merge' };
+    }
+  } else {
+    return { clean: false, reason: 'missing-base-ref' };
+  }
+
+  const targetTreeRes = runGit(root, ['rev-parse', '--verify', `${targetFullSha}^{tree}`]);
+  if (targetTreeRes.status !== 0) return { clean: false, reason: 'missing-target-tree' };
+  const targetTree = targetTreeRes.stdout.trim();
+
+  const mergeTreeRes = runGit(root, ['merge-tree', '--write-tree', p1, p2]);
+  if (mergeTreeRes.status !== 0) return { clean: false, reason: 'merge-tree-conflict' };
+  const autoTree = mergeTreeRes.stdout.trim().split(/\r?\n/)[0]?.trim() || '';
+  if (!autoTree || autoTree !== targetTree) {
+    return { clean: false, reason: 'manual-merge-edits' };
+  }
+
+  const mbRes = runGit(root, ['merge-base', p1, p2]);
+  if (mbRes.status !== 0 || !mbRes.stdout.trim()) return { clean: false, reason: 'no-merge-base' };
+  const mergeBase = mbRes.stdout.trim();
+  const branchFiles = diffNamesZ(root, [mergeBase, p1]);
+  const baseFiles = new Set(diffNamesZ(root, [mergeBase, p2]));
+  const overlapFiles = branchFiles.filter((f) => baseFiles.has(f)).sort();
+  return { clean: true, p1, p2, mergeBase, branchFiles, overlapFiles };
+}
+
+export function isCleanDisjointDriftMerge(root, recordedSha, targetFullSha, { baseRef = null } = {}) {
+  const info = inspectCleanDriftMerge(root, recordedSha, targetFullSha, { baseRef });
+  return info.clean === true && info.overlapFiles.length === 0;
+}
+
+export function findScopedMergeReviewHint({ cwd = process.cwd(), changeDir = null, sha, baseRef = null, mode = 'tier2' } = {}) {
+  if (!sha || !baseRef) return null;
+  const root = path.resolve(cwd);
+  const fullSha = resolveCommit(root, sha);
+  if (!fullSha) return null;
+  const parentsRes = runGit(root, ['rev-list', '--parents', '-1', fullSha]);
+  const parts = parentsRes.status === 0 ? parentsRes.stdout.trim().split(/\s+/).filter(Boolean) : [];
+  if (parts.length !== 3) return null;
+  const p1 = parts[1];
+  const priorSignoff = findReviewSignoff({ cwd: root, changeDir, sha: p1, mode, baseRef });
+  if (!priorSignoff || !['PASS', 'HUMAN_ACCEPT'].includes(priorSignoff.verdict)) return null;
+  const mergeInfo = inspectCleanDriftMerge(root, p1, fullSha, { baseRef });
+  if (!mergeInfo.clean || mergeInfo.overlapFiles.length === 0) return null;
+  return {
+    priorReviewedSha: p1,
+    syncedBaseSha: mergeInfo.p2,
+    overlapFiles: mergeInfo.overlapFiles,
+    untouchedBranchFiles: Math.max(0, mergeInfo.branchFiles.length - mergeInfo.overlapFiles.length),
+  };
+}
+
+export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, ref = null, mode = 'tier2', baseRef = null } = {}) {
   const targetInput = sha || ref;
   if (!targetInput) return null;
   const root = path.resolve(cwd);
@@ -332,10 +403,15 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
 
   const pushRecord = (record, entrySha, resolvedEntrySha) => {
     if (shaMatches(resolvedEntrySha || entrySha, targetSha)) exactMatches.push(record);
-    else if (resolvedTargetSha && resolvedEntrySha && (
-      (!(targetMode === 'tier2' && record.verdict === 'PASS') && isSignoffOnlyDescendant(root, resolvedEntrySha, resolvedTargetSha, changeName))
-      || (['PASS', 'HUMAN_ACCEPT'].includes(record.verdict) && isNonBehavioralReviewDescendant(root, resolvedEntrySha, resolvedTargetSha))
-    )) ancestorMatches.push(record);
+    else if (resolvedTargetSha && resolvedEntrySha) {
+      if (!(targetMode === 'tier2' && record.verdict === 'PASS') && isSignoffOnlyDescendant(root, resolvedEntrySha, resolvedTargetSha, changeName)) {
+        ancestorMatches.push(record);
+      } else if (['PASS', 'HUMAN_ACCEPT'].includes(record.verdict) && isNonBehavioralReviewDescendant(root, resolvedEntrySha, resolvedTargetSha)) {
+        ancestorMatches.push({ ...record, carriedVia: 'non-behavioral-descendant' });
+      } else if (baseRef && ['PASS', 'HUMAN_ACCEPT'].includes(record.verdict) && isCleanDisjointDriftMerge(root, resolvedEntrySha, resolvedTargetSha, { baseRef })) {
+        ancestorMatches.push({ ...record, carriedVia: 'clean-drift-merge' });
+      }
+    }
   };
 
   if (changeDir) {

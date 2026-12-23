@@ -260,8 +260,11 @@ async function handleReviewTurnCompleted(
   store.updateReview(review.key, { status: "completed", verdict });
   const released = recRes.data?.snapshotReleased === true ? " (snapshot released)" : "";
   const countsLabel = parsed.counts ? ` [P0=${parsed.counts.p0} P1=${parsed.counts.p1} P2=${parsed.counts.p2}]` : "";
+  const hardCapReached = recRes.data?.hardCapReached === true;
   const budgetNote = recRes.data?.budgetExhausted === true && verdict === "BLOCKED"
-    ? " TIER2 review budget exhausted; escalate unresolved items verbatim to human for HUMAN_ACCEPT or abort."
+    ? hardCapReached
+      ? " TIER2 review HARD CAP reached (no further extra rounds allowed); escalate verbatim to human to choose (A) HUMAN_ACCEPT with --reason or (B) abort/re-scope."
+      : " TIER2 review budget exhausted; escalate unresolved items verbatim to human to choose (A) HUMAN_ACCEPT with --reason, (B) single +1 extraRound on a new repair SHA, or (C) abort."
     : verdict === "BLOCKED" && recRes.data?.converging === true
       ? " Converging (0 P0, <=1 P1); 1 final auto-recheck round allowed on a new SHA (hard cap 3)."
       : "";
@@ -275,11 +278,13 @@ async function handleReviewTurnCompleted(
   } else if (verdict === "BLOCKED") {
     const excerpt = (text || reason).trim().slice(0, 400);
     const briefCli = path.join(resolvePipelineHome(), "brief.mjs");
-    const repairCmd = `node ${briefCli} repair --repo ${review.sourceWorktree}${review.change ? ` --change ${review.change}` : ""} --base ${review.baseBranch}`;
+    const repairLine = recRes.data?.budgetExhausted === true
+      ? ""
+      : `\nRepair brief: \`node ${briefCli} repair --repo ${review.sourceWorktree}${review.change ? ` --change ${review.change}` : ""} --base ${review.baseBranch}\``;
     await notifyParentQueued(
       paseo,
       parentId,
-      `[pipeline-control] Async review BLOCKED for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`${countsLabel} (reviewer ${agent.id.slice(0, 8)})${released}.${budgetNote}\nFindings excerpt:\n${excerpt}\nRepair brief: \`${repairCmd}\``,
+      `[pipeline-control] Async review BLOCKED for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`${countsLabel} (reviewer ${agent.id.slice(0, 8)})${released}.${budgetNote}\nFindings excerpt:\n${excerpt}${repairLine}`,
     );
   } else {
     await notifyParentQueued(

@@ -6,19 +6,60 @@ import { spawnSync } from 'node:child_process';
 import { parseOptions, isMain, emitOut } from './lib/cli.mjs';
 import { runGit, repoContext, gitDirOf, resolveCommit, detectWorktreeOverlaps, defaultBranchOf } from './lib/git.mjs';
 import { filterDirtyPorcelain, isTestPath, isDocPath } from './lib/paths.mjs';
-import { proveVerifyCommand, isBroadVerifyCommand, isStaticVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest } from './lib/verify-runner.mjs';
+import { proveVerifyCommand, isBroadVerifyCommand, isStaticVerifyCommand, runVerifyCommand, discoverPackageVerifyCommands, discoverIncrementalVerifyCommands, extractFailureDigest, extractFailingTestNames, verifyFailuresMatchBase } from './lib/verify-runner.mjs';
 import { loadHarnessConfig } from './lib/harness-config.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
-import { findReviewSignoff, isSignoffOnlyDescendant, recordReview, countActiveBlockedReviews, activeBlockedStateInfo, canAllowNextReviewRound, REVIEW_BUDGET_CONVERGED_HARD_CAP, releaseReviewSnapshot } from './lib/review-record.mjs';
+import { findReviewSignoff, isSignoffOnlyDescendant, findScopedMergeReviewHint, recordReview, countActiveBlockedReviews, activeBlockedStateInfo, canAllowNextReviewRound, REVIEW_BUDGET_CONVERGED_HARD_CAP, releaseReviewSnapshot, isValidHumanAcceptReason } from './lib/review-record.mjs';
+import { hydrateWorktree } from './lib/worktree-ops.mjs';
 import { emitTelemetry } from './lib/hook-core.mjs';
 import { findOpenSpecChange, validateOpenSpecChange, checkContractStructure, findStaleChanges, checkSpecClosure, readChangeBinding, checkSpecIntegrity, computeSpecHash } from './lib/openspec.mjs';
 
-const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none <reason>] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
+const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none <reason>] [--allow-preexisting-baseline-fail <reason>] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
 const SCHEMA = {
   'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', fast: 'boolean', incremental: 'boolean',
   'working-tree': 'boolean', 'no-fail-fast': 'boolean', 'auto-review': 'boolean', closure: 'boolean',
-  'contract-none': 'value', 'defer-review': 'boolean', cwd: 'value', timeout: 'value', 'no-cache': 'boolean', json: 'boolean',
+  'contract-none': 'value', 'allow-preexisting-baseline-fail': 'value', 'defer-review': 'boolean', cwd: 'value', timeout: 'value', 'no-cache': 'boolean', json: 'boolean',
 };
+
+function classifyTier2Outcome({
+  verdict, reviewBlocked, changeDir, openSpecStrictError, openSpecStrictExit, structure, specClosure,
+  unprovableVerify, verifyCommands, verifyResults, allVerifyPassed, exhausted, postBlockedState,
+  scopedReviewHint, allowBaselineFailReason, base,
+}) {
+  if (verdict === 'PASS') return { reasonCode: null, nextAction: null };
+  if (verdict === 'REVIEW_REQUIRED') {
+    const nextAction = exhausted
+      ? (postBlockedState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP
+        ? 'Ask user: (A) explicit HUMAN_ACCEPT with --reason, or (B) abort/re-scope.'
+        : 'Ask user: (A) explicit HUMAN_ACCEPT with --reason, (B) single +1 extraRound on a new SHA, or (C) abort.')
+      : scopedReviewHint
+        ? `Dispatch focused delta slice_review on overlap file(s): ${scopedReviewHint.overlapFiles.join(', ')}`
+        : 'Dispatch independent slice_review (anchasi) on HEAD and record verdict.';
+    return { reasonCode: 'REVIEW_REQUIRED', nextAction };
+  }
+  if (reviewBlocked) return { reasonCode: 'REVIEW_BLOCKED', nextAction: 'Resolve BLOCKED review findings on a new commit (or get explicit HUMAN_ACCEPT with --reason).' };
+  if (changeDir && (openSpecStrictError || openSpecStrictExit !== 0 || (structure && !structure.ok))) {
+    return { reasonCode: 'OPEN_SPEC_INVALID', nextAction: 'Fix OpenSpec strict/contract errors and re-run tier2-verify.' };
+  }
+  if (specClosure && !specClosure.ok) {
+    return { reasonCode: specClosure.reasonCode || 'SPEC_CLOSURE_MISSING', nextAction: `Add missing SCEN test traceability and re-run (${specClosure.error || 'spec closure failed'}).` };
+  }
+  if (unprovableVerify.length > 0) return { reasonCode: 'UNPROVABLE_VERIFY', nextAction: 'Replace unprovable Verify command(s) with recognized test/typecheck/lint commands.' };
+  if (!verifyCommands.length) return { reasonCode: 'NO_VERIFY_COMMANDS', nextAction: 'Pass --verify "<cmd>" or --auto-verify.' };
+  const hasFailingTests = verifyResults.some((r) => !r.ok && r.failingTests?.length > 0);
+  if (hasFailingTests && verifyResults.some((r) => r.baselineCheck && !r.baselineCheck.matched)) {
+    return { reasonCode: 'NEW_FAILURES_VS_BASELINE', nextAction: 'Fix the new failure(s) not reproduced on base before retrying tier2-verify.' };
+  }
+  if (!allVerifyPassed) {
+    return {
+      reasonCode: 'VERIFY_FAILED',
+      nextAction: hasFailingTests
+        ? `Fix failing test(s); if failures already exist on ${base}, ask user before re-running with --allow-preexisting-baseline-fail "<reason>" (verifies failures reproduce on ${base}).`
+        : 'Inspect the failing verify output digest and fix before retrying.',
+    };
+  }
+  return { reasonCode: 'VERIFICATION_FAILED', nextAction: 'Inspect the failing verify output digest and fix before retrying.' };
+}
 const SOURCE_EXT_RE = /\.(?:m?js|cjs|ts|tsx|jsx|py|go|rs|rb|java|kt|swift|scala|c|cc|cpp|h|hpp|cs|php|sh|bash|zsh|sql|vue|svelte|css|scss|html)$/i;
 const isChangedSourceFile = (f) => SOURCE_EXT_RE.test(f) && !isTestPath(f) && !isDocPath(f) && !f.startsWith('openspec/');
 
@@ -72,8 +113,12 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const isolatedWorktree = !ctx.isPrimary;
 
   if (!isolatedWorktree || (!workingTreeMode && dirty)) {
+    const reasonCode = !isolatedWorktree ? 'PRIMARY_WORKTREE' : 'BRANCH_DIRTY';
+    const nextAction = !isolatedWorktree
+      ? 'Move work to a linked worktree (`pipeline-run.mjs escalate-tier2 <slug>`) and re-run tier2-verify.'
+      : 'Commit or clean uncommitted changes in this worktree before re-running tier2-verify.';
     const failReport = {
-      verdict: 'FAIL', verifyLayer, repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base, tip,
+      verdict: 'FAIL', reasonCode, nextAction, verifyLayer, repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base, tip,
       verifyCached: false, advisories: [], autoDiscoveredVerify: [], unprovableVerify: [], verifyResults: [], reviewSignoff: null, risk: null, nextActions: [],
     };
     if (!quiet) {
@@ -81,10 +126,16 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         console.log(`[tier2-verify] ${ctx.branch || 'detached'} @ ${tip.slice(0, 7)} (base ${base.slice(0, 7)})\nisolatedWorktree=${isolatedWorktree} clean=${!dirty} verifies=0 riskReviewRequired=false`);
         if (!isolatedWorktree) console.error('FAIL: Tier 2 delivery is on primary checkout instead of a linked worktree');
         if (dirty) console.error(`FAIL: worktree has uncommitted changes (${dirty.split(/\r?\n/).filter(Boolean).length}); commit or clean before tier2-verify`);
+        console.error(`NEXT: ${nextAction}`);
         console.log('RESULT tier2-verify: FAIL');
       });
     }
     return { status: 1, data: failReport, stderr: '' };
+  }
+  const allowBaselineRaw = parsed.options['allow-preexisting-baseline-fail'];
+  const allowBaselineFailReason = allowBaselineRaw !== undefined ? String(allowBaselineRaw).trim().replace(/\r?\n+/g, ' ') : '';
+  if (allowBaselineRaw !== undefined && !isValidHumanAcceptReason(allowBaselineFailReason)) {
+    return failUsage('[tier2-verify] --allow-preexisting-baseline-fail requires an explicit --reason (>=10 chars) quoting the user acceptance decision; bare "ok"/"继续" is forbidden.');
   }
 
   const verifyCommands = [...(parsed.options.verify ?? [])];
@@ -288,7 +339,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
       try {
         const saved = JSON.parse(fs.readFileSync(rFile, 'utf8'));
         const tipMatches = saved && (saved.tip === tip || (Boolean(treeSha) && saved.treeSha === treeSha) || isSignoffOnlyDescendant(ctx.root, saved.tip, tip, currentChangeName));
-        if (tipMatches && saved.contractDigest === contractDigest && JSON.stringify(saved.commands) === JSON.stringify(ordered) && saved.allVerifyPassed === true && (!closureRequested || saved.closureOk === true) && saved.verifyResults?.length === ordered.length) cachedHit = saved;
+        if (tipMatches && saved.contractDigest === contractDigest && JSON.stringify(saved.commands) === JSON.stringify(ordered) && saved.allVerifyPassed === true && (!closureRequested || saved.closureOk === true) && (!saved.baselineWaived || Boolean(allowBaselineFailReason)) && saved.verifyResults?.length === ordered.length) cachedHit = saved;
       } catch {}
     }
     if (cachedHit) {
@@ -299,13 +350,35 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         const res = await runVerifyCommand(cmd, { cwd, timeout, streamToStdout: !quiet && !parsed.options.json });
         const ts = res.testSummary;
         if (ts?.empty) advisories.push(`EMPTY_TEST_RUN: verify command ran 0 tests (${cmd})`);
-        const effectiveOk = res.ok && !ts?.empty;
+        let effectiveOk = res.ok && !ts?.empty;
         const failureSummary = !effectiveOk ? extractFailureDigest(res.output) : '';
-        verifyResults.push({ command: cmd, ok: effectiveOk, status: res.status, dirtyChanged: res.dirtyChanged, durationMs: res.durationMs, missingDependency: res.missingDependency, cached: false, ...(res.memoryExceeded ? { memoryExceeded: true, maxRssMB: res.maxRssMB } : {}), ...(failureSummary ? { failureSummary } : {}), ...(ts ? { testSummary: ts } : {}) });
+        const failingTests = !effectiveOk ? extractFailingTestNames(res.output) : [];
+        let baselineWaived = false;
+        let baselineCheck = null;
+        if (!effectiveOk && allowBaselineFailReason && !res.timedOut && !res.overflow && !res.memoryExceeded && !res.dirtyChanged && !res.missingDependency && !ts?.empty && failingTests.length > 0) {
+          baselineCheck = await verifyFailuresMatchBase({ root: ctx.root, baseSha: risk.base, command: cmd, timeout, currentFailing: failingTests, hydrate: (dir) => hydrateWorktree(dir, { allowSymlink: true }) });
+          if (baselineCheck.matched) {
+            baselineWaived = true;
+            effectiveOk = true;
+            advisories.push(`PRE_EXISTING_BASELINE_FAIL: waived ${failingTests.length} failing test(s) reproduced on base ${risk.base.slice(0, 7)} (${cmd}) — reason: ${allowBaselineFailReason.slice(0, 160)}`);
+          } else {
+            advisories.push(`BASELINE_COMPARE_REJECTED (${baselineCheck.reason}): ${cmd}${baselineCheck.newFailures?.length ? ` new failure(s): ${baselineCheck.newFailures.slice(0, 8).join(', ')}` : ''}`);
+          }
+        }
+        verifyResults.push({
+          command: cmd, ok: effectiveOk, status: res.status, dirtyChanged: res.dirtyChanged, durationMs: res.durationMs, missingDependency: res.missingDependency, cached: false,
+          ...(res.memoryExceeded ? { memoryExceeded: true, maxRssMB: res.maxRssMB } : {}),
+          ...(failureSummary ? { failureSummary } : {}),
+          ...(failingTests.length ? { failingTests: failingTests.slice(0, 25) } : {}),
+          ...(baselineWaived ? { baselineWaived: true } : {}),
+          ...(baselineCheck ? { baselineCheck: { matched: baselineCheck.matched, reason: baselineCheck.reason, ...(baselineCheck.newFailures?.length ? { newFailures: baselineCheck.newFailures.slice(0, 15) } : {}) } } : {}),
+          ...(ts ? { testSummary: ts } : {}),
+        });
         if (!effectiveOk) { allVerifyPassed = false; if (!parsed.options['no-fail-fast']) break; }
       }
+      const anyBaselineWaived = verifyResults.some((r) => r.baselineWaived);
       if (allVerifyPassed && closureOk && rFile && !workingTreeMode && filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText === '') {
-        try { fs.writeFileSync(rFile, JSON.stringify({ tip, ...(treeSha ? { treeSha } : {}), contractDigest, commands: ordered, allVerifyPassed: true, closureOk, verifyResults, at: Date.now() })); } catch {}
+        try { fs.writeFileSync(rFile, JSON.stringify({ tip, ...(treeSha ? { treeSha } : {}), contractDigest, commands: ordered, allVerifyPassed: true, closureOk, ...(anyBaselineWaived ? { baselineWaived: true, baselineFailReason: allowBaselineFailReason.slice(0, 240) } : {}), verifyResults, at: Date.now() })); } catch {}
       }
     }
   }
@@ -313,7 +386,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const defaultBr = defaultBranchOf(ctx.root) || 'main';
   const canDeferReview = Boolean(parsed.options['defer-review']) && String(ctx.branch || '').startsWith('slice/') && ![defaultBr, 'main', 'master'].includes(base);
   const evalReview = () => {
-    const signoff = findReviewSignoff({ cwd, changeDir, sha: tip, mode: 'tier2' });
+    const signoff = findReviewSignoff({ cwd, changeDir, sha: tip, mode: 'tier2', baseRef: risk.base });
     const blocked = signoff?.verdict === 'BLOCKED';
     const activeBlocked = countActiveBlockedReviews({ cwd: ctx.root, branch: ctx.branch });
     const satisfied = ['PASS', 'HUMAN_ACCEPT'].includes(signoff?.verdict) || (!risk.reviewRequired && activeBlocked === 0);
@@ -386,6 +459,20 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   }
   const postBlockedState = activeBlockedStateInfo({ cwd: ctx.root, branch: ctx.branch });
   const exhausted = verdict === 'REVIEW_REQUIRED' && !canAllowNextReviewRound(postBlockedState, { sha: tip }).allowed;
+  const scopedReviewHint = (verdict === 'REVIEW_REQUIRED' && !workingTreeMode)
+    ? findScopedMergeReviewHint({ cwd, changeDir, sha: tip, baseRef: risk.base, mode: 'tier2' })
+    : null;
+  if (scopedReviewHint) {
+    advisories.push(`SCOPED_MERGE_REVIEW: clean auto-merge from ${scopedReviewHint.priorReviewedSha.slice(0, 7)}; prior PASS remains valid for ${scopedReviewHint.untouchedBranchFiles} untouched branch file(s); focus review on overlap: ${scopedReviewHint.overlapFiles.join(', ')}`);
+  }
+  if (reviewSignoff?.carriedVia === 'clean-drift-merge') {
+    advisories.push(`REVIEW_CARRIED_CLEAN_MERGE: carried ${reviewSignoff.verdict} from ${String(reviewSignoff.sha || '').slice(0, 7)} over clean disjoint merge-tree sync`);
+  }
+  const { reasonCode, nextAction } = classifyTier2Outcome({
+    verdict, reviewBlocked, changeDir, openSpecStrictError, openSpecStrictExit, structure, specClosure,
+    unprovableVerify, verifyCommands, verifyResults, allVerifyPassed, exhausted, postBlockedState,
+    scopedReviewHint, allowBaselineFailReason, base,
+  });
   const nextActions = exhausted ? [{
     kind: 'human_decision',
     reason: postBlockedState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP
@@ -393,13 +480,15 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
       : 'Review budget exhausted (non-converging or P0 remaining); ask user to choose: (A) explicit HUMAN_ACCEPT with --reason, (B) +1 extra review round on a new repair SHA (--extra-round), or (C) abort.',
   }] : verdict === 'REVIEW_REQUIRED' ? [{
     kind: 'independent_review',
-    briefCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" brief tier2-review ${currentChangeName ? `--change ${currentChangeName} ` : ''}--base ${risk.base} --repo ${JSON.stringify(ctx.root)} --snapshot --sha ${tip} --json`,
+    ...(scopedReviewHint ? { scopedReviewHint } : {}),
+    briefCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" brief tier2-review ${currentChangeName ? `--change ${currentChangeName} ` : ''}--base ${scopedReviewHint ? scopedReviewHint.syncedBaseSha : risk.base} --repo ${JSON.stringify(ctx.root)} --snapshot --sha ${tip} --json`,
     dispatchHint: 'create_agent(provider: "anchasi", workspaceId: local workspace for reviewWorktree)',
     recordCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" record-review --mode tier2 --cwd "<reviewWorktree>" --verdict <actual-verdict> --reviewer <id> --sha ${tip}`,
   }] : [];
 
   const report = {
-    verdict, verifyLayer, mode: workingTreeMode ? 'working_tree' : 'committed', repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base: risk.base, tip,
+    verdict, ...(reasonCode ? { reasonCode } : {}), ...(nextAction ? { nextAction } : {}), ...(scopedReviewHint ? { scopedReviewHint } : {}),
+    verifyLayer, mode: workingTreeMode ? 'working_tree' : 'committed', repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base: risk.base, tip,
     contractChecked: Boolean(changeDir), openSpecChange: currentChangeName, openSpecChangeSource, openSpecBoundNone: boundNone, openSpecBoundNoneReason: boundNoneReason,
     amendmentCount, adoptedMidflight,
     verifyCached, openSpecStrictExit, openSpecStrictError, contractStructure: structure,
@@ -417,7 +506,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
       if (!verifyCommands.length) console.error(`FAIL: no Verify commands supplied; pass --verify "<cmd>" or --auto-verify`);
       for (const adv of advisories) console.log(`ADVISE: ${adv}`);
       for (const r of verifyResults) {
-        console.log(`${r.ok ? 'PASS' : 'FAIL'} verify (${r.durationMs}ms${r.cached ? `, cached @ ${tip.slice(0, 7)}` : ''}): ${r.command}`);
+        console.log(`${r.ok ? 'PASS' : 'FAIL'} verify (${r.durationMs}ms${r.cached ? `, cached @ ${tip.slice(0, 7)}` : ''}${r.baselineWaived ? ', baseline-waived' : ''}): ${r.command}`);
         if (!r.ok && r.failureSummary) console.log(`  digest:\n${r.failureSummary.split('\n').map((l) => `    ${l}`).join('\n')}`);
       }
       if (reviewBlocked) console.error(`FAIL: Tier 2 review BLOCKED (${reviewSignoff.reviewer}@${tip.slice(0, 7)}${reviewSignoff.reason ? `: ${reviewSignoff.reason}` : ''})`);
@@ -425,11 +514,13 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         const a = nextActions[0];
         if (exhausted) console.log(`REVIEW_REQUIRED: ${a.reason}`);
         else console.log(`REVIEW_REQUIRED: classes=[${risk.classes.join(', ')}] testMutations=${risk.testMutations.length}\nNEXT: 1) ${a.briefCmd}\nNEXT: 2) ${a.recordCmd}`);
+      } else if (nextAction && reasonCode !== 'REVIEW_REQUIRED') {
+        console.error(`REASON: ${reasonCode}\nNEXT: ${nextAction}`);
       }
       console.log(`RESULT tier2-verify: ${verdict}`);
     });
   }
-  emitTelemetry({ event: 'tier2_verify', verdict, tier: '2', ...(workingTreeMode ? { reasonCode: 'working_tree' } : {}), verifyLayer, durationMs: Date.now() - startedAt, ok, riskClasses: risk.classes, cwd: ctx.root });
+  emitTelemetry({ event: 'tier2_verify', verdict, tier: '2', ...(reasonCode ? { reasonCode } : workingTreeMode ? { reasonCode: 'working_tree' } : {}), verifyLayer, durationMs: Date.now() - startedAt, ok, riskClasses: risk.classes, cwd: ctx.root });
   return { status: ok ? 0 : 1, data: report, stderr: '' };
 }
 
