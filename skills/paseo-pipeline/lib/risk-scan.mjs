@@ -40,6 +40,7 @@ const IMPORT_TYPE_LINE = /^\s*import\s+type\b/;
 const DOC_CAVEAT_TERM = /\b(?:never|must\s+not|shall\s+not|forbidden|prohibited|read-only|unverified|not\s+(?:independence|sandbox|self|verified|enforced)|do\s+not\s+(?:push|deploy|merge|skip|bypass|modify|edit|run))\b/gi;
 const UI_ONLY_PATH = /(?:^|\/)(?:components|pages|views|styles)\/.*\.(?:tsx|jsx|css|scss|less)$/i;
 const PASSIVE_DOMAIN_PATH = /(?:^|\/)(?:types?|dtos?|interfaces?|constants?|labels?|i18n|locales)\/.*\.(?:ts|tsx|js|mjs|d\.ts)$|\.(?:d\.ts|dto\.ts|types\.ts)$|(?:^|\/)(?:web|frontend|client|ui)\/src\/(?:hooks|utils|formatters)\/.*\.(?:ts|tsx|js|mjs)$/i;
+const PASSIVE_HOOK_PATH = /(?:^|\/)hooks\/use[A-Z][^/]*\.(?:ts|tsx|js|jsx|mjs)$/;
 const UI_PATH_RULE_SKIP = new Set(['money', 'persistence', 'external-write']);
 const MONOLITH_DOWNGRADE_CLASSES = new Set(['money', 'persistence']);
 const COMMENT_ONLY_LINE = /^\s*(?:\/\/|\/\*|\*(?:\/|\s|$)|#(?!!))/;
@@ -137,7 +138,7 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
     const nonBehavioralOnly = modNoHunk && nonEmpty.every((l) => STRICT_NON_BEHAVIORAL.test(l));
     const presentationOnly = !nonBehavioralOnly && modNoHunk && nonEmpty.length <= 20 && nonEmpty.every((l) => STRICT_NON_BEHAVIORAL.test(l) || SIMPLE_LOG_CALL.test(l) || PRESENTATION_PROP_LINE.test(l));
     const skipDomainPathOnly = UI_ONLY_PATH.test(file) || PASSIVE_DOMAIN_PATH.test(file);
-    if (PASSIVE_DOMAIN_PATH.test(file) && !hasHunkRuleMatch) passiveOnlyFiles.add(file);
+    if ((PASSIVE_DOMAIN_PATH.test(file) || PASSIVE_HOOK_PATH.test(file)) && !hasHunkRuleMatch) passiveOnlyFiles.add(file);
 
     for (const [cls, pattern, reason] of HARD_PATH_RULES) {
       if ((skipDomainPathOnly && UI_PATH_RULE_SKIP.has(cls)) || !pattern.test(file)) continue;
@@ -159,6 +160,8 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
   const uniqueSources = [...new Set(sourceFiles)].sort();
   const scopes = [...new Set(uniqueSources.map(scopeKey))].sort();
   const behavioralSources = uniqueSources.filter((f) => !NON_BEHAVIORAL_ASSET_RE.test(f));
+  const behavioralSourceSet = new Set(behavioralSources);
+  const advisoryBehavioralFiles = new Set(advisoryHits.map((h) => h.file).filter((f) => behavioralSourceSet.has(f)));
   const behavioralScopes = [...new Set(behavioralSources.filter((f) => !passiveOnlyFiles.has(f)).map(scopeKey))].sort();
   const classes = [...new Set(hits.map((h) => h.class))].sort();
   const advisoryClasses = [...new Set(advisoryHits.map((h) => h.class))].sort();
@@ -171,7 +174,7 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
   const minLightRiskSources = Number(SHARED_POLICY.reviewLightRiskSourceMin) || 0;
   if (minSources > 0 && behavioralSources.length >= minSources) reviewTriggers.push('blast-radius');
   if (minCrossScope > 0 && behavioralScopes.length >= minCrossScope) reviewTriggers.push('cross-scope');
-  if (minLightRiskSources > 0 && advisoryClasses.length > 0 && behavioralSources.length >= minLightRiskSources) reviewTriggers.push('risk-light-cluster');
+  if (minLightRiskSources > 0 && advisoryBehavioralFiles.size >= minLightRiskSources) reviewTriggers.push('risk-light-cluster');
 
   return {
     reviewRequired: reviewTriggers.length > 0,

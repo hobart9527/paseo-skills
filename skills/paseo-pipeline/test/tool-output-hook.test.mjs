@@ -317,12 +317,23 @@ test('session-hygiene emits one-shot non-blocking reminder after high tokens + t
   assert.match(first?.additionalContext || '', /\[session-hygiene\].*240K/);
   assert.equal(runHook({ tool_name: 'Bash', tool_input: { command: 'node pipeline-run.mjs tier2-ship main --cleanup' }, tool_response: 'ok', session_id: 'hy-1', transcript_path: transcript, cwd: root }, hyEnv), null);
 
-  // Compaction drop (250K -> 40K) + git commit -> emits once
+  // Compaction drop (250K -> 40K) + git commit -> emits once, and stays silent across subsequent compaction
   writeTokens(250000);
   runHook({ tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: 'ok', session_id: 'hy-2', transcript_path: transcript, cwd: root }, hyEnv);
   writeTokens(40000);
   const afterCompact = runHook({ tool_name: 'Bash', tool_input: { command: 'git commit -m "chore: x"' }, tool_response: 'ok', session_id: 'hy-2', transcript_path: transcript, cwd: root }, hyEnv);
   assert.match(afterCompact?.additionalContext || '', /\[session-hygiene\].*压缩 1 次/);
+  writeTokens(260000);
+  runHook({ tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: 'ok', session_id: 'hy-2', transcript_path: transcript, cwd: root }, hyEnv);
+  writeTokens(35000);
+  assert.equal(runHook({ tool_name: 'Bash', tool_input: { command: 'git commit -m "chore: y"' }, tool_response: 'ok', session_id: 'hy-2', transcript_path: transcript, cwd: root }, hyEnv), null);
+
+  // Plain `git switch feat/next` after compaction triggers [session-hygiene] outside git commit
+  writeTokens(250000);
+  runHook({ tool_name: 'Bash', tool_input: { command: 'git switch feat/first' }, tool_response: 'ok', session_id: 'hy-3', transcript_path: transcript, cwd: root }, hyEnv);
+  writeTokens(40000);
+  const switched = runHook({ tool_name: 'Bash', tool_input: { command: 'git switch feat/next' }, tool_response: 'ok', session_id: 'hy-3', transcript_path: transcript, cwd: root }, hyEnv);
+  assert.match(switched?.additionalContext || '', /\[session-hygiene\].*feat\/next/);
 });
 
 test('emitTelemetry writes compact JSONL records and respects PIPELINE_TELEMETRY=off', async (t) => {

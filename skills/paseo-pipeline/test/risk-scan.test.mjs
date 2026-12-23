@@ -520,8 +520,8 @@ test('tri-trigger review policy: blast-radius (>=6), cross-scope (>=2), risk-lig
   assert.equal(cross.reviewRequired, true);
   assert.ok(cross.reviewTriggers.includes('cross-scope'));
 
-  // 4 behavioral files with risk-light advisory -> risk-light-cluster triggers reviewRequired=true
-  const lightCluster = scanChanges({
+  // 1 advisory file + 3 unrelated clean files -> NOT a risk-light-cluster
+  const singleLight = scanChanges({
     entries: [
       { status: 'M', file: 'packages/web/src/invoice-parse.ts' },
       { status: 'M', file: 'packages/web/src/a.ts' },
@@ -530,7 +530,31 @@ test('tri-trigger review policy: blast-radius (>=6), cross-scope (>=2), risk-lig
     ],
     diffText: 'diff --git a/packages/web/src/invoice-parse.ts b/packages/web/src/invoice-parse.ts\n--- a/packages/web/src/invoice-parse.ts\n+++ b/packages/web/src/invoice-parse.ts\n@@ -1 +1 @@\n-const x = 1;\n+const x = 2;',
   });
+  assert.equal(singleLight.reviewRequired, false);
+  assert.deepEqual(singleLight.reviewTriggers, []);
+
+  // 4 distinct behavioral files carrying risk-light advisories -> risk-light-cluster triggers reviewRequired=true
+  const lightCluster = scanChanges({
+    entries: [
+      { status: 'M', file: 'packages/web/src/invoice-a.ts' },
+      { status: 'M', file: 'packages/web/src/invoice-b.ts' },
+      { status: 'M', file: 'packages/web/src/invoice-c.ts' },
+      { status: 'M', file: 'packages/web/src/invoice-d.ts' },
+    ],
+  });
   assert.equal(lightCluster.reviewRequired, true);
   assert.ok(lightCluster.reviewTriggers.includes('risk-light-cluster'));
   assert.deepEqual(lightCluster.classes, []);
+
+  // Passive React hooks outside web/src (e.g., packages/browser/src/hooks/useDisplay.ts, root hooks/useDisplay.ts) do not trigger cross-scope
+  for (const hookFile of ['packages/browser/src/hooks/useDisplay.ts', 'hooks/useDisplay.ts']) {
+    const res = scanChanges({
+      entries: [
+        { status: 'M', file: 'packages/server/src/view.ts' },
+        { status: 'M', file: hookFile },
+      ],
+    });
+    assert.equal(res.reviewRequired, false, hookFile);
+    assert.deepEqual(res.reviewTriggers, [], hookFile);
+  }
 });

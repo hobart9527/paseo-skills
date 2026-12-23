@@ -207,17 +207,21 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
               }
             } catch {}
           }
-          if (state.lastBranch !== branch) {
-            const branchSwitched = Boolean(state.lastBranch && !['main', 'master'].includes(branch));
-            state.lastBranch = branch;
-            changed = true;
-            if (!isWorkerScope && !state.sessionHygieneReminded && branchSwitched && ((tokens && tokens >= SESSION_HYGIENE_TOKENS) || state.compactionCount >= 1)) {
-              state.sessionHygieneReminded = true;
-              contexts.push(`[session-hygiene] 当前会话上下文已膨胀（~${k}K tokens，压缩 ${state.compactionCount} 次）且已切至新分支 ${branch}，建议新开会话开始下一项 Change，避免压缩忘规则与高额缓存重播。`);
-            }
-          }
         }
       }
+    }
+  }
+  const activeBranch = wt?.gitDir ? (readWorktreeBranch(wt.gitDir) || '') : '';
+  const switchMatch = bashCmd ? bashCmd.match(/\bgit\s+(?:[^\n;&|]*?\s)?(?:switch|checkout)\s+(?:-[cCbB]\s+)?("[^"]+"|'[^']+'|[^\s;&|]+)/) : null;
+  const switchedTarget = switchMatch && !switchMatch[1].startsWith('-') ? switchMatch[1].replace(/^['"]|['"]$/g, '') : '';
+  const observedBranch = switchedTarget && switchedTarget !== '--' ? switchedTarget : activeBranch;
+  if (observedBranch && observedBranch !== state.lastBranch) {
+    const branchSwitched = Boolean(state.lastBranch && !['main', 'master'].includes(observedBranch));
+    state.lastBranch = observedBranch;
+    changed = true;
+    if (!isWorkerScope && !state.sessionHygieneReminded && branchSwitched && ((tokens && tokens >= SESSION_HYGIENE_TOKENS) || state.compactionCount >= 1)) {
+      state.sessionHygieneReminded = true;
+      contexts.push(`[session-hygiene] 当前会话上下文已膨胀（~${k}K tokens，压缩 ${state.compactionCount} 次）且已切至新分支 ${observedBranch}，建议新开会话开始下一项 Change，避免压缩忘规则与高额缓存重播。`);
     }
   }
   if (!isWorkerScope && !state.sessionHygieneReminded && ((tokens && tokens >= SESSION_HYGIENE_TOKENS) || state.compactionCount >= 1) && (isTier2Ship || (isGitCommit && state.compactionCount >= 1))) {
