@@ -42,12 +42,71 @@ function inspectBaseDirtyOverlap(target, { baseSha, branchTip, archiveChangeName
   return { ok: overlaps.length === 0, dirtyFiles: uniqueDirty, overlaps, unmerged: false };
 }
 
-function checkBaseWorktreeForMerge({ root, baseBranch, branch, branchTip, wtCwd, changeDir = null, skipArchive = false, commandName = 'tier2-merge', requireCheckout = true }) {
+// Whether the base worktree's uncommitted changes can ride through a fast-forward to `mergeTip`.
+// `git stash create` snapshots tracked changes into a commit without touching the worktree, index, or stash list;
+// `git merge-tree` then replays the later stash re-apply (a 3-way merge) ahead of time.
+export function inspectBaseDirtyReconcile(target, mergeTip) {
+  const created = runGit(target, ['stash', 'create']);
+  const stashSha = (created.stdout || '').trim();
+  if (created.status !== 0 || !/^[0-9a-f]{40,64}$/i.test(stashSha)) {
+    return { ok: false, conflicts: [], reason: `stash-create-failed: ${(created.stderr || '').trim().slice(0, 160)}` };
+  }
+  const merged = runGit(target, ['merge-tree', '-z', '--write-tree', mergeTip, stashSha]);
+  if (merged.status === 0) return { ok: true, conflicts: [] };
+  if (merged.status === 1) {
+    const conflicts = [];
+    for (const field of (merged.stdout || '').split('\0').slice(1)) {
+      if (!field) break;
+      const conflicted = /^\d{6} [0-9a-f]{40,64} [123]\t(.+)$/s.exec(field);
+      if (conflicted && !conflicts.includes(conflicted[1])) conflicts.push(conflicted[1]);
+    }
+    return { ok: false, conflicts, reason: 'conflict' };
+  }
+  return { ok: false, conflicts: [], reason: `merge-tree-failed: ${(merged.stderr || merged.stdout || '').trim().slice(0, 160)}` };
+}
+
+function dropStashAt(target, stashSha) {
+  const line = runGit(target, ['reflog', 'show', '--format=%H', 'refs/stash']).stdout.split(/\r?\n/).findIndex((s) => s.trim() === stashSha);
+  return line >= 0 && runGit(target, ['stash', 'drop', '-q', `stash@{${line}}`]).status === 0;
+}
+
+// Fast-forward the base worktree. When its uncommitted changes overlap the incoming files, set them aside and re-apply
+// them afterwards as a 3-way merge (`--index` keeps staged files staged), the way `git merge --autostash` does. A failed
+// re-apply discards nothing: the stash stays and its SHA is reported.
+function landOnBase(target, mergeTip, { baseBranch, branch, autostashFiles }) {
+  const plain = () => {
+    const ff = runGit(target, ['merge', '--ff-only', mergeTip]);
+    return ff.status === 0
+      ? { baseUpdated: true, autostash: null }
+      : { baseUpdated: false, autostash: null, error: `fast-forward merge into ${baseBranch} failed: ${ff.stderr}` };
+  };
+  if (!autostashFiles.length) return plain();
+  const topStash = () => runGit(target, ['rev-parse', '--verify', '-q', 'refs/stash']).stdout.trim();
+  const topBefore = topStash();
+  const pushed = runGit(target, ['stash', 'push', '-q', '-m', `paseo-tier2 autostash: ${branch} -> ${baseBranch}`]);
+  if (pushed.status !== 0) {
+    return { baseUpdated: false, autostash: null, error: `autostash in ${target} failed: ${(pushed.stderr || pushed.stdout || '').trim().slice(0, 200)}` };
+  }
+  // Another landing may have emptied the worktree first: no new stash entry means there was nothing left to set aside.
+  const topAfter = topStash();
+  const stashSha = topAfter && topAfter !== topBefore ? topAfter : null;
+  const landing = plain();
+  const applied = stashSha ? runGit(target, ['stash', 'apply', '--index', stashSha]) : { status: 0, stderr: '' };
+  if (applied.status === 0) {
+    if (stashSha) dropStashAt(target, stashSha);
+    return { ...landing, autostash: landing.baseUpdated ? { files: autostashFiles.length, reapplied: true, stashSha } : null };
+  }
+  const detail = (applied.stderr || applied.stdout || '').trim().slice(0, 240);
+  if (!landing.baseUpdated) return { ...landing, error: `${landing.error}; uncommitted changes in ${target} are kept in stash ${stashSha.slice(0, 7)} (${detail})` };
+  return { ...landing, autostash: { files: autostashFiles.length, reapplied: false, stashSha, detail } };
+}
+
+function checkBaseWorktreeForMerge({ root, baseBranch, branch, branchTip, mergeTip = null, wtCwd, changeDir = null, skipArchive = false, commandName = 'tier2-merge', requireCheckout = true }) {
   const raw = worktreeForBranch(root, baseBranch) || (runGit(root, ['symbolic-ref', '--short', 'HEAD']).stdout.trim() === baseBranch ? root : null);
   const target = raw ? realOrResolved(raw) : null;
   if (!target) {
     if (requireCheckout) fail(`checkout ${baseBranch} in a clean worktree before ${commandName}`, 3);
-    return { ok: true, target: null, untouchedDirtyFiles: [], overlaps: [] };
+    return { ok: true, target: null, untouchedDirtyFiles: [], overlaps: [], autostashFiles: [] };
   }
   const effectiveChange = changeDir
     ? { name: path.basename(path.resolve(wtCwd, changeDir)) }
@@ -59,18 +118,35 @@ function checkBaseWorktreeForMerge({ root, baseBranch, branch, branchTip, wtCwd,
     archiveChangeName: effectiveChange && !effectiveChange.error ? effectiveChange.name : null,
     skipArchive,
   });
-  if (!dirtyCheck.ok) {
-    const detail = dirtyCheck.unmerged
-      ? 'contains unmerged/conflicted entries'
-      : `has overlapping uncommitted changes (${dirtyCheck.overlaps.slice(0, 8).join(', ')})`;
-    const nextAction = `Commit, stash, or revert overlapping file(s) on ${baseBranch} (${dirtyCheck.overlaps.slice(0, 5).join(', ')}) before re-running ${commandName}.`;
-    return {
-      ok: false, target, baseSha, untouchedDirtyFiles: dirtyCheck.dirtyFiles, overlaps: dirtyCheck.overlaps,
-      reasonCode: 'MAIN_DIRTY_OVERLAP', nextAction,
-      error: `MAIN_DIRTY_OVERLAP: ${baseBranch} worktree ${target} ${detail}; aborting merge`,
-    };
-  }
-  return { ok: true, target, baseSha, untouchedDirtyFiles: dirtyCheck.dirtyFiles, overlaps: [] };
+  const passed = (extra = {}) => ({ ok: true, target, baseSha, untouchedDirtyFiles: dirtyCheck.dirtyFiles, overlaps: [], autostashFiles: [], ...extra });
+  if (dirtyCheck.ok) return passed();
+  const overlaps = dirtyCheck.overlaps;
+  // OpenSpec archiving commits `git add openspec` inside the base worktree, so dirty spec files must never ride along.
+  const archiveDirty = overlaps.filter((d) => archivePrefixesOf(effectiveChange, skipArchive).some((p) => d.startsWith(p)));
+  const autostashFiles = overlaps.filter((d) => !archiveDirty.includes(d));
+  // Git itself refuses a fast-forward over conflicting local changes; predict that here so nothing is disturbed.
+  const preview = !dirtyCheck.unmerged && !archiveDirty.length && mergeTip ? inspectBaseDirtyReconcile(target, mergeTip) : null;
+  if (!dirtyCheck.unmerged && preview?.ok) return passed({ autostashFiles });
+  const reasonCode = preview && !preview.ok && preview.conflicts.length ? 'MAIN_DIRTY_CONFLICT' : 'MAIN_DIRTY_OVERLAP';
+  const files = reasonCode === 'MAIN_DIRTY_CONFLICT' ? preview.conflicts : overlaps;
+  const detail = dirtyCheck.unmerged
+    ? 'contains unmerged/conflicted entries'
+    : reasonCode === 'MAIN_DIRTY_CONFLICT'
+      ? `has uncommitted changes that conflict with ${branch} (${files.slice(0, 8).join(', ')})`
+      : `has overlapping uncommitted changes (${files.slice(0, 8).join(', ')})`;
+  const nextAction = reasonCode === 'MAIN_DIRTY_CONFLICT'
+    ? `Nothing was modified. Commit or stash ${files.slice(0, 5).join(', ')} in ${target}, resolve against ${branch} there, then re-run ${commandName}.`
+    : `Commit, stash, or revert overlapping file(s) on ${baseBranch} (${files.slice(0, 5).join(', ')}) before re-running ${commandName}.`;
+  return {
+    ok: false, target, baseSha, untouchedDirtyFiles: dirtyCheck.dirtyFiles, overlaps: files, autostashFiles: [],
+    reasonCode, nextAction,
+    error: `${reasonCode}: ${baseBranch} worktree ${target} ${detail}; ${reasonCode === 'MAIN_DIRTY_CONFLICT' ? 'base left untouched' : 'aborting merge'}`,
+  };
+}
+
+function archivePrefixesOf(effectiveChange, skipArchive) {
+  if (skipArchive || !effectiveChange?.name || effectiveChange.error) return [];
+  return [`openspec/changes/${effectiveChange.name}/`, 'openspec/changes/archive/', 'openspec/specs/'];
 }
 
 function readDriftMarker(p) {
@@ -146,7 +222,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   const changeName = absChange ? path.basename(absChange) : null;
   const skipArchivePlanned = Boolean(parsed.options['no-archive']) || isSliceOntoFeature;
   const baseCheck = checkBaseWorktreeForMerge({
-    root, baseBranch, branch, branchTip, wtCwd: checkCwd,
+    root, baseBranch, branch, branchTip, mergeTip: branchTip, wtCwd: checkCwd,
     changeDir: parsed.options['change-dir'] || null, skipArchive: skipArchivePlanned, commandName: 'tier2-merge',
   });
   if (!baseCheck.ok) fail(baseCheck.error, 3);
@@ -202,7 +278,11 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
     const sync = syncDriftMerge(branchWt, branchTip, baseShaBefore, { baseBranch, branch });
     if (!sync.ok) fail(sync.error, sync.code);
     mergeTip = sync.mergeTip;
-    if (tipSignoff?.verdict === 'PASS') fail('Drift changed reviewed SHA; verify and review the synchronized commit before merging', 3);
+    // A PASS follows its own sync when the merge is a pure auto-merge of the identical patch (cleanDriftMergeCarry): the
+    // post-sync Verify below then runs once and lands. Any other change to the reviewed commit is re-verified and
+    // re-reviewed first. Baseline-waived receipts stay on that two-phase path: the inline Verify has no base comparison.
+    const synced = resolveDriftSignoff({ signoffCwd: checkCwd, root, relChangeDir, tipSha: mergeTip, tipRef: null, driftMarker, mode: 'tier2', findReviewSignoff, branchWt, branch, baseRef: baseBranch });
+    if (tipSignoff?.verdict === 'PASS' && !(synced.validSha && !receipt?.baselineWaived)) fail('Drift changed reviewed SHA; verify and review the synchronized commit before merging', 3);
     driftedSynced = true;
     if (pendingDriftMarker) fs.writeFileSync(pendingDriftMarker, `${JSON.stringify({ baseSha: baseShaBefore, verifiedPreSyncSha: driftMarker?.verifiedPreSyncSha || verifiedPreSyncSha || branchTip, signedPreSyncSha: driftMarker?.signedPreSyncSha || validReviewSha || branchTip, verifyCommands: receipt?.commands || [] })}\n`);
   }
@@ -222,7 +302,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
         driftVerifyResults.push({ command: cmd, ok: res.ok, status: res.status, durationMs: res.durationMs });
         if (!res.ok) fail(`synced ${baseBranch} drift into ${branch}, but post-sync Verify failed (command=${cmd}, status=${res.status}); ${baseBranch} was NOT updated`, 20);
       }
-      if (rFile && receipt) try { fs.writeFileSync(rFile, JSON.stringify({ ...receipt, tip: mergeTip, at: Date.now() })); } catch {}
+      if (rFile && receipt) try { fs.writeFileSync(rFile, JSON.stringify({ ...receipt, tip: mergeTip, verifyResults: driftVerifyResults.map((r) => ({ command: r.command, ok: r.ok, status: r.status, durationMs: r.durationMs })), at: Date.now() })); } catch {}
       if (pendingDriftMarker && fs.existsSync(pendingDriftMarker)) fs.unlinkSync(pendingDriftMarker);
       driftVerified = true;
     }
@@ -230,8 +310,14 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   if (shaOf(root, `refs/heads/${branch}`) !== mergeTip || shaOf(targetBaseWt, 'HEAD') !== baseShaBefore || headBranchOf(targetBaseWt) !== baseBranch) {
     fail('Source or target changed during merge; verify and review again', 3);
   }
-  const ff = runGit(targetBaseWt, ['merge', '--ff-only', mergeTip]);
-  if (ff.status !== 0) fail(`fast-forward merge into ${baseBranch} failed: ${ff.stderr}`, 1);
+  // Re-read the base worktree at landing time: Verify took minutes, so its dirty state may have changed since the early check.
+  const landingCheck = checkBaseWorktreeForMerge({
+    root, baseBranch, branch, branchTip: mergeTip, mergeTip, wtCwd: checkCwd,
+    changeDir: parsed.options['change-dir'] || null, skipArchive: skipArchivePlanned, commandName: 'tier2-merge',
+  });
+  if (!landingCheck.ok) fail(landingCheck.error, 3);
+  const landing = landOnBase(targetBaseWt, mergeTip, { baseBranch, branch, autostashFiles: landingCheck.autostashFiles });
+  if (!landing.baseUpdated) fail(landing.error, 1);
   const mergedSha = shaOf(targetBaseWt, 'HEAD');
   // Persist verified receipt in commonGitDir so pre-push can verify even after --cleanup removes the branch worktree.
   if (!nonDefaultBase && gitCommon && receipt) {
@@ -243,8 +329,17 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   if (archive.attempted && archive.ok) {
     for (const dir of [targetBaseWt, checkCwd, branchWt].filter(Boolean)) clearChangeBinding(gitDirOf(dir), { allowInternal: true });
   }
-  const payload = { ok: true, branch, base: baseBranch, rollbackSha: baseShaBefore, mergedSha, driftedSynced, driftVerified, driftVerifyResults, ...(untouchedDirtyFiles.length ? { untouchedBaseDirtyFiles: untouchedDirtyFiles } : {}), ...(reviewDeferred ? { reviewDeferred: true } : {}), archive };
-  if (!quiet) emitOut(parsed.options.json, payload, () => console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${driftedSynced ? `, synced drift & verified (${driftVerifyResults.length} cmd)` : ''}${untouchedDirtyFiles.length ? `, preserved ${untouchedDirtyFiles.length} unrelated dirty file(s)` : ''}${archive.attempted ? `, archive=${archive.ok ? 'ok' : 'warn'}` : ''})`));
+  const baseDirtyNote = landing.autostash
+    ? landing.autostash.reapplied
+      ? `, autostashed ${landing.autostash.files} overlapping dirty file(s) in the ${baseBranch} worktree and re-applied them cleanly`
+      : `, landed; re-applying the ${baseBranch} worktree's stashed changes needs attention (stash kept: ${landing.autostash.stashSha.slice(0, 7)}${landing.autostash.detail ? ` — ${landing.autostash.detail}` : ''})`
+    : untouchedDirtyFiles.length ? `, preserved ${untouchedDirtyFiles.length} unrelated dirty file(s)` : '';
+  const payload = {
+    ok: true, branch, base: baseBranch, rollbackSha: baseShaBefore, mergedSha, driftedSynced, driftVerified, driftVerifyResults,
+    ...(landing.autostash ? { baseAutostash: landing.autostash } : untouchedDirtyFiles.length ? { untouchedBaseDirtyFiles: untouchedDirtyFiles } : {}),
+    ...(reviewDeferred ? { reviewDeferred: true } : {}), archive,
+  };
+  if (!quiet) emitOut(parsed.options.json, payload, () => console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${driftedSynced ? `, synced drift & verified (${driftVerifyResults.length} cmd)` : ''}${baseDirtyNote}${archive.attempted ? `, archive=${archive.ok ? 'ok' : 'warn'}` : ''})`));
   return { status: 0, data: payload };
 }
 
@@ -262,10 +357,12 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
   const nonDefaultBase = ![defBranch, 'main', 'master'].includes(baseBranch);
   const isSliceOntoFeature = branch.startsWith('slice/') && nonDefaultBase;
 
-  // Fail-fast: reuse the single base worktree overlap guard before spending time on verify.
+  // Fail-fast: reuse the single base worktree overlap guard before spending time on verify. A conflicting overlap stops
+  // here with nothing modified; a reconcilable one rides along via autostash at landing time.
+  const preTip = shaOf(wtCwd, branch) || shaOf(wtCwd, 'HEAD');
   const preCheck = checkBaseWorktreeForMerge({
     root, baseBranch, branch,
-    branchTip: shaOf(wtCwd, branch) || shaOf(wtCwd, 'HEAD'),
+    branchTip: preTip, mergeTip: preTip,
     wtCwd, changeDir: parsed.options['change-dir'] || null,
     skipArchive: Boolean(parsed.options['no-archive']) || isSliceOntoFeature,
     commandName: 'tier2-ship', requireCheckout: false,
@@ -280,8 +377,9 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
     return { status: 3, data: out };
   }
 
+  // Sync drift BEFORE Verify so the gate runs once, on the exact tree the base branch will receive.
   let preSyncedDrift = false;
-  if (isSliceOntoFeature && headBranchOf(wtCwd) === branch) {
+  if (headBranchOf(wtCwd) === branch) {
     const wtCtx = repoContext(wtCwd);
     const gitCommon = commonGitDir(root);
     const pendingDriftMarker = gitCommon ? path.join(gitCommon, `paseo-tier2-pending-${branch.replace(/[^A-Za-z0-9._-]/g, '_')}`) : null;
@@ -289,8 +387,7 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
     const wtClean = filterDirtyPorcelain(porcelainRaw(wtCwd)).realDirtyLines.length === 0;
     const rawBaseWt = worktreeForBranch(root, baseBranch) || (headBranchOf(root) === baseBranch ? root : null);
     const targetBaseWt = rawBaseWt ? realOrResolved(rawBaseWt) : null;
-    const baseClean = Boolean(targetBaseWt && filterDirtyPorcelain(porcelainRaw(targetBaseWt)).realDirtyLines.length === 0);
-    if (wtCtx && !wtCtx.isPrimary && !hasPendingDrift && wtClean && baseClean) {
+    if (wtCtx && !wtCtx.isPrimary && !hasPendingDrift && wtClean && targetBaseWt) {
       const branchTip = shaOf(wtCwd, 'HEAD');
       const baseShaBefore = shaOf(targetBaseWt, baseBranch);
       if (branchTip && baseShaBefore && runGit(targetBaseWt, ['merge-base', '--is-ancestor', baseShaBefore, branchTip]).status !== 0) {
@@ -302,7 +399,9 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
         if (!foundChange?.error) {
           const { findReviewSignoff } = await import('./review-record.mjs');
           const { tipSignoff } = resolveDriftSignoff({ signoffCwd: wtCwd, root, relChangeDir, tipSha: branchTip, tipRef: null, driftMarker: null, mode: 'tier2', findReviewSignoff, branchWt: wtCwd, branch, baseRef: baseBranch });
-          if (!['PASS', 'HUMAN_ACCEPT', 'BLOCKED'].includes(tipSignoff?.verdict)) {
+          // A BLOCKED tip keeps its SHA (findings and budget stay anchored); PASS/HUMAN_ACCEPT are re-evaluated on the
+          // synced tip by tier2-verify: carried while the branch patch is identical, scoped review otherwise.
+          if (tipSignoff?.verdict !== 'BLOCKED') {
             if (shaOf(wtCwd, 'HEAD') !== branchTip) {
               const out = { ok: false, stage: 'tier2-merge', branch, base: baseBranch, verify: null, merge: null, error: '[pipeline-run] Source changed before drift sync; verify again' };
               if (!quiet) emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] tier2-merge failed: ${out.error}`));
@@ -342,6 +441,7 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
       if (verifyRes.stderr) console.error(verifyRes.stderr);
       if (verifyData?.specClosure && !verifyData.specClosure.ok) console.error(`  closure: ${verifyData.specClosure.error}`);
       for (const r of verifyData?.verifyResults || []) if (!r.ok) console.error(`  failed cmd: ${r.command}${r.failingTests?.length ? ` (${r.failingTests.length} failing test(s): ${r.failingTests.slice(0, 5).join(', ')})` : ''}`);
+      for (const adv of verifyData?.advisories || []) if (/^(PRE_EXISTING_BASELINE_FAIL|BASELINE_COMPARE_REJECTED|REVIEW_CARRIED_CLEAN_MERGE|SCOPED_MERGE_REVIEW)/.test(adv)) console.error(`  ${adv}`);
       if (nextAction) console.error(`NEXT: ${nextAction}`);
       for (const a of verifyData?.nextActions || []) if (a.briefCmd) console.error(`NEXT: ${a.briefCmd} -> ${a.recordCmd}`);
     });
@@ -380,7 +480,10 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
     const resetHint = !nonDefaultBase ? 'Change closed on base branch. Continue next intent on a new feat/* worktree; start a fresh session via handoff-progress.md only when context approaches compaction.' : null;
     const out = { ok: true, stage: 'shipped', branch, base: baseBranch, ...(preSyncedDrift ? { preSyncedDrift: true } : {}), ...(cleanupInfo ? { cleanup: cleanupInfo } : {}), ...(resetHint ? { resetHint } : {}), verify: verifyData, merge: mergeRes.data };
     if (!quiet) emitOut(parsed.options.json, out, () => {
-      console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict}${cleanupInfo?.removedWorktree ? ', worktree removed' : ''}${cleanupInfo?.removedSnapshots ? `, snapshots removed=${cleanupInfo.removedSnapshots}` : ''})`);
+      console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict}${preSyncedDrift ? ', drift synced before verify' : ''}${mergeRes.data.baseAutostash ? `, base autostash reapplied=${mergeRes.data.baseAutostash.reapplied}` : ''}${cleanupInfo?.removedWorktree ? ', worktree removed' : ''}${cleanupInfo?.removedSnapshots ? `, snapshots removed=${cleanupInfo.removedSnapshots}` : ''})`);
+      if (mergeRes.data.baseAutostash && !mergeRes.data.baseAutostash.reapplied) {
+        console.error(`WARN: uncommitted changes in the ${baseBranch} worktree were set aside for the fast-forward and could not be re-applied automatically; they are kept in stash ${mergeRes.data.baseAutostash.stashSha.slice(0, 7)} — resolve there with \`git stash pop\`.`);
+      }
       if (resetHint) console.log(resetHint);
     });
     return { status: 0, data: out };

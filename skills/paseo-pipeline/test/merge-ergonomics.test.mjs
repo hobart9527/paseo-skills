@@ -6,11 +6,14 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { extractFailingTestNames } from '../lib/verify-runner.mjs';
-import { recordReview, findReviewSignoff, inspectCleanDriftMerge, isCleanDisjointDriftMerge } from '../lib/review-record.mjs';
+import { recordReview, findReviewSignoff, inspectCleanDriftMerge, isCleanDisjointDriftMerge, cleanDriftMergeCarry } from '../lib/review-record.mjs';
 import { runTier2Verify } from '../tier2-verify.mjs';
 import { runTier2Ship } from '../lib/merge-ops.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+const GATE_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'hooks', 'pre-merge-commit-gate.mjs');
+const OK_TEST = "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n";
+const PAD = ['export const b = 2;', ...Array.from({ length: 8 }, (_, i) => `export const pad${i} = ${i};`), 'export const tail = 0;'].join('\n') + '\n';
 
 function initRepoWithWorktree(t, prefix) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -50,9 +53,9 @@ test('extractFailingTestNames parses node:test, vitest/jest, pytest, and go test
   ]);
 });
 
-test('tier2-ship allows unrelated dirty files on base and fails fast on overlapping dirty files', async (t) => {
+test('tier2-ship allows unrelated dirty files on base; conflicting dirty overlap stops at precheck untouched; reconcilable overlap lands via autostash', async (t) => {
   const { repo, wt } = initRepoWithWorktree(t, 'pipe-dirty-');
-  fs.writeFileSync(path.join(wt, 'ok.test.mjs'), "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n");
+  fs.writeFileSync(path.join(wt, 'ok.test.mjs'), OK_TEST);
   fs.writeFileSync(path.join(wt, 'src/a.js'), 'export const a = 10;\n');
   git(wt, 'add', '.');
   git(wt, 'commit', '-qm', 'feat: update a');
@@ -65,7 +68,8 @@ test('tier2-ship allows unrelated dirty files on base and fails fast on overlapp
   assert.deepEqual(okRes.data.merge.untouchedBaseDirtyFiles, ['DESIGN.md']);
   assert.equal(fs.readFileSync(path.join(repo, 'DESIGN.md'), 'utf8'), '# Design (WIP unrelated)\n');
 
-  // New overlapping change on src/b.js while main has dirty src/b.js -> fails fast at precheck BEFORE verify runs
+  // Same-line overlap with another session's uncommitted edit: Git could only resolve it as a conflict, so fail fast
+  // at precheck BEFORE verify runs and leave the base worktree exactly as found
   const wt2 = path.join(path.dirname(wt), 'wt-feat2');
   git(repo, 'worktree', 'add', '-q', '-b', 'feat/overlap', wt2, 'main');
   fs.writeFileSync(path.join(wt2, 'src/b.js'), 'export const b = 20;\n');
@@ -77,12 +81,38 @@ test('tier2-ship allows unrelated dirty files on base and fails fast on overlapp
   const failRes = await runTier2Ship(['main', '--verify', `node -e "require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran')"`, '--cwd', wt2, '--json'], { cwd: wt2, quiet: true });
   assert.equal(failRes.status, 3);
   assert.equal(failRes.data.stage, 'precheck');
-  assert.equal(failRes.data.reasonCode, 'MAIN_DIRTY_OVERLAP');
+  assert.equal(failRes.data.reasonCode, 'MAIN_DIRTY_CONFLICT');
   assert.deepEqual(failRes.data.overlappingFiles, ['src/b.js']);
-  assert.equal(fs.existsSync(marker), false, 'verify must not run when main has overlapping dirty files');
+  assert.equal(fs.existsSync(marker), false, 'verify must not run when main has conflicting dirty files');
+  assert.equal(fs.readFileSync(path.join(repo, 'src/b.js'), 'utf8'), 'export const b = 999;\n');
+  assert.equal(git(repo, 'stash', 'list'), '', 'a predicted conflict must not create a stash');
+
+  // Overlap Git can reconcile: the branch edits the last line of src/pad.js while another session keeps a STAGED edit on its first line
+  fs.writeFileSync(path.join(repo, 'src/pad.js'), PAD);
+  git(repo, 'add', 'src/pad.js');
+  git(repo, 'commit', '-qm', 'main: add pad');
+  const wt3 = path.join(path.dirname(wt), 'wt-autostash');
+  git(repo, 'worktree', 'add', '-q', '-b', 'feat/autostash', wt3, 'main');
+  fs.writeFileSync(path.join(wt3, 'src/pad.js'), PAD.replace('export const tail = 0;', 'export const tail = 1;'));
+  fs.writeFileSync(path.join(wt3, 'ok.test.mjs'), OK_TEST);
+  git(wt3, 'add', '.');
+  git(wt3, 'commit', '-qm', 'feat: tail of pad');
+  fs.writeFileSync(path.join(repo, 'src/pad.js'), PAD.replace('export const b = 2;', 'export const b = 99;'));
+  git(repo, 'add', 'src/pad.js');
+
+  const landRes = await runTier2Ship(['main', '--verify', 'node --test ok.test.mjs', '--cwd', wt3, '--json'], { cwd: wt3, quiet: true });
+  assert.equal(landRes.status, 0, JSON.stringify(landRes.data));
+  assert.equal(landRes.data.stage, 'shipped');
+  assert.deepEqual(landRes.data.merge.baseAutostash, { files: 1, reapplied: true, stashSha: landRes.data.merge.baseAutostash.stashSha });
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), landRes.data.merge.mergedSha);
+  const landed = fs.readFileSync(path.join(repo, 'src/pad.js'), 'utf8');
+  assert.ok(landed.startsWith('export const b = 99;\n') && landed.endsWith('export const tail = 1;\n'), landed);
+  assert.equal(git(repo, 'status', '--porcelain', '--', 'src/pad.js'), 'M  src/pad.js', "the other session's edit stays staged");
+  assert.equal(fs.readFileSync(path.join(repo, 'src/b.js'), 'utf8'), 'export const b = 999;\n', 'unrelated dirty files survive the round trip');
+  assert.equal(git(repo, 'stash', 'list'), '', 'the autostash entry is dropped after a clean re-apply');
 });
 
-test('tier2-ship with drifted main does not treat main-only dirty files as overlaps; branch-changed dirty file still blocks', async (t) => {
+test('tier2-ship with drifted main does not treat main-only dirty files as overlaps; a conflicting branch-changed dirty file still stops at precheck', async (t) => {
   const { repo, wt } = initRepoWithWorktree(t, 'pipe-dirty-drift-');
   fs.writeFileSync(path.join(wt, 'ok.test.mjs'), "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n");
   git(wt, 'add', '.');
@@ -98,27 +128,31 @@ test('tier2-ship with drifted main does not treat main-only dirty files as overl
   const ship = () => runTier2Ship(['main', '--verify', 'node --test ok.test.mjs', '--cwd', wt, '--json'], { cwd: wt, quiet: true });
   const okRes = await ship();
   assert.equal(okRes.status, 0, JSON.stringify(okRes.data));
-  assert.equal(okRes.data.merge.driftedSynced, true);
+  assert.equal(okRes.data.preSyncedDrift, true, 'drift is synced before verify instead of failing the merge afterwards');
+  assert.equal(okRes.data.verify.tip, okRes.data.merge.mergedSha);
   assert.deepEqual(okRes.data.merge.untouchedBaseDirtyFiles, ['e2e/run.js']);
   assert.equal(fs.readFileSync(path.join(repo, 'e2e/run.js'), 'utf8'), 'export const run = 2;\n// wip\n');
 
-  // Drift again, but this time the branch itself changes the file main has dirty -> real overlap, still blocked
+  // Drift again, and this time the branch edits the same line main has dirty -> real conflict, still stopped at precheck
   fs.writeFileSync(path.join(repo, 'DESIGN.md'), '# Design v2\n');
   git(repo, 'add', 'DESIGN.md');
   git(repo, 'commit', '-qm', 'main: design drift');
+  fs.writeFileSync(path.join(repo, 'e2e/run.js'), 'export const run = 999;\n// wip\n');
   fs.writeFileSync(path.join(wt, 'e2e/run.js'), 'export const run = 3;\n');
   git(wt, 'add', 'e2e/run.js');
   git(wt, 'commit', '-qm', 'feat: change e2e run');
+  const featTip = git(wt, 'rev-parse', 'HEAD');
 
   const failRes = await ship();
   assert.equal(failRes.status, 3);
   assert.equal(failRes.data.stage, 'precheck');
-  assert.equal(failRes.data.reasonCode, 'MAIN_DIRTY_OVERLAP');
+  assert.equal(failRes.data.reasonCode, 'MAIN_DIRTY_CONFLICT');
   assert.deepEqual(failRes.data.overlappingFiles, ['e2e/run.js']);
-  assert.equal(fs.readFileSync(path.join(repo, 'e2e/run.js'), 'utf8'), 'export const run = 2;\n// wip\n');
+  assert.equal(fs.readFileSync(path.join(repo, 'e2e/run.js'), 'utf8'), 'export const run = 999;\n// wip\n');
+  assert.equal(git(wt, 'rev-parse', 'HEAD'), featTip, 'nothing is synced when the base worktree conflict is predicted');
 });
 
-test('clean disjoint merge-tree sync carries PASS forward; overlapping merge emits scopedReviewHint; manual edits invalidate', async (t) => {
+test('clean merge-tree sync carries PASS forward while the patch-id holds (disjoint or same-file), a context-changing sync emits scopedReviewHint, manual edits invalidate', async (t) => {
   const { repo, wt } = initRepoWithWorktree(t, 'pipe-merge-carry-');
 
   // Branch touches src/a.js and gets PASS
@@ -195,16 +229,81 @@ test('clean disjoint merge-tree sync carries PASS forward; overlapping merge emi
   git(repo, 'add', 'src/b.js');
   git(repo, 'commit', '-qm', 'main: update top of b');
 
+  // Same file on both sides, different hunks: clean auto-merge AND the branch patch is unchanged -> PASS carries, no re-review
   git(wtOverlap, 'merge', '--no-edit', 'main');
+  const carriedSha = git(wtOverlap, 'rev-parse', 'HEAD');
+  assert.equal(cleanDriftMergeCarry(wtOverlap, overlapReviewed, carriedSha, { baseRef: 'main' })?.patchUnchanged, true);
+  const carriedOverlap = findReviewSignoff({ cwd: wtOverlap, sha: carriedSha, mode: 'tier2', baseRef: 'main' });
+  assert.equal(carriedOverlap?.carriedVia, 'clean-drift-merge');
+  assert.equal(carriedOverlap?.patchUnchanged, true);
   const ver = await runTier2Verify(['main', '--verify', 'node --test ok.test.mjs', '--cwd', wtOverlap, '--json'], { cwd: wtOverlap, quiet: true });
-  assert.equal(ver.data.verdict, 'REVIEW_REQUIRED');
-  assert.equal(ver.data.reasonCode, 'REVIEW_REQUIRED');
-  assert.deepEqual(ver.data.scopedReviewHint?.overlapFiles, ['src/b.js']);
-  assert.equal(ver.data.scopedReviewHint?.priorReviewedSha, overlapReviewed);
-  assert.ok(ver.data.advisories.some((a) => a.startsWith('SCOPED_MERGE_REVIEW:')));
+  assert.equal(ver.data.verdict, 'PASS', JSON.stringify(ver.data.advisories));
+  assert.equal(ver.data.reviewSignoff?.carriedVia, 'clean-drift-merge');
+  assert.equal(ver.data.scopedReviewHint, undefined);
+  assert.ok(ver.data.advisories.some((a) => a.startsWith('REVIEW_CARRIED_CLEAN_MERGE:') && a.includes('patch-id unchanged')));
+
+  // Base then edits a line INSIDE the reviewed hunk's context (second sync in a row): still a clean auto-merge, but the
+  // branch patch is no longer the reviewed one -> scoped review on the overlap file only
+  fs.writeFileSync(path.join(repo, 'src/b.js'), padBase.replace('export const b = 2;', 'export const b = 99;').replace('export const pad6 = 6;', 'export const pad6 = 60;'));
+  git(repo, 'add', 'src/b.js');
+  git(repo, 'commit', '-qm', 'main: pad6 next to tail');
+  git(wtOverlap, 'merge', '--no-edit', 'main');
+  const contextSha = git(wtOverlap, 'rev-parse', 'HEAD');
+  const contextInfo = inspectCleanDriftMerge(wtOverlap, overlapReviewed, contextSha, { baseRef: 'main' });
+  assert.equal(contextInfo.clean, true);
+  assert.equal(contextInfo.syncs, 2, 'the carry check walks the whole chain of drift syncs');
+  assert.equal(contextInfo.patchUnchanged, false);
+  const scoped = await runTier2Verify(['main', '--verify', 'node --test ok.test.mjs', '--cwd', wtOverlap, '--json'], { cwd: wtOverlap, quiet: true });
+  assert.equal(scoped.data.verdict, 'REVIEW_REQUIRED');
+  assert.equal(scoped.data.reasonCode, 'REVIEW_REQUIRED');
+  assert.deepEqual(scoped.data.scopedReviewHint?.overlapFiles, ['src/b.js']);
+  assert.equal(scoped.data.scopedReviewHint?.priorReviewedSha, carriedSha);
+  assert.ok(scoped.data.advisories.some((a) => a.startsWith('SCOPED_MERGE_REVIEW:')));
 });
 
-test('tier2-verify --allow-preexisting-baseline-fail waives only failures reproduced on base and rejects new failures', async (t) => {
+test('tier2-ship syncs drift before verify, carries PASS over the unchanged patch, verifies once, and the pre-push gate lets the landed merge through', async (t) => {
+  const { repo, wt } = initRepoWithWorktree(t, 'pipe-sync-first-');
+  // A padded shared file so base and branch can edit different ends of it without conflicting
+  fs.writeFileSync(path.join(repo, 'src/b.js'), PAD);
+  git(repo, 'add', 'src/b.js');
+  git(repo, 'commit', '-qm', 'main: pad b');
+  git(wt, 'merge', '-q', '--ff-only', 'main');
+  const counter = path.join(path.dirname(wt), 'verify-runs.log');
+  fs.writeFileSync(path.join(wt, 'count.test.mjs'), `import test from 'node:test'; import fs from 'node:fs'; test('counts verify runs', () => fs.appendFileSync(${JSON.stringify(counter)}, 'run\\n'));\n`);
+  fs.writeFileSync(path.join(wt, 'src/b.js'), PAD.replace('export const tail = 0;', 'export const tail = 1;'));
+  fs.writeFileSync(path.join(wt, 'src/auth.js'), 'export const authorize = () => true;\n'); // hard-risk class: review is required
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: tail of b plus auth');
+  const reviewed = git(wt, 'rev-parse', 'HEAD');
+  recordReview({ cwd: wt, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-sync', sha: reviewed });
+  const remoteBase = git(repo, 'rev-parse', 'HEAD');
+
+  // Base moves on the same file, other end, and that commit is still local-only (never pushed)
+  fs.writeFileSync(path.join(repo, 'src/b.js'), PAD.replace('export const b = 2;', 'export const b = 99;'));
+  git(repo, 'add', 'src/b.js');
+  git(repo, 'commit', '-qm', 'main: top of b');
+  const baseDrift = git(repo, 'rev-parse', 'HEAD');
+
+  const res = await runTier2Ship(['main', '--verify', 'node --test count.test.mjs', '--cwd', wt, '--json'], { cwd: wt, quiet: true });
+  assert.equal(res.status, 0, JSON.stringify(res.data));
+  assert.equal(res.data.stage, 'shipped');
+  assert.equal(res.data.preSyncedDrift, true);
+  assert.equal(res.data.verify.tip, res.data.merge.mergedSha, 'verify ran on the exact commit that landed');
+  assert.equal(res.data.verify.reviewSignoff?.carriedVia, 'clean-drift-merge');
+  assert.equal(fs.readFileSync(counter, 'utf8').trim().split('\n').length, 1, 'verify runs exactly once, on the synced tree');
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), res.data.merge.mergedSha);
+  assert.equal(git(repo, 'rev-list', '--parents', '-1', 'HEAD'), `${res.data.merge.mergedSha} ${reviewed} ${baseDrift}`);
+
+  // pre-push sees remote..local = the sync merge plus the unpushed base commit; the pre-sync PASS must still count
+  const gate = spawnSync(process.execPath, [GATE_SCRIPT, '--hook=pre-push'], {
+    cwd: repo,
+    input: `refs/heads/main ${res.data.merge.mergedSha} refs/heads/main ${remoteBase}\n`,
+    encoding: 'utf8',
+  });
+  assert.equal(gate.status, 0, gate.stderr);
+});
+
+test('tier2-verify proves failures against base on every run; --allow-preexisting-baseline-fail waives only with the user\'s reason and never a new failure', async (t) => {
   const { repo, wt } = initRepoWithWorktree(t, 'pipe-baseline-');
   // Put one pre-existing failing test on main
   fs.writeFileSync(
@@ -224,12 +323,17 @@ test('always green', () => assert.equal(1, 1));
   git(wtFeat, 'add', 'src/a.js');
   git(wtFeat, 'commit', '-qm', 'feat: unrelated change');
 
-  // Without flag -> fails with structured reasonCode and actionable nextAction
+  // Without the flag the base comparison still runs, so the stop carries its own proof, but nothing is waived without the user
   const strictRes = await runTier2Verify(['main', '--verify', 'node --test suite.test.mjs', '--cwd', wtFeat, '--json'], { cwd: wtFeat, quiet: true });
   assert.equal(strictRes.status, 1);
+  assert.equal(strictRes.data.verdict, 'FAIL');
   assert.equal(strictRes.data.reasonCode, 'VERIFY_FAILED');
   assert.deepEqual(strictRes.data.verifyResults[0].failingTests, ['preexisting red']);
+  assert.equal(strictRes.data.verifyResults[0].baselineWaived, undefined);
+  assert.equal(strictRes.data.verifyResults[0].baselineCheck.matched, true);
+  assert.match(strictRes.data.nextAction, /Ask the user whether to land over them/);
   assert.match(strictRes.data.nextAction, /--allow-preexisting-baseline-fail/);
+  assert.ok(strictRes.data.advisories.some((a) => a.startsWith('PRE_EXISTING_BASELINE_FAIL:') && a.includes("user's explicit acceptance")));
 
   // Bare reason rejected
   const badReason = await runTier2Verify(['main', '--verify', 'node --test suite.test.mjs', '--allow-preexisting-baseline-fail', 'ok', '--cwd', wtFeat, '--json'], { cwd: wtFeat, quiet: true });
@@ -259,6 +363,11 @@ test('new regression', () => assert.equal(3, 4));
   );
   git(wtFeat, 'add', 'suite.test.mjs');
   git(wtFeat, 'commit', '-qm', 'feat: introduce new failure');
+  // ...and without the flag the new failure is named outright instead of hiding behind "ask the user"
+  const newFailStrict = await runTier2Verify(['main', '--verify', 'node --test suite.test.mjs', '--cwd', wtFeat, '--json'], { cwd: wtFeat, quiet: true });
+  assert.equal(newFailStrict.status, 1);
+  assert.equal(newFailStrict.data.reasonCode, 'NEW_FAILURES_VS_BASELINE');
+  assert.deepEqual(newFailStrict.data.verifyResults[0].baselineCheck.newFailures, ['new regression']);
   const newFailRes = await runTier2Verify(['main', '--verify', 'node --test suite.test.mjs', '--allow-preexisting-baseline-fail', 'User accepted pre-existing baseline failure on main', '--cwd', wtFeat, '--json'], { cwd: wtFeat, quiet: true });
   assert.equal(newFailRes.status, 1);
   assert.equal(newFailRes.data.reasonCode, 'NEW_FAILURES_VS_BASELINE');

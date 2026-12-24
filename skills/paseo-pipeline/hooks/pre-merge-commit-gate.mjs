@@ -10,7 +10,7 @@ import { runGit, gitDirOf, commonGitDir, defaultBranchOf, listWorktreesMaybe, di
 import { readJsonObject } from '../lib/hook-core.mjs';
 import { isDocPath, isTestPath } from '../lib/paths.mjs';
 import { scanRepo } from '../lib/risk-scan.mjs';
-import { isNonBehavioralReviewDescendant, isCleanDisjointDriftMerge } from '../lib/review-record.mjs';
+import { isNonBehavioralReviewDescendant, cleanDriftMergeCarry } from '../lib/review-record.mjs';
 
 const ZERO_SHA_RE = /^0+$/;
 const SCALE_ONLY_TRIGGERS = new Set(['blast-radius', 'cross-scope', 'risk-light-cluster']);
@@ -111,7 +111,7 @@ function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, 
   const { activeBlocked, signedShas } = readReviewSummary(cDir, branchGitDir, mergeBranch || null);
   const signedAtTip = [...signedShas].some((s) =>
     matchesShaOrArchive(cwd, s, candidateShas)
-    || candidateShas.some((cand) => isNonBehavioralReviewDescendant(cwd, s, cand) || isCleanDisjointDriftMerge(cwd, s, cand, { baseRef: baseSha }))
+    || candidateShas.some((cand) => isNonBehavioralReviewDescendant(cwd, s, cand) || cleanDriftMergeCarry(cwd, s, cand, { baseRef: defBranch }))
   );
 
   const isPush = contextLabel === 'Push';

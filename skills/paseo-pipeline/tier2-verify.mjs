@@ -47,15 +47,21 @@ function classifyTier2Outcome({
   if (unprovableVerify.length > 0) return { reasonCode: 'UNPROVABLE_VERIFY', nextAction: 'Replace unprovable Verify command(s) with recognized test/typecheck/lint commands.' };
   if (!verifyCommands.length) return { reasonCode: 'NO_VERIFY_COMMANDS', nextAction: 'Pass --verify "<cmd>" or --auto-verify.' };
   const hasFailingTests = verifyResults.some((r) => !r.ok && r.failingTests?.length > 0);
-  if (hasFailingTests && verifyResults.some((r) => r.baselineCheck && !r.baselineCheck.matched)) {
+  // Only a base run with a comparable result can name failures as new; an aborted or unparseable base run is inconclusive.
+  if (hasFailingTests && verifyResults.some((r) => ['new-failures', 'baseline-passed'].includes(r.baselineCheck?.reason))) {
     return { reasonCode: 'NEW_FAILURES_VS_BASELINE', nextAction: 'Fix the new failure(s) not reproduced on base before retrying tier2-verify.' };
   }
   if (!allVerifyPassed) {
+    // The base comparison runs on every failing run, so "all of these already fail on base" is proven here, not assumed.
+    const preexistingOnly = hasFailingTests && verifyResults.filter((r) => !r.ok).every((r) => r.baselineCheck?.matched && !r.baselineWaived);
+    const inconclusive = [...new Set(verifyResults.map((r) => r.baselineCheck?.reason).filter((r) => r && r !== 'all-matched'))];
     return {
       reasonCode: 'VERIFY_FAILED',
-      nextAction: hasFailingTests
-        ? `Fix failing test(s); if failures already exist on ${base}, ask user before re-running with --allow-preexisting-baseline-fail "<reason>" (verifies failures reproduce on ${base}).`
-        : 'Inspect the failing verify output digest and fix before retrying.',
+      nextAction: preexistingOnly
+        ? `Every failing test already fails on ${base} (reproduced there); this branch adds no new failure. Ask the user whether to land over them; on an explicit yes re-run with --allow-preexisting-baseline-fail "<their decision>".`
+        : hasFailingTests
+          ? `Fix failing test(s)${inconclusive.length ? ` (base comparison inconclusive: ${inconclusive.join(', ')})` : ''}; if failures already exist on ${base}, ask user before re-running with --allow-preexisting-baseline-fail "<reason>" (verifies failures reproduce on ${base}).`
+          : 'Inspect the failing verify output digest and fix before retrying.',
     };
   }
   return { reasonCode: 'VERIFICATION_FAILED', nextAction: 'Inspect the failing verify output digest and fix before retrying.' };
@@ -355,9 +361,12 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         const failingTests = !effectiveOk ? extractFailingTestNames(res.output) : [];
         let baselineWaived = false;
         let baselineCheck = null;
-        if (!effectiveOk && allowBaselineFailReason && !res.timedOut && !res.overflow && !res.memoryExceeded && !res.dirtyChanged && !res.missingDependency && !ts?.empty && failingTests.length > 0) {
+        // Compare against base every time so the stop carries its own proof; waiving stays the user's explicit decision.
+        if (!effectiveOk && !res.timedOut && !res.overflow && !res.memoryExceeded && !res.dirtyChanged && !res.missingDependency && !ts?.empty && failingTests.length > 0) {
           baselineCheck = await verifyFailuresMatchBase({ root: ctx.root, baseSha: risk.base, command: cmd, timeout, currentFailing: failingTests, hydrate: (dir) => hydrateWorktree(dir, { allowSymlink: true }) });
-          if (baselineCheck.matched) {
+          if (baselineCheck.matched && !allowBaselineFailReason) {
+            advisories.push(`PRE_EXISTING_BASELINE_FAIL: all ${failingTests.length} failing test(s) reproduce on base ${risk.base.slice(0, 7)} (${cmd}); this branch adds no new failure — landing over them needs the user's explicit acceptance`);
+          } else if (baselineCheck.matched) {
             baselineWaived = true;
             effectiveOk = true;
             advisories.push(`PRE_EXISTING_BASELINE_FAIL: waived ${failingTests.length} failing test(s) reproduced on base ${risk.base.slice(0, 7)} (${cmd}) — reason: ${allowBaselineFailReason.slice(0, 160)}`);
@@ -466,7 +475,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
     advisories.push(`SCOPED_MERGE_REVIEW: clean auto-merge from ${scopedReviewHint.priorReviewedSha.slice(0, 7)}; prior PASS remains valid for ${scopedReviewHint.untouchedBranchFiles} untouched branch file(s); focus review on overlap: ${scopedReviewHint.overlapFiles.join(', ')}`);
   }
   if (reviewSignoff?.carriedVia === 'clean-drift-merge') {
-    advisories.push(`REVIEW_CARRIED_CLEAN_MERGE: carried ${reviewSignoff.verdict} from ${String(reviewSignoff.sha || '').slice(0, 7)} over clean disjoint merge-tree sync`);
+    advisories.push(`REVIEW_CARRIED_CLEAN_MERGE: carried ${reviewSignoff.verdict} from ${String(reviewSignoff.sha || '').slice(0, 7)} over clean auto-merge sync${reviewSignoff.patchUnchanged ? ' (branch patch-id unchanged)' : ' (disjoint files)'}`);
   }
   const { reasonCode, nextAction } = classifyTier2Outcome({
     verdict, reviewBlocked, changeDir, openSpecStrictError, openSpecStrictExit, structure, specClosure,

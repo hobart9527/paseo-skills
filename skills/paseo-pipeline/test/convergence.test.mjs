@@ -117,16 +117,21 @@ test('tier2-verify auto-detects and rejects an invalid OpenSpec change without -
   assert.equal(result.openSpecChangeSource, 'diff');
 });
 
-test('manual snapshot binds source budget and exact SHA; drift invalidates reviewer PASS', t => {
+test('manual snapshot binds source budget and exact SHA; drift keeps reviewer PASS while the patch is identical and invalidates it once the patch changes', t => {
   const { wt, repo, tip } = reviewRepo(t);
-  const prep = runCli(wt, 'brief', 'tier2-review', '--repo', wt, '--base', 'main', '--snapshot', '--sha', tip, '--json');
+  // A multi-line file lets a later base drift edit the reviewed hunk's context without conflicting with it.
+  fs.writeFileSync(path.join(wt, 'src/auth/ctx.mjs'), 'c1\nconst ctx = 1;\nc3\nc4\nc5\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: add ctx');
+  const reviewed = git(wt, 'rev-parse', 'HEAD');
+  const prep = runCli(wt, 'brief', 'tier2-review', '--repo', wt, '--base', 'main', '--snapshot', '--sha', reviewed, '--json');
   assert.equal(prep.status, 0, prep.stderr);
   const { reviewWorktree, prompt } = JSON.parse(prep.stdout);
   assert.ok(reviewWorktree && reviewWorktree !== wt);
   assert.equal(git(reviewWorktree, 'branch', '--show-current'), '');
-  assert.ok(prompt.includes(tip) && prompt.includes(reviewWorktree));
+  assert.ok(prompt.includes(reviewed) && prompt.includes(reviewWorktree));
   assert.equal(JSON.parse(fs.readFileSync(path.join(git(reviewWorktree, 'rev-parse', '--git-dir'), 'paseo-task-guard.json'))).readOnly, true);
-  const record = () => runCli(wt, 'record-review', '--cwd', reviewWorktree, '--verdict', 'PASS', '--reviewer', 'fixture', '--sha', tip, '--json');
+  const record = () => runCli(wt, 'record-review', '--cwd', reviewWorktree, '--verdict', 'PASS', '--reviewer', 'fixture', '--sha', reviewed, '--json');
   fs.writeFileSync(path.join(reviewWorktree, 'unexpected'), 'dirty');
   assert.notEqual(record().status, 0);
   fs.unlinkSync(path.join(reviewWorktree, 'unexpected'));
@@ -134,13 +139,31 @@ test('manual snapshot binds source budget and exact SHA; drift invalidates revie
   assert.equal(pass.status, 0, pass.stderr);
   assert.equal(JSON.parse(pass.stdout).branch, 'feature');
   assert.equal(fs.existsSync(reviewWorktree), false);
-  const verify = runCli(wt, 'tier2-verify', 'main', '--verify', 'node --test', '--json');
-  assert.equal(JSON.parse(verify.stdout).verdict, 'PASS');
+  const verify = () => JSON.parse(runCli(wt, 'tier2-verify', 'main', '--verify', 'node --test', '--json').stdout);
+  assert.equal(verify().verdict, 'PASS');
+
+  // Base drifts on an unrelated file: same patch on a newer base -> one tier2-merge syncs, verifies inline, and lands
   fs.writeFileSync(path.join(repo, 'readme'), 'new'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'advance base');
+  const merged = runCli(wt, 'tier2-merge', 'feature', '--base', 'main', '--json');
+  assert.equal(merged.status, 0, merged.stderr + merged.stdout);
+  const mData = JSON.parse(merged.stdout);
+  assert.equal(mData.driftedSynced, true);
+  assert.equal(mData.driftVerified, true);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), mData.mergedSha);
+
+  // Base now edits a line inside the reviewed hunk's context (still a clean auto-merge): the patch is no longer the
+  // reviewed one -> PASS does not carry and main stays put
+  fs.writeFileSync(path.join(wt, 'src/auth/ctx.mjs'), 'c1\nconst ctx = 1;\nc3\nc4\nc5-review\n');
+  git(wt, 'commit', '-qam', 'feat: review line');
+  const reviewed2 = git(wt, 'rev-parse', 'HEAD');
+  assert.equal(runCli(wt, 'record-review', '--mode', 'tier2', '--verdict', 'PASS', '--reviewer', 'fixture', '--sha', reviewed2, '--json').status, 0);
+  assert.equal(verify().verdict, 'PASS');
+  fs.writeFileSync(path.join(repo, 'src/auth/ctx.mjs'), 'c1\nconst ctx = 1;\nc3-base\nc4\nc5\n');
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'drift inside hunk context');
   const base = git(repo, 'rev-parse', 'HEAD');
-  const merge = runCli(wt, 'tier2-merge', 'feature', '--base', 'main');
-  assert.notEqual(merge.status, 0);
-  assert.match(merge.stderr, /review/i);
+  const refused = runCli(wt, 'tier2-merge', 'feature', '--base', 'main', '--json');
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr + refused.stdout, /Drift changed reviewed SHA/);
   assert.equal(git(repo, 'rev-parse', 'HEAD'), base);
 });
 
@@ -304,7 +327,7 @@ The system SHALL satisfy ${name}.
   assert.doesNotMatch(largePrompt, /\.\.\. \[truncated\]\n\n- Declared SCEN IDs/);
 });
 
-test('SCEN-HH-01: runTier2Ship pre-syncs drifted feature base before verify, aborts conflicts cleanly, and preserves pre-sync PASS invalidation', async (t) => {
+test('SCEN-HH-01: runTier2Ship pre-syncs drifted base before verify, aborts conflicts cleanly, carries PASS over an identical patch, and keeps a BLOCKED tip unmoved', async (t) => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'conv-hh01-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repo = path.join(tmp, 'repo');
@@ -395,12 +418,33 @@ test('counts verify runs on synced tree', () => {
   assert.equal(fs.existsSync(path.join(featWt, 'src/base-drift.txt')), true);
   assert.equal(fs.existsSync(path.join(featWt, 'src/slice-work.txt')), true);
 
-  // 3) Pre-sync PASS signoff still refuses drift merge instead of silently bypassing invalidation
+  // 3) Reviewed slice/*: drift is synced BEFORE verify, the identical patch keeps its PASS, verify runs once on the synced tip, and it lands
   const featAfterOk = git(featWt, 'rev-parse', 'HEAD');
+  const runsBefore = fs.readFileSync(counterFile, 'utf8').trim().split('\n').length;
   const reviewedRes = await runTier2Ship(['feat/demo', '--branch', 'slice/hh-01-reviewed', '--verify', 'node --test', '--cwd', sliceReviewedWt, '--json'], { cwd: sliceReviewedWt, quiet: true });
-  assert.equal(reviewedRes.status, 3);
-  assert.equal(reviewedRes.data.ok, false);
-  assert.equal(reviewedRes.data.stage, 'tier2-merge');
-  assert.match(reviewedRes.data.error, /Drift changed reviewed SHA/i);
-  assert.equal(git(featWt, 'rev-parse', 'HEAD'), featAfterOk);
+  assert.equal(reviewedRes.status, 0, JSON.stringify(reviewedRes.data));
+  assert.equal(reviewedRes.data.stage, 'shipped');
+  assert.equal(reviewedRes.data.preSyncedDrift, true);
+  assert.equal(reviewedRes.data.verify.reviewSignoff?.carriedVia, 'clean-drift-merge');
+  assert.equal(reviewedRes.data.verify.tip, reviewedRes.data.merge.mergedSha);
+  assert.equal(fs.readFileSync(counterFile, 'utf8').trim().split('\n').length, runsBefore + 1, 'verify runs exactly once on the synced tip');
+  assert.equal(git(featWt, 'rev-parse', 'HEAD'), reviewedRes.data.merge.mergedSha);
+  assert.equal(git(featWt, 'rev-list', '--parents', '-1', 'HEAD'), `${reviewedRes.data.merge.mergedSha} ${origReviewedTip} ${featAfterOk}`);
+  assert.equal(fs.existsSync(path.join(featWt, 'src/reviewed-work.txt')), true);
+
+  // 4) A BLOCKED tip keeps its SHA: no pre-sync moves the commit the findings and budget are anchored to
+  fs.writeFileSync(path.join(featWt, 'src/base-drift-2.txt'), 'drift-again\n');
+  git(featWt, 'add', '.');
+  git(featWt, 'commit', '-qm', 'feat(base): drift again');
+  fs.writeFileSync(path.join(sliceReviewedWt, 'src/reviewed-work.txt'), 'reviewed-2\n');
+  git(sliceReviewedWt, 'add', 'src/reviewed-work.txt');
+  git(sliceReviewedWt, 'commit', '-qm', 'feat(slice): needs repair');
+  const blockedTip = git(sliceReviewedWt, 'rev-parse', 'HEAD');
+  const blockedRecord = runCli(sliceReviewedWt, 'record-review', '--mode', 'tier2', '--verdict', 'BLOCKED', '--reviewer', 'anchasi-hh01', '--sha', blockedTip, '--reason', 'finding', '--json');
+  assert.equal(blockedRecord.status, 0, blockedRecord.stderr + blockedRecord.stdout);
+  const blockedRes = await runTier2Ship(['feat/demo', '--branch', 'slice/hh-01-reviewed', '--verify', 'node --test', '--cwd', sliceReviewedWt, '--json'], { cwd: sliceReviewedWt, quiet: true });
+  assert.equal(blockedRes.status, 1, JSON.stringify(blockedRes.data));
+  assert.equal(blockedRes.data.reasonCode, 'REVIEW_BLOCKED');
+  assert.equal(Boolean(blockedRes.data.preSyncedDrift), false);
+  assert.equal(git(sliceReviewedWt, 'rev-parse', 'HEAD'), blockedTip);
 });

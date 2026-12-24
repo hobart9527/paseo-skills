@@ -323,6 +323,19 @@ export function isNonBehavioralReviewDescendant(root, recordedSha, targetFullSha
   }
 }
 
+// `git patch-id --stable` of the changes in `<fromSha>..<toSha>`: the identity `git cherry` and rebase use to
+// recognize an already-seen change with line numbers ignored. null when git cannot compute it.
+export function patchIdOfRange(root, fromSha, toSha) {
+  const diff = runGit(root, ['diff', '--no-renames', fromSha, toSha], { maxBuffer: 256 * 1024 * 1024 });
+  if (diff.status !== 0) return null;
+  if (!diff.stdout) return 'empty';
+  const res = runGit(root, ['patch-id', '--stable'], { input: diff.stdout });
+  const id = res.status === 0 ? (res.stdout || '').trim().split(/\s+/)[0] : '';
+  return /^[0-9a-f]{32,64}$/i.test(id || '') ? id : null;
+}
+
+// Walks the chain of drift syncs (each a two-parent merge whose first parent is the branch and whose second parent
+// is base history) from `targetFullSha` back to `recordedSha`, proving every hop is a pure auto-merge.
 export function inspectCleanDriftMerge(root, recordedSha, targetFullSha, { baseRef = null } = {}) {
   if (!recordedSha || !targetFullSha || !/^[a-f0-9]{40,64}$/i.test(recordedSha) || !/^[a-f0-9]{40,64}$/i.test(targetFullSha)) {
     return { clean: false, reason: 'invalid-sha' };
@@ -330,46 +343,54 @@ export function inspectCleanDriftMerge(root, recordedSha, targetFullSha, { baseR
   if (recordedSha.toLowerCase() === targetFullSha.toLowerCase()) {
     return { clean: false, reason: 'same-sha' };
   }
-  const parentsRes = runGit(root, ['rev-list', '--parents', '-1', targetFullSha]);
-  if (parentsRes.status !== 0) return { clean: false, reason: 'missing-commit' };
-  const parts = parentsRes.stdout.trim().split(/\s+/).filter(Boolean);
-  if (parts.length !== 3) return { clean: false, reason: 'not-two-parent-merge' };
-  const [, p1, p2] = parts;
-  if (p1.toLowerCase() !== recordedSha.toLowerCase()) return { clean: false, reason: 'first-parent-mismatch' };
-
-  // Fail closed unless the merged second parent is proven to be an ancestor of the target base branch.
-  if (baseRef) {
-    const baseSha = resolveCommit(root, baseRef);
-    if (!baseSha || runGit(root, ['merge-base', '--is-ancestor', p2, baseSha]).status !== 0) {
-      return { clean: false, reason: 'non-base-merge' };
-    }
-  } else {
-    return { clean: false, reason: 'missing-base-ref' };
+  const baseSha = baseRef ? resolveCommit(root, baseRef) : null;
+  if (!baseSha) return { clean: false, reason: baseRef ? 'non-base-merge' : 'missing-base-ref' };
+  const hops = [];
+  let cur = targetFullSha;
+  let reached = false;
+  for (let i = 0; i < 64; i += 1) {
+    if (cur.toLowerCase() === recordedSha.toLowerCase()) { reached = true; break; }
+    const parentsRes = runGit(root, ['rev-list', '--parents', '-1', cur]);
+    if (parentsRes.status !== 0) return { clean: false, reason: 'missing-commit' };
+    const parts = parentsRes.stdout.trim().split(/\s+/).filter(Boolean);
+    if (parts.length !== 3) return { clean: false, reason: hops.length ? 'first-parent-mismatch' : 'not-two-parent-merge' };
+    const [, p1, p2] = parts;
+    // Fail closed unless the merged second parent is proven to be an ancestor of the target base branch.
+    if (runGit(root, ['merge-base', '--is-ancestor', p2, baseSha]).status !== 0) return { clean: false, reason: 'non-base-merge' };
+    const treeRes = runGit(root, ['rev-parse', '--verify', `${cur}^{tree}`]);
+    const mergeTreeRes = treeRes.status === 0 ? runGit(root, ['merge-tree', '--write-tree', p1, p2]) : { status: -1, stdout: '' };
+    if (mergeTreeRes.status !== 0) return { clean: false, reason: 'merge-tree-conflict' };
+    const autoTree = mergeTreeRes.stdout.trim().split(/\r?\n/)[0]?.trim() || '';
+    if (!autoTree || autoTree !== treeRes.stdout.trim()) return { clean: false, reason: 'manual-merge-edits' };
+    hops.push({ p1, p2 });
+    cur = p1;
   }
+  if (!reached) return { clean: false, reason: 'first-parent-mismatch' };
 
-  const targetTreeRes = runGit(root, ['rev-parse', '--verify', `${targetFullSha}^{tree}`]);
-  if (targetTreeRes.status !== 0) return { clean: false, reason: 'missing-target-tree' };
-  const targetTree = targetTreeRes.stdout.trim();
-
-  const mergeTreeRes = runGit(root, ['merge-tree', '--write-tree', p1, p2]);
-  if (mergeTreeRes.status !== 0) return { clean: false, reason: 'merge-tree-conflict' };
-  const autoTree = mergeTreeRes.stdout.trim().split(/\r?\n/)[0]?.trim() || '';
-  if (!autoTree || autoTree !== targetTree) {
-    return { clean: false, reason: 'manual-merge-edits' };
-  }
-
+  const p1 = recordedSha;
+  const p2 = hops.at(-1).p2;
   const mbRes = runGit(root, ['merge-base', p1, p2]);
   if (mbRes.status !== 0 || !mbRes.stdout.trim()) return { clean: false, reason: 'no-merge-base' };
   const mergeBase = mbRes.stdout.trim();
   const branchFiles = diffNamesZ(root, [mergeBase, p1]);
   const baseFiles = new Set(diffNamesZ(root, [mergeBase, p2]));
   const overlapFiles = branchFiles.filter((f) => baseFiles.has(f)).sort();
-  return { clean: true, p1, p2, mergeBase, branchFiles, overlapFiles };
+  const before = patchIdOfRange(root, mergeBase, p1);
+  const after = patchIdOfRange(root, p2, targetFullSha);
+  const patchUnchanged = Boolean(before && after && before === after);
+  return { clean: true, p1, p2, mergeBase, branchFiles, overlapFiles, patchUnchanged, syncs: hops.length };
 }
 
 export function isCleanDisjointDriftMerge(root, recordedSha, targetFullSha, { baseRef = null } = {}) {
   const info = inspectCleanDriftMerge(root, recordedSha, targetFullSha, { baseRef });
   return info.clean === true && info.overlapFiles.length === 0;
+}
+
+// A review verdict survives drift when every sync was a pure auto-merge and the branch still carries the identical
+// patch (`patch-id`), or when base never touched the branch's files. Overlap in a file alone is not a re-review reason.
+export function cleanDriftMergeCarry(root, recordedSha, targetFullSha, { baseRef = null } = {}) {
+  const info = inspectCleanDriftMerge(root, recordedSha, targetFullSha, { baseRef });
+  return info.clean === true && (info.patchUnchanged === true || info.overlapFiles.length === 0) ? info : null;
 }
 
 export function findScopedMergeReviewHint({ cwd = process.cwd(), changeDir = null, sha, baseRef = null, mode = 'tier2' } = {}) {
@@ -410,8 +431,9 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
         ancestorMatches.push(record);
       } else if (['PASS', 'HUMAN_ACCEPT'].includes(record.verdict) && isNonBehavioralReviewDescendant(root, resolvedEntrySha, resolvedTargetSha)) {
         ancestorMatches.push({ ...record, carriedVia: 'non-behavioral-descendant' });
-      } else if (baseRef && ['PASS', 'HUMAN_ACCEPT'].includes(record.verdict) && isCleanDisjointDriftMerge(root, resolvedEntrySha, resolvedTargetSha, { baseRef })) {
-        ancestorMatches.push({ ...record, carriedVia: 'clean-drift-merge' });
+      } else if (baseRef && ['PASS', 'HUMAN_ACCEPT'].includes(record.verdict)) {
+        const carried = cleanDriftMergeCarry(root, resolvedEntrySha, resolvedTargetSha, { baseRef });
+        if (carried) ancestorMatches.push({ ...record, carriedVia: 'clean-drift-merge', patchUnchanged: carried.patchUnchanged === true });
       }
     }
   };
