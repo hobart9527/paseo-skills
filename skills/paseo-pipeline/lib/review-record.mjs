@@ -368,7 +368,11 @@ export function inspectCleanDriftMerge(root, recordedSha, targetFullSha, { baseR
   if (!reached) return { clean: false, reason: 'first-parent-mismatch' };
 
   const p1 = recordedSha;
-  const p2 = hops.at(-1).p2;
+  // hops are newest-first: the landing tree is compared against the newest synced base, which must contain every older one.
+  const p2 = hops[0].p2;
+  if (hops.some((h) => h.p2 !== p2 && runGit(root, ['merge-base', '--is-ancestor', h.p2, p2]).status !== 0)) {
+    return { clean: false, reason: 'non-linear-base' };
+  }
   const mbRes = runGit(root, ['merge-base', p1, p2]);
   if (mbRes.status !== 0 || !mbRes.stdout.trim()) return { clean: false, reason: 'no-merge-base' };
   const mergeBase = mbRes.stdout.trim();

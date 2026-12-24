@@ -1,5 +1,6 @@
 // Verified fast-forward merges (tier2-merge, tier2-ship), OpenSpec archiving, and escalate-tier2.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseTimeout, emitOut } from './cli.mjs';
@@ -42,6 +43,28 @@ function inspectBaseDirtyOverlap(target, { baseSha, branchTip, archiveChangeName
   return { ok: overlaps.length === 0, dirtyFiles: uniqueDirty, overlaps, unmerged: false };
 }
 
+// `git stash apply --index` reinstates the staged half as a patch onto the post-landing index (`git apply --cached`), not
+// as a merge, so a clean worktree preview says nothing about it. Replay exactly that against a throwaway index seeded
+// from the landing tree; the real worktree and index are never touched.
+function indexRestorePreview(target, mergeTip, stashSha) {
+  const staged = runGit(target, ['rev-parse', '--verify', '-q', `${stashSha}^2`]);
+  if (staged.status !== 0) return { ok: true, conflicts: [] }; // nothing staged: there is no index half to restore
+  const patch = runGit(target, ['diff-tree', '--binary', '--full-index', '-p', `${stashSha}^1`, `${stashSha}^2`], { maxBuffer: 256 * 1024 * 1024 });
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-index-preview-'));
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: path.join(scratch, 'index') };
+    if (patch.status !== 0 || runGit(target, ['read-tree', mergeTip], { env }).status !== 0) {
+      return { ok: false, conflicts: [], reason: 'index-preview-failed' };
+    }
+    const check = runGit(target, ['apply', '--cached', '--check', '-'], { input: patch.stdout, env });
+    if (check.status === 0) return { ok: true, conflicts: [] };
+    const conflicts = [...new Set((check.stderr || '').split(/\r?\n/).map((l) => /^error: patch failed: (\S+):\d+/.exec(l)?.[1]).filter(Boolean))];
+    return { ok: false, conflicts, reason: 'index-conflict' };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 // Whether the base worktree's uncommitted changes can ride through a fast-forward to `mergeTip`.
 // `git stash create` snapshots tracked changes into a commit without touching the worktree, index, or stash list;
 // `git merge-tree` then replays the later stash re-apply (a 3-way merge) ahead of time.
@@ -52,7 +75,7 @@ export function inspectBaseDirtyReconcile(target, mergeTip) {
     return { ok: false, conflicts: [], reason: `stash-create-failed: ${(created.stderr || '').trim().slice(0, 160)}` };
   }
   const merged = runGit(target, ['merge-tree', '-z', '--write-tree', mergeTip, stashSha]);
-  if (merged.status === 0) return { ok: true, conflicts: [] };
+  if (merged.status === 0) return indexRestorePreview(target, mergeTip, stashSha);
   if (merged.status === 1) {
     const conflicts = [];
     for (const field of (merged.stdout || '').split('\0').slice(1)) {
@@ -96,9 +119,12 @@ function landOnBase(target, mergeTip, { baseBranch, branch, autostashFiles }) {
     if (stashSha) dropStashAt(target, stashSha);
     return { ...landing, autostash: landing.baseUpdated ? { files: autostashFiles.length, reapplied: true, stashSha } : null };
   }
+  // The staged half no longer fits (the preview missed a race): restore the worktree half unstaged, the way
+  // `git merge --autostash` would, and KEEP the stash, because only it still holds the staged state.
+  const unstaged = stashSha && landing.baseUpdated ? runGit(target, ['stash', 'apply', stashSha]) : { status: 1 };
   const detail = (applied.stderr || applied.stdout || '').trim().slice(0, 240);
   if (!landing.baseUpdated) return { ...landing, error: `${landing.error}; uncommitted changes in ${target} are kept in stash ${stashSha.slice(0, 7)} (${detail})` };
-  return { ...landing, autostash: { files: autostashFiles.length, reapplied: false, stashSha, detail } };
+  return { ...landing, autostash: { files: autostashFiles.length, reapplied: unstaged.status === 0 ? 'unstaged' : false, stashSha, detail } };
 }
 
 function checkBaseWorktreeForMerge({ root, baseBranch, branch, branchTip, mergeTip = null, wtCwd, changeDir = null, skipArchive = false, commandName = 'tier2-merge', requireCheckout = true }) {
@@ -127,8 +153,9 @@ function checkBaseWorktreeForMerge({ root, baseBranch, branch, branchTip, mergeT
   // Git itself refuses a fast-forward over conflicting local changes; predict that here so nothing is disturbed.
   const preview = !dirtyCheck.unmerged && !archiveDirty.length && mergeTip ? inspectBaseDirtyReconcile(target, mergeTip) : null;
   if (!dirtyCheck.unmerged && preview?.ok) return passed({ autostashFiles });
-  const reasonCode = preview && !preview.ok && preview.conflicts.length ? 'MAIN_DIRTY_CONFLICT' : 'MAIN_DIRTY_OVERLAP';
-  const files = reasonCode === 'MAIN_DIRTY_CONFLICT' ? preview.conflicts : overlaps;
+  const predictedConflict = Boolean(preview && !preview.ok && ['conflict', 'index-conflict'].includes(preview.reason));
+  const reasonCode = predictedConflict ? 'MAIN_DIRTY_CONFLICT' : 'MAIN_DIRTY_OVERLAP';
+  const files = predictedConflict ? (preview.conflicts.length ? preview.conflicts : autostashFiles) : overlaps;
   const detail = dirtyCheck.unmerged
     ? 'contains unmerged/conflicted entries'
     : reasonCode === 'MAIN_DIRTY_CONFLICT'
@@ -330,9 +357,11 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
     for (const dir of [targetBaseWt, checkCwd, branchWt].filter(Boolean)) clearChangeBinding(gitDirOf(dir), { allowInternal: true });
   }
   const baseDirtyNote = landing.autostash
-    ? landing.autostash.reapplied
+    ? landing.autostash.reapplied === true
       ? `, autostashed ${landing.autostash.files} overlapping dirty file(s) in the ${baseBranch} worktree and re-applied them cleanly`
-      : `, landed; re-applying the ${baseBranch} worktree's stashed changes needs attention (stash kept: ${landing.autostash.stashSha.slice(0, 7)}${landing.autostash.detail ? ` — ${landing.autostash.detail}` : ''})`
+      : landing.autostash.reapplied === 'unstaged'
+        ? `, landed; the ${baseBranch} worktree's changes were re-applied unstaged and their staged state is kept in stash ${landing.autostash.stashSha.slice(0, 7)}`
+        : `, landed; re-applying the ${baseBranch} worktree's stashed changes needs attention (stash kept: ${landing.autostash.stashSha.slice(0, 7)}${landing.autostash.detail ? ` — ${landing.autostash.detail}` : ''})`
     : untouchedDirtyFiles.length ? `, preserved ${untouchedDirtyFiles.length} unrelated dirty file(s)` : '';
   const payload = {
     ok: true, branch, base: baseBranch, rollbackSha: baseShaBefore, mergedSha, driftedSynced, driftVerified, driftVerifyResults,
@@ -481,8 +510,11 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
     const out = { ok: true, stage: 'shipped', branch, base: baseBranch, ...(preSyncedDrift ? { preSyncedDrift: true } : {}), ...(cleanupInfo ? { cleanup: cleanupInfo } : {}), ...(resetHint ? { resetHint } : {}), verify: verifyData, merge: mergeRes.data };
     if (!quiet) emitOut(parsed.options.json, out, () => {
       console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict}${preSyncedDrift ? ', drift synced before verify' : ''}${mergeRes.data.baseAutostash ? `, base autostash reapplied=${mergeRes.data.baseAutostash.reapplied}` : ''}${cleanupInfo?.removedWorktree ? ', worktree removed' : ''}${cleanupInfo?.removedSnapshots ? `, snapshots removed=${cleanupInfo.removedSnapshots}` : ''})`);
-      if (mergeRes.data.baseAutostash && !mergeRes.data.baseAutostash.reapplied) {
-        console.error(`WARN: uncommitted changes in the ${baseBranch} worktree were set aside for the fast-forward and could not be re-applied automatically; they are kept in stash ${mergeRes.data.baseAutostash.stashSha.slice(0, 7)} — resolve there with \`git stash pop\`.`);
+      if (mergeRes.data.baseAutostash && mergeRes.data.baseAutostash.reapplied !== true) {
+        const kept = mergeRes.data.baseAutostash.stashSha.slice(0, 7);
+        console.error(mergeRes.data.baseAutostash.reapplied === 'unstaged'
+          ? `WARN: uncommitted changes in the ${baseBranch} worktree were re-applied without their staged state; that state is kept in stash ${kept}.`
+          : `WARN: uncommitted changes in the ${baseBranch} worktree were set aside for the fast-forward and could not be re-applied automatically; they are kept in stash ${kept} — resolve there with \`git stash pop\`.`);
       }
       if (resetHint) console.log(resetHint);
     });

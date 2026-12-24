@@ -53,6 +53,71 @@ test('extractFailingTestNames parses node:test, vitest/jest, pytest, and go test
   ]);
 });
 
+// A numbered multi-line file; `edit` maps 1-based line numbers to replacement values.
+const numbered = (edit = {}, count = 20) => Array.from({ length: count }, (_, i) => `l${i + 1}=${edit[i + 1] ?? i + 1}`).join('\n') + '\n';
+
+test('chained drift syncs compare against the newest synced base: a later overlap with a changed patch never carries PASS', (t) => {
+  const { repo, wt } = initRepoWithWorktree(t, 'pipe-chain-carry-');
+  fs.writeFileSync(path.join(repo, 'src/shared.js'), numbered());
+  git(repo, 'add', 'src/shared.js');
+  git(repo, 'commit', '-qm', 'main: add shared');
+  git(wt, 'merge', '-q', '--ff-only', 'main');
+  fs.writeFileSync(path.join(wt, 'src/shared.js'), numbered({ 12: 'branch' }));
+  git(wt, 'commit', '-qam', 'feat: line 12');
+  const reviewed = git(wt, 'rev-parse', 'HEAD');
+  recordReview({ cwd: wt, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-chain', sha: reviewed });
+
+  // Sync 1: base touches an unrelated file -> disjoint, PASS carries
+  fs.writeFileSync(path.join(repo, 'src/other.js'), 'export const other = 1;\n');
+  git(repo, 'add', 'src/other.js');
+  git(repo, 'commit', '-qm', 'main: unrelated');
+  git(wt, 'merge', '-q', '--no-edit', 'main');
+  assert.equal(cleanDriftMergeCarry(wt, reviewed, git(wt, 'rev-parse', 'HEAD'), { baseRef: 'main' })?.overlapFiles.length, 0);
+
+  // Sync 2: base edits line 10, inside the reviewed hunk's context -> overlap must be seen through the FIRST sync's disjoint files
+  fs.writeFileSync(path.join(repo, 'src/shared.js'), numbered({ 10: 'base' }));
+  git(repo, 'commit', '-qam', 'main: line 10');
+  git(wt, 'merge', '-q', '--no-edit', 'main');
+  const chained = git(wt, 'rev-parse', 'HEAD');
+  const info = inspectCleanDriftMerge(wt, reviewed, chained, { baseRef: 'main' });
+  assert.equal(info.clean, true);
+  assert.equal(info.syncs, 2);
+  assert.deepEqual(info.overlapFiles, ['src/shared.js']);
+  assert.equal(info.patchUnchanged, false);
+  assert.equal(cleanDriftMergeCarry(wt, reviewed, chained, { baseRef: 'main' }), null);
+  assert.equal(findReviewSignoff({ cwd: wt, sha: chained, mode: 'tier2', baseRef: 'main' }), null, 'the changed patch must go to scoped review, not inherit PASS');
+});
+
+test('autostash preview also covers the index: a staged edit the landing would clobber stops at precheck with nothing modified', async (t) => {
+  const { repo, wt } = initRepoWithWorktree(t, 'pipe-index-preview-');
+  fs.writeFileSync(path.join(repo, 'src/pad.js'), numbered({}, 14));
+  git(repo, 'add', 'src/pad.js');
+  git(repo, 'commit', '-qm', 'main: add pad');
+  git(wt, 'merge', '-q', '--ff-only', 'main');
+  fs.writeFileSync(path.join(wt, 'src/pad.js'), numbered({ 1: 'incoming' }, 14));
+  fs.writeFileSync(path.join(wt, 'ok.test.mjs'), OK_TEST);
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: line 1');
+
+  // Another session staged a line-1 edit, then put line 1 back in the worktree and kept editing line 12 there.
+  // The worktree half merges cleanly; the staged half collides with the incoming line-1 change.
+  fs.writeFileSync(path.join(repo, 'src/pad.js'), numbered({ 1: 'staged' }, 14));
+  git(repo, 'add', 'src/pad.js');
+  const wip = numbered({ 12: 'wip' }, 14);
+  fs.writeFileSync(path.join(repo, 'src/pad.js'), wip);
+  assert.equal(git(repo, 'status', '--porcelain'), 'MM src/pad.js');
+
+  const res = await runTier2Ship(['main', '--verify', 'node --test ok.test.mjs', '--cwd', wt, '--json'], { cwd: wt, quiet: true });
+  assert.equal(res.status, 3, JSON.stringify(res.data));
+  assert.equal(res.data.stage, 'precheck');
+  assert.equal(res.data.reasonCode, 'MAIN_DIRTY_CONFLICT');
+  assert.deepEqual(res.data.overlappingFiles, ['src/pad.js']);
+  assert.equal(fs.readFileSync(path.join(repo, 'src/pad.js'), 'utf8'), wip, 'the other session\'s worktree edits stay as found');
+  assert.equal(git(repo, 'status', '--porcelain'), 'MM src/pad.js', 'staged and unstaged halves stay as found');
+  assert.equal(git(repo, 'stash', 'list'), '');
+  assert.notEqual(git(repo, 'rev-parse', 'HEAD'), git(wt, 'rev-parse', 'HEAD'), 'base did not move');
+});
+
 test('tier2-ship allows unrelated dirty files on base; conflicting dirty overlap stops at precheck untouched; reconcilable overlap lands via autostash', async (t) => {
   const { repo, wt } = initRepoWithWorktree(t, 'pipe-dirty-');
   fs.writeFileSync(path.join(wt, 'ok.test.mjs'), OK_TEST);
