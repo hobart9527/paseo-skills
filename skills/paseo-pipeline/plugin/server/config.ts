@@ -679,6 +679,7 @@ export interface VerifyReceiptRecord {
   treeSha?: string;
   allVerifyPassed?: boolean;
   closureOk?: boolean;
+  closureRequested?: boolean;
   at?: number;
 }
 

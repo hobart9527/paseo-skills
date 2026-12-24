@@ -214,7 +214,7 @@ test('SCEN-P0-09 landSlice uses narrow verification and leaves Red sibling for f
   fs.mkdirSync(path.join(changeDir, 'specs/example'), { recursive: true });
   fs.mkdirSync(path.join(feature, 'test'), { recursive: true });
   fs.writeFileSync(path.join(changeDir, '.openspec.yaml'), 'schema: paseo-tier2\n');
-  fs.writeFileSync(path.join(changeDir, 'tasks.md'), '# Tasks\n- [x] T1 narrow landing\n  - Scenarios: SCEN-P0-09\n- [x] T2 sibling closure\n');
+  fs.writeFileSync(path.join(changeDir, 'tasks.md'), '# Tasks\n## Design Seams\n- Reused: narrow\n- [x] T1 narrow landing\n  - Scenarios: SCEN-P0-09\n- [x] T2 sibling closure\n');
   fs.writeFileSync(path.join(changeDir, 'specs/example/spec.md'), '# Spec\n## ADDED Requirements\n### Requirement: Slice landing SHALL verify changed tests only\nWhen slice lands, incremental verification SHALL avoid unimplemented sibling immutable tests.\n#### Scenario: SCEN-P0-09 incremental slice landing\n- WHEN a slice lands\n- THEN sibling Red remains for closure\n');
   fs.mkdirSync(path.join(feature, 'src'), { recursive: true });
   fs.writeFileSync(path.join(feature, 'src/t1-implementation.mjs'), 'export const t1 = false;\n');

@@ -120,10 +120,13 @@ function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, 
   const reviewNeeded = isPush ? (hasHardRisk || activeBlocked > 0) : (liveRisk.reviewRequired || activeBlocked > 0);
   const scaleOnly = !hasHardRisk && activeBlocked === 0 && binding?.mode !== 'openspec' && (liveRisk.reviewRequired || srcCount > 5);
 
-  const verifyOk = Boolean(receipt && receipt.allVerifyPassed === true && matchesShaOrArchive(cwd, receipt.tip, candidateShas));
+  const receiptUsable = Boolean(receipt && receipt.allVerifyPassed === true && receipt.closureOk !== false && (binding?.mode !== 'openspec' || receipt.closureRequested === true));
+  const verifyOk = Boolean(receiptUsable && matchesShaOrArchive(cwd, receipt.tip, candidateShas));
   // For pre-push after a verified tier2-ship archive commit, also accept matching receipt inside primary/branch gitDir
   const altReceipt = branchGitDir !== gDir ? readJsonObject(path.join(gDir, 'paseo-tier2-verify.json')) : null;
-  const verifyOkFinal = verifyOk || Boolean(altReceipt && altReceipt.allVerifyPassed === true && matchesShaOrArchive(cwd, altReceipt.tip, candidateShas));
+  const altBinding = binding?.mode === 'openspec' ? true : false;
+  const altUsable = Boolean(altReceipt && altReceipt.allVerifyPassed === true && altReceipt.closureOk !== false && (!altBinding || altReceipt.closureRequested === true));
+  const verifyOkFinal = verifyOk || Boolean(altUsable && matchesShaOrArchive(cwd, altReceipt.tip, candidateShas));
 
   const tipShort = targetSha.slice(0, 7);
   const riskNote = liveRisk.classes.length

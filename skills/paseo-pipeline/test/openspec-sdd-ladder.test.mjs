@@ -64,7 +64,10 @@ function writeChange(cwd, name, {
   write(cwd, `openspec/changes/${name}/.openspec.yaml`, 'schema: paseo-tier2\ncreated: 2026-12-20\n');
   write(cwd, `openspec/changes/${name}/specs/core/spec.md`,
     `## Purpose\n\n${purpose}\n\n## ADDED Requirements\n\n### Requirement: Slice Demo\n\nThe system SHALL produce deterministic behavior.\n\n#### Scenario: ${scenarioId} works\n- **WHEN** the slice runs\n- **THEN** ${scenarioThen}\n${extraSpec}`);
-  write(cwd, `openspec/changes/${name}/tasks.md`, tasks ?? `# Tier 2 Tasks\n\n- [ ] 1.1 T-01 Implement demo\n  - Depends on: none\n  - Write scope: src/a.mjs\n  - Entry: node src/a.mjs\n  - Verify with: node --test\n  - Scenarios: ${scenarioId}\n`);
+  write(cwd, `openspec/changes/${name}/baseline-facts.md`, '# Baseline Facts\n\n## Verified Code Facts\n- `src/a.mjs:1` exports a before change.\n');
+  const taskBody = tasks ?? `# Tier 2 Tasks\n\n- [ ] 1.1 T-01 Implement demo\n  - Depends on: none\n  - Write scope: src/a.mjs\n  - Entry: node src/a.mjs\n  - Verify with: node --test\n  - Scenarios: ${scenarioId}\n`;
+  const withSeams = /^##\s+Design Seams\b/m.test(taskBody) ? taskBody : taskBody.replace(/^(#.*\n)/, '$1\n## Design Seams\n- **Reused owners:** src/a.mjs\n- **Shared interface / seam:** a()\n- **Out of scope:** none\n\n');
+  write(cwd, `openspec/changes/${name}/tasks.md`, withSeams);
 }
 
 test('visibleLines and scanScenarios ignore fenced code blocks and HTML comments', () => {
@@ -109,16 +112,23 @@ test('SCEN-SDD-02: branch binding resolves ambiguous changes and inherits into c
   assert.equal(override.name, 'change-b');
   assert.equal(override.source, 'explicit');
 
-  const none = run(featWt, ['bind-change', '--none', 'mechanical rename only', '--json']);
+  const downgrade = run(featWt, ['bind-change', '--none', 'mechanical rename only', '--json']);
+  assert.equal(downgrade.status, 49, downgrade.stderr + downgrade.stdout);
+  assert.equal(JSON.parse(downgrade.stdout).reasonCode, 'BINDING_STATE_LOCKED');
+  assert.equal(readChangeBinding(gitDirOf(featWt)).change, 'change-a');
+  assert.equal(run(featWt, ['bind-change', '--clear', '--json']).status, 49);
+  assert.equal(readChangeBinding(gitDirOf(featWt)).change, 'change-a');
+
+  const liteWt = addWorktree(t, repo, 'feat/lite-bind');
+  const none = run(liteWt, ['bind-change', '--none', 'mechanical rename only', '--json']);
   assert.equal(none.status, 0, none.stderr + none.stdout);
-  assert.deepEqual(readChangeBinding(gitDirOf(featWt)), { mode: 'none', reason: 'mechanical rename only' });
-  const d2 = run(featWt, ['dispatch-slice', 'bind-s2', '--goal', 'mechanical rename', '--scope', 'src/b.mjs', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
+  assert.deepEqual(readChangeBinding(gitDirOf(liteWt)), { mode: 'none', reason: 'mechanical rename only' });
+  const d2 = run(liteWt, ['dispatch-slice', 'bind-s2', '--goal', 'mechanical rename', '--scope', 'src/b.mjs', '--contract-none', 'mechanical rename', '--prepare-only', '--worktree-root', path.join(tmp, 'slices'), '--json']);
   assert.equal(d2.status, 0, d2.stderr + d2.stdout);
   assert.equal(JSON.parse(d2.stdout).change, null);
 
-  assert.equal(run(featWt, ['bind-change', '--clear', '--json']).status, 0);
-  assert.equal(readChangeBinding(gitDirOf(featWt)), null);
-  assert.match(findOpenSpecChange({ cwd: featWt, base: 'main' }).error, /multiple OpenSpec changes/);
+  assert.equal(run(liteWt, ['bind-change', '--clear', '--json']).status, 0);
+  assert.equal(readChangeBinding(gitDirOf(liteWt)), null);
 });
 
 test('SCEN-SDD-03: Tier 2-Spec gate blocks silent bypass and honors contract-none / binding', (t) => {
@@ -196,8 +206,10 @@ SCEN-FAKE-01 ignored fence
 - **WHEN** duplicate runs
 - **THEN** ok
 `);
+  write(repo, 'openspec/changes/bad-change/baseline-facts.md', '## Verified Code Facts\n- `src/a.mjs:1` baseline\n');
   write(repo, 'openspec/changes/bad-change/tasks.md', `# Tier 2 Tasks
 
+## Design Seams\n- Reused: src/a.mjs\n
 - [ ] 1.1 T-01 Wide task
   - Depends on: none
   - Write scope: src/a.mjs, src/b.mjs, src/c.mjs, src/d.mjs, src/e.mjs, src/f.mjs
@@ -291,8 +303,10 @@ The system SHALL expose late behavior to the assigned task brief.
 - **WHEN** late scenario runs
 - **THEN** complete late THEN text visible
 `);
+  write(featWt, 'openspec/changes/big-change/baseline-facts.md', '## Verified Code Facts\n- `src/a.mjs:1` baseline\n');
   write(featWt, 'openspec/changes/big-change/tasks.md', `# Tier 2 Tasks
 
+## Design Seams\n- Reused: src/a.mjs, src/b.mjs\n
 - [ ] 1.1 T-01 Early task
   - Depends on: none
   - Write scope: src/a.mjs
@@ -369,7 +383,15 @@ The system SHALL check closure completeness.
 - **WHEN** closure runs untraced
 - **THEN** ok
 `);
+  write(featWt, 'openspec/changes/closure-change/baseline-facts.md', '## Verified Code Facts\n- `src/a.mjs:1` baseline\n');
+  write(featWt, 'openspec/changes/closure-change/baseline-facts.md', '## Verified Code Facts\n- `src/a.mjs:1` baseline\n');
   write(featWt, 'openspec/changes/closure-change/tasks.md', `# Tier 2 Tasks
+
+## Design Seams
+- Reused: src/a.mjs, src/b.mjs
+
+## Design Seams
+- Reused: src/a.mjs, src/b.mjs
 
 - [x] 1.1 T-01 Checked task
   - Depends on: none
@@ -411,8 +433,13 @@ The system SHALL check closure completeness.
   assert.equal(fs.existsSync(path.join(gitDirOf(featWt), 'paseo-tier2-verify.json')), false, 'failed closure must not write merge-eligible receipt');
   const blockedMerge = run(featWt, ['tier2-merge', 'feat/closure', '--base', 'main', '--json']);
   assert.notEqual(blockedMerge.status, 0);
-  // Even if a stale non-closure receipt existed, default-branch tier2-merge must refuse failed closure
+  // Non-closure receipt is rejected up front by shaOk closureRequested check...
   fs.writeFileSync(path.join(gitDirOf(featWt), 'paseo-tier2-verify.json'), JSON.stringify({ tip: git(featWt, 'rev-parse', 'HEAD'), allVerifyPassed: true, commands: ['node --test test/a.test.mjs'], verifyResults: [{ command: 'node --test test/a.test.mjs', ok: true }], at: Date.now() }));
+  const blockedNonClosure = run(featWt, ['tier2-merge', 'feat/closure', '--base', 'main', '--json']);
+  assert.notEqual(blockedNonClosure.status, 0);
+  assert.match(blockedNonClosure.stderr, /missing or stale tier2-verify PASS receipt/);
+  // ...and even a matching closure receipt never bypasses live closure verification on default-branch tier2-merge
+  fs.writeFileSync(path.join(gitDirOf(featWt), 'paseo-tier2-verify.json'), JSON.stringify({ tip: git(featWt, 'rev-parse', 'HEAD'), allVerifyPassed: true, closureOk: true, closureRequested: true, commands: ['node --test test/a.test.mjs'], verifyResults: [{ command: 'node --test test/a.test.mjs', ok: true }], at: Date.now() }));
   const blockedDirect = run(featWt, ['tier2-merge', 'feat/closure', '--base', 'main', '--json']);
   assert.notEqual(blockedDirect.status, 0);
   assert.match(blockedDirect.stderr, /closure check failed/i);
@@ -500,8 +527,10 @@ test('SCEN-HH-08: landSlice nextWave handles ready, closureOnly, allChecked, and
   write(featWt, 'openspec/changes/wave-change/.openspec.yaml', 'schema: paseo-tier2\ncreated: 2026-12-20\n');
   write(featWt, 'openspec/changes/wave-change/specs/core/spec.md',
     '## Purpose\n\nVerify nextWave progression from landSlice.\n\n## ADDED Requirements\n\n### Requirement: Wave\n\nThe system SHALL report next wave.\n\n#### Scenario: SCEN-NW-01 wave\n- **WHEN** a task lands\n- **THEN** nextWave is accurate\n');
+  write(featWt, 'openspec/changes/wave-change/baseline-facts.md', '## Verified Code Facts\n- `src/a.mjs:1` baseline\n');
   write(featWt, 'openspec/changes/wave-change/tasks.md', `# Tier 2 Tasks
 
+## Design Seams\n- Reused: src/a.mjs, src/b.mjs\n
 - [ ] 1.1 T-01 First slice
   - Depends on: none
   - Write scope: src/a.mjs

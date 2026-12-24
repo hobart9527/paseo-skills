@@ -115,7 +115,10 @@ function writeSpecChange(cwd, name, {
   write(cwd, `openspec/changes/${name}/specs/core/spec.md`,
     `## Purpose\n\nEnsure separation of powers test fixture validates real behavior.\n\n## ADDED Requirements\n\n### Requirement: Multiply Behavior\n\nThe system SHALL multiply two numbers accurately.\n\n${scenBlocks}`);
   const scenIds = scenarios.map((s) => s.id).join(', ');
-  write(cwd, `openspec/changes/${name}/tasks.md`, tasks ?? `# Tier 2 Tasks\n\n- [ ] 0.1 T-00 Write failing Red acceptance tests\n  - Depends on: none\n  - Write scope: test/multiply.test.mjs\n  - Entry: \`node --test test/multiply.test.mjs\`\n  - Verify with: \`node --test test/multiply.test.mjs\`\n  - Scenarios: ${scenIds}\n\n- [ ] 1.1 T-01 Implement multiply\n  - Depends on: T-00\n  - Write scope: src/calc.mjs\n  - Entry: src/calc.mjs\n  - Verify with: \`node --test test/multiply.test.mjs\`\n  - Scenarios: ${scenIds}\n`);
+  write(cwd, `openspec/changes/${name}/baseline-facts.md`, '# Baseline Facts\n\n## Verified Code Facts\n- `src/calc.mjs:1` provides add(a, b) before change.\n');
+  const taskBody = tasks ?? `# Tier 2 Tasks\n\n- [ ] 0.1 T-00 Write failing Red acceptance tests\n  - Depends on: none\n  - Write scope: test/multiply.test.mjs\n  - Entry: \`node --test test/multiply.test.mjs\`\n  - Verify with: \`node --test test/multiply.test.mjs\`\n  - Scenarios: ${scenIds}\n\n- [ ] 1.1 T-01 Implement multiply\n  - Depends on: T-00\n  - Write scope: src/calc.mjs\n  - Entry: src/calc.mjs\n  - Verify with: \`node --test test/multiply.test.mjs\`\n  - Scenarios: ${scenIds}\n`;
+  const withSeams = /^##\s+Design Seams\b/m.test(taskBody) ? taskBody : taskBody.replace(/^(#.*\n)/, '$1\n## Design Seams\n- **Reused owners:** src/calc.mjs\n- **Shared interface / seam:** calc()\n- **Out of scope:** test fixtures\n\n');
+  write(cwd, `openspec/changes/${name}/tasks.md`, withSeams);
 }
 
 function transpilePluginModules(t) {

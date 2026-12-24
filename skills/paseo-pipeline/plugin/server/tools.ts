@@ -1060,14 +1060,14 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           { cwd: sourceWt.wtRoot, timeout: 15_000, signal },
         );
         const closureObj = ccRes.data?.closure && typeof ccRes.data.closure === "object"
-          ? (ccRes.data.closure as { untracedScenarios?: unknown })
+          ? (ccRes.data.closure as { ok?: boolean; untracedScenarios?: unknown; missingUiAcceptance?: boolean; error?: string })
           : null;
         const untraced = Array.isArray(closureObj?.untracedScenarios) ? (closureObj!.untracedScenarios as string[]) : [];
-        if (untraced.length > 0) {
+        if (ccRes.status !== 0 || ccRes.data?.ok !== true || !closureObj || closureObj.ok !== true) {
           return {
             isError: true,
-            text: `Static closure check failed before slice_review: untraced SCEN ID(s): ${untraced.join(", ")}. Trace them in test files (commit cleanly) before dispatching anchasi so PASS is not invalidated later.`,
-            structuredContent: { ok: false, stage: "pre-review-closure", untracedScenarios: untraced },
+            text: `Static closure check failed before slice_review: ${closureObj?.error || String(ccRes.stderr || ccRes.stdout).slice(0, 300) || "contract-check --closure failed"}. Complete test SCEN traceability, tasks closure, and UI acceptance evidence/waiver (committed cleanly) and re-run tier2-verify --closure before dispatching anchasi.`,
+            structuredContent: { ok: false, stage: "pre-review-closure", untracedScenarios: untraced, missingUiAcceptance: Boolean(closureObj?.missingUiAcceptance) },
           };
         }
       }
@@ -1080,7 +1080,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         const receiptMatchesHead = Boolean(
           receipt
           && receipt.allVerifyPassed === true
-          && (bound.mode !== "openspec" || receipt.closureOk !== false)
+          && (bound.mode !== "openspec" || (receipt.closureRequested === true && receipt.closureOk === true))
           && (receipt.tip === tip || (Boolean(headTreeSha) && receipt.treeSha === headTreeSha)),
         );
         if (!receiptMatchesHead) {

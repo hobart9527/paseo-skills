@@ -6,7 +6,7 @@ import { parseTimeout, emitOut } from './cli.mjs';
 import { runGit, worktreeForBranch, primaryWorktree, gitDirOf, commonGitDir, repoTopLevel, repoContext, resolveCommit, defaultBranchOf, diffNamesZ, porcelainRaw, listWorktreesMaybe, ensureManagedGitHooks } from './git.mjs';
 import { realOrResolved, filterDirtyPorcelain, isEphemeralScratch } from './paths.mjs';
 import { CliFail, fail, parseOrFail, relInside, shaOf, headBranchOf, hydrateWorktree } from './worktree-ops.mjs';
-import { findOpenSpecChange, validateOpenSpecChange, clearChangeBinding, writeChangeBinding, checkSpecClosure } from './openspec.mjs';
+import { findOpenSpecChange, validateOpenSpecChange, clearChangeBinding, writeChangeBinding, checkSpecClosure, readChangeBinding } from './openspec.mjs';
 
 const UNMERGED_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
 
@@ -158,7 +158,9 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   const rFile = branchWt && gitDirOf(branchWt) ? path.join(gitDirOf(branchWt), 'paseo-tier2-verify.json') : null;
   let receipt = null;
   if (rFile && fs.existsSync(rFile)) try { receipt = JSON.parse(fs.readFileSync(rFile, 'utf8')); } catch {}
-  const shaOk = (s, sha) => Boolean(s && s.allVerifyPassed === true && s.closureOk !== false && s.tip && (s.tip === sha || isSignoffOnlyDescendant(checkCwd, s.tip, sha, changeName)));
+  const branchBinding = branchWt ? readChangeBinding(gitDirOf(branchWt)) : readChangeBinding(gitDirOf(checkCwd));
+  const requireClosureReceipt = !nonDefaultBase && (Boolean(changeName) || branchBinding?.mode === 'openspec');
+  const shaOk = (s, sha) => Boolean(s && s.allVerifyPassed === true && s.closureOk !== false && (!requireClosureReceipt || s.closureRequested === true) && s.tip && (s.tip === sha || isSignoffOnlyDescendant(checkCwd, s.tip, sha, changeName)));
   let validVerify = shaOk(receipt, branchTip);
   if (!validVerify && isSliceOntoFeature && precomputedVerify?.verdict === 'PASS' && precomputedVerify.tip === branchTip) {
     receipt = { tip: branchTip, allVerifyPassed: true, closureOk: true, commands: (precomputedVerify.verifyResults || []).map((r) => r.command) };
@@ -238,7 +240,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   const skipArchive = Boolean(parsed.options['no-archive']) || isSliceOntoFeature;
   const archive = tryArchiveOpenSpecChange(targetBaseWt, archiveTarget, { skipArchive, skipReason: isSliceOntoFeature ? 'slice-to-feature' : 'opt-out' });
   if (archive.attempted && archive.ok) {
-    for (const dir of [targetBaseWt, checkCwd, branchWt].filter(Boolean)) clearChangeBinding(gitDirOf(dir));
+    for (const dir of [targetBaseWt, checkCwd, branchWt].filter(Boolean)) clearChangeBinding(gitDirOf(dir), { allowInternal: true });
   }
   const payload = { ok: true, branch, base: baseBranch, rollbackSha: baseShaBefore, mergedSha, driftedSynced, driftVerified, driftVerifyResults, ...(untouchedDirtyFiles.length ? { untouchedBaseDirtyFiles: untouchedDirtyFiles } : {}), ...(reviewDeferred ? { reviewDeferred: true } : {}), archive };
   if (!quiet) emitOut(parsed.options.json, payload, () => console.log(`tier2-merge ok: ${branch} -> ${baseBranch} @ ${mergedSha.slice(0, 7)} (rollback=${baseShaBefore.slice(0, 7)}${driftedSynced ? `, synced drift & verified (${driftVerifyResults.length} cmd)` : ''}${untouchedDirtyFiles.length ? `, preserved ${untouchedDirtyFiles.length} unrelated dirty file(s)` : ''}${archive.attempted ? `, archive=${archive.ok ? 'ok' : 'warn'}` : ''})`));

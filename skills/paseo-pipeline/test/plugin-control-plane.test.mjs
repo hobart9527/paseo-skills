@@ -448,6 +448,7 @@ test('SCEN-SDD-08: slice_dispatch forwards contractNone and wave_status reports 
   fs.mkdirSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/specs/demo'), { recursive: true });
   fs.writeFileSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/.openspec.yaml'), 'schema: paseo-tier2\ncreated: 2026-12-20\n');
   fs.writeFileSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/specs/demo/spec.md'), '## Purpose\n\nMinimal valid spec for binding and wave_status reporting.\n\n## ADDED Requirements\n\n### Requirement: Binding\nThe system SHALL report boundChange.\n\n#### Scenario: SCEN-SDD-08 reports bound change\n- **WHEN** wave_status runs\n- **THEN** boundChange equals demo-sdd\n');
+  fs.writeFileSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/baseline-facts.md'), '## Verified Code Facts\n- `src/a.ts:1` exports a before change\n');
   fs.writeFileSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/tasks.md'), '# Tier 2 Tasks\n\n- [ ] 1.1 T-01 Demo task\n  - Depends on: none\n  - Write scope: src/a.ts\n  - Entry: src/a.ts\n  - Verify with: node --test\n  - Scenarios: SCEN-SDD-08\n');
   const bind = spawnSync('node', [path.join(SKILL_ROOT, 'pipeline-run.mjs'), 'bind-change', 'demo-sdd', '--json'], {
     cwd: worktrees.feature, encoding: 'utf8', env: { ...GIT_ENV, ...process.env },
@@ -1453,7 +1454,11 @@ test('SCEN-HH-08: MergeTrain consumes land-slice nextWave cue, auto-cleans merge
   fs.writeFileSync(path.join(changeDir, '.openspec.yaml'), 'schema: paseo-tier2\ncreated: 2026-12-20\n');
   fs.writeFileSync(path.join(changeDir, 'proposal.md'), '# Demo HH08\n\n## Why\nTest nextWave.\n\n## What Changes\n- Update src/a.ts for demo\n\n## Scope\n- src/a.ts\n');
   fs.writeFileSync(path.join(changeDir, 'specs', 'demo', 'spec.md'), '## Purpose\nDemo spec for nextWave cue testing.\n\n## ADDED Requirements\n\n### Requirement: Demo\nThe system SHALL report next ready tasks after landing a slice.\n\n#### Scenario: SCEN-DEMO-01\n- **WHEN** a slice lands\n- **THEN** nextWave reports T-02 ready\n');
-  fs.writeFileSync(path.join(changeDir, 'tasks.md'), `# Tier 2 Tasks\n\n- [ ] 1.1 T-01 Update a\n  - Depends on: none\n  - Scenarios: SCEN-DEMO-01\n  - Write scope: \`src/a.ts\`\n- [ ] 1.2 T-02 Follow-up task\n  - Depends on: T-01\n  - Scenarios: SCEN-DEMO-01\n  - Write scope: \`src/b.ts\`\n`);
+  fs.writeFileSync(path.join(changeDir, 'baseline-facts.md'), '## Verified Code Facts\n- `src/a.ts:1` exports a\n');
+  fs.writeFileSync(path.join(changeDir, 'tasks.md'), `# Tier 2 Tasks
+
+## Design Seams
+- Reused: src/a.ts\n\n- [ ] 1.1 T-01 Update a\n  - Depends on: none\n  - Scenarios: SCEN-DEMO-01\n  - Write scope: \`src/a.ts\`\n- [ ] 1.2 T-02 Follow-up task\n  - Depends on: T-01\n  - Scenarios: SCEN-DEMO-01\n  - Write scope: \`src/b.ts\`\n`);
   const bind = spawnSync('node', [path.join(SKILL_ROOT, 'pipeline-run.mjs'), 'bind-change', 'demo-hh08', '--json'], {
     cwd: worktrees.feature, encoding: 'utf8', env: { ...GIT_ENV, ...process.env },
   });

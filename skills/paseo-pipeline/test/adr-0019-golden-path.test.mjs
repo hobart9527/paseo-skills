@@ -224,33 +224,45 @@ test('ADR-0019 closure: WHAT/HOW specHash separation, amend-change validation ro
   assert.match(revBrief.data.prompt, /Contract Amendments/);
   assert.match(revBrief.data.prompt, /Clarify unified summary card spacing/);
 
-  // evidence.json satisfies UI SCEN-* closure in default mode (and is ignored in strictTdd)
+  // evidence.json artifact evidence never substitutes test SCEN trace, and applies in strictTdd too
+  write(featWt, 'artifacts/ux-capture.txt', 'captured UI verification trace\n');
   fs.writeFileSync(
     path.join(changeDir, 'evidence.json'),
-    JSON.stringify({ scenarios: { 'SCEN-UX-01': { status: 'PASS', command: 'node skills/paseo-ui/capture.mjs' } } }),
+    JSON.stringify({ scenarios: { 'SCEN-UX-01': { status: 'PASS', command: 'node skills/paseo-ui/capture.mjs', artifact: 'artifacts/ux-capture.txt' } } }),
   );
   const closureDefault = checkSpecClosure({ cwd: featWt, base: 'main', head: 'HEAD', dir: changeDir, binding: readChangeBinding(gDir) });
-  assert.equal(closureDefault.ok, true, closureDefault.error);
+  assert.equal(closureDefault.ok, false, 'artifact evidence must not fake SCEN test traceability');
+  assert.deepEqual(closureDefault.untracedScenarios, ['SCEN-UX-01']);
   assert.deepEqual(closureDefault.evidenceScenarios, ['SCEN-UX-01']);
+
+  write(featWt, 'test/ux-trace.test.mjs', '// SCEN-UX-01\n');
+  git(featWt, 'add', 'test/ux-trace.test.mjs');
+  git(featWt, 'commit', '-qm', 'test: trace SCEN-UX-01');
+  const closureTraced = checkSpecClosure({ cwd: featWt, base: 'main', head: 'HEAD', dir: changeDir, binding: readChangeBinding(gDir) });
+  assert.equal(closureTraced.ok, true, closureTraced.error);
 
   const strictBinding = { ...readChangeBinding(gDir), strictTdd: true, specHashScope: 'specs+tasks', specHash: computeSpecHash(changeDir, { includeTasks: true }) };
   const closureStrict = checkSpecClosure({ cwd: featWt, base: 'main', head: 'HEAD', dir: changeDir, binding: strictBinding });
-  assert.equal(closureStrict.ok, false);
-  assert.deepEqual(closureStrict.untracedScenarios, ['SCEN-UX-01']);
+  assert.equal(closureStrict.ok, true, closureStrict.error);
 
-  // Mid-flight adoption breaks code 45 -> code 47 deadlock cleanly and flags reviewer brief
-  git(featWt, 'config', 'user.name', 't');
-  git(featWt, 'config', 'user.email', 't@t');
-  write(featWt, 'src/a.mjs', 'export const a = 42;\n');
-  git(featWt, 'add', '.');
-  git(featWt, 'commit', '-qm', 'feat: edit before bind');
-  spawnSync(process.execPath, [CLI, 'bind-change', '--clear', '--cwd', featWt], { encoding: 'utf8' });
-  const blocked = spawnSync(process.execPath, [CLI, 'bind-change', 'ux', '--cwd', featWt, '--json'], { encoding: 'utf8' });
+  // Mid-flight adoption on an unbound branch breaks code 45 -> code 47 deadlock cleanly and flags reviewer brief
+  const tmpRoot = path.dirname(featWt);
+  const repoDir = path.join(tmpRoot, 'repo');
+  const adoptWt = path.join(tmpRoot, 'feat-ux-adopt');
+  git(repoDir, 'worktree', 'add', '-q', '-b', 'feat/ux-adopt', adoptWt, 'main');
+  fs.cpSync(changeDir, path.join(adoptWt, 'openspec/changes/ux'), { recursive: true });
+  fs.rmSync(path.join(adoptWt, 'openspec/changes/ux/evidence.json'), { force: true });
+  git(adoptWt, 'config', 'user.name', 't');
+  git(adoptWt, 'config', 'user.email', 't@t');
+  write(adoptWt, 'src/a.mjs', 'export const a = 42;\n');
+  git(adoptWt, 'add', '.');
+  git(adoptWt, 'commit', '-qm', 'feat: edit before bind');
+  const blocked = spawnSync(process.execPath, [CLI, 'bind-change', 'ux', '--cwd', adoptWt, '--json'], { encoding: 'utf8' });
   assert.equal(blocked.status, 47);
-  const adopted = spawnSync(process.execPath, [CLI, 'bind-change', 'ux', '--adopt-existing', '--reason', 'Feature grew past 5 files mid-flight', '--cwd', featWt, '--json'], { encoding: 'utf8' });
+  const adopted = spawnSync(process.execPath, [CLI, 'bind-change', 'ux', '--adopt-existing', '--reason', 'Feature grew past 5 files mid-flight', '--cwd', adoptWt, '--json'], { encoding: 'utf8' });
   assert.equal(adopted.status, 0, adopted.stderr + adopted.stdout);
   assert.equal(JSON.parse(adopted.stdout).adoptedMidflight, true);
-  const adoptBrief = await runBrief(['tier2-review', '--repo', featWt, '--base', 'main', '--change', 'ux', '--json'], { cwd: featWt, quiet: true });
+  const adoptBrief = await runBrief(['tier2-review', '--repo', adoptWt, '--base', 'main', '--change', 'ux', '--json'], { cwd: adoptWt, quiet: true });
   assert.match(adoptBrief.data.prompt, /ADOPTED MID-FLIGHT/);
 });
 

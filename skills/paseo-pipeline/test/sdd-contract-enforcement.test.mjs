@@ -242,30 +242,31 @@ test('SCEN-SCE-01: change_start(spec) rejects invalid change names instead of si
   assert.equal(fs.existsSync(wt), false, 'invalid change name must fail before creating worktree or binding');
 });
 
-test('SCEN-SCE-03: parseTier2Tasks reads Acceptance and contract-check advises on missing Design Seams or UI Acceptance', (t) => {
+test('SCEN-SCE-03: parseTier2Tasks reads Acceptance and contract-check hard-fails missing Design Seams or UI Acceptance', (t) => {
   const { repo, wt, slug } = makeRepo(t, 'advisories');
   git(repo, 'worktree', 'add', '-b', `feat/${slug}`, wt, 'main');
   const changeDir = path.join(wt, `openspec/changes/${slug}`);
 
-  // Missing Design Seams + missing UI Acceptance -> advisories emitted
+  // Missing Design Seams + missing UI Acceptance -> hard structural errors
   writeValidContract(wt, slug, { ui: true, withSeams: false, withAcceptance: false });
   const tasksMissing = parseTier2Tasks(fs.readFileSync(path.join(changeDir, 'tasks.md'), 'utf8'));
   assert.equal(tasksMissing[0].acceptance, '');
   const resMissing = checkContractStructure({ dir: changeDir, repoRoot: wt, requireFilledFacts: true });
-  assert.equal(resMissing.ok, true);
-  assert.ok(resMissing.advisories.some((a) => /ADVISORY_MISSING_DESIGN_SEAMS/.test(a)));
-  assert.ok(resMissing.advisories.some((a) => /ADVISORY_MISSING_UI_ACCEPTANCE/.test(a)));
+  assert.equal(resMissing.ok, false);
+  const codes = new Set(resMissing.errors.map((e) => e.code));
+  assert.ok(codes.has('ERR_MISSING_DESIGN_SEAMS'), [...codes].join(','));
+  assert.ok(codes.has('ERR_MISSING_UI_ACCEPTANCE'), [...codes].join(','));
+  assert.equal(resMissing.advisories.some((a) => /ADVISORY_MISSING_DESIGN_SEAMS|ADVISORY_MISSING_UI_ACCEPTANCE/.test(a)), false);
 
-  // With Design Seams + Acceptance -> parsed and zero such advisories
+  // With Design Seams + Acceptance -> parsed and passes
   writeValidContract(wt, slug, { ui: true, withSeams: true, withAcceptance: true });
   const tasksFull = parseTier2Tasks(fs.readFileSync(path.join(changeDir, 'tasks.md'), 'utf8'));
   assert.match(tasksFull[0].acceptance, /confirm status renders cleanly/);
   const resFull = checkContractStructure({ dir: changeDir, repoRoot: wt, requireFilledFacts: true });
-  assert.equal(resFull.ok, true);
-  assert.equal(resFull.advisories.some((a) => /ADVISORY_MISSING_DESIGN_SEAMS|ADVISORY_MISSING_UI_ACCEPTANCE/.test(a)), false);
+  assert.equal(resFull.ok, true, JSON.stringify(resFull.errors));
 });
 
-test('SCEN-SCE-04: checkSpecClosure requires UI evidence.json PASS entry or explicit waiver for UI entry tasks', (t) => {
+test('SCEN-SCE-04: checkSpecClosure requires test SCEN trace plus artifact evidence or spec-locked waiver for UI tasks', (t) => {
   const { repo, wt, slug } = makeRepo(t, 'ui-closure');
   git(repo, 'worktree', 'add', '-b', `feat/${slug}`, wt, 'main');
   const changeDir = path.join(wt, `openspec/changes/${slug}`);
@@ -273,8 +274,7 @@ test('SCEN-SCE-04: checkSpecClosure requires UI evidence.json PASS entry or expl
   write(wt, 'test/app.test.mjs', '// SCEN-TST-01 SCEN-TST-02\n');
   git(wt, 'add', '.');
   git(wt, 'commit', '-qm', 'feat: ui change');
-  const specHash = computeSpecHash(changeDir);
-  const binding = { mode: 'openspec', change: slug, specHash, specHashScope: 'specs', immutableTests: [] };
+  const binding = { mode: 'openspec', change: slug, specHash: computeSpecHash(changeDir), specHashScope: 'specs', immutableTests: [] };
 
   // Without evidence.json -> closure fails with missingUiAcceptance
   const noEv = checkSpecClosure({ cwd: wt, base: 'main', head: 'HEAD', dir: changeDir, binding });
@@ -282,15 +282,38 @@ test('SCEN-SCE-04: checkSpecClosure requires UI evidence.json PASS entry or expl
   assert.equal(noEv.missingUiAcceptance, true);
   assert.deepEqual(noEv.uiTasks, ['T-01']);
 
-  // With valid waiver >=10 chars -> closure passes
+  // Self-written evidence.json waiver -> NO LONGER satisfies UI acceptance
   write(wt, `openspec/changes/${slug}/evidence.json`, JSON.stringify({ waiver: 'Verified layout visually in local browser session' }));
-  const waived = checkSpecClosure({ cwd: wt, base: 'main', head: 'HEAD', dir: changeDir, binding });
-  assert.equal(waived.ok, true, waived.error);
+  const selfWaiver = checkSpecClosure({ cwd: wt, base: 'main', head: 'HEAD', dir: changeDir, binding });
+  assert.equal(selfWaiver.ok, false);
+  assert.equal(selfWaiver.missingUiAcceptance, true);
 
-  // With PASS scenario command -> closure passes
+  // PASS scenario command string without artifact -> fails UI acceptance
   write(wt, `openspec/changes/${slug}/evidence.json`, JSON.stringify({ scenarios: { 'SCEN-TST-01': { status: 'PASS', command: 'playwright test ui.spec.ts' } } }));
-  const withPass = checkSpecClosure({ cwd: wt, base: 'main', head: 'HEAD', dir: changeDir, binding });
-  assert.equal(withPass.ok, true, withPass.error);
+  const cmdOnly = checkSpecClosure({ cwd: wt, base: 'main', head: 'HEAD', dir: changeDir, binding });
+  assert.equal(cmdOnly.ok, false);
+  assert.equal(cmdOnly.missingUiAcceptance, true);
+
+  // Real non-empty artifact file inside repo -> passes UI acceptance
+  write(wt, 'artifacts/ui-check.txt', 'screenshot/trace verified content\n');
+  write(wt, `openspec/changes/${slug}/evidence.json`, JSON.stringify({ scenarios: { 'SCEN-TST-01': { status: 'PASS', command: 'playwright test ui.spec.ts', artifact: 'artifacts/ui-check.txt' } } }));
+  const withArtifact = checkSpecClosure({ cwd: wt, base: 'main', head: 'HEAD', dir: changeDir, binding });
+  assert.equal(withArtifact.ok, true, withArtifact.error);
+  assert.deepEqual(withArtifact.evidenceScenarios, ['SCEN-TST-01']);
+
+  // strictTdd binding also requires UI evidence (no exemption)
+  const strictBinding = { mode: 'openspec', change: slug, specHash: computeSpecHash(changeDir, { includeTasks: true }), specHashScope: 'specs+tasks', strictTdd: true, immutableTests: [] };
+  fs.rmSync(path.join(changeDir, 'evidence.json'));
+  const strictNoEv = checkSpecClosure({ cwd: wt, base: 'main', head: 'HEAD', dir: changeDir, binding: strictBinding });
+  assert.equal(strictNoEv.missingUiAcceptance, true);
+
+  // Spec-frozen Acceptance waiver inside SCEN-TST-01 scenario -> passes UI acceptance
+  const specFile = path.join(changeDir, 'specs', slug, 'spec.md');
+  const rawSpec = fs.readFileSync(specFile, 'utf8');
+  fs.writeFileSync(specFile, rawSpec.replace('- **AND** legacy fallback is never used', '- **AND** legacy fallback is never used\n- **Acceptance waiver:** Pure CSS layout token parity verified via static visual review'));
+  const waiverBinding = { mode: 'openspec', change: slug, specHash: computeSpecHash(changeDir), specHashScope: 'specs', immutableTests: [] };
+  const specWaived = checkSpecClosure({ cwd: wt, base: 'main', head: 'HEAD', dir: changeDir, binding: waiverBinding });
+  assert.equal(specWaived.ok, true, specWaived.error);
 });
 
 test('SCEN-SCE-05: brief.mjs tier2-review includes Contract Fidelity P1 rule against hollow white-box specs', async (t) => {

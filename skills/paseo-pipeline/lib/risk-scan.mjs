@@ -1,9 +1,9 @@
 // Deterministic diff scanner for Tier 1/2/3 delivery gates.
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGit, repoTopLevel, resolveCommit, parseNameStatusZ } from './git.mjs';
+import { runGit, repoTopLevel, resolveCommit, parseNameStatusZ, gitDirOf } from './git.mjs';
 import { DEFAULT_LIMIT, EXEMPT, UNCOUNTED, FIXTURE_DIR, isTestPath, scopeKey } from './paths.mjs';
-import { normalizeRelPath, SHARED_POLICY } from './hook-core.mjs';
+import { normalizeRelPath, SHARED_POLICY, readJsonObject } from './hook-core.mjs';
 import { loadHarnessConfig, matchHarnessRiskPaths } from './harness-config.mjs';
 
 export const RISK_CLASSES = ['auth', 'concurrency', 'persistence', 'money', 'external-write'];
@@ -226,10 +226,17 @@ export function scanRepo({ cwd = process.cwd(), base, head = null, workingTree =
     }
   }
 
+  const scanned = scanChanges({ entries, diffText: diffOut.stdout, untrackedContents, harnessConfig: loadHarnessConfig(root) });
+  const gd = gitDirOf(root);
+  const binding = gd ? readJsonObject(path.join(gd, 'paseo-change-binding.json')) : null;
+  if (binding?.mode === 'none' && (scanned.behavioralSources.length >= (Number(SHARED_POLICY.reviewSourceThreshold) || 6) || scanned.behavioralScopes.length >= 2) && !scanned.reviewTriggers.includes('lite-oversize')) {
+    scanned.reviewTriggers.push('lite-oversize');
+    scanned.reviewRequired = true;
+  }
   return {
     repo: root, base: baseSha, mergeBase: mergeBaseSha, head: headSha,
     workingTree: useWorkingTree, trackedOnly: Boolean(trackedOnly),
     ...(fileFilter ? { filteredFiles: [...fileFilter].sort() } : {}),
-    ...scanChanges({ entries, diffText: diffOut.stdout, untrackedContents, harnessConfig: loadHarnessConfig(root) }),
+    ...scanned,
   };
 }

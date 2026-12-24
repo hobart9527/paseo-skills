@@ -9,7 +9,7 @@
   ADR-0019 / ADR-0020 cohesive slicing rules (1 Intent = 1 feat/* worktree):
   - Keep all Phases of one user intent on one feat/* worktree; stop once at the end to confirm merge + push.
   - Task level: explicit file paths only (no directories), cohesive vertical behavior (never split by horizontal layer or review-fix).
-  - Distinguish automated `Verify with:` from real-entry `Acceptance:` (UI tasks require `evidence.json` or explicit waiver at closure).
+  - Distinguish automated `Verify with:` from real-entry `Acceptance:` (hard-required on UI tasks; UI closure needs `evidence.json` artifact evidence or a spec-frozen `Acceptance waiver:`). Multi-task changes (>=2 active tasks) MUST keep `## Design Seams`.
   - Fill `baseline-facts.md` `## Verified Code Facts` (pre-edit facts only) before running `bind-change` (non-openspec/ edits are locked while `pendingSpec: true`).
 -->
 

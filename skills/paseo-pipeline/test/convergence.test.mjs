@@ -249,8 +249,10 @@ The system SHALL satisfy ${name}.
 - **WHEN** ${name} runs
 - **THEN** ${then}
 `);
+    fs.writeFileSync(path.join(dir, 'baseline-facts.md'), '## Verified Code Facts\n- `src/a.mjs:1` exports a\n');
     fs.writeFileSync(path.join(dir, 'tasks.md'), `# Tier 2 Tasks
 
+## Design Seams\n- Reused: src/a.mjs\n
 - [x] 1.1 T-01 Done task for ${name}
   - Depends on: none
   - Write scope: src/a.mjs

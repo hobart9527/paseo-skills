@@ -339,7 +339,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
       try {
         const saved = JSON.parse(fs.readFileSync(rFile, 'utf8'));
         const tipMatches = saved && (saved.tip === tip || (Boolean(treeSha) && saved.treeSha === treeSha) || isSignoffOnlyDescendant(ctx.root, saved.tip, tip, currentChangeName));
-        if (tipMatches && saved.contractDigest === contractDigest && JSON.stringify(saved.commands) === JSON.stringify(ordered) && saved.allVerifyPassed === true && (!closureRequested || saved.closureOk === true) && (!saved.baselineWaived || Boolean(allowBaselineFailReason)) && saved.verifyResults?.length === ordered.length) cachedHit = saved;
+        if (tipMatches && saved.contractDigest === contractDigest && JSON.stringify(saved.commands) === JSON.stringify(ordered) && saved.allVerifyPassed === true && (!closureRequested || (saved.closureRequested === true && saved.closureOk === true)) && (!saved.baselineWaived || Boolean(allowBaselineFailReason)) && saved.verifyResults?.length === ordered.length) cachedHit = saved;
       } catch {}
     }
     if (cachedHit) {
@@ -378,7 +378,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
       }
       const anyBaselineWaived = verifyResults.some((r) => r.baselineWaived);
       if (allVerifyPassed && closureOk && rFile && !workingTreeMode && filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText === '') {
-        try { fs.writeFileSync(rFile, JSON.stringify({ tip, ...(treeSha ? { treeSha } : {}), contractDigest, commands: ordered, allVerifyPassed: true, closureOk, ...(anyBaselineWaived ? { baselineWaived: true, baselineFailReason: allowBaselineFailReason.slice(0, 240) } : {}), verifyResults, at: Date.now() })); } catch {}
+        try { fs.writeFileSync(rFile, JSON.stringify({ tip, ...(treeSha ? { treeSha } : {}), contractDigest, commands: ordered, allVerifyPassed: true, closureOk, closureRequested: Boolean(closureRequested), ...(anyBaselineWaived ? { baselineWaived: true, baselineFailReason: allowBaselineFailReason.slice(0, 240) } : {}), verifyResults, at: Date.now() })); } catch {}
       }
     }
   }

@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { gitDirOf } from '../lib/git.mjs';
-import { writeChangeBinding } from '../lib/openspec.mjs';
+import { writeChangeBinding, computeSpecHash } from '../lib/openspec.mjs';
 import { recordReview, findReviewSignoff, findLatestPassWatermark, prepareReviewSnapshot } from '../lib/review-record.mjs';
 import { encodePaseoDir } from '../lib/hook-core.mjs';
 import { assessSelfSignedReviewPass } from '../lib/bash-guard.mjs';
@@ -114,7 +114,7 @@ function makeBoundRepo(t, slug = 'demo-intent') {
   write(wt, 'test/core.test.mjs', '// SCEN-DEMO-01\nexport const ok = true;\n');
   git(wt, 'add', '.');
   git(wt, 'commit', '-qm', 'feat: phase 1');
-  writeChangeBinding(gitDirOf(wt), { mode: 'openspec', change: slug, specHash: 'stub' });
+  writeChangeBinding(gitDirOf(wt), { mode: 'openspec', change: slug, specHash: computeSpecHash(path.join(wt, `openspec/changes/${slug}`)) });
   return { tmp, repo, wt, slug, baseSha };
 }
 
@@ -169,7 +169,7 @@ test('SCEN-ISGP-01: slice_review enforces tasks.md closure and HEAD tier2-verify
   // 4. Write matching HEAD verify receipt -> final slice_review succeeds
   fs.writeFileSync(
     path.join(gitDirOf(wt), 'paseo-tier2-verify.json'),
-    JSON.stringify({ tip: headSha, allVerifyPassed: true, closureOk: true, at: Date.now() }),
+    JSON.stringify({ tip: headSha, allVerifyPassed: true, closureOk: true, closureRequested: true, at: Date.now() }),
     'utf8',
   );
   const rFinal = await call({ base: 'main' });
@@ -206,7 +206,7 @@ test('SCEN-ISGP-02: incremental PASS writes watermark for subsequent reviews but
   // Native pre-merge-commit-gate (both pre-push and merge modes) MUST also reject incremental PASS even with a matching verify receipt
   fs.writeFileSync(
     path.join(gitDirOf(wt), 'paseo-tier2-verify.json'),
-    JSON.stringify({ tip: p1, allVerifyPassed: true, closureOk: true, at: Date.now() }),
+    JSON.stringify({ tip: p1, allVerifyPassed: true, closureOk: true, closureRequested: true, at: Date.now() }),
     'utf8',
   );
   const prePushBlocked = spawnSync(process.execPath, [MERGE_GATE_HOOK, '--hook=pre-push', 'origin', 'file:///tmp/origin'], {
@@ -240,7 +240,7 @@ test('SCEN-ISGP-02: incremental PASS writes watermark for subsequent reviews but
   // Final slice_review auto-detects watermark P1 and passes it into prompt + structuredContent
   fs.writeFileSync(
     path.join(gitDirOf(wt), 'paseo-tier2-verify.json'),
-    JSON.stringify({ tip: p2, allVerifyPassed: true, closureOk: true, at: Date.now() }),
+    JSON.stringify({ tip: p2, allVerifyPassed: true, closureOk: true, closureRequested: true, at: Date.now() }),
     'utf8',
   );
   const store = new state.ControlStateStore(tmp);

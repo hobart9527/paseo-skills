@@ -77,13 +77,30 @@ async function dispatch() {
     const modeCount = [Boolean(name), parsed.options.none !== undefined, Boolean(parsed.options.clear)].filter(Boolean).length;
     if (modeCount !== 1) fail(`Usage: pipeline-run.mjs ${USAGE['bind-change']}`, 2);
     let out;
+    const failBindingLocked = (message) => {
+      const errOut = { ok: false, code: 49, stage: 'bind', reasonCode: 'BINDING_STATE_LOCKED', error: message };
+      emitOut(parsed.options.json, errOut, () => console.error(`[bind-change] FAIL (BINDING_STATE_LOCKED): ${message}`));
+      return 49;
+    };
+    const tryWriteBinding = (fn) => {
+      try { return { ok: true, value: fn() }; }
+      catch (err) {
+        if (err?.reasonCode === 'BINDING_STATE_LOCKED') return { ok: false, message: err.message };
+        throw err;
+      }
+    };
     if (parsed.options.clear) {
-      os.clearChangeBinding(gitDir);
+      if (!os.clearChangeBinding(gitDir)) return failBindingLocked('Cannot clear an active OpenSpec binding (pending or validated) via bind-change --clear; finish `bind-change <name>` or let tier2-ship close/archive it.');
       out = { ok: true, mode: 'cleared', gitDir, binding: null };
     } else if (parsed.options.none !== undefined) {
       const reason = String(parsed.options.none).trim();
       if (!reason) fail('bind-change --none requires a non-empty reason', 2);
-      const bindingPath = os.writeChangeBinding(gitDir, { mode: 'none', reason });
+      if (os.readChangeBinding(gitDir)?.mode === 'openspec') {
+        return failBindingLocked('Cannot downgrade an active OpenSpec binding to Tier 2-Lite (--none); OpenSpec binding state is monotonic on this worktree.');
+      }
+      const writeRes = tryWriteBinding(() => os.writeChangeBinding(gitDir, { mode: 'none', reason }));
+      if (!writeRes.ok) return failBindingLocked(writeRes.message);
+      const bindingPath = writeRes.value;
       if (!bindingPath) fail('failed to write change binding', 1);
       g.ensureManagedGitHooks(targetCwd);
       let liteHighRisk = false;
@@ -103,12 +120,14 @@ async function dispatch() {
       const existingBinding = os.readChangeBinding(gitDir);
       if (parsed.options.pending) {
         if (!name) fail('bind-change --pending requires <change-name>', 2);
-        const bindingPath = os.writeChangeBinding(gitDir, {
+        const writeRes = tryWriteBinding(() => os.writeChangeBinding(gitDir, {
           mode: 'openspec',
           change: name,
           pendingSpec: true,
           immutableTests: [],
-        });
+        }));
+        if (!writeRes.ok) return failBindingLocked(writeRes.message);
+        const bindingPath = writeRes.value;
         if (!bindingPath) fail('failed to write pending change binding', 1);
         g.ensureManagedGitHooks(targetCwd);
         out = { ok: true, mode: 'openspec', change: name, pendingSpec: true, bindingPath, binding: os.readChangeBinding(gitDir) };
@@ -122,14 +141,14 @@ async function dispatch() {
       if (adoptExisting && adoptReason.length < 10) {
         fail('bind-change --adopt-existing requires --reason "<text>" (>=10 chars) explaining why spec is adopted mid-flight', 2);
       }
-      if (adoptExisting && existingBinding?.pendingSpec === true && String(process.env.PIPELINE_ALLOW_ADOPT_EXISTING || '').trim() !== '1') {
+      if (adoptExisting && existingBinding?.pendingSpec === true) {
         const errOut = {
           ok: false,
           code: 48,
           stage: 'openspec',
           reasonCode: 'SPEC_PENDING_NO_ADOPT',
           change: found.name,
-          error: `SPEC_PENDING_NO_ADOPT: ${found.name} was started with size="spec" (pendingSpec=true). Refusing --adopt-existing to prevent contract-after-code bypass; revert premature edits or set PIPELINE_ALLOW_ADOPT_EXISTING=1 only with explicit human approval.`,
+          error: `SPEC_PENDING_NO_ADOPT: ${found.name} was started with size="spec" (pendingSpec=true). Refusing --adopt-existing unconditionally on pendingSpec bindings; revert premature edits or use a fresh worktree.`,
         };
         emitOut(parsed.options.json, errOut, () => console.error(`[bind-change] FAIL (${errOut.reasonCode}): ${errOut.error}`));
         return 48;
@@ -178,6 +197,7 @@ async function dispatch() {
         requireFilledFacts: true,
         checkImmutableOverlap: true,
         requireExplicitFileScopes: strictTdd,
+        base: defBranch,
       });
       if (!structure.ok) {
         const errOut = {
@@ -196,16 +216,26 @@ async function dispatch() {
       const specHash = os.computeSpecHash(found.dir, { includeTasks: strictTdd });
       const specHashScope = strictTdd ? 'specs+tasks' : 'specs';
       const amendmentCount = existing?.mode === 'openspec' && existing.change === found.name ? (existing.amendmentCount || 0) : 0;
-      const bindingPath = os.writeChangeBinding(gitDir, {
-        mode: 'openspec',
-        change: found.name,
-        specHash,
-        specHashScope,
-        immutableTests: existingImmutableTests,
-        strictTdd,
-        ...(adoptExisting ? { adoptedMidflight: true, adoptedReason: adoptReason } : {}),
-        amendmentCount,
-      });
+      const bindingPath = (() => {
+        try {
+          return os.writeChangeBinding(gitDir, {
+            mode: 'openspec',
+            change: found.name,
+            specHash,
+            specHashScope,
+            immutableTests: existingImmutableTests,
+            strictTdd,
+            ...(adoptExisting ? { adoptedMidflight: true, adoptedReason: adoptReason } : {}),
+            amendmentCount,
+          });
+        } catch (err) {
+          if (err?.reasonCode === 'BINDING_STATE_LOCKED') return null;
+          throw err;
+        }
+      })();
+      if (!bindingPath && os.readChangeBinding(gitDir)?.change !== found.name) {
+        return failBindingLocked(`Refusing to overwrite an existing OpenSpec binding on this worktree with "${found.name}".`);
+      }
       if (!bindingPath) fail('failed to write change binding', 1);
       g.ensureManagedGitHooks(targetCwd);
       if (adoptExisting) {
@@ -255,10 +285,10 @@ async function dispatch() {
       return 0;
     }
     const startedAt = Date.now();
-    const result = os.checkContractStructure({ dir: found.dir, repoRoot: rootDir, requireFilledFacts: true, checkImmutableOverlap: true });
+    const baseRef = parsed.options.base || g.defaultBranchOf(rootDir) || 'main';
+    const result = os.checkContractStructure({ dir: found.dir, repoRoot: rootDir, requireFilledFacts: true, checkImmutableOverlap: true, base: baseRef });
     let closure = null;
     if (parsed.options.closure) {
-      const baseRef = parsed.options.base || g.defaultBranchOf(rootDir) || 'main';
       closure = os.checkSpecClosure({ cwd: targetCwd, base: baseRef, head: 'HEAD', dir: found.dir });
     }
     const ok = result.ok && (!closure || closure.ok);

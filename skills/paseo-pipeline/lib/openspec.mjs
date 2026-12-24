@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { runGit, repoTopLevel, gitDirOf, listWorktreesMaybe } from './git.mjs';
+import { runGit, repoTopLevel, gitDirOf, listWorktreesMaybe, resolveCommit, defaultBranchOf } from './git.mjs';
 import { normalizeRelPath, isTestPath, isDocPath, pathsOverlap, isEphemeralScratch } from './paths.mjs';
 import { emitTelemetry } from './hook-core.mjs';
 
@@ -54,7 +54,7 @@ export function readChangeBinding(gitDir) {
   } catch { return null; }
 }
 
-export function writeChangeBinding(gitDir, binding) {
+export function writeChangeBinding(gitDir, binding, { allowInternal = false } = {}) {
   if (!gitDir) return null;
   let entry;
   if (binding?.mode === 'none') {
@@ -82,6 +82,19 @@ export function writeChangeBinding(gitDir, binding) {
       ...(adoptedReason ? { adoptedReason } : {}),
       ...(amendmentCount ? { amendmentCount } : {}),
     };
+  }
+  if (!allowInternal) {
+    const existing = readChangeBinding(gitDir);
+    if (existing?.mode === 'openspec') {
+      const sameOpenSpec = entry.mode === 'openspec' && entry.change === existing.change;
+      const pendingDowngrade = sameOpenSpec && entry.pendingSpec === true && existing.pendingSpec !== true;
+      if (!sameOpenSpec || pendingDowngrade) {
+        const err = new Error(`BINDING_STATE_LOCKED: cannot overwrite ${existing.pendingSpec ? 'pending' : 'bound'} OpenSpec contract "${existing.change}" with ${entry.mode !== 'openspec' ? 'mode "none"' : pendingDowngrade ? 'a pending re-lock' : `change "${entry.change}"`}; finish \`bind-change ${existing.change}\` or let tier2-ship close/archive it.`);
+        err.reasonCode = 'BINDING_STATE_LOCKED';
+        err.exitCode = 49;
+        throw err;
+      }
+    }
   }
   fs.mkdirSync(gitDir, { recursive: true });
   const filePath = path.join(gitDir, BINDING_FILE);
@@ -278,8 +291,9 @@ export function amendChange({ cwd = process.cwd(), dir, binding = null, reason =
   };
 }
 
-export function clearChangeBinding(gitDir) {
+export function clearChangeBinding(gitDir, { allowInternal = false } = {}) {
   if (!gitDir) return false;
+  if (!allowInternal && readChangeBinding(gitDir)?.mode === 'openspec') return false;
   try { fs.rmSync(path.join(gitDir, BINDING_FILE), { force: true }); return true; }
   catch { return false; }
 }
@@ -339,7 +353,7 @@ export function findOpenSpecChange({ cwd, root = null, base = null, change = nul
   if (binding) {
     if (binding.mode === 'none') return { mode: 'none', reason: binding.reason || '', source: 'binding' };
     const dir = path.join(changesRoot, binding.change);
-    if (!fs.existsSync(dir)) return { error: `bound OpenSpec change not found: ${path.relative(repoRoot, dir)}; run bind-change --clear or bind-change <name>` };
+    if (!fs.existsSync(dir)) return { error: `bound OpenSpec change not found: ${path.relative(repoRoot, dir)}; bind it in this worktree with bind-change <name> or pass an explicit change` };
     return { name: binding.change, dir, source: 'binding' };
   }
   const changed = changedChangeNames(cwd, base);
@@ -486,22 +500,63 @@ function countFileLines(root, rel) {
   } catch { return 0; }
 }
 
-function hasEmptyVerifiedCodeFacts(absDir) {
+function validateBaselineFacts(absDir, repoRoot, baseRef = null) {
   const factsPath = path.join(absDir, 'baseline-facts.md');
-  if (!fs.existsSync(factsPath)) return false;
+  if (!fs.existsSync(factsPath)) {
+    return { code: 'ERR_EMPTY_BASELINE_FACTS', message: 'baseline-facts.md is missing; fill "## Verified Code Facts" with real pre-change `path:line` facts before binding' };
+  }
   let text = '';
-  try { text = fs.readFileSync(factsPath, 'utf8'); } catch { return false; }
+  try { text = fs.readFileSync(factsPath, 'utf8'); } catch { return { code: 'ERR_EMPTY_BASELINE_FACTS', message: 'baseline-facts.md is unreadable' }; }
   const lines = visibleLines(text);
   const start = lines.findIndex((l) => /^##\s+Verified Code Facts\b/i.test(l));
-  if (start < 0) return false;
+  if (start < 0) {
+    return { code: 'ERR_EMPTY_BASELINE_FACTS', message: 'baseline-facts.md is missing the "## Verified Code Facts" section header' };
+  }
   let end = lines.length;
   for (let i = start + 1; i < lines.length; i += 1) {
     if (/^##\s+/.test(lines[i])) { end = i; break; }
   }
-  return !lines.slice(start + 1, end).some((l) => l.trim().length > 0);
+  const sectionLines = lines.slice(start + 1, end).filter((l) => l.trim().length > 0);
+  const refs = [];
+  const refRe = /`?((?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z0-9]+):(\d+)(?:-\d+)?`?/g;
+  for (const line of sectionLines) {
+    for (const m of line.matchAll(refRe)) {
+      refs.push({ rel: normalizeRelPath(m[1]), line: Number(m[2]) });
+    }
+  }
+  if (!refs.length) {
+    return { code: 'ERR_EMPTY_BASELINE_FACTS', message: 'baseline-facts.md "## Verified Code Facts" has no concrete `path:line` facts (e.g. `src/app.mjs:12`)' };
+  }
+  if (!repoRoot || !gitDirOf(repoRoot)) return { code: null };
+  const candidates = [baseRef, defaultBranchOf(repoRoot), 'main', 'master', 'HEAD'].filter(Boolean);
+  let baseSha = null;
+  for (const cand of candidates) {
+    const sha = resolveCommit(repoRoot, cand);
+    if (sha) { baseSha = sha; break; }
+  }
+  if (!baseSha) return { code: null };
+  const seen = new Set();
+  for (const ref of refs) {
+    const key = `${ref.rel}:${ref.line}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!ref.rel || ref.rel.startsWith('../') || ref.rel === '..') {
+      return { code: 'ERR_INVALID_BASELINE_FACTS', message: `baseline-facts.md cites out-of-repo path "${ref.rel}"` };
+    }
+    const exists = runGit(repoRoot, ['cat-file', '-e', `${baseSha}:${ref.rel}`]);
+    if (exists.status !== 0) {
+      return { code: 'ERR_INVALID_BASELINE_FACTS', message: `baseline-facts.md cites "${ref.rel}:${ref.line}" which does not exist at base ${baseSha.slice(0, 12)} (new files belong in tasks.md Write scope, not baseline facts)` };
+    }
+    const show = runGit(repoRoot, ['show', `${baseSha}:${ref.rel}`]);
+    const lineCount = show.status === 0 ? show.stdout.split('\n').length : 0;
+    if (ref.line < 1 || (lineCount > 0 && ref.line > lineCount)) {
+      return { code: 'ERR_INVALID_BASELINE_FACTS', message: `baseline-facts.md cites invalid line ${ref.rel}:${ref.line} (file has ${lineCount} lines at base)` };
+    }
+  }
+  return { code: null };
 }
 
-export function checkContractStructure({ dir, repoRoot = null, binding = null, requireFilledFacts = false, checkImmutableOverlap = false, requireExplicitFileScopes = true } = {}) {
+export function checkContractStructure({ dir, repoRoot = null, binding = null, requireFilledFacts = false, checkImmutableOverlap = false, requireExplicitFileScopes = true, base = null } = {}) {
   const errors = [];
   const advisories = [];
   const absDir = dir ? path.resolve(dir) : '';
@@ -541,8 +596,9 @@ export function checkContractStructure({ dir, repoRoot = null, binding = null, r
   if (undeclared.length) errors.push({ code: 'SCEN_UNDECLARED_IN_SPECS', scenarios: undeclared, message: `Task SCEN ids not declared in specs/: ${undeclared.join(', ')}` });
 
   // Tier 1: absolute hard-fail anti-patterns
-  if (requireFilledFacts && hasEmptyVerifiedCodeFacts(absDir)) {
-    errors.push({ code: 'ERR_EMPTY_BASELINE_FACTS', scenarios: [], message: 'baseline-facts.md "## Verified Code Facts" is empty; fill verified path:line facts before freezing contract' });
+  if (requireFilledFacts) {
+    const bf = validateBaselineFacts(absDir, root, base);
+    if (bf.code) errors.push({ code: bf.code, scenarios: [], message: bf.message });
   }
   const allSrcFiles = new Set();
   for (const t of tasks) {
@@ -581,11 +637,11 @@ export function checkContractStructure({ dir, repoRoot = null, binding = null, r
   // Tier 3: change-level total size (strong advisory + telemetry)
   const activeTasks = tasks.filter((t) => !t.deferred);
   if (activeTasks.length >= 2 && tasksRaw && !/^##\s+Design Seams\b/im.test(tasksRaw)) {
-    advisories.push(`ADVISORY_MISSING_DESIGN_SEAMS: tasks.md has ${activeTasks.length} active tasks without a "## Design Seams" section; lock reused owners and shared interfaces before coding`);
+    errors.push({ code: 'ERR_MISSING_DESIGN_SEAMS', scenarios: [], message: `tasks.md has ${activeTasks.length} active tasks without a "## Design Seams" section; lock reused owners and shared interfaces before coding` });
   }
   for (const t of activeTasks) {
     if (/\b(?:web\s*ui|browser|e2e)\b/i.test(t.entry || '') && !String(t.acceptance || '').trim()) {
-      advisories.push(`ADVISORY_MISSING_UI_ACCEPTANCE: task ${t.id} declares UI Entry ("${t.entry}") without an "Acceptance:" real-verification line`);
+      errors.push({ code: 'ERR_MISSING_UI_ACCEPTANCE', scenarios: t.scenarios, message: `task ${t.id} declares UI Entry ("${t.entry}") without an "Acceptance:" real-verification line` });
     }
   }
   if (activeTasks.length > CHANGE_MAX_TASKS || allSrcFiles.size > CHANGE_MAX_SRC_FILES) {
@@ -888,6 +944,27 @@ export function markTaskCompleted({ dir, task, sha = null } = {}) {
   return { ok: true, changed: true, task: wanted, ...(sha ? { sha } : {}) };
 }
 
+export function collectSpecAcceptanceWaivers(dir) {
+  const waived = new Set();
+  if (!dir || !fs.existsSync(dir)) return waived;
+  for (const file of walkMarkdown(path.join(dir, 'specs'))) {
+    let currentScens = [];
+    for (const line of visibleLines(fs.readFileSync(file, 'utf8'))) {
+      if (/^#{2,5}\s/.test(line.trim())) {
+        const ids = matchScens(line).map((s) => s.toUpperCase());
+        if (/^####\s+Scenario\b/i.test(line.trim())) currentScens = ids;
+        else if (/^#{2,3}\s/.test(line.trim())) currentScens = [];
+      }
+      const m = line.match(/Acceptance\s+waiver\*{0,2}\s*:\s*(.+)$/i);
+      if (m && currentScens.length) {
+        const reason = m[1].replace(/^[*:\s]+|\*+$/g, '').trim();
+        if (reason.length >= 10) for (const id of currentScens) waived.add(id);
+      }
+    }
+  }
+  return waived;
+}
+
 export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir = null, binding = null } = {}) {
   if (!dir || !fs.existsSync(dir)) {
     return { ok: true, skipped: true, reason: 'no-change', uncheckedTasks: [], untracedScenarios: [], declaredScenarios: [], tracedScenarios: [], missingImmutableTests: [], specHashValid: true, advisories: [] };
@@ -931,30 +1008,39 @@ export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir
   }
   const traced = new Set(scanScenarios(traceText.join('\n')));
   const evidenceScenarios = [];
-  let hasUiEvidenceOrWaiver = false;
   const evidenceFile = path.join(dir, 'evidence.json');
-  const strictTdd = effectiveBinding?.mode === 'openspec' && effectiveBinding.change === changeName && effectiveBinding.strictTdd === true;
-  if (!strictTdd && fs.existsSync(evidenceFile)) {
+  const declaredSet = new Set(declaredScenarios);
+  const cwdReal = (() => { try { return fs.realpathSync(cwd); } catch { return path.resolve(cwd); } })();
+  if (fs.existsSync(evidenceFile)) {
     try {
       const ev = JSON.parse(fs.readFileSync(evidenceFile, 'utf8'));
-      const waiver = typeof ev?.waiver === 'string' ? ev.waiver.trim() : '';
-      if (waiver.length >= 10) hasUiEvidenceOrWaiver = true;
       const map = ev?.scenarios && typeof ev.scenarios === 'object' ? ev.scenarios : {};
       for (const [rawId, entry] of Object.entries(map)) {
         const id = String(rawId || '').trim().toUpperCase();
-        if (!id || !entry || typeof entry !== 'object') continue;
+        if (!id || !declaredSet.has(id) || !entry || typeof entry !== 'object') continue;
         if (String(entry.status || '').toUpperCase() !== 'PASS') continue;
-        const hasCmd = typeof entry.command === 'string' && entry.command.trim().length > 0;
-        const hasArtifact = typeof entry.artifact === 'string' && entry.artifact.trim().length > 0 && fs.existsSync(path.resolve(cwd, entry.artifact.trim()));
-        if (hasCmd || hasArtifact) {
-          traced.add(id);
-          evidenceScenarios.push(id);
-          hasUiEvidenceOrWaiver = true;
-        }
+        if (typeof entry.artifact !== 'string' || !entry.artifact.trim()) continue;
+        const artAbs = path.resolve(cwd, entry.artifact.trim());
+        const relArt = path.relative(cwd, artAbs).split(path.sep).join('/');
+        if (!relArt || relArt.startsWith('..') || path.isAbsolute(relArt) || relArt === 'openspec' || relArt.startsWith('openspec/')) continue;
+        try {
+          const realArt = fs.realpathSync(artAbs);
+          const relReal = path.relative(cwdReal, realArt).split(path.sep).join('/');
+          if (!relReal || relReal.startsWith('..') || relReal === 'openspec' || relReal.startsWith('openspec/')) continue;
+          const st = fs.statSync(realArt);
+          if (st.isFile() && st.size > 0 && !evidenceScenarios.includes(id)) evidenceScenarios.push(id);
+        } catch {}
       }
     } catch {}
   }
-  const missingUiAcceptance = !strictTdd && uiTasks.length > 0 && !hasUiEvidenceOrWaiver;
+  const specWaivers = collectSpecAcceptanceWaivers(dir);
+  const uiAcceptancePool = new Set([...evidenceScenarios, ...specWaivers]);
+  const uncoveredUiTasks = uiTasks.filter((t) => {
+    const ids = Array.isArray(t.scenarios) ? t.scenarios.map((s) => s.toUpperCase()) : [];
+    if (ids.length > 0) return !ids.every((id) => uiAcceptancePool.has(id));
+    return uiAcceptancePool.size === 0;
+  });
+  const missingUiAcceptance = uncoveredUiTasks.length > 0;
   const untracedScenarios = declaredScenarios.filter((id) => !traced.has(id));
   const integrity = checkSpecIntegrity({ dir, binding: effectiveBinding, changeName });
   const specHashValid = integrity.ok;
@@ -967,7 +1053,7 @@ export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir
   if (uncheckedTasks.length) errors.push(`unchecked non-deferred task(s): ${uncheckedTasks.join(', ')}`);
   if (untracedScenarios.length) errors.push(`untraced SCEN ID(s): ${untracedScenarios.join(', ')}`);
   if (missingImmutableTests.length) errors.push(`missing immutable test file(s): ${missingImmutableTests.join(', ')}`);
-  if (missingUiAcceptance) errors.push(`UI entry task(s) (${uiTasks.map((t) => t.id).join(', ')}) require evidence.json with a PASS scenario (command/artifact) or explicit waiver (>=10 chars)`);
+  if (missingUiAcceptance) errors.push(`UI entry task(s) (${uncoveredUiTasks.map((t) => t.id).join(', ')}) require non-empty artifact evidence in evidence.json (inside repo outside openspec/) or a spec-locked "Acceptance waiver:" line in specs/`);
   const ok = errors.length === 0;
   return {
     ok,
@@ -976,8 +1062,8 @@ export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir
     untracedScenarios,
     declaredScenarios,
     tracedScenarios: [...traced].sort(),
-    ...(evidenceScenarios.length ? { evidenceScenarios: [...new Set(evidenceScenarios)].sort() } : {}),
-    ...(missingUiAcceptance ? { missingUiAcceptance: true, uiTasks: uiTasks.map((t) => t.id) } : {}),
+    ...(evidenceScenarios.length ? { evidenceScenarios: [...evidenceScenarios].sort() } : {}),
+    ...(missingUiAcceptance ? { missingUiAcceptance: true, uiTasks: uncoveredUiTasks.map((t) => t.id) } : {}),
     missingImmutableTests,
     specHashValid,
     advisories: [],
