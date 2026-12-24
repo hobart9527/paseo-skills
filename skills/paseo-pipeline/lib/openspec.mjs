@@ -33,6 +33,7 @@ export function readChangeBinding(gitDir) {
       const immutableTests = normalizePathList(parsed.immutableTests);
       const strictTdd = parsed.strictTdd === true;
       const adoptedMidflight = parsed.adoptedMidflight === true;
+      const pendingSpec = parsed.pendingSpec === true;
       const adoptedReason = typeof parsed.adoptedReason === 'string' && parsed.adoptedReason.trim() ? parsed.adoptedReason.trim() : null;
       const amendmentCount = Number.isInteger(parsed.amendmentCount) && parsed.amendmentCount > 0 ? parsed.amendmentCount : 0;
       return {
@@ -42,6 +43,7 @@ export function readChangeBinding(gitDir) {
         ...(specHashScope ? { specHashScope } : {}),
         immutableTests,
         ...(strictTdd ? { strictTdd: true } : {}),
+        ...(pendingSpec ? { pendingSpec: true } : {}),
         ...(adoptedMidflight ? { adoptedMidflight: true } : {}),
         ...(adoptedReason ? { adoptedReason } : {}),
         ...(amendmentCount ? { amendmentCount } : {}),
@@ -64,6 +66,7 @@ export function writeChangeBinding(gitDir, binding) {
     const specHash = typeof binding?.specHash === 'string' && binding.specHash.trim() ? binding.specHash.trim() : null;
     const specHashScope = binding?.specHashScope === 'specs+tasks' || binding?.specHashScope === 'specs' ? binding.specHashScope : null;
     const strictTdd = binding?.strictTdd === true;
+    const pendingSpec = binding?.pendingSpec === true;
     const adoptedMidflight = binding?.adoptedMidflight === true;
     const adoptedReason = typeof binding?.adoptedReason === 'string' && binding.adoptedReason.trim() ? binding.adoptedReason.trim() : null;
     const amendmentCount = Number.isInteger(binding?.amendmentCount) && binding.amendmentCount > 0 ? binding.amendmentCount : 0;
@@ -74,6 +77,7 @@ export function writeChangeBinding(gitDir, binding) {
       ...(specHashScope ? { specHashScope } : {}),
       immutableTests: normalizePathList(binding?.immutableTests),
       ...(strictTdd ? { strictTdd: true } : {}),
+      ...(pendingSpec ? { pendingSpec: true } : {}),
       ...(adoptedMidflight ? { adoptedMidflight: true } : {}),
       ...(adoptedReason ? { adoptedReason } : {}),
       ...(amendmentCount ? { amendmentCount } : {}),
@@ -415,7 +419,7 @@ export function parseTier2Tasks(text) {
       cur = {
         id: idMatch ? idMatch[1].toUpperCase() : `TASK-${tasks.length + 1}`,
         title: body, checked: m[1].toLowerCase() === 'x', line: i,
-        dependsOn: null, writeScope: [], entry: '', verifyWith: '', scenarios: [], deferred: false, scopeReason: '', text: [line],
+        dependsOn: null, writeScope: [], entry: '', verifyWith: '', acceptance: '', scenarios: [], deferred: false, scopeReason: '', text: [line],
       };
       continue;
     }
@@ -430,6 +434,7 @@ export function parseTier2Tasks(text) {
       else if (key === 'write scope') cur.writeScope = val.split(',').map((s) => normalizeRelPath(s)).filter(Boolean);
       else if (key === 'entry') cur.entry = val;
       else if (key === 'verify with') cur.verifyWith = val;
+      else if (key === 'acceptance') cur.acceptance = val;
       else if (key === 'scenarios') cur.scenarios.push(...matchScens(val));
       else if (key === 'deferred') cur.deferred = Boolean(val) && !/^(?:no|false|none)$/i.test(val);
       else if (key === 'scope-reason' || key === 'scope reason') cur.scopeReason = val;
@@ -515,8 +520,12 @@ export function checkContractStructure({ dir, repoRoot = null, binding = null, r
   if (duplicates.length) errors.push({ code: 'DUPLICATE_SCEN_ID', scenarios: duplicates, message: `Duplicate SCEN IDs in specs/: ${duplicates.join(', ')}` });
   const tasksPath = path.join(absDir, 'tasks.md');
   let tasks = [];
+  let tasksRaw = '';
   if (!fs.existsSync(tasksPath)) errors.push({ code: 'MISSING_TASKS', scenarios: [], message: `missing tasks.md in OpenSpec change ${changeName}` });
-  else tasks = parseTier2Tasks(fs.readFileSync(tasksPath, 'utf8'));
+  else {
+    tasksRaw = fs.readFileSync(tasksPath, 'utf8');
+    tasks = parseTier2Tasks(tasksRaw);
+  }
   const claimedSet = new Set(tasks.flatMap((t) => t.scenarios));
   const unclaimed = declared.filter((id) => !claimedSet.has(id));
   if (unclaimed.length) errors.push({ code: 'SCEN_UNCLAIMED_IN_TASKS', scenarios: unclaimed, message: `Spec SCEN ids unclaimed in tasks.md: ${unclaimed.join(', ')}` });
@@ -563,6 +572,14 @@ export function checkContractStructure({ dir, repoRoot = null, binding = null, r
   }
   // Tier 3: change-level total size (strong advisory + telemetry)
   const activeTasks = tasks.filter((t) => !t.deferred);
+  if (activeTasks.length >= 2 && tasksRaw && !/^##\s+Design Seams\b/im.test(tasksRaw)) {
+    advisories.push(`ADVISORY_MISSING_DESIGN_SEAMS: tasks.md has ${activeTasks.length} active tasks without a "## Design Seams" section; lock reused owners and shared interfaces before coding`);
+  }
+  for (const t of activeTasks) {
+    if (/\b(?:web\s*ui|browser|e2e)\b/i.test(t.entry || '') && !String(t.acceptance || '').trim()) {
+      advisories.push(`ADVISORY_MISSING_UI_ACCEPTANCE: task ${t.id} declares UI Entry ("${t.entry}") without an "Acceptance:" real-verification line`);
+    }
+  }
   if (activeTasks.length > CHANGE_MAX_TASKS || allSrcFiles.size > CHANGE_MAX_SRC_FILES) {
     advisories.push(`ADVISORY_CHANGE_OVERSIZED: change ${changeName} has ${activeTasks.length} tasks (target <=${CHANGE_MAX_TASKS}) and ${allSrcFiles.size} source files (target <=${CHANGE_MAX_SRC_FILES}); consider splitting into smaller changes`);
     emitTelemetry({ event: 'contract_change_oversized', verdict: 'advisory', ok: true, cwd: root, change: changeName, tasks: activeTasks.length, sourceFiles: allSrcFiles.size });
@@ -869,10 +886,27 @@ export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir
   }
   const changeName = path.basename(dir);
   const effectiveBinding = binding || readChangeBinding(gitDirOf(cwd));
+  if (effectiveBinding?.mode === 'openspec' && effectiveBinding.pendingSpec === true) {
+    return {
+      ok: false,
+      skipped: false,
+      code: 48,
+      reasonCode: 'SPEC_PENDING',
+      uncheckedTasks: [],
+      untracedScenarios: [],
+      declaredScenarios: [],
+      tracedScenarios: [],
+      missingImmutableTests: [],
+      specHashValid: false,
+      advisories: [],
+      error: `SPEC_PENDING: OpenSpec change ${effectiveBinding.change || changeName} was started as size="spec" but bind-change has not completed yet. Finish baseline-facts.md/specs/tasks and run \`pipeline-run.mjs bind-change ${effectiveBinding.change || changeName}\` before closure.`,
+    };
+  }
   const declaredScenarios = [...new Set(walkMarkdown(path.join(dir, 'specs')).flatMap((f) => scanScenarios(fs.readFileSync(f, 'utf8'))))].sort();
   const tasksPath = path.join(dir, 'tasks.md');
   const tasks = fs.existsSync(tasksPath) ? parseTier2Tasks(fs.readFileSync(tasksPath, 'utf8')) : [];
   const uncheckedTasks = tasks.filter((t) => !t.checked && !t.deferred).map((t) => t.id);
+  const uiTasks = tasks.filter((t) => !t.deferred && /\b(?:web\s*ui|browser|e2e)\b/i.test(t.entry || ''));
   const refHead = head || 'HEAD';
   let changed = [];
   const diff = runGit(cwd, ['diff', '--no-renames', '--name-only', '-z', `${base}...${refHead}`]);
@@ -889,11 +923,14 @@ export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir
   }
   const traced = new Set(scanScenarios(traceText.join('\n')));
   const evidenceScenarios = [];
+  let hasUiEvidenceOrWaiver = false;
   const evidenceFile = path.join(dir, 'evidence.json');
   const strictTdd = effectiveBinding?.mode === 'openspec' && effectiveBinding.change === changeName && effectiveBinding.strictTdd === true;
   if (!strictTdd && fs.existsSync(evidenceFile)) {
     try {
       const ev = JSON.parse(fs.readFileSync(evidenceFile, 'utf8'));
+      const waiver = typeof ev?.waiver === 'string' ? ev.waiver.trim() : '';
+      if (waiver.length >= 10) hasUiEvidenceOrWaiver = true;
       const map = ev?.scenarios && typeof ev.scenarios === 'object' ? ev.scenarios : {};
       for (const [rawId, entry] of Object.entries(map)) {
         const id = String(rawId || '').trim().toUpperCase();
@@ -904,10 +941,12 @@ export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir
         if (hasCmd || hasArtifact) {
           traced.add(id);
           evidenceScenarios.push(id);
+          hasUiEvidenceOrWaiver = true;
         }
       }
     } catch {}
   }
+  const missingUiAcceptance = !strictTdd && uiTasks.length > 0 && !hasUiEvidenceOrWaiver;
   const untracedScenarios = declaredScenarios.filter((id) => !traced.has(id));
   const integrity = checkSpecIntegrity({ dir, binding: effectiveBinding, changeName });
   const specHashValid = integrity.ok;
@@ -920,6 +959,7 @@ export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir
   if (uncheckedTasks.length) errors.push(`unchecked non-deferred task(s): ${uncheckedTasks.join(', ')}`);
   if (untracedScenarios.length) errors.push(`untraced SCEN ID(s): ${untracedScenarios.join(', ')}`);
   if (missingImmutableTests.length) errors.push(`missing immutable test file(s): ${missingImmutableTests.join(', ')}`);
+  if (missingUiAcceptance) errors.push(`UI entry task(s) (${uiTasks.map((t) => t.id).join(', ')}) require evidence.json with a PASS scenario (command/artifact) or explicit waiver (>=10 chars)`);
   const ok = errors.length === 0;
   return {
     ok,
@@ -929,6 +969,7 @@ export function checkSpecClosure({ cwd = process.cwd(), base, head = 'HEAD', dir
     declaredScenarios,
     tracedScenarios: [...traced].sort(),
     ...(evidenceScenarios.length ? { evidenceScenarios: [...new Set(evidenceScenarios)].sort() } : {}),
+    ...(missingUiAcceptance ? { missingUiAcceptance: true, uiTasks: uiTasks.map((t) => t.id) } : {}),
     missingImmutableTests,
     specHashValid,
     advisories: [],

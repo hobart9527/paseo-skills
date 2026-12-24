@@ -327,12 +327,22 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           ["prepare-author", `openspec/changes/${changeName}`, "--repo", realWt, "--schema", "paseo-tier2", "--scaffold", "--json"],
           { cwd: realWt, timeout: 60_000, signal },
         );
+        const realWtInfo = inspectWorktreeFast(realWt);
+        const existingBound = realWtInfo?.gitDir ? readBoundChange(realWtInfo.gitDir) : null;
+        if (!existingBound) {
+          await runPipelineJson(["bind-change", changeName, "--pending", "--cwd", realWt, "--json"], {
+            cwd: realWt,
+            timeout: 30_000,
+            signal,
+          });
+        }
         contractInfo = {
           mode: "openspec",
           change: changeName,
+          pendingSpec: !existingBound,
           ok: prepRes.status === 0,
           baselineFactsPath: prepRes.data?.baselineFactsPath ?? null,
-          nextStep: `Fill ## Verified Code Facts in openspec/changes/${changeName}/baseline-facts.md, edit specs/tasks if needed, then run \`pipeline-run.mjs bind-change ${changeName} --cwd ${JSON.stringify(realWt)}\`.`,
+          nextStep: `Fill ## Verified Code Facts in openspec/changes/${changeName}/baseline-facts.md, edit specs/tasks if needed, then run \`pipeline-run.mjs bind-change ${changeName} --cwd ${JSON.stringify(realWt)}\`. Non-openspec edits are locked until bind-change passes.`,
         };
       }
 

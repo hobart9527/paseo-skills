@@ -1,12 +1,16 @@
 # Tier 2 Tasks
 
+## Design Seams
+- **Reused owners:** `<existing modules/components/types reused instead of duplicated>`
+- **Shared interface / seam:** `<frozen contract/type/API/props boundary between Phases>`
+- **Out of scope:** `<explicit non-goals to prevent scope creep>`
+
 <!--
-  ADR-0019 cohesive slicing rules (1 Change = 1 feat/* worktree):
-  - Change level: one vertical user-visible loop (target <=5 tasks, <=15 source files; split larger efforts into sequential Changes).
+  ADR-0019 / ADR-0020 cohesive slicing rules (1 Intent = 1 feat/* worktree):
+  - Keep all Phases of one user intent on one feat/* worktree; stop once at the end to confirm merge + push.
   - Task level: explicit file paths only (no directories), cohesive vertical behavior (never split by horizontal layer or review-fix).
-  - No pseudo closure or openspec/-only tasks (run `tier2-verify <base> --closure` instead).
-  - Only when opting into `--strict-tdd`: keep `ceshi` acceptance test files (e.g. `*.acceptance.test.*`) disjoint from implementer Write scopes.
-  - Fill `baseline-facts.md` `## Verified Code Facts` before running `bind-change`.
+  - Distinguish automated `Verify with:` from real-entry `Acceptance:` (UI tasks require `evidence.json` or explicit waiver at closure).
+  - Fill `baseline-facts.md` `## Verified Code Facts` (pre-edit facts only) before running `bind-change` (non-openspec/ edits are locked while `pendingSpec: true`).
 -->
 
 ## 1. <Phase 1：共享契约 / 核心链路>
@@ -16,6 +20,7 @@
   - Write scope: path/to/file.mjs, path/to/file.test.mjs
   - Entry: CLI `node path/to/file.mjs`
   - Verify with: node --test path/to/file.test.mjs
+  - Acceptance: <real CLI/browser E2E acceptance check matching SCEN-CAP-01>
   - Scenarios: SCEN-CAP-01
 
 ## 2. <Phase 2：复用接入 / 端到端闭环（可选）>

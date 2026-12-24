@@ -7,7 +7,7 @@ artifacts:
     description: Detailed observable specifications for the change
     template: spec.md
     instruction: |
-      Specify observable behavior, inputs, outputs, errors, external constraints and testable scenarios; avoid implementation details. Executable `Verify with:` commands belong in `tasks.md` (single source of truth; legacy `- **Verify:**` lines remain supported).
+      Specify observable behavior, inputs, outputs, errors, external constraints and testable black-box scenarios; avoid restating newly created internal component/file names as the sole THEN oracle. Executable `Verify with:` and `Acceptance:` lines belong in `tasks.md`.
       Before naming a new capability, inspect existing capabilities in `openspec/specs/` (via `baseline-facts.md`, `openspec list --specs`, or `openspec show "<id>" --type spec --json --no-scenarios`). Never duplicate an existing capability name under `specs/`: evolve it in place with `MODIFIED` and `REMOVED` delta headings (or `RENAMED Requirements`), and use `## Purpose` (50+ characters) + `## ADDED Requirements` only for genuinely new capabilities.
       Every requirement uses `### Requirement: <name>` with SHALL/MUST language and at least one `#### Scenario: SCEN-<CAP>-NN <title>` in WHEN/THEN form.
       Declare each SCEN id once and keep ids collision-free across `openspec/specs/` and active `openspec/changes/` (baseline reuse belongs under MODIFIED/REMOVED). Cite supporting baseline facts as `path:line` beside the rule.

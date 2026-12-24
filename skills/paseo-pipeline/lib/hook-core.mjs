@@ -330,8 +330,16 @@ export function evaluateWriteBoundary({
     if (gitDir) {
       const binding = readJsonObject(path.join(gitDir, 'paseo-change-binding.json'));
       const normRel = normalizeRelPath(rel);
+      const isSpecOrHandoff = !normRel || normRel === 'openspec' || normRel.startsWith('openspec/') || normRel === 'handoff-progress.md';
+      // SDD contract-before-code lock: size="spec" changes lock non-openspec/ edits until bind-change completes.
+      if (binding?.mode === 'openspec' && binding?.pendingSpec === true && !isSpecOrHandoff) {
+        return {
+          reasonCode: 'pending_spec_contract',
+          reason: `${prefix} Contract-before-code lock: OpenSpec change "${binding.change || 'openspec'}" is still pending binding. Fill baseline-facts.md, specs/, and tasks.md, then run \`pipeline-run.mjs bind-change ${binding.change || '<name>'}\` before editing ${normRel}.`,
+        };
+      }
       // ADR-0019: Direct-worktree edits are allowed by default; only strictTdd bindings lock the orchestrator out of code/tests.
-      if (binding?.mode === 'openspec' && binding?.strictTdd === true && normRel && normRel !== 'openspec' && !normRel.startsWith('openspec/') && normRel !== 'handoff-progress.md') {
+      if (binding?.mode === 'openspec' && binding?.strictTdd === true && !isSpecOrHandoff) {
         return {
           reasonCode: 'orchestrator_direct_code_edit',
           reason: `${prefix} Orchestrator cannot directly edit non-spec path (${normRel}) on strict-tdd Tier 2-Spec feature worktree (${binding.change || 'openspec'}). Dispatch a slice via slice_dispatch (\`ceshi\` for tests, \`gongbu\`/\`gaogong\`/\`jiangzuo\` for implementation).`,

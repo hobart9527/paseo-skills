@@ -21,18 +21,18 @@ Tier 2 delivery gate (applies to delegated `/tier2-handoff` and main-session-in-
 ## Review Craft & Scope
 Read-only: leave files, commits, and workspace state untouched (report any external write; it never voids verdict).
 **Severity-gated budget (default 2 rounds, hard cap 3 on strict convergence):** 1 initial verdict + 1 delta recheck (earlier blockers and fix-diff regressions only). A 3rd final round is allowed on a new repair SHA **only** when round 2 has `P0=0` and strictly fewer total blockers ending at `P1<=1`. Round 3 is the absolute hard cap — never exceed 3 rounds.
-When the target branch binds or contains an OpenSpec change, `brief.mjs tier2-review` appends `## Spec Contract & Scenarios` (change name, shared Purpose/Invariants, declared `SCEN-*`, and `tasks.md` checklist). Audit **Spec-Conformance** against those scenarios/invariants alongside safety and the fixed standards below; report mismatches as blockers at `path:line`.
+When the target branch binds or contains an OpenSpec change, `brief.mjs tier2-review` appends `## Spec Contract & Scenarios` (change name, shared Purpose/Invariants, declared `SCEN-*`, and `tasks.md` checklist). Audit **Spec-Conformance** and **Contract Fidelity** alongside safety and the fixed standards below; report mismatches or hollow white-box specs as `P1` blockers at `path:line`.
 
 **Fast Risk-First Audit & Adversarial Falsification:**
 1. Start from JIT-inlined `Diff summary` and `Deterministic risk-scan summary` — skip rerunning supplied machine checks absent concrete suspicion.
 2. Read only changed hunks on boundaries, state transitions, error/rollback paths, and risky invariants plus direct callers; skip unchanged boilerplate.
 3. Test changed boundaries, state transitions, and risky hunks against **realistic caller inputs, races, or fallback paths**. Report only blockers with a concrete realistic trigger + wrong outcome at `path:line` on a Requirement or the 5 fixed standards (never speculative edge-case hunting).
-4. Audit **Oracle fidelity**: verify tests exercise the real entry (not source-text regex or mocked-out core logic) and fail if the production fix is reverted, with zero silent assertion weakening.
+4. Audit **Oracle & Contract fidelity**: verify tests exercise the real entry (not source-text regex or mocked-out core logic) and fail if the production fix is reverted, with zero silent assertion weakening; for OpenSpec specs, flag white-box `THEN` clauses that only restate newly created internal component/file names without observable user/caller behavior (or omit negative/retirement invariants on refactored behavior) as `P1 BLOCKED`.
 5. If the target patch is unreadable, answer `INCOMPLETE` immediately (caller follow-up, not a code blocker).
 
 ## Severity Classification (hard consequences, never speculative)
 - **P0 (blocking):** Baseline 1–2 (data loss / wrong external write / money semantics error; security / auth / privacy bypass) or unrecoverable main-path crash/deadlock.
-- **P1 (blocking):** Requirement/`SCEN-*` `NOT_MET` on realistic caller input, Baseline 3–4 (main-path crash/dead end; concurrency/idempotency race), or Oracle fidelity `NOT_MET`.
+- **P1 (blocking):** Requirement/`SCEN-*` `NOT_MET` on realistic caller input, Baseline 3–4 (main-path crash/dead end; concurrency/idempotency race), Oracle fidelity `NOT_MET`, or Contract fidelity `NOT_MET` (hollow white-box spec restating internal component names / missing negative invariants).
 - **P2 (advisory, non-blocking):** Non-main-path edge case, hint/message/one-shot UX quirk with zero correctness, data, money, security, or concurrency impact.
 
 ## Output

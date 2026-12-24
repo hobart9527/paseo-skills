@@ -10,7 +10,7 @@ const USAGE = {
   'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none "<reason>"] [--allow-preexisting-baseline-fail "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
   'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--no-archive] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
   'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--auto-review] [--no-archive] [--cleanup] [--closure] [--contract-none "<reason>"] [--allow-preexisting-baseline-fail "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
-  'bind-change': 'bind-change [<name> [--strict-tdd] [--adopt-existing --reason "<text>"]|--none "<reason>"|--clear] [--cwd <dir>] [--json]',
+  'bind-change': 'bind-change [<name> [--pending] [--strict-tdd] [--adopt-existing --reason "<text>"]|--none "<reason>"|--clear] [--cwd <dir>] [--json]',
   'amend-change': 'amend-change --reason "<text>" [--change <name>] [--cwd <dir>] [--json]',
   'quick-fix': 'quick-fix <slug> [--into-branch <feat>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]',
   'contract-check': 'contract-check [--change <name>] [--cwd <dir>] [--json]',
@@ -66,7 +66,7 @@ async function dispatch() {
     return h.attempted && !h.ok ? 1 : 0;
   }
   if (command === 'bind-change') {
-    const parsed = parseOrFail({ none: 'value', clear: 'boolean', 'strict-tdd': 'boolean', 'adopt-existing': 'boolean', reason: 'value', cwd: 'value', json: 'boolean' }, rest);
+    const parsed = parseOrFail({ none: 'value', clear: 'boolean', pending: 'boolean', 'strict-tdd': 'boolean', 'adopt-existing': 'boolean', reason: 'value', cwd: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length > 1) fail(`Usage: pipeline-run.mjs ${USAGE['bind-change']}`);
     const targetCwd = path.resolve(parsed.options.cwd || process.cwd());
     const g = await git();
@@ -100,12 +100,39 @@ async function dispatch() {
       out = { ok: true, mode: 'none', reason, bindingPath, reminder, ...(liteHighRisk ? { liteHighRisk: true } : {}), binding: os.readChangeBinding(gitDir) };
     } else {
       const rootDir = g.repoTopLevel(targetCwd) || targetCwd;
+      const existingBinding = os.readChangeBinding(gitDir);
+      if (parsed.options.pending) {
+        if (!name) fail('bind-change --pending requires <change-name>', 2);
+        const bindingPath = os.writeChangeBinding(gitDir, {
+          mode: 'openspec',
+          change: name,
+          pendingSpec: true,
+          immutableTests: [],
+        });
+        if (!bindingPath) fail('failed to write pending change binding', 1);
+        g.ensureManagedGitHooks(targetCwd);
+        out = { ok: true, mode: 'openspec', change: name, pendingSpec: true, bindingPath, binding: os.readChangeBinding(gitDir) };
+        emitOut(parsed.options.json, out, () => console.log(`[bind-change] pendingSpec: ${out.change} (${out.bindingPath})`));
+        return 0;
+      }
       const found = os.findOpenSpecChange({ cwd: targetCwd, root: rootDir, change: name });
       if (found?.error) fail(found.error, 2);
       const adoptExisting = Boolean(parsed.options['adopt-existing']);
       const adoptReason = String(parsed.options.reason || '').replace(/\s+/g, ' ').trim();
       if (adoptExisting && adoptReason.length < 10) {
         fail('bind-change --adopt-existing requires --reason "<text>" (>=10 chars) explaining why spec is adopted mid-flight', 2);
+      }
+      if (adoptExisting && existingBinding?.pendingSpec === true && String(process.env.PIPELINE_ALLOW_ADOPT_EXISTING || '').trim() !== '1') {
+        const errOut = {
+          ok: false,
+          code: 48,
+          stage: 'openspec',
+          reasonCode: 'SPEC_PENDING_NO_ADOPT',
+          change: found.name,
+          error: `SPEC_PENDING_NO_ADOPT: ${found.name} was started with size="spec" (pendingSpec=true). Refusing --adopt-existing to prevent contract-after-code bypass; revert premature edits or set PIPELINE_ALLOW_ADOPT_EXISTING=1 only with explicit human approval.`,
+        };
+        emitOut(parsed.options.json, errOut, () => console.error(`[bind-change] FAIL (${errOut.reasonCode}): ${errOut.error}`));
+        return 48;
       }
       const currentBranch = g.runGit(targetCwd, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
       const defBranch = g.defaultBranchOf(rootDir) || 'main';

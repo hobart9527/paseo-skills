@@ -29,7 +29,7 @@ user-invocable: true
 
 | Subcommand / Tool | Purpose |
 |---|---|
-| `bind-change [<name> [--strict-tdd] [--adopt-existing --reason "<text>"] \| --none "<reason>" \| --clear]` | Bind a `feat/*` worktree to an OpenSpec change (default WHAT-only `specs/` hash; `--strict-tdd` freezes `specs+tasks` and enables ADR-0018 `ceshi` Red-first & edit lock; `--adopt-existing` honestly adopts an in-flight spec for reverse review) |
+| `bind-change [<name> [--pending] [--strict-tdd] [--adopt-existing --reason "<text>"] \| --none "<reason>" \| --clear]` | Bind a `feat/*` worktree to an OpenSpec change (`--pending` locks non-`openspec/` edits until spec passes validation; default WHAT-only `specs/` hash; `--strict-tdd` freezes `specs+tasks` and enables ADR-0018 `ceshi` Red-first & edit lock; `--adopt-existing` is blocked while `pendingSpec` is active unless `PIPELINE_ALLOW_ADOPT_EXISTING=1`) |
 | `amend-change --reason "<text>" [--change <name>]` | Validate strict + R0 contract, append `## Amendments` in `proposal.md` (audited by `anchasi` at outer gate), refresh `specHash`, warn >2, emit `spec_amended` |
 | `quick-fix <slug> [--into-branch <feat>]` | Quadrant 3 fast-path: create a linked `fix/<slug>` worktree off `<default>` auto-bound `mode: none` with back-flow instructions |
 | `contract-check` | `<500ms` static R0 contract check (hard-fails dir scopes on strict/parallel contracts, pseudo closure tasks, empty `baseline-facts`, `immutableTests` overlap, duplicate/unclaimed/undeclared `SCEN-*`; advises on `>5` files, monolith bundles, and oversized changes) |

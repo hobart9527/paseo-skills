@@ -14,10 +14,12 @@ The system SHALL <!-- requirement text -->
 
 #### Scenario: SCEN-<CAP>-01 <!-- optional description -->
 <!-- 格式 SCEN-<能力缩写>-<两位序号>，全 change 内唯一且不与未归档 change 冲突。
-     Give concrete business inputs -> expected outputs / failure rollback (avoid vague adjectives).
-     Executable Verify lives in tasks.md (`Verify with:` + `Entry:`). -->
+     Black-box observable contract ONLY: give concrete user/caller inputs -> observable outcomes / error / rollback.
+     Do NOT use newly created internal component or file names as the sole THEN oracle.
+     Include negative / retirement invariants (what legacy path is removed or what must NOT break). -->
 - **WHEN** <!-- condition -->
-- **THEN** <!-- expected outcome -->
+- **THEN** <!-- observable user/caller outcome -->
+- **AND** <!-- negative / retirement invariant (e.g., forbidden fallback or preserved read-only rule) -->
 
 #### Scenario: SCEN-<CAP>-02 <!-- optional description -->
 - **WHEN** <!-- condition -->
