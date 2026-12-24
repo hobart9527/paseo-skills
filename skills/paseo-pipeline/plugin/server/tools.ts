@@ -294,6 +294,15 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       }
       const cleanSlug = input.slug.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
       if (!cleanSlug) return { isError: true, text: `Invalid slug: ${input.slug}` };
+      const size = input.size || "spec";
+      const changeName = (input.change || cleanSlug).trim();
+      if (size !== "lite" && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(changeName)) {
+        return {
+          isError: true,
+          text: `Invalid change name "${input.change}": must match /^[A-Za-z0-9][A-Za-z0-9._-]*$/ (no spaces or path separators).`,
+          structuredContent: { ok: false, stage: "validate", change: input.change ?? null },
+        };
+      }
       const branch = `feat/${cleanSlug}`;
       const existingWtPath = await findWorktreeForBranch(primaryRoot, branch);
       const targetWt = existingWtPath
@@ -316,8 +325,6 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       }
       const realWt = realOr(targetWt);
       const hydrateRes = await runPipelineJson(["hydrate", realWt, "--json"], { cwd: realWt, timeout: 120_000, signal });
-      const size = input.size || "spec";
-      const changeName = (input.change || cleanSlug).trim();
       let contractInfo: Record<string, unknown>;
       if (size === "lite") {
         const bindRes = await runPipelineJson(["bind-change", "--none", input.goal, "--cwd", realWt, "--json"], { cwd: realWt, timeout: 30_000, signal });
@@ -338,17 +345,33 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           && existingBinding.pendingSpec !== true
           && existingBinding.specFrozen === true,
         );
+        let pendingEstablished = existingBound;
         if (!existingBound) {
-          await runPipelineJson(["bind-change", changeName, "--pending", "--cwd", realWt, "--json"], {
+          const bindRes = await runPipelineJson(["bind-change", changeName, "--pending", "--cwd", realWt, "--json"], {
             cwd: realWt,
             timeout: 30_000,
             signal,
           });
+          const persisted = realWtInfo?.gitDir ? readBoundChange(realWtInfo.gitDir) : null;
+          pendingEstablished = Boolean(
+            bindRes.status === 0
+            && persisted
+            && persisted.mode === "openspec"
+            && persisted.change === changeName
+            && persisted.pendingSpec === true,
+          );
+          if (!pendingEstablished) {
+            return {
+              isError: true,
+              text: `Failed to establish pendingSpec contract lock for "${changeName}" (bind-change --pending exited ${bindRes.status}). Refusing to report an unlocked worktree.`,
+              structuredContent: { ok: false, stage: "bind", change: changeName, bindStatus: bindRes.status, worktree: realWt },
+            };
+          }
         }
         contractInfo = {
           mode: "openspec",
           change: changeName,
-          pendingSpec: !existingBound,
+          pendingSpec: !existingBound ? pendingEstablished : false,
           ok: prepRes.status === 0,
           baselineFactsPath: prepRes.data?.baselineFactsPath ?? null,
           nextStep: `Fill ## Verified Code Facts in openspec/changes/${changeName}/baseline-facts.md, edit specs/tasks if needed, then run \`pipeline-run.mjs bind-change ${changeName} --cwd ${JSON.stringify(realWt)}\`. Non-openspec edits are locked until bind-change passes.`,

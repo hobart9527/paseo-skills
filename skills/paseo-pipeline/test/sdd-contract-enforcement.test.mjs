@@ -209,6 +209,21 @@ test('SCEN-SCE-01: change_start(spec) re-establishes pendingSpec on a worktree p
   );
 });
 
+test('SCEN-SCE-01: change_start(spec) rejects invalid change names instead of silently skipping pending lock', async (t) => {
+  const { tmp, repo, wt, slug } = makeRepo(t, 'invalid-change');
+  const { tools } = loadPluginHarness(t, tmp);
+  const paseo = { workspaces: { open: async () => ({ id: 'ws-1' }) }, agents: { ref: () => ({ send: async () => {} }) } };
+  const caller = { id: 'orch-sce', cwd: repo, provider: 'claude/flash', background: false, metadata: {} };
+  const changeStart = tools.find((x) => x.name === 'change_start');
+  const res = await changeStart.execute(
+    changeStart.input.parse({ slug, goal: 'invalid change name', size: 'spec', change: 'UI refresh', path: wt }),
+    { agent: caller, paseo, signal: new AbortController().signal },
+  );
+  assert.equal(Boolean(res.isError), true);
+  assert.equal(res.structuredContent?.stage, 'validate');
+  assert.equal(fs.existsSync(wt), false, 'invalid change name must fail before creating worktree or binding');
+});
+
 test('SCEN-SCE-03: parseTier2Tasks reads Acceptance and contract-check advises on missing Design Seams or UI Acceptance', (t) => {
   const { repo, wt, slug } = makeRepo(t, 'advisories');
   git(repo, 'worktree', 'add', '-b', `feat/${slug}`, wt, 'main');
