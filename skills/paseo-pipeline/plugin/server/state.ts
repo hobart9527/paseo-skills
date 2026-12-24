@@ -92,6 +92,8 @@ export interface TrackedReviewRecord {
   status: ReviewStatus;
   verdict?: string | null;
   extraRound?: boolean;
+  incremental?: boolean;
+  sinceSha?: string | null;
   createdAt: number;
   updatedAt: number;
 }

@@ -193,12 +193,13 @@ export function releaseReviewSnapshot(dir, { excludeAgentId = null } = {}) {
 }
 
 export function recordReview({
-  cwd = process.cwd(), mode = 'tier2', verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false, extraRound = false, counts = null,
+  cwd = process.cwd(), mode = 'tier2', verdict, reviewer = '', sha = 'HEAD', changeDir = null, reason = '', writeReviewMd = false, extraRound = false, incremental = false, counts = null,
 } = {}) {
   const rawMode = String(mode || '').trim().toLowerCase();
   const normVerdict = String(verdict || '').trim().toUpperCase();
   if (!REVIEW_MODES.includes(rawMode)) throw new Error(`--mode must be one of ${REVIEW_MODES.join(', ')}, got "${mode || ''}"`);
   if (!REVIEW_VERDICTS.includes(normVerdict)) throw new Error(`--verdict must be one of ${REVIEW_VERDICTS.join(', ')}, got "${verdict || ''}"`);
+  if (incremental && normVerdict === 'HUMAN_ACCEPT') throw new Error('--incremental cannot be combined with HUMAN_ACCEPT');
   const normCounts = counts === null || counts === undefined ? null : normalizeReviewCounts(counts);
   if (counts !== null && counts !== undefined && !normCounts) {
     throw new Error('review --p0/--p1/--p2 counts must be non-negative integers');
@@ -263,11 +264,12 @@ export function recordReview({
       ts: Date.now(), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
       ...(branch ? { branch } : {}), ...(cleanReason ? { reason: cleanReason.slice(0, 240) } : {}),
       ...(normCounts ? { counts: normCounts } : {}),
+      ...(incremental ? { incremental: true } : {}),
     };
     appendLine(ledger, JSON.stringify(record));
     nextState = activeBlockedState([...entries, record], rawMode, branch);
     targets.push(ledger);
-    if (resolvedChangeDir && writeReviewMd) {
+    if (resolvedChangeDir && writeReviewMd && !incremental) {
       const reviewFile = path.join(resolvedChangeDir, 'review.md');
       appendLine(reviewFile, line);
       targets.push(reviewFile);
@@ -278,10 +280,10 @@ export function recordReview({
   const blockedRounds = normVerdict === 'PASS' || normVerdict === 'HUMAN_ACCEPT' ? 0 : nextState.count;
   const budgetExhausted = normVerdict === 'BLOCKED'
     && (nextState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP || (nextState.count >= REVIEW_BUDGET_BLOCKED_MAX && !nextState.converging));
-  emitTelemetry({ event: 'review_verdict', tier: rawMode === 'tier1' ? '1' : '2', verdict: normVerdict.toLowerCase(), blockedRounds, ...(normCounts ? { counts: normCounts } : {}), cwd: root });
+  emitTelemetry({ event: 'review_verdict', tier: rawMode === 'tier1' ? '1' : '2', verdict: normVerdict.toLowerCase(), blockedRounds, ...(incremental ? { incremental: true } : {}), ...(normCounts ? { counts: normCounts } : {}), cwd: root });
   return {
     ok: true, ...(pinned ? { snapshotReleased } : {}), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
-    ...(branch ? { branch } : {}), ...(normCounts ? { counts: normCounts } : {}), line, targets,
+    ...(branch ? { branch } : {}), ...(incremental ? { incremental: true } : {}), ...(normCounts ? { counts: normCounts } : {}), line, targets,
     blockedRounds, converging: nextState.converging, effectiveMaxRounds: nextState.effectiveMax,
     hardCapReached: nextState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP, budgetExhausted,
   };
@@ -440,8 +442,33 @@ export function findReviewSignoff({ cwd = process.cwd(), changeDir = null, sha, 
 
   for (const e of readReviewLedger([commonGitDir(root), gitDirOf(root)])) {
     if (e.mode !== targetMode) continue;
+    // Incremental Phase checkpoint PASS watermarks never satisfy the final outer-gate signoff.
+    if (e.incremental === true) continue;
     const isFullHex = /^[a-f0-9]{40,64}$/i.test(String(e.sha || ''));
     pushRecord({ source: 'git-ledger', mode: e.mode, verdict: e.verdict, reviewer: e.reviewer, sha: e.sha, ts: e.ts ?? null, reason: e.reason ?? null }, e.sha, isFullHex ? e.sha : (resolveCommit(root, e.sha) || e.sha));
   }
   return exactMatches.at(-1) ?? ancestorMatches.at(-1) ?? null;
+}
+
+export function findLatestPassWatermark({ cwd = process.cwd(), branch = null, tipSha = 'HEAD', baseSha = null, mode = 'tier2' } = {}) {
+  const root = path.resolve(cwd);
+  const fullTip = resolveCommit(root, tipSha || 'HEAD');
+  if (!fullTip) return null;
+  const fullBase = baseSha ? resolveCommit(root, baseSha) : null;
+  const targetMode = String(mode || 'tier2').trim().toLowerCase();
+  const targetBranch = branch || (runGit(root, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout || '').trim() || null;
+  const entries = readReviewLedger([commonGitDir(root), gitDirOf(root)]);
+  let latest = null;
+  for (const e of entries) {
+    if (e.mode !== targetMode) continue;
+    if (targetBranch && (e.branch || 'detached') !== targetBranch) continue;
+    if (String(e.verdict || '').toUpperCase() !== 'PASS') continue;
+    const resolved = resolveCommit(root, e.sha);
+    if (!resolved || resolved === fullTip) continue;
+    if (fullBase && resolved === fullBase) continue;
+    if (runGit(root, ['merge-base', '--is-ancestor', resolved, fullTip]).status !== 0) continue;
+    if (fullBase && runGit(root, ['merge-base', '--is-ancestor', fullBase, resolved]).status !== 0) continue;
+    latest = { sha: resolved, ts: e.ts ?? null, incremental: e.incremental === true, reviewer: e.reviewer || null };
+  }
+  return latest;
 }

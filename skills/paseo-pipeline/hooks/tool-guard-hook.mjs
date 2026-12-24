@@ -13,7 +13,7 @@ import {
   parseLeaseScope, pathsOverlap, recordSessionActiveWorktree,
   evaluateWriteBoundary, emitTelemetry, TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
 } from '../lib/hook-core.mjs';
-import { assessBashWriteEscape, assessSliceMergeBypass, assessDirtyFeatureBranchOff, assessAiHumanAccept, isBusyWaitPolling } from '../lib/bash-guard.mjs';
+import { assessBashWriteEscape, assessSliceMergeBypass, assessDirtyFeatureBranchOff, assessAiHumanAccept, assessSelfSignedReviewPass, isBusyWaitPolling } from '../lib/bash-guard.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const BRANCH_OFF_EXTRAS = ['branch', 'prNumber', 'forge'];
@@ -278,6 +278,8 @@ async function main() {
     if (isBusyWaitPolling(input.command)) return deny('Do not busy-wait with shell sleep/pgrep loops: Paseo delivers child completion callbacks when you end your turn.', 'busy_wait_polling', hookCwd);
     const humanAcceptBlock = assessAiHumanAccept(input.command);
     if (humanAcceptBlock) return deny(humanAcceptBlock.reason, humanAcceptBlock.reasonCode, hookCwd);
+    const selfPassBlock = assessSelfSignedReviewPass(input.command, hookCwd);
+    if (selfPassBlock) return deny(selfPassBlock.reason, selfPassBlock.reasonCode, hookCwd);
     const bashEscape = assessBashWriteEscape(input.command, hookCwd);
     if (bashEscape) return deny(bashEscape.reason, bashEscape.reasonCode, hookCwd);
     const mergeBypass = assessSliceMergeBypass(input.command, hookCwd);

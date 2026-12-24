@@ -694,9 +694,10 @@ export function isReviewSatisfiedAtSha(wt: WorktreeInspection, sha: string, mode
     try { raw = fs.readFileSync(file, "utf8"); } catch { continue; }
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
-      let rec: { mode?: string; branch?: string; verdict?: string; sha?: string };
+      let rec: { mode?: string; branch?: string; verdict?: string; sha?: string; incremental?: boolean };
       try { rec = JSON.parse(line); } catch { continue; }
       if (rec.mode !== mode || (rec.branch || "detached") !== targetBranch) continue;
+      if (rec.incremental === true) continue;
       const v = String(rec.verdict || "").toUpperCase();
       const recSha = String(rec.sha || "").toLowerCase();
       if ((v === "PASS" || v === "HUMAN_ACCEPT") && recSha && (recSha === targetSha || (recSha.length >= 7 && targetSha.startsWith(recSha)))) {
@@ -705,6 +706,33 @@ export function isReviewSatisfiedAtSha(wt: WorktreeInspection, sha: string, mode
     }
   }
   return false;
+}
+
+export function listPassReviewShas(wt: WorktreeInspection, mode = "tier2"): string[] {
+  const targetBranch = wt.branch || "detached";
+  const entries: Array<{ ts: number; sha: string }> = [];
+  const seen = new Set<string>();
+  for (const d of [...new Set([wt.commonDir, wt.gitDir].filter(Boolean))]) {
+    const file = path.join(d, "paseo-reviews.jsonl");
+    if (!fs.existsSync(file)) continue;
+    let raw = "";
+    try { raw = fs.readFileSync(file, "utf8"); } catch { continue; }
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let rec: { ts?: number; mode?: string; branch?: string; verdict?: string; sha?: string };
+      try { rec = JSON.parse(line); } catch { continue; }
+      if (rec.mode !== mode || (rec.branch || "detached") !== targetBranch) continue;
+      if (String(rec.verdict || "").toUpperCase() !== "PASS") continue;
+      const recSha = String(rec.sha || "").trim();
+      if (!recSha) continue;
+      const key = `${rec.ts ?? 0}\0${recSha}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push({ ts: Number(rec.ts) || 0, sha: recSha });
+    }
+  }
+  entries.sort((a, b) => a.ts - b.ts);
+  return entries.map((e) => e.sha);
 }
 
 export function readTasksSummary(

@@ -212,6 +212,8 @@ export function parseReviewVerdictText(text: string): {
   return { verdict: null, reason: lines.slice(-3).join(" ").slice(0, 200), counts };
 }
 
+const reconcilingReviews = new Set<string>();
+
 async function handleReviewTurnCompleted(
   review: TrackedReviewRecord,
   agent: PluginHookAgent,
@@ -220,6 +222,11 @@ async function handleReviewTurnCompleted(
   paseo: PaseoApi,
   store: ControlStateStore,
 ): Promise<void> {
+  if (reconcilingReviews.has(review.key)) return;
+  const live = store.getReview(review.key);
+  if (!live || live.status !== "running") return;
+  reconcilingReviews.add(review.key);
+  try {
   const text = await fetchTailAssistantText(paseo, agent.id, turnStartedAt);
   const parsed = parseReviewVerdictText(text);
   const verdict = parsed.verdict ?? "INCOMPLETE";
@@ -239,6 +246,7 @@ async function handleReviewTurnCompleted(
   }
   if (reason) args.push("--reason", reason);
   if (review.extraRound === true) args.push("--extra-round");
+  if (review.incremental === true) args.push("--incremental");
   if (review.change && fs.existsSync(path.join(review.sourceWorktree, "openspec", "changes", review.change))) {
     args.push("--change-dir", `openspec/changes/${review.change}`);
   }
@@ -270,10 +278,13 @@ async function handleReviewTurnCompleted(
       : "";
 
   if (verdict === "PASS") {
+    const passMsg = review.incremental === true
+      ? `[pipeline-control] Phase incremental review PASS for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`${countsLabel} (watermark recorded; reviewer ${agent.id.slice(0, 8)})${released}. Continue next Phase locally (local commits only — do not merge to \`${review.baseBranch}\` or push yet).`
+      : `[pipeline-control] Async review PASS for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`${countsLabel} (reviewer ${agent.id.slice(0, 8)})${released}.`;
     await notifyParentQueued(
       paseo,
       parentId,
-      `[pipeline-control] Async review PASS for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`${countsLabel} (reviewer ${agent.id.slice(0, 8)})${released}.`,
+      passMsg,
     );
   } else if (verdict === "BLOCKED") {
     const excerpt = (text || reason).trim().slice(0, 400);
@@ -292,6 +303,9 @@ async function handleReviewTurnCompleted(
       parentId,
       `[pipeline-control] Async review INCOMPLETE for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)})${released}${reason ? `: ${reason.slice(0, 160)}` : ""}. No BLOCKED budget charged; re-dispatch or inspect reviewer output.`,
     );
+  }
+  } finally {
+    reconcilingReviews.delete(review.key);
   }
 }
 
@@ -401,7 +415,7 @@ export async function auditLeaseTurn(
 }
 
 const STOP_SIGNAL_RE =
-  /(?:[?？]\s*$|\bBLOCKED\b|\bINCOMPLETE\b|等待确认|等待你确认|请确认|是否继续|需要你|需要确认|选项\s*[AB]|选\s*[AB]|(?!\s)A\s*\/\s*B)/im;
+  /(?:[?？]\s*$|\bBLOCKED\b|\bINCOMPLETE\b|等待确认|等待你确认|请确认|需你|需要你|需要确认|是否继续|是否合入|是否合并|是否执行|是否推送|关闭点|请决定|选项\s*[AB]|选\s*[AB]|(?!\s)A\s*\/\s*B)/im;
 
 export async function auditMainSessionTurn(
   agent: PluginHookAgent,
@@ -514,11 +528,11 @@ export async function auditMainSessionTurn(
   const needsOuterGate = bound?.mode === "openspec" || sourceFilesAhead > 5 || reviewRequired;
   let directive: string | null = null;
   if (tasksSummary && tasksSummary.ready.length > 0) {
-    directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): commit \`${headSha.slice(0, 7)}\` landed on \`${wt.branch}\`, and ready task(s) remain in \`tasks.md\`: ${tasksSummary.ready.join(", ")}. Continue executing directly to closure without waiting for "继续".`;
+    directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): commit \`${headSha.slice(0, 7)}\` landed on \`${wt.branch}\`, and ready task(s) remain in \`tasks.md\`: ${tasksSummary.ready.join(", ")}. Continue executing remaining Phase/task work locally (local commits only — do NOT run tier2-ship, merge into \`${defaultBranch}\`, or git push without explicit user confirmation).`;
   } else if (needsOuterGate && !verifiedAtHead) {
-    directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): commit \`${headSha.slice(0, 7)}\` landed on \`${wt.branch}\` (${sourceFilesAhead} src files), but HEAD has no \`tier2-verify\` PASS receipt${bound ? "" : " and no contract binding (use `bind-change <name> --adopt-existing --reason ...` or `--none` if appropriate)"}. Run \`pipeline-run.mjs tier2-verify ${defaultBranch} --auto-verify --closure\` (and \`slice_review\` if high-risk) before stopping for merge confirmation.`;
+    directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): commit \`${headSha.slice(0, 7)}\` landed on \`${wt.branch}\` (${sourceFilesAhead} src files), but HEAD has no \`tier2-verify\` PASS receipt${bound ? "" : " and no contract binding (use `bind-change <name> --adopt-existing --reason ...` or `--none` if appropriate)"}. Run \`pipeline-run.mjs tier2-verify ${defaultBranch} --auto-verify --closure\` (and \`slice_review\` if high-risk) on \`${wt.branch}\` before stopping once for final merge/push confirmation (do NOT merge into \`${defaultBranch}\` or git push).`;
   } else if (reviewRequired && !reviewSatisfied) {
-    directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): \`risk-scan\` flagged high-risk changes on \`${wt.branch}\` @ \`${headSha.slice(0, 7)}\` without a recorded \`PASS\`/\`HUMAN_ACCEPT\` signoff. Dispatch \`slice_review\` now before stopping for merge confirmation.`;
+    directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): \`risk-scan\` flagged high-risk changes on \`${wt.branch}\` @ \`${headSha.slice(0, 7)}\` without a recorded \`PASS\`/\`HUMAN_ACCEPT\` signoff. Dispatch \`slice_review\` now on \`${wt.branch}\` before stopping once for final merge/push confirmation (do NOT merge into \`${defaultBranch}\` or git push).`;
   }
 
   if (!directive) {
@@ -684,6 +698,60 @@ export async function stopAndConfirm(rec: TrackedAgentRecord, store: ControlStat
 }
 
 export async function checkReviewers(store: ControlStateStore, notifications: PluginNotifications, paseo: PaseoApi) {
+  // 1. Self-heal missed agent.turn.after completions for any running tracked review whose reviewer is now idle/closed/error.
+  for (const review of store.listReviews(null, false)) {
+    if (review.status !== "running" || !review.agentId || reconcilingReviews.has(review.key)) continue;
+    try {
+      const ref = paseo.agents.ref(review.agentId);
+      const status = (await ref.refresh())?.agent?.status;
+      const latest = store.getReview(review.key);
+      if (!latest || latest.status !== "running" || !latest.agentId || reconcilingReviews.has(latest.key)) continue;
+      if (!status || status === "running") continue;
+      if (status === "idle" || status === "closed") {
+        const tracked = store.getAgent(latest.agentId);
+        store.touchAgent(latest.agentId, { inTurn: false });
+        const synthAgent: PluginHookAgent = {
+          id: latest.agentId,
+          cwd: latest.reviewWorktree,
+          provider: latest.providerPair || tracked?.providerPair || "unknown",
+          parentAgentId: latest.parentAgentId,
+          workspaceId: latest.workspaceId || tracked?.workspaceId || "",
+          title: tracked?.title || `[Review] ${latest.branch}`,
+          background: true,
+          metadata: {},
+        };
+        await handleReviewTurnCompleted(
+          latest,
+          synthAgent,
+          tracked,
+          tracked?.startedAt ?? latest.createdAt,
+          paseo,
+          store,
+        );
+        emitTelemetry({
+          event: "watchdog",
+          action: "review_completion_reconciled",
+          agentId: latest.agentId,
+          branch: latest.branch,
+          sha: latest.sha.slice(0, 12),
+          status,
+          cwd: latest.repoRoot,
+        });
+      } else if (status === "error") {
+        store.touchAgent(latest.agentId, { inTurn: false });
+        store.updateReview(latest.key, { status: "failed" });
+        await notifyParentQueued(
+          paseo,
+          latest.parentAgentId,
+          `[pipeline-control] Async review failed for \`${latest.branch}\` @ \`${latest.sha.slice(0, 7)}\` (reviewer ${latest.agentId.slice(0, 8)} entered status=error). No review budget charged.`,
+        );
+      }
+    } catch (err) {
+      console.error("[pipeline-control] review completion reconcile unavailable", review.agentId, String(err));
+    }
+  }
+
+  // 2. Detect stalled in-turn reviewers past reviewStallMs.
   const threshold = reviewStallMs();
   for (const rec of store.listActiveAgents()) {
     if (!rec.inTurn || rec.access !== "reviewer" || rec.stallHandled || Date.now() - rec.lastActivityAt < threshold) continue;

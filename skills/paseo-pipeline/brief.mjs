@@ -11,7 +11,7 @@ import { findOpenSpecChange, parseTier2Tasks, readOpenSpecContract, readProjectC
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
 const ROLES = ['tier2', 'tier2-review', 'repair'];
-const USAGE = `Usage: brief.mjs <${ROLES.join('|')}> --repo <path> [--change <name>] [--base <sha>] [--goal <text>] [--inherit-facts <file>] [--findings <file>] [--json]`;
+const USAGE = `Usage: brief.mjs <${ROLES.join('|')}> --repo <path> [--change <name>] [--base <sha>] [--since <sha>] [--incremental] [--goal <text>] [--inherit-facts <file>] [--findings <file>] [--json]`;
 const MODEL_ID_RE = /(?<![/.\w-])(?:claude|gpt|codex|anthropic|openai|gemini|opus|sonnet|haiku)[-/](?![\w.-]*\.(?:md|mjs|cjs|js|ts|tsx|jsx|json|ya?ml|sh|txt)\b)[\w.-]+/i;
 
 function loadTemplate(role) {
@@ -25,8 +25,9 @@ function loadTemplate(role) {
 export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd(), quiet = false } = {}) {
   const fail = (msg, code = 2) => { if (!quiet) console.error(msg); return { status: code, data: null, stderr: msg }; };
   const json = args.includes('--json');
-  const role = positionalArgs(args, ['change', 'repo', 'base', 'goal', 'inherit-facts', 'findings'])[0];
-  const [change, repoArg, baseArg, goalArg, inheritFactsArg, findingsArg] = ['change', 'repo', 'base', 'goal', 'inherit-facts', 'findings'].map((k) => argValue(args, k));
+  const role = positionalArgs(args, ['change', 'repo', 'base', 'since', 'sha', 'goal', 'inherit-facts', 'findings'])[0];
+  const [change, repoArg, baseArg, sinceArg, goalArg, inheritFactsArg, findingsArg] = ['change', 'repo', 'base', 'since', 'goal', 'inherit-facts', 'findings'].map((k) => argValue(args, k));
+  const incremental = args.includes('--incremental');
   if (!role || !repoArg) return fail(USAGE);
   if (!ROLES.includes(role)) return fail(`[brief] unknown role "${role}"; expected one of ${ROLES.join(', ')}`);
 
@@ -36,19 +37,31 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
     const { resolveCommit } = await import('./lib/git.mjs');
     const tip = resolveCommit(repo, argValue(args, 'sha') || 'HEAD');
     const base = baseArg && resolveCommit(repo, baseArg);
+    const since = sinceArg ? resolveCommit(repo, sinceArg) : null;
     if (!tip || !base) return fail('Snapshot requires resolvable --base and tip');
+    if (sinceArg && !since) return fail(`Snapshot requires resolvable --since ref (got "${sinceArg}")`);
     let reviewWorktree;
     try {
       reviewWorktree = prepareReviewSnapshot(repo, tip, { extraRound: args.includes('--extra-round') });
+      const effectiveSince = since && since !== base && since !== tip ? since : null;
       const result = await runBrief(['tier2-review', '--repo', reviewWorktree, '--base', base,
+        ...(effectiveSince ? ['--since', effectiveSince] : []),
+        ...(incremental ? ['--incremental'] : []),
         ...(change ? ['--change', change] : [])], { quiet: true });
       if (result.status !== 0) throw new Error(result.stderr);
       const patchedPrompt = result.data.prompt.replace(new RegExp(base, 'g'), (m, offset, str) => {
         const before = str.slice(Math.max(0, offset - 20), offset);
         return /sha|head|tip/i.test(before) ? tip : m;
       });
-      const prompt = `Read-only detached snapshot: ${reviewWorktree}\nReview only ${base}...${tip}. Confirm HEAD and report full SHA. Do not switch refs or edit files.\n\n${patchedPrompt}`;
-      const data = { ...result.data, prompt, reviewWorktree, tip, base };
+      const scopeLine = incremental
+        ? effectiveSince
+          ? `Phase incremental review (watermark ${effectiveSince.slice(0, 7)}): focus on ${effectiveSince}...${tip} (branch base ${base.slice(0, 7)}). Do not flag unfinished later Phases.`
+          : `Phase incremental review: focus on ${base}...${tip}. Do not flag unfinished later Phases.`
+        : effectiveSince
+          ? `Final integration review (prior PASS watermark ${effectiveSince.slice(0, 7)}): audit new delta ${effectiveSince}...${tip} in full plus cross-phase integration against ${base}...${tip}; avoid re-auditing unchanged code already PASSed at ${effectiveSince.slice(0, 7)}.`
+          : `Review only ${base}...${tip}.`;
+      const prompt = `Read-only detached snapshot: ${reviewWorktree}\n${scopeLine} Confirm HEAD and report full SHA. Do not switch refs or edit files.\n\n${patchedPrompt}`;
+      const data = { ...result.data, prompt, reviewWorktree, tip, base, ...(effectiveSince ? { since: effectiveSince } : {}), ...(incremental ? { incremental: true } : {}) };
       if (!quiet) console.log(json ? JSON.stringify(data, null, 2) : prompt);
       return { status: 0, data, stderr: '' };
     } catch (err) {
@@ -110,6 +123,21 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
   }
 
   if (role === 'tier2-review' && isGit && base) {
+    const since = sinceArg ? git(['rev-parse', '--verify', '--quiet', `${sinceArg}^{commit}`]) : null;
+    const effectiveSince = since && since !== base ? since : null;
+    if (effectiveSince) {
+      const deltaStat = git(['diff', '--stat', `${effectiveSince}...HEAD`]) ?? git(['diff', '--stat', effectiveSince]);
+      if (deltaStat) {
+        const deltaLines = deltaStat.split(/\r?\n/).slice(0, 30).join('\n');
+        appendSection([
+          `## Incremental Delta Since Prior PASS Watermark (git diff --stat ${effectiveSince.slice(0, 7)}...HEAD)`,
+          incremental
+            ? 'Mode: Phase checkpoint incremental review (audit this delta; do not block on unfinished later Phases).'
+            : 'Mode: Final integration review (audit this delta in full plus cross-phase seams against base).',
+          deltaLines.length > 1500 ? `${deltaLines.slice(0, 1480)}\n... [truncated]` : deltaLines,
+        ]);
+      }
+    }
     const stat = git(['diff', '--stat', `${base}...HEAD`]) ?? git(['diff', '--stat', base]);
     if (stat) {
       const statLines = stat.split(/\r?\n/).slice(0, 30).join('\n');
@@ -117,7 +145,8 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
     }
     try {
       const { scanRepo } = await import('./lib/risk-scan.mjs');
-      const scan = scanRepo({ cwd: repo, base, workingTree: true });
+      const scanBase = incremental && effectiveSince ? effectiveSince : base;
+      const scan = scanRepo({ cwd: repo, base: scanBase, workingTree: true });
       if (scan.reviewRequired) {
         appendSection(['## Deterministic risk-scan summary', ...(scan.classes.length ? [`- Classes: ${scan.classes.join(', ')}`] : []),
           ...scan.hits.slice(0, 20).map((h) => `- [${h.class}] ${h.file}: ${h.reason}`),

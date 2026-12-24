@@ -374,7 +374,7 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
         cleanupInfo = { removedWorktree: false, ...(removedSnapshots ? { removedSnapshots } : {}), skippedReason: realWt === realOrigin ? 'primary-worktree' : 'not-ancestor' };
       }
     }
-    const resetHint = !nonDefaultBase ? 'Change closed; start a fresh session for the next Change.' : null;
+    const resetHint = !nonDefaultBase ? 'Change closed on base branch. Continue next intent on a new feat/* worktree; start a fresh session via handoff-progress.md only when context approaches compaction.' : null;
     const out = { ok: true, stage: 'shipped', branch, base: baseBranch, ...(preSyncedDrift ? { preSyncedDrift: true } : {}), ...(cleanupInfo ? { cleanup: cleanupInfo } : {}), ...(resetHint ? { resetHint } : {}), verify: verifyData, merge: mergeRes.data };
     if (!quiet) emitOut(parsed.options.json, out, () => {
       console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict}${cleanupInfo?.removedWorktree ? ', worktree removed' : ''}${cleanupInfo?.removedSnapshots ? `, snapshots removed=${cleanupInfo.removedSnapshots}` : ''})`);

@@ -386,6 +386,27 @@ export function assessAiHumanAccept(command) {
   return null;
 }
 
+export function assessSelfSignedReviewPass(command, hookCwd = null) {
+  if (typeof command !== 'string' || !command.trim()) return null;
+  if (String(process.env.PIPELINE_ROLE || '').trim().toLowerCase() === 'anchasi') return null;
+  const cwd = hookCwd || process.cwd();
+  const cwdInfo = inspectWorktreeAt(cwd);
+  const cwdGuard = cwdInfo?.gitDir ? readTaskGuard(cwdInfo.gitDir) : null;
+  const isSnapshotReviewer = Boolean(cwdGuard?.readOnly === true && typeof cwdGuard?.taskId === 'string' && cwdGuard.taskId.startsWith('review:'));
+  if (isSnapshotReviewer) return null;
+
+  for (const seg of splitSegments(stripHeredocBodies(command), { splitAll: true })) {
+    if (!/\brecord-review\b/i.test(seg)) continue;
+    if (/(?:--verdict(?:=|\s+))['"]?PASS\b/i.test(seg)) {
+      return {
+        reasonCode: 'self_signed_review_pass',
+        reason: '[tool-guard] Non-reviewer sessions cannot record --verdict PASS directly (separation of powers). Dispatch independent `slice_review` (anchasi) instead; non-behavioral descendant commits automatically inherit an existing PASS, and human overrides require --verdict HUMAN_ACCEPT with an explicit --reason.',
+      };
+    }
+  }
+  return null;
+}
+
 export function assessDirtyFeatureBranchOff(command, hookCwd = null) {
   if (typeof command !== 'string' || !command.trim()) return null;
   if (String(process.env.PIPELINE_ALLOW_DIRTY_BASE ?? '').trim() === '1') return null;

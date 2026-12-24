@@ -17,7 +17,7 @@ const USAGE = {
   'escalate-tier2': 'escalate-tier2 [<slug>] [--into <worktree>] [--branch <name>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]',
   'risk-scan': 'risk-scan <base> [<head>] [--cwd <dir>] [--working-tree] [--files <p1,p2>] [--tracked-only] [--json] [--require-clean]',
   brief: 'brief <tier2|tier2-review|repair> --repo <path> [--change <name>] [--base <sha>] [--goal <text>] [--inherit-facts <file>] [--findings <file>] [--json]',
-  'record-review': 'record-review --mode tier2|tier1 --verdict PASS|BLOCKED|INCOMPLETE|HUMAN_ACCEPT --reviewer <id> [--sha <ref>] [--p0 <n>] [--p1 <n>] [--p2 <n>] [--change-dir <dir>] [--write-review-md] [--reason <text>] [--extra-round] [--cwd <dir>] [--json]',
+  'record-review': 'record-review --mode tier2|tier1 --verdict PASS|BLOCKED|INCOMPLETE|HUMAN_ACCEPT --reviewer <id> [--sha <ref>] [--p0 <n>] [--p1 <n>] [--p2 <n>] [--change-dir <dir>] [--write-review-md] [--reason <text>] [--extra-round] [--incremental] [--cwd <dir>] [--json]',
   radar: 'radar [--base main] [--cwd <dir>] [--json]',
   'repo-map': 'repo-map [--cwd <dir>] [--write] [--json]',
   hydrate: 'hydrate [<dir>] [--json]',
@@ -245,12 +245,12 @@ async function dispatch() {
     return ok ? 0 : 1;
   }
   if (command === 'record-review') {
-    const parsed = parseOrFail({ mode: 'value', verdict: 'value', reviewer: 'value', sha: 'value', p0: 'value', p1: 'value', p2: 'value', 'change-dir': 'value', 'write-review-md': 'boolean', reason: 'value', 'extra-round': 'boolean', cwd: 'value', json: 'boolean' }, rest);
+    const parsed = parseOrFail({ mode: 'value', verdict: 'value', reviewer: 'value', sha: 'value', p0: 'value', p1: 'value', p2: 'value', 'change-dir': 'value', 'write-review-md': 'boolean', reason: 'value', 'extra-round': 'boolean', incremental: 'boolean', cwd: 'value', json: 'boolean' }, rest);
     if (parsed.positional.length) fail('record-review takes options only (--mode --verdict --reviewer ...)');
     const hasCounts = parsed.options.p0 !== undefined || parsed.options.p1 !== undefined || parsed.options.p2 !== undefined;
     const counts = hasCounts ? { p0: parsed.options.p0, p1: parsed.options.p1, p2: parsed.options.p2 } : null;
     try {
-      const out = (await import('./lib/review-record.mjs')).recordReview({ cwd: parsed.options.cwd || process.cwd(), mode: parsed.options.mode || 'tier2', verdict: parsed.options.verdict, reviewer: parsed.options.reviewer, sha: parsed.options.sha || 'HEAD', changeDir: parsed.options['change-dir'] || null, writeReviewMd: Boolean(parsed.options['write-review-md']), reason: parsed.options.reason || '', extraRound: Boolean(parsed.options['extra-round']), counts });
+      const out = (await import('./lib/review-record.mjs')).recordReview({ cwd: parsed.options.cwd || process.cwd(), mode: parsed.options.mode || 'tier2', verdict: parsed.options.verdict, reviewer: parsed.options.reviewer, sha: parsed.options.sha || 'HEAD', changeDir: parsed.options['change-dir'] || null, writeReviewMd: Boolean(parsed.options['write-review-md']), reason: parsed.options.reason || '', extraRound: Boolean(parsed.options['extra-round']), incremental: Boolean(parsed.options.incremental), counts });
       emitOut(parsed.options.json, out, () => {
         console.log(`[record-review] ${out.line} (${out.targets.join(', ')})`);
         if (out.budgetExhausted && out.verdict === 'BLOCKED') {

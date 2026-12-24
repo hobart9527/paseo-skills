@@ -1,0 +1,384 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { gitDirOf } from '../lib/git.mjs';
+import { writeChangeBinding } from '../lib/openspec.mjs';
+import { recordReview, findReviewSignoff, findLatestPassWatermark, prepareReviewSnapshot } from '../lib/review-record.mjs';
+import { assessSelfSignedReviewPass } from '../lib/bash-guard.mjs';
+import { runBrief } from '../brief.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PIPELINE_ROOT = path.resolve(HERE, '..');
+const PLUGIN_DIR = path.resolve(PIPELINE_ROOT, 'plugin');
+const GUARD_HOOK = path.resolve(PIPELINE_ROOT, 'hooks', 'tool-guard-hook.mjs');
+
+const GIT_ENV = {
+  ...process.env,
+  GIT_AUTHOR_NAME: 'Test',
+  GIT_AUTHOR_EMAIL: 'test@example.com',
+  GIT_COMMITTER_NAME: 'Test',
+  GIT_COMMITTER_EMAIL: 'test@example.com',
+};
+
+function git(cwd, ...args) {
+  const res = spawnSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV });
+  assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+  return res.stdout.trim();
+}
+
+function write(root, rel, content) {
+  const full = path.join(root, rel);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, content, 'utf8');
+  return full;
+}
+
+function loadPluginModules(t, tmp) {
+  const req = createRequire(path.join(PLUGIN_DIR, 'package.json'));
+  const ts = req('typescript');
+  const outDir = path.join(tmp, 'plugin-build');
+  fs.mkdirSync(path.join(outDir, 'server'), { recursive: true });
+  fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
+  fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
+  for (const name of ['config', 'state', 'guards', 'merge-train', 'watchdog', 'tools']) {
+    const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
+    const out = ts.transpileModule(src, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    });
+    fs.writeFileSync(path.join(outDir, 'server', `${name}.js`), out.outputText, 'utf8');
+  }
+  const prevState = process.env.PIPELINE_CONTROL_STATE_FILE;
+  const prevHome = process.env.PIPELINE_HOME;
+  const prevPaseoHome = process.env.PASEO_HOME;
+  const testPaseoHome = path.join(tmp, 'paseo-home');
+  fs.mkdirSync(testPaseoHome, { recursive: true });
+  process.env.PIPELINE_CONTROL_STATE_FILE = path.join(tmp, 'state.json');
+  process.env.PIPELINE_HOME = PIPELINE_ROOT;
+  process.env.PASEO_HOME = testPaseoHome;
+  t.after(() => {
+    if (prevState === undefined) delete process.env.PIPELINE_CONTROL_STATE_FILE;
+    else process.env.PIPELINE_CONTROL_STATE_FILE = prevState;
+    if (prevHome === undefined) delete process.env.PIPELINE_HOME;
+    else process.env.PIPELINE_HOME = prevHome;
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+  });
+  return {
+    config: req(path.join(outDir, 'server', 'config.js')),
+    state: req(path.join(outDir, 'server', 'state.js')),
+    mergeTrain: req(path.join(outDir, 'server', 'merge-train.js')),
+    tools: req(path.join(outDir, 'server', 'tools.js')),
+    watchdog: req(path.join(outDir, 'server', 'watchdog.js')),
+  };
+}
+
+function makeBoundRepo(t, slug = 'demo-intent') {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'isgp-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, 'repo');
+  const wt = path.join(tmp, `wt-${slug}`);
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, 'init', '-b', 'main');
+  write(repo, 'src/core.mjs', 'export const v = 1;\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'chore: init');
+  const baseSha = git(repo, 'rev-parse', 'HEAD');
+  git(repo, 'worktree', 'add', '-b', `feat/${slug}`, wt, 'main');
+
+  write(wt, `openspec/changes/${slug}/baseline-facts.md`, '# Baseline Facts\n\n## Verified Code Facts\n- src/core.mjs:1 verified\n');
+  write(
+    wt,
+    `openspec/changes/${slug}/specs/${slug}/spec.md`,
+    `## Purpose\nDemo capability for intent-scoped golden path verification.\n\n## ADDED Requirements\n\n### Requirement: Demo\nThe system SHALL work.\n\n#### Scenario: SCEN-DEMO-01\n- **WHEN** invoked\n- **THEN** returns 2\n`,
+  );
+  write(
+    wt,
+    `openspec/changes/${slug}/tasks.md`,
+    `# Tasks\n\n- [ ] 1.1 T-01 Phase 1\n  - Depends on: none\n  - Write scope: src/core.mjs, test/core.test.mjs\n  - Entry: node src/core.mjs\n  - Verify with: node --test test/core.test.mjs\n  - Scenarios: SCEN-DEMO-01\n`,
+  );
+  write(wt, 'src/core.mjs', 'export const v = 2;\n');
+  write(wt, 'test/core.test.mjs', '// SCEN-DEMO-01\nexport const ok = true;\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: phase 1');
+  writeChangeBinding(gitDirOf(wt), { mode: 'openspec', change: slug, specHash: 'stub' });
+  return { tmp, repo, wt, slug, baseSha };
+}
+
+test('SCEN-ISGP-01: slice_review enforces tasks.md closure and HEAD tier2-verify receipt before final review, while allowing incremental Phase checkpoints', async (t) => {
+  const { tmp, repo, wt, slug } = makeBoundRepo(t, 'ordered-gate');
+  const { state, mergeTrain, tools } = loadPluginModules(t, tmp);
+  const store = new state.ControlStateStore(tmp);
+  const createdPrompts = [];
+  const paseo = {
+    workspaces: {
+      open: async (directory) => ({
+        id: 'ws-rev',
+        directory,
+        agents: {
+          create: async (req) => {
+            createdPrompts.push(req.prompt);
+            return { id: `rev-${createdPrompts.length}`, workspaceId: 'ws-rev' };
+          },
+        },
+      }),
+    },
+    agents: { ref: () => ({ send: async () => {} }) },
+  };
+  const caller = { id: 'orch-1', cwd: wt, provider: 'claude/flash', background: false, metadata: {} };
+  const reviewTool = tools.createPipelineTools(store, new mergeTrain.MergeTrain(store, { send: async () => {} })).find((x) => x.name === 'slice_review');
+  const call = (input) => reviewTool.execute(reviewTool.input.parse(input), { agent: caller, paseo, signal: new AbortController().signal });
+
+  // 1. Final review rejected when tasks.md still has unchecked T-01
+  const rTasks = await call({ base: 'main' });
+  assert.equal(rTasks.isError, true);
+  assert.equal(rTasks.structuredContent.stage, 'pre-review-tasks');
+  assert.deepEqual(rTasks.structuredContent.uncheckedTasks, ['T-01']);
+
+  // 2. Incremental Phase review allowed even while later tasks remain unchecked and before final tier2-verify
+  const rInc = await call({ base: 'main', incremental: true });
+  assert.equal(Boolean(rInc.isError), false, rInc.text);
+  assert.equal(rInc.structuredContent.incremental, true);
+  // Mark incremental review completed so next call is not blocked by active review
+  store.updateReview(rInc.structuredContent.reviewKey, { status: 'completed', verdict: 'PASS' });
+
+  // 3. Check off T-01 and commit without writing tier2-verify receipt -> rejected with pre-review-verify
+  const tasksPath = path.join(wt, `openspec/changes/${slug}/tasks.md`);
+  fs.writeFileSync(tasksPath, fs.readFileSync(tasksPath, 'utf8').replace('- [ ] 1.1 T-01', '- [x] 1.1 T-01'), 'utf8');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'docs: close tasks');
+  const headSha = git(wt, 'rev-parse', 'HEAD');
+
+  const rVerify = await call({ base: 'main' });
+  assert.equal(rVerify.isError, true);
+  assert.equal(rVerify.structuredContent.stage, 'pre-review-verify');
+
+  // 4. Write matching HEAD verify receipt -> final slice_review succeeds
+  fs.writeFileSync(
+    path.join(gitDirOf(wt), 'paseo-tier2-verify.json'),
+    JSON.stringify({ tip: headSha, allVerifyPassed: true, closureOk: true, at: Date.now() }),
+    'utf8',
+  );
+  const rFinal = await call({ base: 'main' });
+  assert.equal(Boolean(rFinal.isError), false, rFinal.text);
+  assert.equal(rFinal.structuredContent.sha, headSha);
+  assert.equal(Boolean(rFinal.structuredContent.incremental), false);
+});
+
+test('SCEN-ISGP-02: incremental PASS writes watermark for subsequent reviews but never satisfies final outer-gate signoff', async (t) => {
+  const { tmp, wt, slug, baseSha } = makeBoundRepo(t, 'watermark-demo');
+  const { config, state, mergeTrain, tools } = loadPluginModules(t, tmp);
+  const p1 = git(wt, 'rev-parse', 'HEAD');
+
+  // Cannot combine incremental with HUMAN_ACCEPT
+  assert.throws(
+    () => recordReview({ cwd: wt, mode: 'tier2', verdict: 'HUMAN_ACCEPT', sha: p1, reason: 'User explicitly approved this', incremental: true }),
+    /--incremental cannot be combined with HUMAN_ACCEPT/i,
+  );
+
+  // Record incremental PASS at Phase 1 commit P1
+  const incRec = recordReview({ cwd: wt, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-p1', sha: p1, incremental: true });
+  assert.equal(incRec.ok, true);
+  assert.equal(incRec.incremental, true);
+
+  // Outer-gate signoff readers MUST ignore incremental PASS
+  assert.equal(findReviewSignoff({ cwd: wt, sha: p1, mode: 'tier2' }), null);
+  const wtInfo = config.inspectWorktreeFast(wt);
+  assert.equal(config.isReviewSatisfiedAtSha(wtInfo, p1, 'tier2'), false);
+
+  // Add Phase 2 commit P2 and close tasks + verify receipt
+  write(wt, 'src/phase2.mjs', 'export const phase2 = true;\n');
+  const tasksPath = path.join(wt, `openspec/changes/${slug}/tasks.md`);
+  fs.writeFileSync(tasksPath, fs.readFileSync(tasksPath, 'utf8').replace('- [ ] 1.1 T-01', '- [x] 1.1 T-01'), 'utf8');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: phase 2');
+  const p2 = git(wt, 'rev-parse', 'HEAD');
+
+  // Watermark lookup finds P1 from P2
+  const wm = findLatestPassWatermark({ cwd: wt, branch: `feat/${slug}`, tipSha: p2, baseSha, mode: 'tier2' });
+  assert.equal(wm?.sha, p1);
+  assert.equal(wm?.incremental, true);
+
+  // Brief compiler includes watermark delta section
+  const briefRes = await runBrief(['tier2-review', '--repo', wt, '--base', baseSha, '--since', p1, '--change', slug, '--json'], { quiet: true });
+  assert.equal(briefRes.status, 0, briefRes.stderr);
+  assert.match(briefRes.data.prompt, /Incremental Delta Since Prior PASS Watermark/);
+  assert.match(briefRes.data.prompt, /src\/phase2\.mjs/);
+
+  // Final slice_review auto-detects watermark P1 and passes it into prompt + structuredContent
+  fs.writeFileSync(
+    path.join(gitDirOf(wt), 'paseo-tier2-verify.json'),
+    JSON.stringify({ tip: p2, allVerifyPassed: true, closureOk: true, at: Date.now() }),
+    'utf8',
+  );
+  const store = new state.ControlStateStore(tmp);
+  let capturedPrompt = '';
+  const paseo = {
+    workspaces: {
+      open: async (directory) => ({
+        id: 'ws-rev-p2',
+        directory,
+        agents: {
+          create: async (req) => {
+            capturedPrompt = req.prompt;
+            return { id: 'rev-final', workspaceId: 'ws-rev-p2' };
+          },
+        },
+      }),
+    },
+    agents: { ref: () => ({ send: async () => {} }) },
+  };
+  const caller = { id: 'orch-2', cwd: wt, provider: 'claude/flash', background: false, metadata: {} };
+  const reviewTool = tools.createPipelineTools(store, new mergeTrain.MergeTrain(store, { send: async () => {} })).find((x) => x.name === 'slice_review');
+  const res = await reviewTool.execute(reviewTool.input.parse({ base: 'main' }), { agent: caller, paseo, signal: new AbortController().signal });
+  assert.equal(Boolean(res.isError), false, res.text);
+  assert.equal(res.structuredContent.sinceSha, p1);
+  assert.match(capturedPrompt, new RegExp(`prior PASS watermark ${p1.slice(0, 7)}`));
+  assert.match(capturedPrompt, new RegExp(`${p1}\\.\\.\\.${p2}`));
+});
+
+test('SCEN-ISGP-03: watchdog checkReviewers self-heals missed idle reviewer completion, records PASS, releases snapshot, and notifies parent', async (t) => {
+  const { tmp, repo, wt, slug } = makeBoundRepo(t, 'reconcile-review');
+  const { state, watchdog } = loadPluginModules(t, tmp);
+  const tip = git(wt, 'rev-parse', 'HEAD');
+  const snap = prepareReviewSnapshot(wt, tip);
+  assert.equal(fs.existsSync(snap), true);
+
+  const store = new state.ControlStateStore(tmp);
+  const revKey = store.reviewKey(fs.realpathSync(repo), `feat/${slug}`, tip);
+  store.upsertAgent({
+    agentId: 'rev-idle-1', parentAgentId: 'orch-parent', workspaceId: 'ws-snap', cwd: snap,
+    repoRoot: fs.realpathSync(repo), wtRoot: fs.realpathSync(snap), branch: null,
+    role: 'anchasi', access: 'reviewer', isOrchestrator: false, providerPair: 'codex/gpt-5',
+    title: 'review', sliceKey: null, startedAt: Date.now() - 5_000, lastActivityAt: Date.now() - 5_000, inTurn: true, stallHandled: false,
+  });
+  store.upsertReview({
+    key: revKey,
+    repoRoot: fs.realpathSync(repo),
+    sourceWorktree: fs.realpathSync(wt),
+    reviewWorktree: fs.realpathSync(snap),
+    workspaceId: 'ws-snap',
+    branch: `feat/${slug}`,
+    baseBranch: 'main',
+    sha: tip,
+    change: slug,
+    agentId: 'rev-idle-1',
+    parentAgentId: 'orch-parent',
+    providerPair: 'codex/gpt-5',
+    status: 'running',
+    createdAt: Date.now() - 5_000,
+    updatedAt: Date.now() - 5_000,
+  });
+
+  const parentMsgs = [];
+  const paseo = {
+    agents: {
+      ref: (id) => ({
+        refresh: async () => ({ agent: { id, status: 'idle' } }),
+        send: async (msg) => { parentMsgs.push({ id, msg }); },
+        timeline: {
+          refetch: async () => ({
+            entries: [{ item: { type: 'assistant_message', text: `PASS\nCounts: P0=0 P1=0 P2=0\nHEAD confirmed: ${tip}` } }],
+          }),
+        },
+      }),
+    },
+  };
+
+  // Even 5 seconds after start (well below 240s reviewStallMs), watchdog reconciles idle completed review
+  await watchdog.checkReviewers(store, { send: async () => {} }, paseo);
+  assert.equal(store.getReview(revKey).status, 'completed');
+  assert.equal(store.getReview(revKey).verdict, 'PASS');
+  assert.equal(store.getAgent('rev-idle-1').inTurn, false);
+  assert.equal(fs.existsSync(snap), false, 'snapshot worktree must be released after reconciled PASS');
+  const recorded = findReviewSignoff({ cwd: wt, sha: tip, mode: 'tier2' });
+  assert.equal(recorded?.verdict, 'PASS');
+  assert.equal(parentMsgs.length, 1);
+  assert.match(parentMsgs[0].msg, /Async review PASS/);
+
+  // Second tick is idempotent (no duplicate notification)
+  await watchdog.checkReviewers(store, { send: async () => {} }, paseo);
+  assert.equal(parentMsgs.length, 1);
+});
+
+test('SCEN-ISGP-04: auditMainSessionTurn halts on 需你确认/关闭点 without trailing question mark and Auto-continue directives forbid merge/push', async (t) => {
+  const { tmp, repo, wt } = makeBoundRepo(t, 'stop-cues');
+  const { state, watchdog } = loadPluginModules(t, tmp);
+  const store = new state.ControlStateStore(tmp);
+  const queued = [];
+  let assistantText = '复审结果：PASS。合入 main 是关闭点，需你确认是否执行 tier2-ship main --auto-verify --closure --cleanup。';
+  const paseo = {
+    agents: {
+      ref: (id) => ({
+        send: async (msg) => { queued.push({ id, msg }); },
+        timeline: { refetch: async () => ({ entries: [{ item: { type: 'assistant_message', text: assistantText } }] }) },
+      }),
+    },
+  };
+  store.upsertAgent({
+    agentId: 'orch-stop', parentAgentId: null, workspaceId: 'ws-main', cwd: repo,
+    repoRoot: fs.realpathSync(repo), wtRoot: fs.realpathSync(repo), branch: 'main',
+    role: 'shangshu', access: 'reader', isOrchestrator: true, providerPair: 'claude/flash',
+    title: 'main', sliceKey: null, startedAt: Date.now(), lastActivityAt: Date.now(), inTurn: true, stallHandled: false,
+    activeWorktree: fs.realpathSync(wt), activeWorktreeUpdatedAt: Date.now(), lastTurnHead: null,
+  });
+
+  // 1. Explicit Chinese confirmation phrasing without trailing question mark MUST NOT auto-continue
+  const resStop = await watchdog.auditMainSessionTurn({ id: 'orch-stop', cwd: repo }, store.getAgent('orch-stop'), null, paseo, store);
+  assert.equal(resStop.continued, false);
+  assert.equal(resStop.reason, 'stop_or_question_signal');
+  assert.equal(queued.length, 0);
+
+  // 2. Non-question intermediate Phase commit DOES auto-continue with explicit no-merge/no-push redline
+  assistantText = '已完成 Phase 1 本地提交，继续推进后续实现。';
+  write(wt, 'src/core.mjs', 'export const v = 3;\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: phase 1b');
+  const resCont = await watchdog.auditMainSessionTurn({ id: 'orch-stop', cwd: repo }, store.getAgent('orch-stop'), null, paseo, store);
+  assert.equal(resCont.continued, true);
+  assert.equal(queued.length, 1);
+  assert.match(queued[0].msg, /Auto-continue \(1\/3\)/);
+  assert.match(queued[0].msg, /do NOT run tier2-ship, merge into `main`, or git push/i);
+});
+
+test('SCEN-ISGP-05: tool-guard-hook blocks non-reviewer self-signed record-review --verdict PASS while allowing snapshot reviewer and explicit HUMAN_ACCEPT', (t) => {
+  const { wt } = makeBoundRepo(t, 'no-self-pass');
+  const tip = git(wt, 'rev-parse', 'HEAD');
+
+  const runHook = (command, cwd, envExtra = {}) => {
+    const res = spawnSync(process.execPath, [GUARD_HOOK], {
+      cwd,
+      input: JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd }),
+      encoding: 'utf8',
+      env: { ...process.env, ...envExtra },
+    });
+    const parsed = res.stdout.trim() ? JSON.parse(res.stdout.trim()) : null;
+    return { status: res.status, parsed };
+  };
+
+  // 1. Normal feature worktree cannot record --verdict PASS
+  const selfPassCmd = `node pipeline-run.mjs record-review --mode tier2 --verdict PASS --reviewer fake-id --sha ${tip}`;
+  assert.equal(assessSelfSignedReviewPass(selfPassCmd, wt)?.reasonCode, 'self_signed_review_pass');
+  const denied = runHook(selfPassCmd, wt);
+  assert.equal(denied.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(denied.parsed?.hookSpecificOutput?.permissionDecisionReason || '', /separation of powers/i);
+
+  // 2. Detached review snapshot worktree IS allowed to record PASS
+  const snap = prepareReviewSnapshot(wt, tip);
+  const snapAllowed = runHook(selfPassCmd, snap);
+  assert.equal(snapAllowed.parsed, null);
+
+  // 3. Explicit PIPELINE_ROLE=anchasi IS allowed
+  const roleAllowed = runHook(selfPassCmd, wt, { PIPELINE_ROLE: 'anchasi' });
+  assert.equal(roleAllowed.parsed, null);
+
+  // 4. Explicit HUMAN_ACCEPT with valid reason remains allowed in normal worktree
+  const humanCmd = `node pipeline-run.mjs record-review --mode tier2 --verdict HUMAN_ACCEPT --sha ${tip} --reason "User explicitly accepted remaining edge case in chat"`;
+  const humanAllowed = runHook(humanCmd, wt);
+  assert.equal(humanAllowed.parsed, null);
+});

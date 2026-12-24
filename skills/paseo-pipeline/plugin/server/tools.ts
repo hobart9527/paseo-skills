@@ -14,11 +14,14 @@ import {
   inspectWorktreeFast,
   isProviderCoolingDown,
   leaseScopesOverlap,
+  listPassReviewShas,
   maxConcurrentWriters,
   normalizeLeaseScope,
   profilePair,
   readBoundChange,
   readProviderHealth,
+  readTasksSummary,
+  readVerifyReceipt,
   realOr,
   resolveHealthyFallback,
   resolveProfileForRole,
@@ -810,13 +813,15 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
     name: "slice_review",
     title: "Dispatch Async Tier 2 Review",
     description:
-      "Prepare a read-only detached review snapshot and dispatch an independent anchasi reviewer in 1 hop. Enforces clean committed HEAD and the 1+1 review budget before snapshot creation; auto-records verdict and notifies caller on completion.",
+      "Prepare a read-only detached review snapshot and dispatch an independent anchasi reviewer in 1 hop. Enforces clean committed HEAD, ordered pre-review checks (tasks.md closure + tier2-verify receipt on bound changes for final review), watermarked incremental deltas, and the 1+1 review budget before snapshot creation; auto-records verdict and notifies caller on completion.",
     input: z.strictObject({
       branch: z.string().min(1).optional().describe("Source branch to review (default: target worktree branch)"),
       base: z.string().min(1).optional().describe("Base branch or commit ref (default: repo default branch)"),
       sha: z.string().min(1).optional().describe("Commit SHA to review (default: clean HEAD)"),
       change: z.string().min(1).optional().describe("OpenSpec change name for spec/scenario verification"),
       extraRound: z.boolean().optional().describe("User-authorized +1 delta review round on a new repair SHA after 2 BLOCKED verdicts"),
+      incremental: z.boolean().optional().describe("Mid-intent Phase checkpoint review: records PASS watermark without counting as final merge signoff and skips final tasks.md/tier2-verify closure checks"),
+      sinceSha: z.string().min(1).optional().describe("Optional prior PASS watermark SHA to scope incremental delta (auto-detected from review ledger when omitted)"),
       cwd: z.string().min(1).optional().describe("Repository or worktree directory (default: caller agent cwd)"),
     }),
     async execute(input, { agent, paseo, signal }) {
@@ -948,8 +953,9 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           structuredContent: { ok: false, stage: "validate" },
         };
       }
+      let baseSha = "";
       try {
-        await execCommand("git", ["rev-parse", "--verify", `${baseRef}^{commit}`], { cwd: sourceWt.wtRoot, timeout: 5_000 });
+        baseSha = (await execCommand("git", ["rev-parse", "--verify", `${baseRef}^{commit}`], { cwd: sourceWt.wtRoot, timeout: 5_000 })).stdout.trim();
       } catch {
         return {
           isError: true,
@@ -995,9 +1001,18 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         thinkingOptionId = fb.profile?.thinkingOptionId ?? thinkingOptionId;
       }
 
+      const isIncremental = input.incremental === true;
       const bound = readBoundChange(sourceWt.gitDir);
       const effectiveChange = input.change || (bound?.mode === "openspec" ? bound.change : null);
-      if (effectiveChange) {
+      if (!isIncremental && effectiveChange) {
+        const tasksSummary = readTasksSummary(sourceWt.wtRoot, effectiveChange);
+        if (tasksSummary && !tasksSummary.allChecked) {
+          return {
+            isError: true,
+            text: `Unchecked task(s) remain in \`openspec/changes/${effectiveChange}/tasks.md\`: ${tasksSummary.unchecked.join(", ")}. Mark completed tasks [x] and commit before final slice_review (so HEAD does not drift after PASS), or pass \`incremental: true\` for a mid-intent Phase checkpoint review.`,
+            structuredContent: { ok: false, stage: "pre-review-tasks", uncheckedTasks: tasksSummary.unchecked },
+          };
+        }
         const ccRes = await runPipelineJson(
           ["contract-check", "--change", effectiveChange, "--base", baseRef, "--closure", "--cwd", sourceWt.wtRoot, "--json"],
           { cwd: sourceWt.wtRoot, timeout: 15_000, signal },
@@ -1014,6 +1029,68 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           };
         }
       }
+      if (!isIncremental && bound) {
+        const receipt = readVerifyReceipt(sourceWt.gitDir);
+        let headTreeSha = "";
+        try {
+          headTreeSha = (await execCommand("git", ["rev-parse", "--verify", `${tip}^{tree}`], { cwd: sourceWt.wtRoot, timeout: 5_000 })).stdout.trim();
+        } catch {}
+        const receiptMatchesHead = Boolean(
+          receipt
+          && receipt.allVerifyPassed === true
+          && (bound.mode !== "openspec" || receipt.closureOk !== false)
+          && (receipt.tip === tip || (Boolean(headTreeSha) && receipt.treeSha === headTreeSha)),
+        );
+        if (!receiptMatchesHead) {
+          return {
+            isError: true,
+            text: `Verify-before-review gate: HEAD \`${tip.slice(0, 7)}\` on \`${branchName}\` has no matching \`tier2-verify\` PASS receipt. Run \`pipeline-run.mjs tier2-verify ${baseRef} --auto-verify --closure --cwd "${sourceWt.wtRoot}"\` before dispatching final slice_review, or pass \`incremental: true\` for a Phase checkpoint review.`,
+            structuredContent: { ok: false, stage: "pre-review-verify", sha: tip, base: baseRef },
+          };
+        }
+      }
+
+      let watermarkSha: string | null = null;
+      if (input.sinceSha) {
+        let resolvedSince = "";
+        try {
+          resolvedSince = (await execCommand("git", ["rev-parse", "--verify", `${input.sinceSha}^{commit}`], { cwd: sourceWt.wtRoot, timeout: 5_000 })).stdout.trim();
+        } catch {
+          return {
+            isError: true,
+            text: `Cannot resolve sinceSha \`${input.sinceSha}\` in ${sourceWt.wtRoot}.`,
+            structuredContent: { ok: false, stage: "validate" },
+          };
+        }
+        if (resolvedSince !== tip && resolvedSince !== baseSha) {
+          try {
+            await execCommand("git", ["merge-base", "--is-ancestor", resolvedSince, tip], { cwd: sourceWt.wtRoot, timeout: 5_000 });
+            watermarkSha = resolvedSince;
+          } catch {
+            return {
+              isError: true,
+              text: `sinceSha \`${resolvedSince.slice(0, 7)}\` is not an ancestor of \`${tip.slice(0, 7)}\`.`,
+              structuredContent: { ok: false, stage: "validate" },
+            };
+          }
+        }
+      } else {
+        const candidates = listPassReviewShas({ ...sourceWt, branch: branchName }, "tier2");
+        for (let i = candidates.length - 1; i >= 0; i -= 1) {
+          const cand = candidates[i];
+          try {
+            const fullCand = (await execCommand("git", ["rev-parse", "--verify", `${cand}^{commit}`], { cwd: sourceWt.wtRoot, timeout: 5_000 })).stdout.trim();
+            if (!fullCand || fullCand === tip || fullCand === baseSha) continue;
+            await execCommand("git", ["merge-base", "--is-ancestor", fullCand, tip], { cwd: sourceWt.wtRoot, timeout: 5_000 });
+            if (baseSha) {
+              await execCommand("git", ["merge-base", "--is-ancestor", baseSha, fullCand], { cwd: sourceWt.wtRoot, timeout: 5_000 });
+            }
+            watermarkSha = fullCand;
+            break;
+          } catch {}
+        }
+      }
+
       const briefArgs = [
         "brief",
         "tier2-review",
@@ -1024,6 +1101,8 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         baseRef,
         "--repo",
         sourceWt.wtRoot,
+        ...(watermarkSha ? ["--since", watermarkSha] : []),
+        ...(isIncremental ? ["--incremental"] : []),
         ...(effectiveChange ? ["--change", effectiveChange] : []),
         ...(allowExtra ? ["--extra-round"] : []),
         "--json",
@@ -1113,14 +1192,16 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         providerPair: pair,
         status: "running",
         ...(allowExtra ? { extraRound: true } : {}),
+        ...(isIncremental ? { incremental: true } : {}),
+        ...(watermarkSha ? { sinceSha: watermarkSha } : {}),
         createdAt: now,
         updatedAt: now,
       });
 
-      emitTelemetry({ event: "slice_review", verdict: "plugin_1hop_dispatched", tier: "2", ok: true, cwd: sourceWt.primaryRoot });
+      emitTelemetry({ event: "slice_review", verdict: isIncremental ? "plugin_1hop_incremental_dispatched" : "plugin_1hop_dispatched", tier: "2", ok: true, cwd: sourceWt.primaryRoot });
 
       return {
-        text: `Dispatched async review for \`${branchName}\` @ \`${resolvedTip.slice(0, 7)}\` (base \`${baseRef}\`) to anchasi (${pair}), agentId=${created.id}. Caller will be notified via queued message on completion.`,
+        text: `Dispatched async ${isIncremental ? "Phase incremental " : ""}review for \`${branchName}\` @ \`${resolvedTip.slice(0, 7)}\` (base \`${baseRef}\`${watermarkSha ? `, watermark \`${watermarkSha.slice(0, 7)}\`` : ""}) to anchasi (${pair}), agentId=${created.id}. Caller will be notified via queued message on completion.`,
         structuredContent: {
           ok: true,
           reviewKey,
@@ -1128,6 +1209,8 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           base: baseRef,
           baseSha: typeof briefData.base === "string" ? briefData.base : null,
           sha: resolvedTip,
+          ...(isIncremental ? { incremental: true } : {}),
+          ...(watermarkSha ? { sinceSha: watermarkSha } : {}),
           change: effectiveChange,
           sourceWorktree: sourceWt.wtRoot,
           reviewWorktree,
