@@ -187,6 +187,34 @@ test('a HUMAN_ACCEPT tip keeps the merge-time sync, so recorded acceptance survi
   assert.equal(git(repo, 'rev-parse', 'HEAD'), res.data.merge.mergedSha);
 });
 
+test('dirty-base preview runs against the drift-synced landing tree, not the pre-sync branch tip', async (t) => {
+  const { repo, wt } = initRepoWithWorktree(t, 'pipe-preview-sync-');
+  fs.writeFileSync(path.join(repo, 'src/pad.js'), numbered());
+  git(repo, 'add', 'src/pad.js');
+  git(repo, 'commit', '-qm', 'main: add pad');
+  git(wt, 'merge', '-q', '--ff-only', 'main');
+  fs.writeFileSync(path.join(wt, 'src/pad.js'), numbered({ 20: 'incoming' }));
+  fs.writeFileSync(path.join(wt, 'ok.test.mjs'), OK_TEST);
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: line 20');
+
+  // Base drifts on line 2; the other session stages a line-1 edit whose context includes that line-2 drift.
+  // Against the pre-sync branch tip that context is missing (false conflict); on the landing tree it fits.
+  fs.writeFileSync(path.join(repo, 'src/pad.js'), numbered({ 2: 'base-drift' }));
+  git(repo, 'commit', '-qam', 'main: line 2 drift');
+  fs.writeFileSync(path.join(repo, 'src/pad.js'), numbered({ 1: 'staged', 2: 'base-drift' }));
+  git(repo, 'add', 'src/pad.js');
+
+  const res = await runTier2Ship(['main', '--verify', 'node --test ok.test.mjs', '--cwd', wt, '--json'], { cwd: wt, quiet: true });
+  assert.equal(res.status, 0, JSON.stringify(res.data));
+  assert.equal(res.data.preSyncedDrift, true);
+  assert.equal(res.data.merge.baseAutostash.reapplied, true);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), res.data.merge.mergedSha);
+  assert.equal(fs.readFileSync(path.join(repo, 'src/pad.js'), 'utf8'), numbered({ 1: 'staged', 2: 'base-drift', 20: 'incoming' }));
+  assert.deepEqual([git(repo, 'diff', '--cached', '--name-only'), git(repo, 'diff', '--name-only')], ['src/pad.js', ''], 'the edit stays staged');
+  assert.equal(git(repo, 'stash', 'list'), '');
+});
+
 test('tier2-ship allows unrelated dirty files on base; conflicting dirty overlap stops at precheck untouched; reconcilable overlap lands via autostash', async (t) => {
   const { repo, wt } = initRepoWithWorktree(t, 'pipe-dirty-');
   fs.writeFileSync(path.join(wt, 'ok.test.mjs'), OK_TEST);

@@ -46,6 +46,21 @@ function inspectBaseDirtyOverlap(target, { baseSha, branchTip, archiveChangeName
   return { ok: overlaps.length === 0, dirtyFiles: uniqueDirty, overlaps, untracked: untrackedFiles, unmerged: false };
 }
 
+// The commit `mergeTip` represents on a dirty base: the branch tip once it already contains the base tip, otherwise a
+// commit object (object DB only, no refs or worktrees touched) with the exact tree `syncDriftMerge` would produce. A
+// staged patch's context comes from current base history, so previewing against a pre-sync tree gives false conflicts.
+function previewLandingTarget(target, mergeTip, baseSha) {
+  if (!mergeTip || !baseSha) return null;
+  if (runGit(target, ['merge-base', '--is-ancestor', baseSha, mergeTip]).status === 0) return mergeTip;
+  const mt = runGit(target, ['merge-tree', '--write-tree', mergeTip, baseSha]);
+  const tree = (mt.stdout || '').split(/\r?\n/)[0]?.trim() || '';
+  // Base drift itself conflicts with the branch: the sync step reports that conflict, not a dirty-base one.
+  if (mt.status !== 0 || !/^[0-9a-f]{40,64}$/.test(tree)) return null;
+  const ct = runGit(target, ['commit-tree', tree, '-p', mergeTip, '-p', baseSha], { input: 'paseo-tier2 dirty-overlap preview\n' });
+  const sha = (ct.stdout || '').trim();
+  return ct.status === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null;
+}
+
 // `git stash apply --index` reinstates the staged half as a patch onto the post-landing index (`git apply --cached`), not
 // as a merge, so a clean worktree preview says nothing about it. Replay exactly that against a throwaway index seeded
 // from the landing tree; the real worktree and index are never touched.
@@ -159,9 +174,15 @@ function checkBaseWorktreeForMerge({ root, baseBranch, branch, branchTip, mergeT
   const untrackedOverlaps = overlaps.filter((d) => dirtyCheck.untracked.includes(d));
   const archiveDirty = overlaps.filter((d) => archivePrefixesOf(effectiveChange, skipArchive).some((p) => d.startsWith(p)));
   const autostashFiles = overlaps.filter((d) => !archiveDirty.includes(d) && !untrackedOverlaps.includes(d));
-  // Git itself refuses a fast-forward over conflicting local changes; predict that here so nothing is disturbed.
-  const preview = !dirtyCheck.unmerged && !archiveDirty.length && !untrackedOverlaps.length && mergeTip ? inspectBaseDirtyReconcile(target, mergeTip) : null;
-  if (!dirtyCheck.unmerged && preview?.ok) return passed({ autostashFiles });
+  // Git itself refuses a fast-forward over conflicting local changes; predict that on the landing tree, so nothing is disturbed.
+  const canPreview = !dirtyCheck.unmerged && !archiveDirty.length && !untrackedOverlaps.length;
+  const previewTarget = canPreview ? previewLandingTarget(target, mergeTip, baseSha) : null;
+  const preview = previewTarget ? inspectBaseDirtyReconcile(target, previewTarget) : null;
+  if (!dirtyCheck.unmerged && !untrackedOverlaps.length && (preview?.ok || (canPreview && !previewTarget))) {
+    // Either the landing-tree preview is clean, or base drift conflicts with the branch so the sync step reports that.
+    // The landing step re-runs this check against the actual merge commit.
+    return passed({ autostashFiles });
+  }
   const conflictKind = untrackedOverlaps.length
     ? 'untracked'
     : preview && !preview.ok && ['conflict', 'index-conflict'].includes(preview.reason) ? 'content' : null;
