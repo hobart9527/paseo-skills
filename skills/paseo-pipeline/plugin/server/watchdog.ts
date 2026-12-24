@@ -697,46 +697,70 @@ export async function stopAndConfirm(rec: TrackedAgentRecord, store: ControlStat
   }
 }
 
+export async function reconcileReviewCompletion(
+  review: TrackedReviewRecord,
+  tracked: TrackedAgentRecord | null,
+  paseo: PaseoApi,
+  store: ControlStateStore,
+  status: string,
+): Promise<boolean> {
+  const latest = store.getReview(review.key);
+  if (!latest || latest.status !== "running" || !latest.agentId || reconcilingReviews.has(latest.key)) return false;
+  const effTracked = tracked || store.getAgent(latest.agentId);
+  if (effTracked) store.touchAgent(latest.agentId, { inTurn: false });
+  const synthAgent: PluginHookAgent = {
+    id: latest.agentId,
+    cwd: latest.reviewWorktree,
+    provider: latest.providerPair || effTracked?.providerPair || "unknown",
+    parentAgentId: latest.parentAgentId,
+    workspaceId: latest.workspaceId || effTracked?.workspaceId || "",
+    title: effTracked?.title || `[Review] ${latest.branch}`,
+    background: true,
+    metadata: {},
+  };
+  await handleReviewTurnCompleted(
+    latest,
+    synthAgent,
+    effTracked,
+    effTracked?.startedAt ?? latest.createdAt,
+    paseo,
+    store,
+  );
+  emitTelemetry({
+    event: "watchdog",
+    action: "review_completion_reconciled",
+    agentId: latest.agentId,
+    branch: latest.branch,
+    sha: latest.sha.slice(0, 12),
+    status,
+    cwd: latest.repoRoot,
+  });
+  return true;
+}
+
 export async function checkReviewers(store: ControlStateStore, notifications: PluginNotifications, paseo: PaseoApi) {
-  // 1. Self-heal missed agent.turn.after completions for any running tracked review whose reviewer is now idle/closed/error.
+  // 1. Self-heal missed agent.turn.after completions for any running tracked review whose reviewer is now idle/closed/error/missing.
   for (const review of store.listReviews(null, false)) {
     if (review.status !== "running" || !review.agentId || reconcilingReviews.has(review.key)) continue;
     try {
       const ref = paseo.agents.ref(review.agentId);
-      const status = (await ref.refresh())?.agent?.status;
+      const res = await ref.refresh();
+      const status = res?.agent?.status;
       const latest = store.getReview(review.key);
       if (!latest || latest.status !== "running" || !latest.agentId || reconcilingReviews.has(latest.key)) continue;
+      if (!res?.agent) {
+        store.touchAgent(latest.agentId, { inTurn: false });
+        store.updateReview(latest.key, { status: "failed", verdict: "INCOMPLETE" });
+        await notifyParentQueued(
+          paseo,
+          latest.parentAgentId,
+          `[pipeline-control] Async review failed for \`${latest.branch}\` @ \`${latest.sha.slice(0, 7)}\` (reviewer ${latest.agentId.slice(0, 8)} no longer exists). No review budget charged.`,
+        );
+        continue;
+      }
       if (!status || status === "running") continue;
       if (status === "idle" || status === "closed") {
-        const tracked = store.getAgent(latest.agentId);
-        store.touchAgent(latest.agentId, { inTurn: false });
-        const synthAgent: PluginHookAgent = {
-          id: latest.agentId,
-          cwd: latest.reviewWorktree,
-          provider: latest.providerPair || tracked?.providerPair || "unknown",
-          parentAgentId: latest.parentAgentId,
-          workspaceId: latest.workspaceId || tracked?.workspaceId || "",
-          title: tracked?.title || `[Review] ${latest.branch}`,
-          background: true,
-          metadata: {},
-        };
-        await handleReviewTurnCompleted(
-          latest,
-          synthAgent,
-          tracked,
-          tracked?.startedAt ?? latest.createdAt,
-          paseo,
-          store,
-        );
-        emitTelemetry({
-          event: "watchdog",
-          action: "review_completion_reconciled",
-          agentId: latest.agentId,
-          branch: latest.branch,
-          sha: latest.sha.slice(0, 12),
-          status,
-          cwd: latest.repoRoot,
-        });
+        await reconcileReviewCompletion(latest, store.getAgent(latest.agentId), paseo, store, status);
       } else if (status === "error") {
         store.touchAgent(latest.agentId, { inTurn: false });
         store.updateReview(latest.key, { status: "failed" });
@@ -747,7 +771,23 @@ export async function checkReviewers(store: ControlStateStore, notifications: Pl
         );
       }
     } catch (err) {
-      console.error("[pipeline-control] review completion reconcile unavailable", review.agentId, String(err));
+      const e = err as { code?: unknown; status?: unknown; message?: unknown };
+      const msg = err instanceof Error ? err.message : String(err);
+      const isNotFound = e?.code === "NOT_FOUND" || e?.code === "ENOENT" || e?.status === 404 || NOT_FOUND_ERROR_RE.test(msg);
+      if (isNotFound) {
+        const latest = store.getReview(review.key);
+        if (latest && latest.status === "running" && latest.agentId) {
+          store.touchAgent(latest.agentId, { inTurn: false });
+          store.updateReview(latest.key, { status: "failed", verdict: "INCOMPLETE" });
+          await notifyParentQueued(
+            paseo,
+            latest.parentAgentId,
+            `[pipeline-control] Async review failed for \`${latest.branch}\` @ \`${latest.sha.slice(0, 7)}\` (reviewer ${latest.agentId.slice(0, 8)} not found). No review budget charged.`,
+          );
+        }
+      } else {
+        console.error("[pipeline-control] review completion reconcile unavailable", review.agentId, msg);
+      }
     }
   }
 

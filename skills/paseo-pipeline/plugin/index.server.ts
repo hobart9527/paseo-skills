@@ -24,7 +24,7 @@ import {
 import { MergeTrain, notifyParentQueued } from "./server/merge-train";
 import { ControlStateStore } from "./server/state";
 import { createPipelineTools } from "./server/tools";
-import { handleTurnAfter, startWatchdog, stopAndConfirm } from "./server/watchdog";
+import { handleTurnAfter, reconcileReviewCompletion, startWatchdog, stopAndConfirm } from "./server/watchdog";
 
 function recordTrackedAgent(
   agent: PluginHookAgent,
@@ -218,7 +218,7 @@ export default function contribute(server: PluginServerContext) {
     }),
   );
 
-  const releaseAgent = (agentId: string) => {
+  const releaseAgent = async (agentId: string, paseo: PaseoApi | null, trigger = "closed") => {
     const tracked = store.getAgent(agentId);
     const lease = store.findLeaseByAgent(agentId);
     if (lease) {
@@ -228,27 +228,37 @@ export default function contribute(server: PluginServerContext) {
       const wt = inspectWorktreeFast(tracked.cwd);
       if (wt?.gitDir) clearAgentGuardFile(wt.gitDir, agentId);
     }
-    store.removeAgent(agentId);
     for (const r of store.listReviews()) {
       if (r.agentId === agentId && r.status === "running") {
-        store.updateReview(r.key, { status: "failed", verdict: "INCOMPLETE" });
+        if (paseo) {
+          try {
+            await reconcileReviewCompletion(r, tracked, paseo, store, trigger);
+          } catch (err) {
+            console.error("[pipeline-control] close-time review reconciliation failed", agentId, String(err));
+          }
+        }
+        const after = store.getReview(r.key);
+        if (after && after.status === "running") {
+          store.updateReview(r.key, { status: "failed", verdict: "INCOMPLETE" });
+        }
       }
     }
+    store.removeAgent(agentId);
   };
 
   unsubs.push(
-    server.addHook("agent.close.after", async ({ agent }) => {
+    server.addHook("agent.close.after", async ({ agent }, ctx) => {
+      if (ctx?.paseo) lastPaseo = ctx.paseo;
       openedSessions.delete(agent.id);
-      store.removeAgent(agent.id);
-      releaseAgent(agent.id);
+      await releaseAgent(agent.id, ctx?.paseo || lastPaseo, "closed");
     }),
   );
 
   unsubs.push(
-    server.addHook("agent.archive.after", async ({ agent }) => {
+    server.addHook("agent.archive.after", async ({ agent }, ctx) => {
+      if (ctx?.paseo) lastPaseo = ctx.paseo;
       openedSessions.delete(agent.id);
-      store.removeAgent(agent.id);
-      releaseAgent(agent.id);
+      await releaseAgent(agent.id, ctx?.paseo || lastPaseo, "archived");
     }),
   );
 

@@ -391,9 +391,15 @@ export function assessSelfSignedReviewPass(command, hookCwd = null) {
   if (String(process.env.PIPELINE_ROLE || '').trim().toLowerCase() === 'anchasi') return null;
   const cwd = hookCwd || process.cwd();
   const cwdInfo = inspectWorktreeAt(cwd);
-  const cwdGuard = cwdInfo?.gitDir ? readTaskGuard(cwdInfo.gitDir) : null;
-  const isSnapshotReviewer = Boolean(cwdGuard?.readOnly === true && typeof cwdGuard?.taskId === 'string' && cwdGuard.taskId.startsWith('review:'));
-  if (isSnapshotReviewer) return null;
+  const roots = [primaryRootFromGitDir(cwdInfo?.gitDir), cwdInfo?.wtRoot, cwd].filter(Boolean);
+  if (detectPipelineAgentRole(roots) === 'anchasi') return null;
+  const cwdGuard = cwdInfo?.gitDir ? readEffectiveTaskGuard(cwdInfo.gitDir) : null;
+  const isReviewerGuard = Boolean(
+    cwdGuard
+    && (String(cwdGuard.role || '').trim().toLowerCase() === 'anchasi'
+      || (cwdGuard.readOnly === true && typeof cwdGuard.taskId === 'string' && cwdGuard.taskId.startsWith('review:'))),
+  );
+  if (isReviewerGuard) return null;
 
   for (const seg of splitSegments(stripHeredocBodies(command), { splitAll: true })) {
     if (!/\brecord-review\b/i.test(seg)) continue;

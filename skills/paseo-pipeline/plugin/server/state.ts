@@ -171,14 +171,7 @@ export class ControlStateStore {
         changed = true;
       }
     }
-    for (const r of Object.values(this.state.reviews)) {
-      if (r.status === "running") {
-        r.status = "failed";
-        r.verdict = r.verdict || "INCOMPLETE";
-        r.updatedAt = now;
-        changed = true;
-      }
-    }
+    // Keep running reviews intact on boot so checkReviewers() can reconcile completed idle/closed reviewers once Paseo connects.
     for (const l of Object.values(this.state.leases)) {
       if (l.status === "running") {
         l.status = "failed";

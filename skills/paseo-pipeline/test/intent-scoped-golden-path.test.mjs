@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { gitDirOf } from '../lib/git.mjs';
 import { writeChangeBinding } from '../lib/openspec.mjs';
 import { recordReview, findReviewSignoff, findLatestPassWatermark, prepareReviewSnapshot } from '../lib/review-record.mjs';
+import { encodePaseoDir } from '../lib/hook-core.mjs';
 import { assessSelfSignedReviewPass } from '../lib/bash-guard.mjs';
 import { runBrief } from '../brief.mjs';
 
@@ -53,6 +54,11 @@ function loadPluginModules(t, tmp) {
     });
     fs.writeFileSync(path.join(outDir, 'server', `${name}.js`), out.outputText, 'utf8');
   }
+  const idxSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'index.server.ts'), 'utf8');
+  const idxOut = ts.transpileModule(idxSrc, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+  });
+  fs.writeFileSync(path.join(outDir, 'index.server.js'), idxOut.outputText, 'utf8');
   const prevState = process.env.PIPELINE_CONTROL_STATE_FILE;
   const prevHome = process.env.PIPELINE_HOME;
   const prevPaseoHome = process.env.PASEO_HOME;
@@ -75,6 +81,7 @@ function loadPluginModules(t, tmp) {
     mergeTrain: req(path.join(outDir, 'server', 'merge-train.js')),
     tools: req(path.join(outDir, 'server', 'tools.js')),
     watchdog: req(path.join(outDir, 'server', 'watchdog.js')),
+    indexServer: req(path.join(outDir, 'index.server.js')),
   };
 }
 
@@ -244,7 +251,7 @@ test('SCEN-ISGP-02: incremental PASS writes watermark for subsequent reviews but
 
 test('SCEN-ISGP-03: watchdog checkReviewers self-heals missed idle reviewer completion, records PASS, releases snapshot, and notifies parent', async (t) => {
   const { tmp, repo, wt, slug } = makeBoundRepo(t, 'reconcile-review');
-  const { state, watchdog } = loadPluginModules(t, tmp);
+  const { state, watchdog, indexServer } = loadPluginModules(t, tmp);
   const tip = git(wt, 'rev-parse', 'HEAD');
   const snap = prepareReviewSnapshot(wt, tip);
   assert.equal(fs.existsSync(snap), true);
@@ -304,11 +311,84 @@ test('SCEN-ISGP-03: watchdog checkReviewers self-heals missed idle reviewer comp
   // Second tick is idempotent (no duplicate notification)
   await watchdog.checkReviewers(store, { send: async () => {} }, paseo);
   assert.equal(parentMsgs.length, 1);
+
+  // Close-before-watchdog lifecycle: agent.close.after MUST reconcile missed completion instead of marking failed/INCOMPLETE
+  const { wt: wt2, repo: repo2, slug: slug2 } = makeBoundRepo(t, 'close-reconcile');
+  const tip2 = git(wt2, 'rev-parse', 'HEAD');
+  const snap2 = prepareReviewSnapshot(wt2, tip2);
+  const hooks = new Map();
+  const cleanup = await indexServer.default({
+    stateDir: tmp,
+    notifications: { send: async () => {} },
+    addHook: (name, fn) => { hooks.set(name, fn); return () => {}; },
+  });
+  t.after(() => cleanup());
+
+  const closeStore = new state.ControlStateStore(tmp);
+  const revKey2 = closeStore.reviewKey(fs.realpathSync(repo2), `feat/${slug2}`, tip2);
+  closeStore.upsertAgent({
+    agentId: 'rev-closed-1', parentAgentId: 'orch-parent-2', workspaceId: 'ws-snap-2', cwd: snap2,
+    repoRoot: fs.realpathSync(repo2), wtRoot: fs.realpathSync(snap2), branch: null,
+    role: 'anchasi', access: 'reviewer', isOrchestrator: false, providerPair: 'codex/gpt-5',
+    title: 'review2', sliceKey: null, startedAt: Date.now() - 3_000, lastActivityAt: Date.now() - 3_000, inTurn: true, stallHandled: false,
+  });
+  closeStore.upsertReview({
+    key: revKey2,
+    repoRoot: fs.realpathSync(repo2),
+    sourceWorktree: fs.realpathSync(wt2),
+    reviewWorktree: fs.realpathSync(snap2),
+    workspaceId: 'ws-snap-2',
+    branch: `feat/${slug2}`,
+    baseBranch: 'main',
+    sha: tip2,
+    change: slug2,
+    agentId: 'rev-closed-1',
+    parentAgentId: 'orch-parent-2',
+    providerPair: 'codex/gpt-5',
+    status: 'running',
+    createdAt: Date.now() - 3_000,
+    updatedAt: Date.now() - 3_000,
+  });
+  // Reload a fresh store instance simulating boot reconciliation: running review stays intact for reconciliation
+  const bootStore = new state.ControlStateStore(tmp);
+  bootStore.reconcileOnBoot();
+  assert.equal(bootStore.getReview(revKey2).status, 'running');
+
+  // Now simulate agent.close.after firing directly on the plugin server before watchdog ticks
+  const closeMsgs = [];
+  const closePaseo = {
+    agents: {
+      ref: (id) => ({
+        send: async (msg) => { closeMsgs.push({ id, msg }); },
+        timeline: {
+          refetch: async () => ({
+            entries: [{ item: { type: 'assistant_message', text: `PASS\nCounts: P0=0 P1=0 P2=0\nHEAD confirmed: ${tip2}` } }],
+          }),
+        },
+      }),
+    },
+  };
+  // Re-initialize server on the persisted state file that now contains revKey2
+  const cleanup2 = await indexServer.default({
+    stateDir: tmp,
+    notifications: { send: async () => {} },
+    addHook: (name, fn) => { hooks.set(name, fn); return () => {}; },
+  });
+  t.after(() => cleanup2());
+  await hooks.get('agent.close.after')({ agent: { id: 'rev-closed-1', cwd: snap2 } }, { paseo: closePaseo });
+
+  const afterCloseStore = new state.ControlStateStore(tmp);
+  assert.equal(afterCloseStore.getReview(revKey2).status, 'completed');
+  assert.equal(afterCloseStore.getReview(revKey2).verdict, 'PASS');
+  assert.equal(fs.existsSync(snap2), false, 'snapshot worktree must be released on close-time reconciliation');
+  assert.equal(findReviewSignoff({ cwd: wt2, sha: tip2, mode: 'tier2' })?.verdict, 'PASS');
+  assert.equal(closeMsgs.length, 1);
+  assert.match(closeMsgs[0].msg, /Async review PASS/);
 });
 
 test('SCEN-ISGP-04: auditMainSessionTurn halts on 需你确认/关闭点 without trailing question mark and Auto-continue directives forbid merge/push', async (t) => {
   const { tmp, repo, wt } = makeBoundRepo(t, 'stop-cues');
-  const { state, watchdog } = loadPluginModules(t, tmp);
+  const { state, watchdog, indexServer } = loadPluginModules(t, tmp);
   const store = new state.ControlStateStore(tmp);
   const queued = [];
   let assistantText = '复审结果：PASS。合入 main 是关闭点，需你确认是否执行 tier2-ship main --auto-verify --closure --cleanup。';
@@ -373,11 +453,25 @@ test('SCEN-ISGP-05: tool-guard-hook blocks non-reviewer self-signed record-revie
   const snapAllowed = runHook(selfPassCmd, snap);
   assert.equal(snapAllowed.parsed, null);
 
-  // 3. Explicit PIPELINE_ROLE=anchasi IS allowed
+  // 3. Established Paseo agent metadata (pipeline.role: anchasi) in named worktree IS allowed without PIPELINE_ROLE env var
+  const mockPaseoHome = path.join(path.dirname(wt), 'paseo-meta-home');
+  const anchasiMetaPath = path.join(mockPaseoHome, 'agents', encodePaseoDir(wt), 'agent-anchasi-1.json');
+  fs.mkdirSync(path.dirname(anchasiMetaPath), { recursive: true });
+  fs.writeFileSync(anchasiMetaPath, JSON.stringify({ id: 'agent-anchasi-1', labels: { 'pipeline.role': 'anchasi' }, title: 'review' }), 'utf8');
+  const metaAllowed = runHook(selfPassCmd, wt, { PASEO_HOME: mockPaseoHome, PASEO_AGENT_ID: 'agent-anchasi-1', PIPELINE_ROLE: '' });
+  assert.equal(metaAllowed.parsed, null);
+
+  // Non-anchasi Paseo agent metadata (shangshu) remains denied
+  const shangshuMetaPath = path.join(mockPaseoHome, 'agents', encodePaseoDir(wt), 'agent-shangshu-1.json');
+  fs.writeFileSync(shangshuMetaPath, JSON.stringify({ id: 'agent-shangshu-1', labels: { 'pipeline.role': 'shangshu' }, title: 'main' }), 'utf8');
+  const metaDenied = runHook(selfPassCmd, wt, { PASEO_HOME: mockPaseoHome, PASEO_AGENT_ID: 'agent-shangshu-1', PIPELINE_ROLE: '' });
+  assert.equal(metaDenied.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 4. Explicit PIPELINE_ROLE=anchasi IS allowed
   const roleAllowed = runHook(selfPassCmd, wt, { PIPELINE_ROLE: 'anchasi' });
   assert.equal(roleAllowed.parsed, null);
 
-  // 4. Explicit HUMAN_ACCEPT with valid reason remains allowed in normal worktree
+  // 5. Explicit HUMAN_ACCEPT with valid reason remains allowed in normal worktree
   const humanCmd = `node pipeline-run.mjs record-review --mode tier2 --verdict HUMAN_ACCEPT --sha ${tip} --reason "User explicitly accepted remaining edge case in chat"`;
   const humanAllowed = runHook(humanCmd, wt);
   assert.equal(humanAllowed.parsed, null);
