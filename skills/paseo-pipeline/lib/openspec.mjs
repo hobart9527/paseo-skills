@@ -543,14 +543,16 @@ function validateBaselineFacts(absDir, repoRoot, baseRef = null) {
     if (!ref.rel || ref.rel.startsWith('../') || ref.rel === '..') {
       return { code: 'ERR_INVALID_BASELINE_FACTS', message: `baseline-facts.md cites out-of-repo path "${ref.rel}"` };
     }
-    const exists = runGit(repoRoot, ['cat-file', '-e', `${baseSha}:${ref.rel}`]);
-    if (exists.status !== 0) {
-      return { code: 'ERR_INVALID_BASELINE_FACTS', message: `baseline-facts.md cites "${ref.rel}:${ref.line}" which does not exist at base ${baseSha.slice(0, 12)} (new files belong in tasks.md Write scope, not baseline facts)` };
+    const typeRes = runGit(repoRoot, ['cat-file', '-t', `${baseSha}:${ref.rel}`]);
+    const objType = typeRes.status === 0 ? typeRes.stdout.trim() : '';
+    if (objType !== 'blob') {
+      return { code: 'ERR_INVALID_BASELINE_FACTS', message: `baseline-facts.md cites "${ref.rel}:${ref.line}" which is ${objType ? `a ${objType} (directory/non-file)` : 'missing'} at base ${baseSha.slice(0, 12)} (must cite a real file at base, not a directory or new file)` };
     }
     const show = runGit(repoRoot, ['show', `${baseSha}:${ref.rel}`]);
-    const lineCount = show.status === 0 ? show.stdout.split('\n').length : 0;
-    if (ref.line < 1 || (lineCount > 0 && ref.line > lineCount)) {
-      return { code: 'ERR_INVALID_BASELINE_FACTS', message: `baseline-facts.md cites invalid line ${ref.rel}:${ref.line} (file has ${lineCount} lines at base)` };
+    const rawContent = show.status === 0 ? show.stdout : '';
+    const lineCount = rawContent.length === 0 ? 0 : rawContent.split('\n').length - (rawContent.endsWith('\n') ? 1 : 0);
+    if (ref.line < 1 || ref.line > lineCount) {
+      return { code: 'ERR_INVALID_BASELINE_FACTS', message: `baseline-facts.md cites invalid line ${ref.rel}:${ref.line} (file has ${lineCount} physical lines at base)` };
     }
   }
   return { code: null };

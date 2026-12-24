@@ -363,7 +363,7 @@ test('SCEN-GSC-07 & SCEN-GSC-08: baseline-facts path:line verification and hard 
   const savedFacts = fs.readFileSync(factsAbs, 'utf8');
 
   // Extensionless real files at base (Dockerfile, Makefile) count as valid facts
-  write(wt, factsRel, '## Verified Code Facts\n- `Dockerfile:1` base image\n- Makefile:1 build entry\n- `scripts/runner:2` nested extensionless launcher\n');
+  write(wt, factsRel, '## Verified Code Facts\n- `Dockerfile:1` base image\n- Makefile:1 build entry\n- `scripts/runner:1` nested extensionless launcher\n');
   const extless = checkContractStructure({ dir, repoRoot: wt, requireFilledFacts: true, base: 'main' });
   assert.equal(extless.ok, true, JSON.stringify(extless.errors));
 
@@ -393,6 +393,14 @@ test('SCEN-GSC-07 & SCEN-GSC-08: baseline-facts path:line verification and hard 
   write(wt, 'src/new-component.mjs', 'export const n = 1;\n');
   write(wt, factsRel, '## Verified Code Facts\n- `src/new-component.mjs:1` defines new component\n');
   assert.ok(checkContractStructure({ dir, repoRoot: wt, requireFilledFacts: true, base: 'main' }).errors.some((e) => e.code === 'ERR_INVALID_BASELINE_FACTS'));
+
+  // Cites a directory path (git tree, not blob) -> ERR_INVALID_BASELINE_FACTS
+  write(wt, factsRel, '## Verified Code Facts\n- `src:1` directory line\n');
+  assert.ok(checkContractStructure({ dir, repoRoot: wt, requireFilledFacts: true, base: 'main' }).errors.some((e) => e.code === 'ERR_INVALID_BASELINE_FACTS'), 'directory citation must fail');
+
+  // Trailing newline must not create a phantom extra line (src/app.mjs has 1 physical line)
+  write(wt, factsRel, '## Verified Code Facts\n- `src/app.mjs:2` phantom line\n');
+  assert.ok(checkContractStructure({ dir, repoRoot: wt, requireFilledFacts: true, base: 'main' }).errors.some((e) => e.code === 'ERR_INVALID_BASELINE_FACTS'), 'trailing-newline phantom line must fail');
 
   // Cites out-of-range line -> ERR_INVALID_BASELINE_FACTS
   write(wt, factsRel, '## Verified Code Facts\n- `src/app.mjs:999` exports something\n');
