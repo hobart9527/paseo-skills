@@ -17,6 +17,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PIPELINE_ROOT = path.resolve(HERE, '..');
 const PLUGIN_DIR = path.resolve(PIPELINE_ROOT, 'plugin');
 const GUARD_HOOK = path.resolve(PIPELINE_ROOT, 'hooks', 'tool-guard-hook.mjs');
+const MERGE_GATE_HOOK = path.resolve(PIPELINE_ROOT, 'hooks', 'pre-merge-commit-gate.mjs');
 
 const GIT_ENV = {
   ...process.env,
@@ -180,6 +181,10 @@ test('SCEN-ISGP-01: slice_review enforces tasks.md closure and HEAD tier2-verify
 test('SCEN-ISGP-02: incremental PASS writes watermark for subsequent reviews but never satisfies final outer-gate signoff', async (t) => {
   const { tmp, wt, slug, baseSha } = makeBoundRepo(t, 'watermark-demo');
   const { config, state, mergeTrain, tools } = loadPluginModules(t, tmp);
+  // Touch high-risk auth surface so outer-gate review is genuinely required by live risk-scan
+  write(wt, 'src/auth/session.mjs', 'export function verifySignature(token) { return Boolean(token); }\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat(auth): add session helper in phase 1');
   const p1 = git(wt, 'rev-parse', 'HEAD');
 
   // Cannot combine incremental with HUMAN_ACCEPT
@@ -197,6 +202,21 @@ test('SCEN-ISGP-02: incremental PASS writes watermark for subsequent reviews but
   assert.equal(findReviewSignoff({ cwd: wt, sha: p1, mode: 'tier2' }), null);
   const wtInfo = config.inspectWorktreeFast(wt);
   assert.equal(config.isReviewSatisfiedAtSha(wtInfo, p1, 'tier2'), false);
+
+  // Native pre-merge-commit-gate (both pre-push and merge modes) MUST also reject incremental PASS even with a matching verify receipt
+  fs.writeFileSync(
+    path.join(gitDirOf(wt), 'paseo-tier2-verify.json'),
+    JSON.stringify({ tip: p1, allVerifyPassed: true, closureOk: true, at: Date.now() }),
+    'utf8',
+  );
+  const prePushBlocked = spawnSync(process.execPath, [MERGE_GATE_HOOK, '--hook=pre-push', 'origin', 'file:///tmp/origin'], {
+    cwd: wt,
+    input: `refs/heads/feat/${slug} ${p1} refs/heads/main ${baseSha}\n`,
+    encoding: 'utf8',
+    env: GIT_ENV,
+  });
+  assert.notEqual(prePushBlocked.status, 0, 'native pre-push gate must reject incremental PASS');
+  assert.match(prePushBlocked.stderr, /anchasi PASS|HUMAN_ACCEPT/i);
 
   // Add Phase 2 commit P2 and close tasks + verify receipt
   write(wt, 'src/phase2.mjs', 'export const phase2 = true;\n');
@@ -247,6 +267,17 @@ test('SCEN-ISGP-02: incremental PASS writes watermark for subsequent reviews but
   assert.equal(res.structuredContent.sinceSha, p1);
   assert.match(capturedPrompt, new RegExp(`prior PASS watermark ${p1.slice(0, 7)}`));
   assert.match(capturedPrompt, new RegExp(`${p1}\\.\\.\\.${p2}`));
+
+  // Once a non-incremental final PASS is recorded at P2, native pre-push gate allows P2
+  const finalPass = recordReview({ cwd: wt, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-final', sha: p2 });
+  assert.equal(finalPass.ok, true);
+  const prePushAllowed = spawnSync(process.execPath, [MERGE_GATE_HOOK, '--hook=pre-push', 'origin', 'file:///tmp/origin'], {
+    cwd: wt,
+    input: `refs/heads/feat/${slug} ${p2} refs/heads/main ${baseSha}\n`,
+    encoding: 'utf8',
+    env: GIT_ENV,
+  });
+  assert.equal(prePushAllowed.status, 0, prePushAllowed.stderr);
 });
 
 test('SCEN-ISGP-03: watchdog checkReviewers self-heals missed idle reviewer completion, records PASS, releases snapshot, and notifies parent', async (t) => {

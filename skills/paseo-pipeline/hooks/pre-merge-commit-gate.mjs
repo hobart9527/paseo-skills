@@ -42,6 +42,8 @@ function readReviewSummary(commonDir, fallbackGitDir, mergeBranch) {
   for (const rec of rows) {
     const v = String(rec.verdict || '').toUpperCase();
     if (v === 'PASS' || v === 'HUMAN_ACCEPT') {
+      // Incremental Phase checkpoint PASS watermarks never satisfy final merge/push signoff or clear final blockers.
+      if (rec.incremental === true) continue;
       activeBlocked = 0;
       if (rec.sha) signedShas.add(String(rec.sha).toLowerCase());
     } else if (v === 'BLOCKED') {
