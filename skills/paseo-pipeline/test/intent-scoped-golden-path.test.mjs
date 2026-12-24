@@ -415,6 +415,79 @@ test('SCEN-ISGP-03: watchdog checkReviewers self-heals missed idle reviewer comp
   assert.equal(findReviewSignoff({ cwd: wt2, sha: tip2, mode: 'tier2' })?.verdict, 'PASS');
   assert.equal(closeMsgs.length, 1);
   assert.match(closeMsgs[0].msg, /Async review PASS/);
+
+  // Concurrent close-during-completion race: agent.close.after arriving while handleTurnAfter is mid-flight
+  // MUST NOT mark the review failed/INCOMPLETE or release the active-review lock prematurely.
+  const { wt: wt3, repo: repo3, slug: slug3 } = makeBoundRepo(t, 'concurrent-close');
+  const tip3 = git(wt3, 'rev-parse', 'HEAD');
+  const snap3 = prepareReviewSnapshot(wt3, tip3);
+  const raceStore = new state.ControlStateStore(tmp);
+  const revKey3 = raceStore.reviewKey(fs.realpathSync(repo3), `feat/${slug3}`, tip3);
+  raceStore.upsertAgent({
+    agentId: 'rev-race-1', parentAgentId: 'orch-parent-3', workspaceId: 'ws-snap-3', cwd: snap3,
+    repoRoot: fs.realpathSync(repo3), wtRoot: fs.realpathSync(snap3), branch: null,
+    role: 'anchasi', access: 'reviewer', isOrchestrator: false, providerPair: 'codex/gpt-5',
+    title: 'review3', sliceKey: null, startedAt: Date.now() - 2_000, lastActivityAt: Date.now() - 2_000, inTurn: true, stallHandled: false,
+  });
+  raceStore.upsertReview({
+    key: revKey3,
+    repoRoot: fs.realpathSync(repo3),
+    sourceWorktree: fs.realpathSync(wt3),
+    reviewWorktree: fs.realpathSync(snap3),
+    workspaceId: 'ws-snap-3',
+    branch: `feat/${slug3}`,
+    baseBranch: 'main',
+    sha: tip3,
+    change: slug3,
+    agentId: 'rev-race-1',
+    parentAgentId: 'orch-parent-3',
+    providerPair: 'codex/gpt-5',
+    status: 'running',
+    createdAt: Date.now() - 2_000,
+    updatedAt: Date.now() - 2_000,
+  });
+
+  let releaseTimeline;
+  const timelineGate = new Promise((resolve) => { releaseTimeline = resolve; });
+  const raceMsgs = [];
+  const racePaseo = {
+    agents: {
+      ref: (id) => ({
+        send: async (msg) => { raceMsgs.push({ id, msg }); },
+        timeline: {
+          refetch: async () => {
+            await timelineGate;
+            return { entries: [{ item: { type: 'assistant_message', text: `PASS\nCounts: P0=0 P1=0 P2=0\nHEAD confirmed: ${tip3}` } }] };
+          },
+        },
+      }),
+    },
+  };
+  const raceHooks = new Map();
+  const cleanup3 = await indexServer.default({
+    stateDir: tmp,
+    notifications: { send: async () => {} },
+    addHook: (name, fn) => { raceHooks.set(name, fn); return () => {}; },
+  });
+  t.after(() => cleanup3());
+
+  const turnPromise = raceHooks.get('agent.turn.after')({ agent: { id: 'rev-race-1', cwd: snap3, provider: 'codex/gpt-5', parentAgentId: 'orch-parent-3' }, outcome: { kind: 'completed' } }, { paseo: racePaseo });
+  // Yield one microtask so handleReviewTurnCompleted enters the timeline await
+  await Promise.resolve();
+  const closePromise = raceHooks.get('agent.close.after')({ agent: { id: 'rev-race-1', cwd: snap3 } }, { paseo: racePaseo });
+  await Promise.resolve();
+  // While completion is still in flight, persisted review MUST remain running (never failed/INCOMPLETE)
+  const midStore = new state.ControlStateStore(tmp);
+  assert.equal(midStore.getReview(revKey3).status, 'running');
+  releaseTimeline();
+  await Promise.all([turnPromise, closePromise]);
+
+  const finalRaceStore = new state.ControlStateStore(tmp);
+  assert.equal(finalRaceStore.getReview(revKey3).status, 'completed');
+  assert.equal(finalRaceStore.getReview(revKey3).verdict, 'PASS');
+  assert.equal(fs.existsSync(snap3), false, 'snapshot worktree must be released after concurrent completion');
+  assert.equal(findReviewSignoff({ cwd: wt3, sha: tip3, mode: 'tier2' })?.verdict, 'PASS');
+  assert.equal(raceMsgs.length, 1, 'concurrent close must not duplicate parent notification');
 });
 
 test('SCEN-ISGP-04: auditMainSessionTurn halts on 需你确认/关闭点 without trailing question mark and Auto-continue directives forbid merge/push', async (t) => {

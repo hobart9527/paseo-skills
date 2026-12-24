@@ -24,7 +24,7 @@ import {
 import { MergeTrain, notifyParentQueued } from "./server/merge-train";
 import { ControlStateStore } from "./server/state";
 import { createPipelineTools } from "./server/tools";
-import { handleTurnAfter, reconcileReviewCompletion, startWatchdog, stopAndConfirm } from "./server/watchdog";
+import { handleTurnAfter, isReviewReconciling, reconcileReviewCompletion, startWatchdog, stopAndConfirm } from "./server/watchdog";
 
 function recordTrackedAgent(
   agent: PluginHookAgent,
@@ -238,7 +238,7 @@ export default function contribute(server: PluginServerContext) {
           }
         }
         const after = store.getReview(r.key);
-        if (after && after.status === "running") {
+        if (after && after.status === "running" && !isReviewReconciling(r.key)) {
           store.updateReview(r.key, { status: "failed", verdict: "INCOMPLETE" });
         }
       }

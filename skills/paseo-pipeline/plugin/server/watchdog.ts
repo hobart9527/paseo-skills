@@ -212,7 +212,11 @@ export function parseReviewVerdictText(text: string): {
   return { verdict: null, reason: lines.slice(-3).join(" ").slice(0, 200), counts };
 }
 
-const reconcilingReviews = new Set<string>();
+const reconcilingReviews = new Map<string, Promise<void>>();
+
+export function isReviewReconciling(reviewKey: string): boolean {
+  return reconcilingReviews.has(reviewKey);
+}
 
 async function handleReviewTurnCompleted(
   review: TrackedReviewRecord,
@@ -222,11 +226,14 @@ async function handleReviewTurnCompleted(
   paseo: PaseoApi,
   store: ControlStateStore,
 ): Promise<void> {
-  if (reconcilingReviews.has(review.key)) return;
+  const existing = reconcilingReviews.get(review.key);
+  if (existing) {
+    await existing;
+    return;
+  }
   const live = store.getReview(review.key);
   if (!live || live.status !== "running") return;
-  reconcilingReviews.add(review.key);
-  try {
+  const run = (async () => {
   const text = await fetchTailAssistantText(paseo, agent.id, turnStartedAt);
   const parsed = parseReviewVerdictText(text);
   const verdict = parsed.verdict ?? "INCOMPLETE";
@@ -304,8 +311,12 @@ async function handleReviewTurnCompleted(
       `[pipeline-control] Async review INCOMPLETE for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)})${released}${reason ? `: ${reason.slice(0, 160)}` : ""}. No BLOCKED budget charged; re-dispatch or inspect reviewer output.`,
     );
   }
+  })();
+  reconcilingReviews.set(review.key, run);
+  try {
+    await run;
   } finally {
-    reconcilingReviews.delete(review.key);
+    if (reconcilingReviews.get(review.key) === run) reconcilingReviews.delete(review.key);
   }
 }
 
@@ -704,8 +715,13 @@ export async function reconcileReviewCompletion(
   store: ControlStateStore,
   status: string,
 ): Promise<boolean> {
+  const inflight = reconcilingReviews.get(review.key);
+  if (inflight) {
+    await inflight;
+    return true;
+  }
   const latest = store.getReview(review.key);
-  if (!latest || latest.status !== "running" || !latest.agentId || reconcilingReviews.has(latest.key)) return false;
+  if (!latest || latest.status !== "running" || !latest.agentId) return false;
   const effTracked = tracked || store.getAgent(latest.agentId);
   if (effTracked) store.touchAgent(latest.agentId, { inTurn: false });
   const synthAgent: PluginHookAgent = {
