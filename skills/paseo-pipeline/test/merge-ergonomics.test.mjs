@@ -105,7 +105,7 @@ test('autostash preview also covers the index: a staged edit the landing would c
   git(repo, 'add', 'src/pad.js');
   const wip = numbered({ 12: 'wip' }, 14);
   fs.writeFileSync(path.join(repo, 'src/pad.js'), wip);
-  assert.equal(git(repo, 'status', '--porcelain'), 'MM src/pad.js');
+  assert.deepEqual([git(repo, 'diff', '--cached', '--name-only'), git(repo, 'diff', '--name-only')], ['src/pad.js', 'src/pad.js']);
 
   const res = await runTier2Ship(['main', '--verify', 'node --test ok.test.mjs', '--cwd', wt, '--json'], { cwd: wt, quiet: true });
   assert.equal(res.status, 3, JSON.stringify(res.data));
@@ -113,9 +113,78 @@ test('autostash preview also covers the index: a staged edit the landing would c
   assert.equal(res.data.reasonCode, 'MAIN_DIRTY_CONFLICT');
   assert.deepEqual(res.data.overlappingFiles, ['src/pad.js']);
   assert.equal(fs.readFileSync(path.join(repo, 'src/pad.js'), 'utf8'), wip, 'the other session\'s worktree edits stay as found');
-  assert.equal(git(repo, 'status', '--porcelain'), 'MM src/pad.js', 'staged and unstaged halves stay as found');
+  assert.deepEqual([git(repo, 'diff', '--cached', '--name-only'), git(repo, 'diff', '--name-only')], ['src/pad.js', 'src/pad.js'], 'staged and unstaged halves stay as found');
   assert.equal(git(repo, 'stash', 'list'), '');
   assert.notEqual(git(repo, 'rev-parse', 'HEAD'), git(wt, 'rev-parse', 'HEAD'), 'base did not move');
+});
+
+test('an unstaged-only overlap in the base worktree lands via autostash and comes back unstaged', async (t) => {
+  const { repo, wt } = initRepoWithWorktree(t, 'pipe-autostash-unstaged-');
+  fs.writeFileSync(path.join(repo, 'src/pad.js'), numbered());
+  git(repo, 'add', 'src/pad.js');
+  git(repo, 'commit', '-qm', 'main: add pad');
+  git(wt, 'merge', '-q', '--ff-only', 'main');
+  fs.writeFileSync(path.join(wt, 'src/pad.js'), numbered({ 20: 'incoming' }));
+  fs.writeFileSync(path.join(wt, 'ok.test.mjs'), OK_TEST);
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: line 20');
+
+  // Nothing staged: the stash still carries an (empty) index commit, which must not read as an index conflict
+  const wip = numbered({ 1: 'wip' });
+  fs.writeFileSync(path.join(repo, 'src/pad.js'), wip);
+  // [staged files, unstaged files] — `git status --porcelain` loses its leading column to the trimmed `git` helper
+  const stagedVsUnstaged = () => [git(repo, 'diff', '--cached', '--name-only'), git(repo, 'diff', '--name-only')];
+  assert.deepEqual(stagedVsUnstaged(), ['', 'src/pad.js']);
+
+  const res = await runTier2Ship(['main', '--verify', 'node --test ok.test.mjs', '--cwd', wt, '--json'], { cwd: wt, quiet: true });
+  assert.equal(res.status, 0, JSON.stringify(res.data));
+  assert.equal(res.data.stage, 'shipped');
+  assert.equal(res.data.merge.baseAutostash.reapplied, true);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), res.data.merge.mergedSha);
+  assert.equal(fs.readFileSync(path.join(repo, 'src/pad.js'), 'utf8'), numbered({ 1: 'wip', 20: 'incoming' }));
+  assert.deepEqual(stagedVsUnstaged(), ['', 'src/pad.js'], "the other session's edit comes back unstaged");
+  assert.equal(git(repo, 'stash', 'list'), '');
+});
+
+test('an untracked file the landing would create stops at precheck: stash cannot set untracked files aside', async (t) => {
+  const { repo, wt } = initRepoWithWorktree(t, 'pipe-untracked-collision-');
+  fs.writeFileSync(path.join(wt, 'ok.test.mjs'), OK_TEST);
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: add test');
+  fs.writeFileSync(path.join(repo, 'ok.test.mjs'), 'mine\n');
+  const marker = path.join(path.dirname(wt), 'should-not-run.log');
+  const res = await runTier2Ship(['main', '--verify', `node -e "require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran')"`, '--cwd', wt, '--json'], { cwd: wt, quiet: true });
+  assert.equal(res.status, 3, JSON.stringify(res.data));
+  assert.equal(res.data.stage, 'precheck');
+  assert.equal(res.data.reasonCode, 'MAIN_DIRTY_CONFLICT');
+  assert.deepEqual(res.data.overlappingFiles, ['ok.test.mjs']);
+  assert.equal(fs.existsSync(marker), false, 'verify must not run when the fast-forward is certain to be refused');
+  assert.equal(fs.readFileSync(path.join(repo, 'ok.test.mjs'), 'utf8'), 'mine\n');
+  assert.equal(git(repo, 'stash', 'list'), '');
+});
+
+test('a HUMAN_ACCEPT tip keeps the merge-time sync, so recorded acceptance survives drift that changes the patch', async (t) => {
+  const { repo, wt } = initRepoWithWorktree(t, 'pipe-accept-drift-');
+  fs.writeFileSync(path.join(repo, 'src/shared.js'), numbered());
+  git(repo, 'add', 'src/shared.js');
+  git(repo, 'commit', '-qm', 'main: add shared');
+  git(wt, 'merge', '-q', '--ff-only', 'main');
+  fs.writeFileSync(path.join(wt, 'src/shared.js'), numbered({ 12: 'branch' }));
+  fs.writeFileSync(path.join(wt, 'ok.test.mjs'), OK_TEST);
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: line 12');
+  recordReview({ cwd: wt, mode: 'tier2', verdict: 'HUMAN_ACCEPT', reviewer: 'human', sha: git(wt, 'rev-parse', 'HEAD'), reason: 'User explicitly accepted the remaining finding in chat' });
+
+  // Base edits line 10, inside the accepted hunk's context: a machine PASS would need a scoped review here
+  fs.writeFileSync(path.join(repo, 'src/shared.js'), numbered({ 10: 'base' }));
+  git(repo, 'commit', '-qam', 'main: line 10');
+
+  const res = await runTier2Ship(['main', '--verify', 'node --test ok.test.mjs', '--cwd', wt, '--json'], { cwd: wt, quiet: true });
+  assert.equal(res.status, 0, JSON.stringify(res.data));
+  assert.equal(Boolean(res.data.preSyncedDrift), false);
+  assert.equal(res.data.merge.driftedSynced, true);
+  assert.equal(res.data.merge.driftVerified, true);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), res.data.merge.mergedSha);
 });
 
 test('tier2-ship allows unrelated dirty files on base; conflicting dirty overlap stops at precheck untouched; reconcilable overlap lands via autostash', async (t) => {

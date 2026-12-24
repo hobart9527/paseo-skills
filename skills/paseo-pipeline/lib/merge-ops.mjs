@@ -13,9 +13,10 @@ const UNMERGED_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
 
 function inspectBaseDirtyOverlap(target, { baseSha, branchTip, archiveChangeName = null, skipArchive = false } = {}) {
   const stRes = runGit(target, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
-  if (stRes.status !== 0) return { ok: false, dirtyFiles: [], overlaps: [], unmerged: false };
+  if (stRes.status !== 0) return { ok: false, dirtyFiles: [], overlaps: [], untracked: [], unmerged: false };
   const parts = (stRes.stdout || '').split('\0').filter(Boolean);
   const dirtyPaths = [];
+  const untracked = new Set();
   let unmerged = false;
   for (let i = 0; i < parts.length; i += 1) {
     const code = parts[i].slice(0, 2);
@@ -24,15 +25,17 @@ function inspectBaseDirtyOverlap(target, { baseSha, branchTip, archiveChangeName
     if (isUntracked && isEphemeralScratch(rel)) continue;
     if (UNMERGED_CODES.has(code)) unmerged = true;
     dirtyPaths.push(rel);
+    if (isUntracked) untracked.add(rel);
     if (code[0] === 'R' || code[0] === 'C' || code[1] === 'R' || code[1] === 'C') {
       const fromRel = parts[++i];
       if (fromRel) dirtyPaths.push(fromRel.replace(/\\/g, '/'));
     }
   }
   const uniqueDirty = [...new Set(dirtyPaths.filter(Boolean))].sort();
-  if (!uniqueDirty.length) return { ok: true, dirtyFiles: [], overlaps: [], unmerged: false };
+  const untrackedFiles = [...untracked];
+  if (!uniqueDirty.length) return { ok: true, dirtyFiles: [], overlaps: [], untracked: [], unmerged: false };
   if (unmerged || !baseSha || !branchTip) {
-    return { ok: false, dirtyFiles: uniqueDirty, overlaps: uniqueDirty, unmerged };
+    return { ok: false, dirtyFiles: uniqueDirty, overlaps: uniqueDirty, untracked: untrackedFiles, unmerged };
   }
   // Three-dot = files the branch itself changed since it forked; two-dot would also count files only the base changed after the fork.
   const incomingFiles = new Set(diffNamesZ(target, [`${baseSha}...${branchTip}`]).map((f) => f.replace(/\\/g, '/')));
@@ -40,7 +43,7 @@ function inspectBaseDirtyOverlap(target, { baseSha, branchTip, archiveChangeName
     ? [`openspec/changes/${archiveChangeName}/`, 'openspec/changes/archive/', 'openspec/specs/']
     : [];
   const overlaps = uniqueDirty.filter((d) => incomingFiles.has(d) || archivePrefixes.some((p) => d.startsWith(p)));
-  return { ok: overlaps.length === 0, dirtyFiles: uniqueDirty, overlaps, unmerged: false };
+  return { ok: overlaps.length === 0, dirtyFiles: uniqueDirty, overlaps, untracked: untrackedFiles, unmerged: false };
 }
 
 // `git stash apply --index` reinstates the staged half as a patch onto the post-landing index (`git apply --cached`), not
@@ -48,12 +51,16 @@ function inspectBaseDirtyOverlap(target, { baseSha, branchTip, archiveChangeName
 // from the landing tree; the real worktree and index are never touched.
 function indexRestorePreview(target, mergeTip, stashSha) {
   const staged = runGit(target, ['rev-parse', '--verify', '-q', `${stashSha}^2`]);
-  if (staged.status !== 0) return { ok: true, conflicts: [] }; // nothing staged: there is no index half to restore
+  if (staged.status !== 0) return { ok: true, conflicts: [] }; // no index commit: there is no index half to restore
   const patch = runGit(target, ['diff-tree', '--binary', '--full-index', '-p', `${stashSha}^1`, `${stashSha}^2`], { maxBuffer: 256 * 1024 * 1024 });
+  if (patch.status !== 0) return { ok: false, conflicts: [], reason: 'index-preview-failed' };
+  // `git stash create` records an index commit even when nothing is staged; an empty staged diff is a clean preview,
+  // and `git apply` rejects empty input rather than accepting it.
+  if (!patch.stdout.trim()) return { ok: true, conflicts: [] };
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-index-preview-'));
   try {
     const env = { ...process.env, GIT_INDEX_FILE: path.join(scratch, 'index') };
-    if (patch.status !== 0 || runGit(target, ['read-tree', mergeTip], { env }).status !== 0) {
+    if (runGit(target, ['read-tree', mergeTip], { env }).status !== 0) {
       return { ok: false, conflicts: [], reason: 'index-preview-failed' };
     }
     const check = runGit(target, ['apply', '--cached', '--check', '-'], { input: patch.stdout, env });
@@ -148,22 +155,32 @@ function checkBaseWorktreeForMerge({ root, baseBranch, branch, branchTip, mergeT
   if (dirtyCheck.ok) return passed();
   const overlaps = dirtyCheck.overlaps;
   // OpenSpec archiving commits `git add openspec` inside the base worktree, so dirty spec files must never ride along.
+  // Stash never sets untracked files aside, and Git refuses a fast-forward that would overwrite one: a certain failure.
+  const untrackedOverlaps = overlaps.filter((d) => dirtyCheck.untracked.includes(d));
   const archiveDirty = overlaps.filter((d) => archivePrefixesOf(effectiveChange, skipArchive).some((p) => d.startsWith(p)));
-  const autostashFiles = overlaps.filter((d) => !archiveDirty.includes(d));
+  const autostashFiles = overlaps.filter((d) => !archiveDirty.includes(d) && !untrackedOverlaps.includes(d));
   // Git itself refuses a fast-forward over conflicting local changes; predict that here so nothing is disturbed.
-  const preview = !dirtyCheck.unmerged && !archiveDirty.length && mergeTip ? inspectBaseDirtyReconcile(target, mergeTip) : null;
+  const preview = !dirtyCheck.unmerged && !archiveDirty.length && !untrackedOverlaps.length && mergeTip ? inspectBaseDirtyReconcile(target, mergeTip) : null;
   if (!dirtyCheck.unmerged && preview?.ok) return passed({ autostashFiles });
-  const predictedConflict = Boolean(preview && !preview.ok && ['conflict', 'index-conflict'].includes(preview.reason));
-  const reasonCode = predictedConflict ? 'MAIN_DIRTY_CONFLICT' : 'MAIN_DIRTY_OVERLAP';
-  const files = predictedConflict ? (preview.conflicts.length ? preview.conflicts : autostashFiles) : overlaps;
+  const conflictKind = untrackedOverlaps.length
+    ? 'untracked'
+    : preview && !preview.ok && ['conflict', 'index-conflict'].includes(preview.reason) ? 'content' : null;
+  const reasonCode = conflictKind ? 'MAIN_DIRTY_CONFLICT' : 'MAIN_DIRTY_OVERLAP';
+  const files = conflictKind === 'untracked'
+    ? untrackedOverlaps
+    : conflictKind === 'content' ? (preview.conflicts.length ? preview.conflicts : autostashFiles) : overlaps;
   const detail = dirtyCheck.unmerged
     ? 'contains unmerged/conflicted entries'
-    : reasonCode === 'MAIN_DIRTY_CONFLICT'
-      ? `has uncommitted changes that conflict with ${branch} (${files.slice(0, 8).join(', ')})`
-      : `has overlapping uncommitted changes (${files.slice(0, 8).join(', ')})`;
-  const nextAction = reasonCode === 'MAIN_DIRTY_CONFLICT'
-    ? `Nothing was modified. Commit or stash ${files.slice(0, 5).join(', ')} in ${target}, resolve against ${branch} there, then re-run ${commandName}.`
-    : `Commit, stash, or revert overlapping file(s) on ${baseBranch} (${files.slice(0, 5).join(', ')}) before re-running ${commandName}.`;
+    : conflictKind === 'untracked'
+      ? `has untracked file(s) that ${branch} would overwrite (${files.slice(0, 8).join(', ')})`
+      : conflictKind === 'content'
+        ? `has uncommitted changes that conflict with ${branch} (${files.slice(0, 8).join(', ')})`
+        : `has overlapping uncommitted changes (${files.slice(0, 8).join(', ')})`;
+  const nextAction = conflictKind === 'untracked'
+    ? `Nothing was modified. Move or commit ${files.slice(0, 5).join(', ')} in ${target}, then re-run ${commandName}.`
+    : conflictKind === 'content'
+      ? `Nothing was modified. Commit or stash ${files.slice(0, 5).join(', ')} in ${target}, resolve against ${branch} there, then re-run ${commandName}.`
+      : `Commit, stash, or revert overlapping file(s) on ${baseBranch} (${files.slice(0, 5).join(', ')}) before re-running ${commandName}.`;
   return {
     ok: false, target, baseSha, untouchedDirtyFiles: dirtyCheck.dirtyFiles, overlaps: files, autostashFiles: [],
     reasonCode, nextAction,
@@ -428,9 +445,10 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
         if (!foundChange?.error) {
           const { findReviewSignoff } = await import('./review-record.mjs');
           const { tipSignoff } = resolveDriftSignoff({ signoffCwd: wtCwd, root, relChangeDir, tipSha: branchTip, tipRef: null, driftMarker: null, mode: 'tier2', findReviewSignoff, branchWt: wtCwd, branch, baseRef: baseBranch });
-          // A BLOCKED tip keeps its SHA (findings and budget stay anchored); PASS/HUMAN_ACCEPT are re-evaluated on the
-          // synced tip by tier2-verify: carried while the branch patch is identical, scoped review otherwise.
-          if (tipSignoff?.verdict !== 'BLOCKED') {
+          // A BLOCKED tip keeps its SHA (findings and budget stay anchored). A HUMAN_ACCEPT tip keeps the merge-time
+          // sync, where the recorded acceptance survives any clean sync. PASS is re-evaluated on the synced tip by
+          // tier2-verify: carried while the branch patch is identical, scoped review otherwise.
+          if (!['BLOCKED', 'HUMAN_ACCEPT'].includes(tipSignoff?.verdict)) {
             if (shaOf(wtCwd, 'HEAD') !== branchTip) {
               const out = { ok: false, stage: 'tier2-merge', branch, base: baseBranch, verify: null, merge: null, error: '[pipeline-run] Source changed before drift sync; verify again' };
               if (!quiet) emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] tier2-merge failed: ${out.error}`));
