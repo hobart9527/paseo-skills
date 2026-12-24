@@ -13,6 +13,7 @@ import {
   filterDirtyPorcelainText,
   inspectWorktreeFast,
   isProviderCoolingDown,
+  isReviewSatisfiedAtSha,
   leaseScopesOverlap,
   listPassReviewShas,
   maxConcurrentWriters,
@@ -20,10 +21,12 @@ import {
   profilePair,
   readBoundChange,
   readProviderHealth,
+  readSharedAgentActiveWorktree,
   readTasksSummary,
   readVerifyReceipt,
   realOr,
   resolveHealthyFallback,
+  resolvePipelineHome,
   resolveProfileForRole,
   resolveProviderPair,
   writeAgentGuardFile,
@@ -1242,10 +1245,15 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
 
       emitTelemetry({ event: "slice_review", verdict: isIncremental ? "plugin_1hop_incremental_dispatched" : "plugin_1hop_dispatched", tier: "2", ok: true, cwd: sourceWt.primaryRoot });
 
+      const guidance = "When no independent work remains, end your turn without sleeping or polling. Automatic wake resumes the task; no user input required. On wake, call wave_status with consumeReviewAgentId once.";
       return {
-        text: `Dispatched async ${isIncremental ? "Phase incremental " : ""}review for \`${branchName}\` @ \`${resolvedTip.slice(0, 7)}\` (base \`${baseRef}\`${watermarkSha ? `, watermark \`${watermarkSha.slice(0, 7)}\`` : ""}) to anchasi (${pair}), agentId=${created.id}. Caller will be notified via queued message on completion.`,
+        text: `Dispatched async ${isIncremental ? "Phase incremental " : ""}review for \`${branchName}\` @ \`${resolvedTip.slice(0, 7)}\` (base \`${baseRef}\`${watermarkSha ? `, watermark \`${watermarkSha.slice(0, 7)}\`` : ""}) to anchasi (${pair}), agentId=${created.id}. ${guidance}`,
         structuredContent: {
           ok: true,
+          nextAction: "yield_turn",
+          resume: "automatic",
+          requiresUserInput: false,
+          guidance,
           reviewKey,
           branch: branchName,
           base: baseRef,
@@ -1271,12 +1279,49 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
     name: "wave_status",
     title: "Pipeline Wave & Concurrency Status",
     description:
-      "Inspect tracked slices, per-repository concurrent writer slots, merge train queue depth, active agents, and cooling-down providers.",
+      "Inspect wave status, or consume one current review result after a wake (dispatching parent only).",
     input: z.object({
       cwd: z.string().optional().describe("Repository directory (default: caller agent cwd)"),
       includeCompleted: z.boolean().optional().describe("Include landed/canceled slices"),
+      consumeReviewAgentId: z.string().min(1).optional().describe("Reviewer ID from wake; claim once instead of polling"),
     }),
     async execute(input, { agent }) {
+      if (input.consumeReviewAgentId) {
+        const ignored = { text: "Ignore unavailable, duplicate or stale review wake. Take no action.", structuredContent: { ok: false, nextAction: "ignore" } };
+        const review = store.findReviewByAgent(input.consumeReviewAgentId);
+        if (!review?.result || review.parentAgentId !== agent.id || review.consumedAt || review.status === "running") return ignored;
+        const cwd = review.sourceWorktree;
+        const source = inspectWorktreeFast(cwd);
+        if (source?.primaryRoot !== review.repoRoot || source.branch !== review.branch) return ignored;
+        try {
+          const status = await execCommand("git", ["status", "--porcelain=v2", "--branch", "--untracked-files=all"], { cwd, timeout: 5_000 });
+          const lines = status.stdout.split("\n");
+          const changes = lines.filter(line => line && !line.startsWith("# "))
+            .map(line => line.startsWith("? ") ? `?${line}` : ` M ${line}`);
+          if (!lines.includes(`# branch.oid ${review.sha}`) || !lines.includes(`# branch.head ${review.branch}`) ||
+              filterDirtyPorcelainText(changes.join("\n")).realDirtyLines.length) return ignored;
+        } catch {
+          return { isError: true, text: "Unable to verify review checkout; result not consumed.", structuredContent: { ok: false, nextAction: "verify_checkout" } };
+        }
+        // Re-read after the await. Updates replace records; two callers cannot claim the same attempt.
+        const live = store.getReview(review.key);
+        if (live?.agentId !== review.agentId || live.result !== review.result || live.consumedAt || live.status === "running") return ignored;
+        const parent = store.getAgent(agent.id);
+        const shared = readSharedAgentActiveWorktree(agent.id);
+        const active = shared && shared.updatedAt > (parent?.activeWorktreeUpdatedAt ?? 0) ? shared.wtRoot : parent?.activeWorktree;
+        if (active && realOr(active) !== realOr(cwd)) return ignored;
+        if (review.verdict === "BLOCKED" && isReviewSatisfiedAtSha(source, review.sha)) return ignored;
+        const consumedAt = Date.now();
+        store.updateReview(review.key, { consumedAt, result: undefined });
+        const repair = review.verdict === "BLOCKED" && !review.result.budgetExhausted;
+        const repairBrief = repair ? ["node", path.join(resolvePipelineHome(), "brief.mjs"), "repair", "--repo", cwd,
+          ...(review.change ? ["--change", review.change] : []), "--base", review.baseBranch]
+          .map(arg => /^[\w./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`).join(" ") : undefined;
+        const result = { ok: true, repairBrief, reviewKey: review.key, reviewer: review.agentId, branch: review.branch, sha: review.sha,
+          sourceWorktree: cwd, status: review.status, verdict: review.verdict, incremental: Boolean(review.incremental),
+          ...review.result, enqueuedAt: live.enqueuedAt, consumedAt };
+        return { text: JSON.stringify(result), structuredContent: result };
+      }
       const targetCwd = input.cwd || agent.cwd;
       const wt = inspectWorktreeFast(targetCwd);
       const repoRoot = wt?.primaryRoot ?? null;

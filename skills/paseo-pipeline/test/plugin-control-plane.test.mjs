@@ -1097,9 +1097,14 @@ test('SCEN-HH-07: state store review CRUD/pruning and handleTurnAfter async revi
   assert.equal(sent.length, 1);
   assert.equal(sent[0].opts.activeTurnBehavior, 'queue');
   assert.match(sent[0].msg, /BLOCKED/);
-  assert.match(sent[0].msg, /missing validation/);
-  assert.match(sent[0].msg, /brief\.mjs repair/);
-  assert.match(sent[0].msg, /--change demo-change/);
+  assert.doesNotMatch(sent[0].msg, /missing validation|brief\.mjs repair/);
+  assert.match(sent[0].msg, /consumeReviewAgentId.*rev-blocked/);
+  const { createPipelineTools } = createRequire(import.meta.url)(path.join(outDir, 'server', 'tools.js'));
+  const wave = createPipelineTools(store, new mergeTrainMod.MergeTrain(store, {})).find(x => x.name === 'wave_status');
+  const result = await wave.execute(wave.input.parse({ consumeReviewAgentId: 'rev-blocked' }), { agent: { id: 'parent-r', cwd: repo } });
+  assert.equal(result.structuredContent.report, '1. Bug in src/a.ts line 1.\nVERDICT: BLOCKED — missing validation');
+  assert.match(result.structuredContent.repairBrief, /brief\.mjs repair/);
+  assert.match(result.structuredContent.repairBrief, /--change demo-change/);
 
   // 2) Failed and canceled reviews do NOT charge budget
   const rKey2 = store.reviewKey(repo, 'feature', 'b'.repeat(40));

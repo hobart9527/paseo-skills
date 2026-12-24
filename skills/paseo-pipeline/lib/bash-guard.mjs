@@ -466,6 +466,8 @@ export function isBusyWaitPolling(command) {
   if (typeof command !== 'string' || !command.trim()) return false;
   const standalone = command.trim().match(/^sleep\s+(\d+(?:\.\d+)?)(?:\s*&&\s*(?:echo|true|date)\b[^\n]*)?$/i);
   if (standalone && Number(standalone[1]) >= 15) return true;
+  const timer = command.trim().match(/^node\s+(?:-e|--eval)\s+(["'])\s*setTimeout\s*\(\s*\(\s*\)\s*=>\s*\{\s*\}\s*,\s*(\d+)\s*\)\s*;?\s*\1$/);
+  if (timer && Number(timer[2]) >= 15_000) return true;
   if (/\b(?:pgrep|ps)\b[^\n]*\bsleep\b/i.test(command)) return true;
   if (!/\b(?:while|until)\b[^\n]*\bsleep\b/i.test(command)) return false;
   if (PASEO_POLL_RE.test(command)) return true;

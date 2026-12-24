@@ -22,7 +22,6 @@ import {
   readVerifyReceipt,
   realOr,
   resolveHealthyFallback,
-  resolvePipelineHome,
   reviewStallMs,
   writerStallMs,
 } from "./config";
@@ -218,6 +217,42 @@ export function isReviewReconciling(reviewKey: string): boolean {
   return reconcilingReviews.has(reviewKey);
 }
 
+// Queue acceptance is not consumption. Persist the result first; a retry carries
+// only the attempt ID, so even a delayed or duplicated wake cannot replay a decision.
+const sendingWakes = new Set<string>();
+async function wakeReviewParent(store: ControlStateStore, paseo: PaseoApi, review: TrackedReviewRecord) {
+  const { agentId, parentAgentId, key } = review;
+  if (!agentId || !parentAgentId || !review.result || review.enqueuedAt || review.consumedAt ||
+      store.getReview(key) !== review || sendingWakes.has(agentId)) return;
+  sendingWakes.add(agentId);
+  try {
+    const label = review.status === "completed" ? review.verdict : `${review.status}. No review budget charged`;
+    await paseo.agents.ref(parentAgentId).send(
+      `[pipeline-control] Async review ${label} @ ${review.sha.slice(0, 7)} (wake only, not authorization). ` +
+      `Call wave_status(${JSON.stringify({ consumeReviewAgentId: agentId })}) once. Only use its current result; ignore stale or duplicate wakes.`,
+      { activeTurnBehavior: "queue" },
+    );
+    if (store.getReview(key) === review) store.updateReview(key, { enqueuedAt: Date.now() });
+  } catch (err) {
+    console.error("[pipeline-control] review wake pending; watchdog will retry", agentId, err instanceof Error ? err.message : String(err));
+  } finally {
+    sendingWakes.delete(agentId);
+  }
+}
+
+async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: TrackedReviewRecord,
+  status: "completed" | "failed" | "canceled", report: string, verdict = "INCOMPLETE",
+  counts?: NonNullable<TrackedReviewRecord["result"]>["counts"], budget?: Record<string, unknown> | null) {
+  const live = store.getReview(review.key);
+  if (!live || live.agentId !== review.agentId || live.status !== "running") return;
+  const done = store.updateReview(review.key, {
+    status, verdict, parentAgentId: review.parentAgentId, consumedAt: undefined, enqueuedAt: undefined,
+    result: { report, counts, completedAt: Date.now(), budgetExhausted: budget?.budgetExhausted === true,
+      hardCapReached: budget?.hardCapReached === true, converging: budget?.converging === true },
+  });
+  if (done) await wakeReviewParent(store, paseo, done);
+}
+
 async function handleReviewTurnCompleted(
   review: TrackedReviewRecord,
   agent: PluginHookAgent,
@@ -263,54 +298,10 @@ async function handleReviewTurnCompleted(
   const ok = recRes.status === 0 && recRes.data?.ok === true;
   if (!ok) {
     const errText = (typeof recRes.data?.error === "string" ? recRes.data.error : recRes.stderr.trim() || "record-review failed").slice(0, 200);
-    store.updateReview(review.key, { status: "failed", verdict });
-    await notifyParentQueued(
-      paseo,
-      parentId,
-      `[pipeline-control] Async review parsed \`${verdict}\` for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`, but record-review failed: ${errText}`,
-    );
+    await finishReview(store, paseo, { ...review, parentAgentId: parentId }, "failed", `record-review failed: ${errText}`);
     return;
   }
-
-  store.updateReview(review.key, { status: "completed", verdict });
-  const released = recRes.data?.snapshotReleased === true ? " (snapshot released)" : "";
-  const countsLabel = parsed.counts ? ` [P0=${parsed.counts.p0} P1=${parsed.counts.p1} P2=${parsed.counts.p2}]` : "";
-  const hardCapReached = recRes.data?.hardCapReached === true;
-  const budgetNote = recRes.data?.budgetExhausted === true && verdict === "BLOCKED"
-    ? hardCapReached
-      ? " TIER2 review HARD CAP reached (no further extra rounds allowed); escalate verbatim to human to choose (A) HUMAN_ACCEPT with --reason or (B) abort/re-scope."
-      : " TIER2 review budget exhausted; escalate unresolved items verbatim to human to choose (A) HUMAN_ACCEPT with --reason, (B) single +1 extraRound on a new repair SHA, or (C) abort."
-    : verdict === "BLOCKED" && recRes.data?.converging === true
-      ? " Converging (0 P0, <=1 P1); 1 final auto-recheck round allowed on a new SHA (hard cap 3)."
-      : "";
-
-  if (verdict === "PASS") {
-    const passMsg = review.incremental === true
-      ? `[pipeline-control] Phase incremental review PASS for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`${countsLabel} (watermark recorded; reviewer ${agent.id.slice(0, 8)})${released}. Continue next Phase locally (local commits only — do not merge to \`${review.baseBranch}\` or push yet).`
-      : `[pipeline-control] Async review PASS for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`${countsLabel} (reviewer ${agent.id.slice(0, 8)})${released}.`;
-    await notifyParentQueued(
-      paseo,
-      parentId,
-      passMsg,
-    );
-  } else if (verdict === "BLOCKED") {
-    const excerpt = (text || reason).trim().slice(0, 400);
-    const briefCli = path.join(resolvePipelineHome(), "brief.mjs");
-    const repairLine = recRes.data?.budgetExhausted === true
-      ? ""
-      : `\nRepair brief: \`node ${briefCli} repair --repo ${review.sourceWorktree}${review.change ? ` --change ${review.change}` : ""} --base ${review.baseBranch}\``;
-    await notifyParentQueued(
-      paseo,
-      parentId,
-      `[pipeline-control] Async review BLOCKED for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\`${countsLabel} (reviewer ${agent.id.slice(0, 8)})${released}.${budgetNote}\nFindings excerpt:\n${excerpt}${repairLine}`,
-    );
-  } else {
-    await notifyParentQueued(
-      paseo,
-      parentId,
-      `[pipeline-control] Async review INCOMPLETE for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)})${released}${reason ? `: ${reason.slice(0, 160)}` : ""}. No BLOCKED budget charged; re-dispatch or inspect reviewer output.`,
-    );
-  }
+  await finishReview(store, paseo, { ...review, parentAgentId: parentId }, "completed", text || reason, verdict, parsed.counts, recRes.data);
   })();
   reconcilingReviews.set(review.key, run);
   try {
@@ -499,6 +490,13 @@ export async function auditMainSessionTurn(
     ...(madeNewCommit ? { hasLocalEdits: true } : {}),
   });
 
+  // A fast reviewer can finish before the dispatching turn ends. Its wake
+  // owns continuation, including after a BLOCKED verdict.
+  if (store.listReviews(wt.primaryRoot, true).some(r => r.parentAgentId === agent.id && r.branch === wt.branch &&
+      r.sha === headSha && (r.status === "running" || r.result))) {
+    return { audited: true, continued: false, reason: "review_handoff" };
+  }
+
   if (madeNewCommit || tracked?.hasLocalEdits) {
     emitTelemetry({
       event: "change_turn_audit",
@@ -604,12 +602,7 @@ export async function handleTurnAfter(
       );
     }
     if (review && review.status === "running") {
-      store.updateReview(review.key, { status: "failed" });
-      await notifyParentQueued(
-        paseo,
-        review.parentAgentId || tracked?.parentAgentId || agent.parentAgentId,
-        `[pipeline-control] Async review failed for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)}): ${errMsg.slice(0, 160)}. No review budget charged.`,
-      );
+      await finishReview(store, paseo, review, "failed", errMsg.slice(0, 160));
       return;
     }
     const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
@@ -619,12 +612,7 @@ export async function handleTurnAfter(
 
   if (outcome.kind === "canceled") {
     if (review && review.status === "running") {
-      store.updateReview(review.key, { status: "canceled" });
-      await notifyParentQueued(
-        paseo,
-        review.parentAgentId || tracked?.parentAgentId || agent.parentAgentId,
-        `[pipeline-control] Async review canceled for \`${review.branch}\` @ \`${review.sha.slice(0, 7)}\` (reviewer ${agent.id.slice(0, 8)})${outcome.reason ? `: ${outcome.reason}` : ""}. No review budget charged.`,
-      );
+      await finishReview(store, paseo, review, "canceled", outcome.reason || "Review canceled");
       return;
     }
     const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
@@ -721,7 +709,7 @@ export async function reconcileReviewCompletion(
     return true;
   }
   const latest = store.getReview(review.key);
-  if (!latest || latest.status !== "running" || !latest.agentId) return false;
+  if (!latest || latest.status !== "running" || !latest.agentId || latest.agentId !== review.agentId) return false;
   const effTracked = tracked || store.getAgent(latest.agentId);
   if (effTracked) store.touchAgent(latest.agentId, { inTurn: false });
   const synthAgent: PluginHookAgent = {
@@ -756,22 +744,21 @@ export async function reconcileReviewCompletion(
 
 export async function checkReviewers(store: ControlStateStore, notifications: PluginNotifications, paseo: PaseoApi) {
   // 1. Self-heal missed agent.turn.after completions for any running tracked review whose reviewer is now idle/closed/error/missing.
-  for (const review of store.listReviews(null, false)) {
-    if (review.status !== "running" || !review.agentId || reconcilingReviews.has(review.key)) continue;
+  for (const review of store.listReviews(null, true)) {
+    if (review.status !== "running") {
+      await wakeReviewParent(store, paseo, review);
+      continue;
+    }
+    if (!review.agentId || reconcilingReviews.has(review.key)) continue;
     try {
       const ref = paseo.agents.ref(review.agentId);
       const res = await ref.refresh();
       const status = res?.agent?.status;
       const latest = store.getReview(review.key);
-      if (!latest || latest.status !== "running" || !latest.agentId || reconcilingReviews.has(latest.key)) continue;
+      if (!latest || latest.status !== "running" || latest.agentId !== review.agentId || reconcilingReviews.has(latest.key)) continue;
       if (!res?.agent) {
         store.touchAgent(latest.agentId, { inTurn: false });
-        store.updateReview(latest.key, { status: "failed", verdict: "INCOMPLETE" });
-        await notifyParentQueued(
-          paseo,
-          latest.parentAgentId,
-          `[pipeline-control] Async review failed for \`${latest.branch}\` @ \`${latest.sha.slice(0, 7)}\` (reviewer ${latest.agentId.slice(0, 8)} no longer exists). No review budget charged.`,
-        );
+        await finishReview(store, paseo, latest, "failed", "Reviewer no longer exists");
         continue;
       }
       if (!status || status === "running") continue;
@@ -779,12 +766,7 @@ export async function checkReviewers(store: ControlStateStore, notifications: Pl
         await reconcileReviewCompletion(latest, store.getAgent(latest.agentId), paseo, store, status);
       } else if (status === "error") {
         store.touchAgent(latest.agentId, { inTurn: false });
-        store.updateReview(latest.key, { status: "failed" });
-        await notifyParentQueued(
-          paseo,
-          latest.parentAgentId,
-          `[pipeline-control] Async review failed for \`${latest.branch}\` @ \`${latest.sha.slice(0, 7)}\` (reviewer ${latest.agentId.slice(0, 8)} entered status=error). No review budget charged.`,
-        );
+        await finishReview(store, paseo, latest, "failed", "Reviewer entered status=error");
       }
     } catch (err) {
       const e = err as { code?: unknown; status?: unknown; message?: unknown };
@@ -792,14 +774,9 @@ export async function checkReviewers(store: ControlStateStore, notifications: Pl
       const isNotFound = e?.code === "NOT_FOUND" || e?.code === "ENOENT" || e?.status === 404 || NOT_FOUND_ERROR_RE.test(msg);
       if (isNotFound) {
         const latest = store.getReview(review.key);
-        if (latest && latest.status === "running" && latest.agentId) {
+        if (latest && latest.status === "running" && latest.agentId === review.agentId) {
           store.touchAgent(latest.agentId, { inTurn: false });
-          store.updateReview(latest.key, { status: "failed", verdict: "INCOMPLETE" });
-          await notifyParentQueued(
-            paseo,
-            latest.parentAgentId,
-            `[pipeline-control] Async review failed for \`${latest.branch}\` @ \`${latest.sha.slice(0, 7)}\` (reviewer ${latest.agentId.slice(0, 8)} not found). No review budget charged.`,
-          );
+          await finishReview(store, paseo, latest, "failed", "Reviewer not found");
         }
       } else {
         console.error("[pipeline-control] review completion reconcile unavailable", review.agentId, msg);

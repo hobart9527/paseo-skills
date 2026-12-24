@@ -10,7 +10,7 @@ import { gitDirOf } from '../lib/git.mjs';
 import { writeChangeBinding, computeSpecHash } from '../lib/openspec.mjs';
 import { recordReview, findReviewSignoff, findLatestPassWatermark, prepareReviewSnapshot } from '../lib/review-record.mjs';
 import { encodePaseoDir } from '../lib/hook-core.mjs';
-import { assessSelfSignedReviewPass } from '../lib/bash-guard.mjs';
+import { assessSelfSignedReviewPass, isBusyWaitPolling } from '../lib/bash-guard.mjs';
 import { runBrief } from '../brief.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -176,6 +176,78 @@ test('SCEN-ISGP-01: slice_review enforces tasks.md closure and HEAD tier2-verify
   assert.equal(Boolean(rFinal.isError), false, rFinal.text);
   assert.equal(rFinal.structuredContent.sha, headSha);
   assert.equal(Boolean(rFinal.structuredContent.incremental), false);
+  for (const response of [rInc, rFinal]) {
+    assert.equal(response.structuredContent.nextAction, 'yield_turn');
+    assert.equal(response.structuredContent.resume, 'automatic');
+    assert.equal(response.structuredContent.requiresUserInput, false);
+    assert.match(response.text, /end (the|your) turn/i);
+    assert.match(response.structuredContent.guidance, /without sleeping or polling/);
+  }
+});
+
+test('SCEN-RTY-01: block long timer-only waits but allow real Node operations', () => {
+  assert.ok(isBusyWaitPolling('node -e "setTimeout(()=>{}, 180000)"'));
+  assert.ok(isBusyWaitPolling("node --eval 'setTimeout(() => {}, 15000);'"));
+  assert.equal(isBusyWaitPolling('node -e "setTimeout(()=>{}, 100)"'), false);
+  assert.equal(isBusyWaitPolling('node -e "setTimeout(()=>run(), 180000)"'), false);
+});
+
+test('SCEN-RTY-02 SCEN-RTY-03: retry wake after restart; deliver full findings once only for current parent and checkout', async t => {
+  const { tmp, repo, wt, slug } = makeBoundRepo(t, 'review-wake');
+  const { state, watchdog, tools, mergeTrain } = loadPluginModules(t, tmp);
+  let store = new state.ControlStateStore(tmp);
+  const tip = git(wt, 'rev-parse', 'HEAD');
+  const snap = prepareReviewSnapshot(wt, tip);
+  const key = store.reviewKey(fs.realpathSync(repo), `feat/${slug}`, tip);
+  const report = `BLOCKED\nCounts: P0=0 P1=1 P2=0\n${'context '.repeat(200)}\n**P1 Blockers**\n1. src/modal.ts:982 Wrong attachment B`;
+  store.upsertReview({ key, repoRoot: fs.realpathSync(repo), sourceWorktree: fs.realpathSync(wt), reviewWorktree: snap,
+    branch: `feat/${slug}`, baseBranch: 'main', sha: tip, change: slug, agentId: 'rev-wake', parentAgentId: 'owner',
+    status: 'running', createdAt: Date.now() - 5000, updatedAt: Date.now() });
+  const sends = [];
+  const paseo = { agents: { ref: id => ({
+    refresh: async () => ({ agent: { id, status: 'idle' } }),
+    timeline: { refetch: async () => ({ entries: [{ item: { type: 'assistant_message', text: report } }] }) },
+    send: async (msg, opts) => {
+      sends.push({ id, msg, opts });
+      if (sends.length === 1) throw new Error('temporary transport failure');
+    },
+  }) } };
+  const tick = () => watchdog.checkReviewers(store, {}, paseo);
+  await tick();
+  assert.equal(store.getReview(key).verdict, 'BLOCKED');
+  assert.equal(sends.length, 1);
+  store = new state.ControlStateStore(tmp);
+  await Promise.all([tick(), tick()]);
+  await tick();
+  assert.equal(sends.length, 2);
+  assert.equal(sends[1].id, 'owner');
+  assert.equal(sends[1].opts.activeTurnBehavior, 'queue');
+  assert.match(sends[1].msg, /wave_status.*consumeReviewAgentId.*rev-wake/);
+  assert.doesNotMatch(sends[1].msg, /Wrong attachment|HUMAN_ACCEPT|repair --repo/);
+  assert.equal(fs.readFileSync(path.join(repo, '.git/paseo-reviews.jsonl'), 'utf8').split('rev-wake').length, 2);
+  const tool = tools.createPipelineTools(store, new mergeTrain.MergeTrain(store, {})).find(x => x.name === 'wave_status');
+  const claim = async (id = 'owner', reviewer = 'rev-wake') => (await tool.execute(tool.input.parse({ consumeReviewAgentId: reviewer }), { agent: { id, cwd: repo } })).structuredContent;
+  assert.equal((await claim('other')).ok, false);
+  const pending = store.getReview(key);
+  const results = await Promise.all([claim(), claim()]);
+  assert.equal(results.filter(r => r.ok).length, 1);
+  const result = results.find(r => r.ok);
+  assert.equal(result.report, report);
+  assert.equal(result.counts.p1, 1);
+  assert.equal(result.sha, tip);
+  assert.equal(result.verdict, 'BLOCKED');
+  assert.equal(result.incremental, false);
+  assert.equal(result.budgetExhausted, false);
+  assert.equal((await claim()).ok, false);
+  store.upsertReview({ ...pending, agentId: 'replacement' });
+  assert.equal((await claim()).ok, false);
+  git(wt, 'switch', '-qc', 'different-branch');
+  assert.equal((await claim('owner', 'replacement')).ok, false);
+  git(wt, 'switch', '-q', `feat/${slug}`);
+  git(wt, 'commit', '--allow-empty', '-qm', 'fix: supersede reviewed commit');
+  const stale = await claim('owner', 'replacement');
+  assert.equal(stale.ok, false);
+  assert.equal(stale.report, undefined);
 });
 
 test('SCEN-ISGP-02: incremental PASS writes watermark for subsequent reviews but never satisfies final outer-gate signoff', async (t) => {
@@ -523,6 +595,17 @@ test('SCEN-ISGP-04: auditMainSessionTurn halts on 需你确认/关闭点 without
   write(wt, 'src/core.mjs', 'export const v = 3;\n');
   git(wt, 'add', '.');
   git(wt, 'commit', '-qm', 'feat: phase 1b');
+  const branch = 'feat/stop-cues';
+  const sha = git(wt, 'rev-parse', 'HEAD');
+  const key = store.reviewKey(fs.realpathSync(repo), branch, sha);
+  const before = store.getAgent('orch-stop');
+  store.upsertReview({ key, repoRoot: fs.realpathSync(repo), branch, sha, parentAgentId: 'orch-stop',
+    status: 'completed', result: { report: 'BLOCKED' }, updatedAt: Date.now() });
+  const handoff = await watchdog.auditMainSessionTurn({ id: 'orch-stop', cwd: repo }, before, null, paseo, store);
+  assert.equal(handoff.reason, 'review_handoff');
+  assert.equal(queued.length, 0);
+  store.removeReview(key);
+  store.upsertAgent(before);
   const resCont = await watchdog.auditMainSessionTurn({ id: 'orch-stop', cwd: repo }, store.getAgent('orch-stop'), null, paseo, store);
   assert.equal(resCont.continued, true);
   assert.equal(queued.length, 1);

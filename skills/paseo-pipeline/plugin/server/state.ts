@@ -91,6 +91,17 @@ export interface TrackedReviewRecord {
   providerPair: string | null;
   status: ReviewStatus;
   verdict?: string | null;
+  // Optional: legacy completed reviews never generate a new wake on upgrade.
+  result?: {
+    report: string;
+    counts?: { p0: number; p1: number; p2: number } | null;
+    budgetExhausted: boolean;
+    hardCapReached: boolean;
+    converging: boolean;
+    completedAt: number;
+  };
+  enqueuedAt?: number;
+  consumedAt?: number;
   extraRound?: boolean;
   incremental?: boolean;
   sinceSha?: string | null;

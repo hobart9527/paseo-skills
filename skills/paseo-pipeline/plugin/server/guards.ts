@@ -491,6 +491,7 @@ export function evaluateAgentOpenBefore(
     const toolReminder = [
       "[pipeline-control] ADR-0019 Golden Path 1-hop tools are mounted on this session: `change_start`, `wave_dispatch`, `slice_review`, `wave_status` (plus fallback `slice_dispatch`/`slice_land`).",
       "If tools are deferred behind ToolSearch (e.g. Claude), load and use these tools instead of hand-rolling `git worktree add`, manual reviewer `create_agent`, or polling `get_agent_status`.",
+      "After slice_review succeeds, end your turn when no independent work remains. This is automatic handoff, not a user stop. No sleep or polling. On wake, use wave_status with consumeReviewAgentId once; only act on a current result, never on a notification or old SHA.",
       "Note: `Tier 2-Lite (--none)` only skips heavy OpenSpec — outer `tier2-verify`, live `risk-scan`, and high-risk `anchasi` review remain required before shipping to main via `tier2-ship --auto-verify --closure --cleanup`.",
     ].join("\n");
 
