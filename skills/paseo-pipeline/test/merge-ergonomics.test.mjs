@@ -82,6 +82,42 @@ test('tier2-ship allows unrelated dirty files on base and fails fast on overlapp
   assert.equal(fs.existsSync(marker), false, 'verify must not run when main has overlapping dirty files');
 });
 
+test('tier2-ship with drifted main does not treat main-only dirty files as overlaps; branch-changed dirty file still blocks', async (t) => {
+  const { repo, wt } = initRepoWithWorktree(t, 'pipe-dirty-drift-');
+  fs.writeFileSync(path.join(wt, 'ok.test.mjs'), "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n");
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: add test');
+
+  // Main drifts on e2e/run.js (the branch never touches it), then keeps editing that same file uncommitted
+  fs.mkdirSync(path.join(repo, 'e2e'));
+  fs.writeFileSync(path.join(repo, 'e2e/run.js'), 'export const run = 2;\n');
+  git(repo, 'add', 'e2e/run.js');
+  git(repo, 'commit', '-qm', 'main: e2e drift');
+  fs.appendFileSync(path.join(repo, 'e2e/run.js'), '// wip\n');
+
+  const ship = () => runTier2Ship(['main', '--verify', 'node --test ok.test.mjs', '--cwd', wt, '--json'], { cwd: wt, quiet: true });
+  const okRes = await ship();
+  assert.equal(okRes.status, 0, JSON.stringify(okRes.data));
+  assert.equal(okRes.data.merge.driftedSynced, true);
+  assert.deepEqual(okRes.data.merge.untouchedBaseDirtyFiles, ['e2e/run.js']);
+  assert.equal(fs.readFileSync(path.join(repo, 'e2e/run.js'), 'utf8'), 'export const run = 2;\n// wip\n');
+
+  // Drift again, but this time the branch itself changes the file main has dirty -> real overlap, still blocked
+  fs.writeFileSync(path.join(repo, 'DESIGN.md'), '# Design v2\n');
+  git(repo, 'add', 'DESIGN.md');
+  git(repo, 'commit', '-qm', 'main: design drift');
+  fs.writeFileSync(path.join(wt, 'e2e/run.js'), 'export const run = 3;\n');
+  git(wt, 'add', 'e2e/run.js');
+  git(wt, 'commit', '-qm', 'feat: change e2e run');
+
+  const failRes = await ship();
+  assert.equal(failRes.status, 3);
+  assert.equal(failRes.data.stage, 'precheck');
+  assert.equal(failRes.data.reasonCode, 'MAIN_DIRTY_OVERLAP');
+  assert.deepEqual(failRes.data.overlappingFiles, ['e2e/run.js']);
+  assert.equal(fs.readFileSync(path.join(repo, 'e2e/run.js'), 'utf8'), 'export const run = 2;\n// wip\n');
+});
+
 test('clean disjoint merge-tree sync carries PASS forward; overlapping merge emits scopedReviewHint; manual edits invalidate', async (t) => {
   const { repo, wt } = initRepoWithWorktree(t, 'pipe-merge-carry-');
 

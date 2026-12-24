@@ -33,7 +33,8 @@ function inspectBaseDirtyOverlap(target, { baseSha, branchTip, archiveChangeName
   if (unmerged || !baseSha || !branchTip) {
     return { ok: false, dirtyFiles: uniqueDirty, overlaps: uniqueDirty, unmerged };
   }
-  const incomingFiles = new Set(diffNamesZ(target, [`${baseSha}..${branchTip}`]).map((f) => f.replace(/\\/g, '/')));
+  // Three-dot = files the branch itself changed since it forked; two-dot would also count files only the base changed after the fork.
+  const incomingFiles = new Set(diffNamesZ(target, [`${baseSha}...${branchTip}`]).map((f) => f.replace(/\\/g, '/')));
   const archivePrefixes = (!skipArchive && archiveChangeName)
     ? [`openspec/changes/${archiveChangeName}/`, 'openspec/changes/archive/', 'openspec/specs/']
     : [];
