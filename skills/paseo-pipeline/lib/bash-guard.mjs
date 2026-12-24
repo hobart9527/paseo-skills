@@ -237,10 +237,11 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
   const guard = info?.isLinked ? readEffectiveTaskGuard(info.gitDir) : null;
   const binding = info?.isLinked && !guard ? readJsonObject(path.join(info.gitDir, 'paseo-change-binding.json')) : null;
   const isBoundSpecOrchestrator = Boolean(!guard && binding?.mode === 'openspec' && binding?.strictTdd === true);
+  const isPendingSpec = Boolean(binding?.mode === 'openspec' && binding?.pendingSpec === true);
   const agentRole = detectPipelineAgentRole([primaryRootFromGitDir(info?.gitDir), hookCwd, info?.wtRoot]);
   const roRole = agentRole === 'anchasi' || agentRole === 'chanpin' ? agentRole : null;
   const envSharedLease = process.env.PIPELINE_SHARED_WORKTREE_LEASE === '1';
-  if (!roRole && agentRole !== 'hanlin' && !guard && !isBoundSpecOrchestrator && !envSharedLease) return null;
+  if (!roRole && agentRole !== 'hanlin' && !guard && !isBoundSpecOrchestrator && !isPendingSpec && !envSharedLease) return null;
 
   const wtRoot = info?.wtRoot;
   if (guard?.readOnly === true || roRole) {
@@ -269,6 +270,7 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     const { hasOp, targets } = collectCommandTargets(seg, unqSeg);
     if (hasOp && !targets.length) {
       if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: '[tool-guard] Author role (hanlin) may only modify files under openspec/.' };
+      if (isPendingSpec) return { reasonCode: 'pending_spec_contract', reason: '[tool-guard] Contract-before-code lock: pending OpenSpec contract blocks unparsed mutating shell commands until bind-change completes.' };
       if (isBoundSpecOrchestrator) return { reasonCode: 'orchestrator_direct_code_edit', reason: '[tool-guard] Orchestrator cannot run unparsed mutating shell commands on a bound Tier 2-Spec feature worktree. Dispatch a slice via slice_dispatch.' };
       if (guard?.scopes?.length) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Unparsed mutating shell command blocked under ${guard.taskId || 'task'} Write scope guard.` };
     }
@@ -280,6 +282,7 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     if (isEphemeralPath(raw, wtRoot)) continue;
     if (/(?:\$(?:\{?[A-Za-z_]\w*|\(|[0-9@*#?$!-])?|`)/.test(raw)) {
       if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: `[tool-guard] Author role (hanlin) may only modify files under openspec/; blocked unexpanded shell target: ${raw}` };
+      if (isPendingSpec) return { reasonCode: 'pending_spec_contract', reason: `[tool-guard] Contract-before-code lock: pending OpenSpec contract blocks unexpanded shell write target (${raw}) until bind-change completes.` };
       if (guard?.scopes?.length || guard?.readOnly) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Shell write to unexpanded variable/substitution target (${raw}) blocked under ${guard.taskId || 'task'} guard.` };
     }
     const abs = path.isAbsolute(raw) ? realOr(raw) : realOr(path.resolve(hookCwd || wtRoot, raw));

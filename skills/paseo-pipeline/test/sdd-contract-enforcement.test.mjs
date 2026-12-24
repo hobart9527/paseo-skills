@@ -16,6 +16,8 @@ import {
   computeSpecHash,
 } from '../lib/openspec.mjs';
 import { evaluateWriteBoundary } from '../lib/hook-core.mjs';
+import { assessBashWriteEscape } from '../lib/bash-guard.mjs';
+import { amendChange } from '../lib/openspec.mjs';
 import { runBrief } from '../brief.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -147,6 +149,22 @@ test('SCEN-SCE-01 & SCEN-SCE-02: change_start(spec) locks non-openspec edits wit
     'pending_spec_contract',
   );
   fs.unlinkSync(guardFile);
+
+  // Shell write route is also blocked while pending (no guard / non-strict-tdd orchestrator)
+  assert.equal(assessBashWriteEscape('echo hi > src/app.mjs', wt)?.reasonCode, 'pending_spec_contract');
+  assert.equal(assessBashWriteEscape(`echo hi > openspec/changes/${slug}/notes.md`, wt), null);
+  assert.equal(assessBashWriteEscape('echo hi > "$TARGET"', wt)?.reasonCode, 'pending_spec_contract');
+
+  // amend-change cannot clear the pending lock before initial bind-change passes
+  const amendPending = amendChange({
+    cwd: wt,
+    dir: path.join(wt, `openspec/changes/${slug}`),
+    binding: pending,
+    reason: 'Refine contract wording before binding',
+  });
+  assert.equal(amendPending.ok, false);
+  assert.equal(amendPending.reasonCode, 'SPEC_PENDING_AMEND');
+  assert.equal(readChangeBinding(gDir)?.pendingSpec, true);
   const hookRes = spawnSync(process.execPath, [GUARD_HOOK], {
     cwd: wt,
     input: JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: path.join(wt, 'src/app.mjs') }, cwd: wt }),

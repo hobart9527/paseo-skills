@@ -197,6 +197,14 @@ export function amendChange({ cwd = process.cwd(), dir, binding = null, reason =
   if (!existing || existing.mode !== 'openspec' || existing.change !== changeName) {
     return { ok: false, code: 2, error: `Change "${changeName}" is not bound in ${cwd}; run bind-change ${changeName} first.` };
   }
+  if (existing.pendingSpec === true) {
+    return {
+      ok: false,
+      code: 48,
+      reasonCode: 'SPEC_PENDING_AMEND',
+      error: `SPEC_PENDING_AMEND: Change "${changeName}" is still pending initial binding. Complete \`bind-change ${changeName}\` before amending; amendments cannot clear the contract-before-code lock.`,
+    };
+  }
   const rootDir = repoTopLevel(cwd) || cwd;
   const includeTasks = existing.specHashScope === 'specs+tasks' || existing.strictTdd === true;
   if (!skipStrictValidate) {
