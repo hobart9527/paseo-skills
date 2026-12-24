@@ -81,8 +81,7 @@ function writeValidContract(wt, slug, { ui = false, withSeams = true, withAccept
   );
 }
 
-test('SCEN-SCE-01 & SCEN-SCE-02: change_start(spec) locks non-openspec edits with pendingSpec until bind-change completes', async (t) => {
-  const { tmp, repo, wt, slug } = makeRepo(t, 'lock-flow');
+function loadPluginHarness(t, tmp) {
   const req = createRequire(path.join(PLUGIN_DIR, 'package.json'));
   const ts = req('typescript');
   const outDir = path.join(tmp, 'plugin-build');
@@ -110,14 +109,20 @@ test('SCEN-SCE-01 & SCEN-SCE-02: change_start(spec) locks non-openspec edits wit
     if (prevHome === undefined) delete process.env.PIPELINE_HOME; else process.env.PIPELINE_HOME = prevHome;
     if (prevPaseoHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = prevPaseoHome;
   });
-
   const stateMod = req(path.join(outDir, 'server', 'state.js'));
   const mtMod = req(path.join(outDir, 'server', 'merge-train.js'));
   const toolsMod = req(path.join(outDir, 'server', 'tools.js'));
   const store = new stateMod.ControlStateStore(tmp);
+  const tools = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  return { tools, store };
+}
+
+test('SCEN-SCE-01 & SCEN-SCE-02: change_start(spec) locks non-openspec edits with pendingSpec until bind-change completes', async (t) => {
+  const { tmp, repo, wt, slug } = makeRepo(t, 'lock-flow');
+  const { tools } = loadPluginHarness(t, tmp);
   const paseo = { workspaces: { open: async () => ({ id: 'ws-1' }) }, agents: { ref: () => ({ send: async () => {} }) } };
   const caller = { id: 'orch-sce', cwd: repo, provider: 'claude/flash', background: false, metadata: {} };
-  const changeStart = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} })).find((x) => x.name === 'change_start');
+  const changeStart = tools.find((x) => x.name === 'change_start');
   const startRes = await changeStart.execute(
     changeStart.input.parse({ slug, goal: 'test pendingSpec lock', size: 'spec', path: wt }),
     { agent: caller, paseo, signal: new AbortController().signal },
@@ -133,6 +138,15 @@ test('SCEN-SCE-01 & SCEN-SCE-02: change_start(spec) locks non-openspec edits wit
   // Code edit denied via tool-guard-hook AND evaluateWriteBoundary
   const boundaryDeny = evaluateWriteBoundary({ root: wt, rel: 'src/app.mjs', gitDir: gDir, callerCwd: wt });
   assert.equal(boundaryDeny?.reasonCode, 'pending_spec_contract');
+
+  // A worker task-guard lease must NOT bypass the pending contract lock
+  const guardFile = path.join(gDir, 'paseo-task-guard.json');
+  write(gDir, 'paseo-task-guard.json', JSON.stringify({ taskId: 'worker-1', scopes: ['src/app.mjs'] }));
+  assert.equal(
+    evaluateWriteBoundary({ root: wt, rel: 'src/app.mjs', gitDir: gDir, callerCwd: wt })?.reasonCode,
+    'pending_spec_contract',
+  );
+  fs.unlinkSync(guardFile);
   const hookRes = spawnSync(process.execPath, [GUARD_HOOK], {
     cwd: wt,
     input: JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: path.join(wt, 'src/app.mjs') }, cwd: wt }),
@@ -162,6 +176,37 @@ test('SCEN-SCE-01 & SCEN-SCE-02: change_start(spec) locks non-openspec edits wit
   assert.equal(active?.mode, 'openspec');
   assert.equal(Boolean(active?.pendingSpec), false);
   assert.equal(evaluateWriteBoundary({ root: wt, rel: 'src/app.mjs', gitDir: gDir, callerCwd: wt }), null);
+});
+
+test('SCEN-SCE-01: change_start(spec) re-establishes pendingSpec on a worktree previously bound as Lite', async (t) => {
+  const { tmp, repo, wt, slug } = makeRepo(t, 'lite-restart');
+  const { tools } = loadPluginHarness(t, tmp);
+  const paseo = { workspaces: { open: async () => ({ id: 'ws-1' }) }, agents: { ref: () => ({ send: async () => {} }) } };
+  const caller = { id: 'orch-sce', cwd: repo, provider: 'claude/flash', background: false, metadata: {} };
+  const changeStart = tools.find((x) => x.name === 'change_start');
+
+  const liteRes = await changeStart.execute(
+    changeStart.input.parse({ slug, goal: 'lite first', size: 'lite', path: wt }),
+    { agent: caller, paseo, signal: new AbortController().signal },
+  );
+  assert.equal(Boolean(liteRes.isError), false, liteRes.text);
+  const gDir = gitDirOf(wt);
+  assert.equal(readChangeBinding(gDir)?.mode, 'none');
+
+  const specRes = await changeStart.execute(
+    changeStart.input.parse({ slug, goal: 'upgrade to spec contract', size: 'spec', path: wt }),
+    { agent: caller, paseo, signal: new AbortController().signal },
+  );
+  assert.equal(Boolean(specRes.isError), false, specRes.text);
+  assert.equal(specRes.structuredContent.contract.pendingSpec, true);
+  const pending = readChangeBinding(gDir);
+  assert.equal(pending?.mode, 'openspec');
+  assert.equal(pending?.change, slug);
+  assert.equal(pending?.pendingSpec, true);
+  assert.equal(
+    evaluateWriteBoundary({ root: wt, rel: 'src/app.mjs', gitDir: gDir, callerCwd: wt })?.reasonCode,
+    'pending_spec_contract',
+  );
 });
 
 test('SCEN-SCE-03: parseTier2Tasks reads Acceptance and contract-check advises on missing Design Seams or UI Acceptance', (t) => {

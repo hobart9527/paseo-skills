@@ -328,7 +328,16 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           { cwd: realWt, timeout: 60_000, signal },
         );
         const realWtInfo = inspectWorktreeFast(realWt);
-        const existingBound = realWtInfo?.gitDir ? readBoundChange(realWtInfo.gitDir) : null;
+        const existingBinding = realWtInfo?.gitDir ? readBoundChange(realWtInfo.gitDir) : null;
+        // Only an already-validated binding for this exact change skips pending init;
+        // Lite (`mode: "none"`) or pending/mismatched bindings must (re)establish the lock.
+        const existingBound = Boolean(
+          existingBinding
+          && existingBinding.mode === "openspec"
+          && existingBinding.change === changeName
+          && existingBinding.pendingSpec !== true
+          && existingBinding.specFrozen === true,
+        );
         if (!existingBound) {
           await runPipelineJson(["bind-change", changeName, "--pending", "--cwd", realWt, "--json"], {
             cwd: realWt,

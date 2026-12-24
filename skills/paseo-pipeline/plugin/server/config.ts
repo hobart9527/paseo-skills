@@ -509,6 +509,7 @@ export function readBoundChange(gitDir: string | null | undefined): {
   reason: string;
   specFrozen?: boolean;
   specHashScope?: string;
+  pendingSpec?: boolean;
   strictTdd?: boolean;
   adoptedMidflight?: boolean;
   amendmentCount?: number;
@@ -522,6 +523,7 @@ export function readBoundChange(gitDir: string | null | undefined): {
     const specFrozen = typeof parsed.specHash === "string" && parsed.specHash.trim().length > 0;
     const specHashScope = typeof parsed.specHashScope === "string" ? parsed.specHashScope : undefined;
     const strictTdd = parsed.strictTdd === true;
+    const pendingSpec = parsed.pendingSpec === true;
     const adoptedMidflight = parsed.adoptedMidflight === true;
     const amendmentCount = typeof parsed.amendmentCount === "number" && parsed.amendmentCount > 0 ? parsed.amendmentCount : 0;
     const immutableTests = Array.isArray(parsed.immutableTests)
@@ -533,6 +535,7 @@ export function readBoundChange(gitDir: string | null | undefined): {
       reason: "",
       specFrozen,
       ...(specHashScope ? { specHashScope } : {}),
+      ...(pendingSpec ? { pendingSpec: true } : {}),
       strictTdd,
       ...(adoptedMidflight ? { adoptedMidflight: true } : {}),
       ...(amendmentCount ? { amendmentCount } : {}),
