@@ -1,0 +1,42 @@
+# intent-scoped-golden-path Specification
+
+## Purpose
+
+Harden the ADR-0019 Direct-Worktree Golden Path into an intent-scoped Phase delivery sequence: enforce `tasks.md` closure and `tier2-verify` before final `slice_review`, add watermarked incremental Phase checkpoint reviews that never bypass final outer-gate signoff, self-heal missed async reviewer completions in the watchdog, keep `Auto-continue` strictly inside feature-branch execution, and block non-reviewer self-signed `PASS` recordings.
+
+## Requirements
+
+### Requirement: Ordered Outer Gate (`tasks.md` closure -> `tier2-verify` -> `slice_review`)
+On a bound change worktree, final `slice_review` (`incremental !== true`) SHALL verify that all non-deferred OpenSpec tasks are checked and a matching `tier2-verify` PASS receipt exists for HEAD before creating a review snapshot; mid-intent Phase checkpoint reviews (`incremental: true`) SHALL bypass final closure/verify checks so high-risk or contract-freeze Phases can be audited incrementally.
+
+#### Scenario: SCEN-ISGP-01 Pre-review closure and verify ordering gate
+- **WHEN** `slice_review` is invoked without `incremental: true` on a bound change whose `tasks.md` has unchecked tasks or whose `paseo-tier2-verify.json` receipt is missing/stale for HEAD
+- **THEN** `slice_review` rejects before snapshot creation with structured stage `pre-review-tasks` or `pre-review-verify` and actionable recovery instructions; once tasks are checked and a valid HEAD verify receipt exists (or when `incremental: true` is passed for a Phase checkpoint), dispatch proceeds.
+
+### Requirement: Watermarked Incremental Phase Review Isolation
+The review ledger and `tier2-review` brief compiler SHALL support recording mid-intent incremental reviews (`incremental: true`) as PASS watermarks (`--since <sha>`) for subsequent reviews without allowing an incremental PASS to satisfy the final `feat/* -> main` outer gate.
+
+#### Scenario: SCEN-ISGP-02 Watermarked incremental review and final outer-gate isolation
+- **WHEN** a Phase checkpoint review completes with `incremental: true` and verdict `PASS` at commit `P1`, and a later commit `P2` is submitted for final `slice_review`
+- **THEN** `recordReview` stores `incremental: true` on `P1`, `findReviewSignoff` ignores `incremental: true` records (so `P1` never satisfies outer-gate merge signoff), and `slice_review` / `brief.mjs` automatically passes `--since <P1>` so the subsequent review focuses on `P1...P2` plus cross-phase integration.
+
+### Requirement: Watchdog Self-Healing for Missed Async Review Completions
+The plugin watchdog SHALL reconcile running `TrackedReviewRecord` entries whose reviewer agent transitioned to `idle` or `closed` without delivering `agent.turn.after`.
+
+#### Scenario: SCEN-ISGP-03 Watchdog reconciles missed reviewer completion
+- **WHEN** a tracked `running` review's reviewer agent reports status `idle` (e.g., after missed hook delivery or daemon restart) and `checkReviewers()` ticks
+- **THEN** `checkReviewers()` invokes completion reconciliation, parses the reviewer verdict, writes it to `paseo-reviews.jsonl`, releases the snapshot, updates review status to `completed`, and queues the parent notification without waiting for the stall timeout.
+
+### Requirement: Safe `Auto-continue` Boundaries and Expanded Stop Cues
+`auditMainSessionTurn` SHALL recognize explicit Chinese merge/confirmation stop phrases (`需你确认`, `是否合入`, `是否合并`, `是否执行`, `是否推送`, `关闭点`, `请决定`) and SHALL append an explicit non-merge/non-push guardrail to every `Auto-continue` directive.
+
+#### Scenario: SCEN-ISGP-04 Expanded stop cues and non-merge Auto-continue guardrail
+- **WHEN** an assistant turn ends with `需你确认是否执行 tier2-ship` (even without a trailing question mark)
+- **THEN** `auditMainSessionTurn` halts with reason `stop_or_question_signal` and queues no `Auto-continue`; when `Auto-continue` does fire for unfinished work on a feature branch, its directive explicitly forbids merging into `<default>` or running `git push`.
+
+### Requirement: Separation of Powers on `record-review --verdict PASS`
+Non-reviewer Claude sessions SHALL be blocked by `tool-guard-hook` from executing `record-review --verdict PASS` directly.
+
+#### Scenario: SCEN-ISGP-05 Block self-signed PASS in non-reviewer sessions
+- **WHEN** a Bash tool call in a normal/orchestrator worktree runs `pipeline-run.mjs record-review --verdict PASS`
+- **THEN** `tool-guard-hook` denies with reasonCode `self_signed_review_pass`, while `anchasi` / review-snapshot worktree calls and explicit `HUMAN_ACCEPT` with valid `--reason` remain permitted.
