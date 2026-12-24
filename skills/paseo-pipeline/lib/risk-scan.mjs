@@ -1,7 +1,7 @@
 // Deterministic diff scanner for Tier 1/2/3 delivery gates.
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGit, repoTopLevel, resolveCommit, parseNameStatusZ, gitDirOf } from './git.mjs';
+import { runGit, repoTopLevel, resolveCommit, parseNameStatusZ, gitDirOf, listWorktreesMaybe } from './git.mjs';
 import { DEFAULT_LIMIT, EXEMPT, UNCOUNTED, FIXTURE_DIR, isTestPath, scopeKey } from './paths.mjs';
 import { normalizeRelPath, SHARED_POLICY, readJsonObject } from './hook-core.mjs';
 import { loadHarnessConfig, matchHarnessRiskPaths } from './harness-config.mjs';
@@ -186,7 +186,7 @@ export function scanChanges({ entries = [], diffText = '', untrackedContents = n
   };
 }
 
-export function scanRepo({ cwd = process.cwd(), base, head = null, workingTree = false, files = null, trackedOnly = false } = {}) {
+export function scanRepo({ cwd = process.cwd(), base, head = null, workingTree = false, files = null, trackedOnly = false, binding } = {}) {
   if (!base) throw new Error('base ref or SHA is required');
   const root = repoTopLevel(cwd);
   if (!root) throw new Error(`not a git repository: ${cwd}`);
@@ -227,9 +227,23 @@ export function scanRepo({ cwd = process.cwd(), base, head = null, workingTree =
   }
 
   const scanned = scanChanges({ entries, diffText: diffOut.stdout, untrackedContents, harnessConfig: loadHarnessConfig(root) });
-  const gd = gitDirOf(root);
-  const binding = gd ? readJsonObject(path.join(gd, 'paseo-change-binding.json')) : null;
-  if (binding?.mode === 'none' && (scanned.behavioralSources.length >= (Number(SHARED_POLICY.reviewSourceThreshold) || 6) || scanned.behavioralScopes.length >= 2) && !scanned.reviewTriggers.includes('lite-oversize')) {
+  let effectiveBinding = binding;
+  if (effectiveBinding === undefined) {
+    const gd = gitDirOf(root);
+    effectiveBinding = gd ? readJsonObject(path.join(gd, 'paseo-change-binding.json')) : null;
+    // Cross-checkout callers (e.g. native push run on primary checkout scanning a branch SHA) must read the binding of the worktree owning headSha.
+    if (headSha) {
+      for (const w of listWorktreesMaybe(root)) {
+        if (w.prunable || !w.path) continue;
+        const wHead = runGit(w.path, ['rev-parse', 'HEAD']);
+        if (wHead.status !== 0 || wHead.stdout.trim() !== headSha) continue;
+        const wgd = gitDirOf(w.path);
+        const wb = wgd ? readJsonObject(path.join(wgd, 'paseo-change-binding.json')) : null;
+        if (wb) { effectiveBinding = wb; break; }
+      }
+    }
+  }
+  if (effectiveBinding?.mode === 'none' && (scanned.behavioralSources.length >= (Number(SHARED_POLICY.reviewSourceThreshold) || 6) || scanned.behavioralScopes.length >= 2) && !scanned.reviewTriggers.includes('lite-oversize')) {
     scanned.reviewTriggers.push('lite-oversize');
     scanned.reviewRequired = true;
   }

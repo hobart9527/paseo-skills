@@ -99,7 +99,7 @@ function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, 
 
   let liveRisk = { reviewRequired: Boolean(riskState?.reviewRequired), classes: Array.isArray(riskState?.classes) ? riskState.classes : [], testMutations: [] };
   try {
-    const scanned = scanRepo({ cwd, base: baseSha, head: targetSha, trackedOnly: true });
+    const scanned = scanRepo({ cwd, base: baseSha, head: targetSha, trackedOnly: true, binding });
     liveRisk = {
       reviewRequired: Boolean(scanned.reviewRequired),
       classes: scanned.reviewTriggers?.length ? scanned.reviewTriggers : (scanned.classes || []),
@@ -135,7 +135,13 @@ function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, 
 
   if (isPush) {
     // Deadlock 1: once independent review (or HUMAN_ACCEPT) is signed off with no active BLOCKED,
-    // pre-push does not demand a separate tier2-verify JSON receipt file.
+    // pre-push does not demand a separate tier2-verify JSON receipt file — EXCEPT when a matching receipt
+    // at this tip explicitly records skipped/failed closure (closureOk:false or closureRequested !== true on OpenSpec).
+    const receiptAtTip = Boolean(receipt && matchesShaOrArchive(cwd, receipt.tip, candidateShas));
+    if (receiptAtTip && (receipt.closureOk === false || (binding?.mode === 'openspec' && receipt.closureRequested !== true))) {
+      console.error(`[paseo-gate] ${contextLabel} of ${mergeBranch || tipShort} into ${defBranch}${riskNote} blocked: matching tier2-verify receipt at ${tipShort} lacks closure verification (requires closureRequested=true and closureOk=true). Run \`pipeline-run.mjs tier2-verify ${defBranch} --auto-verify --closure\` in the feature worktree.`);
+      return 1;
+    }
     if (signedAtTip && activeBlocked === 0) return 0;
     // Deadlock 2: pure scale/scope triggers (blast-radius, cross-scope, >5 files) without hard risk
     // warn instead of hard-blocking direct pushes to <default>.

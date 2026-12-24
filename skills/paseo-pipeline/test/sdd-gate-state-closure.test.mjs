@@ -17,6 +17,7 @@ import {
 } from '../lib/openspec.mjs';
 import { evaluateWriteBoundary } from '../lib/hook-core.mjs';
 import { scanRepo } from '../lib/risk-scan.mjs';
+import { recordReview } from '../lib/review-record.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PIPELINE_ROOT = path.resolve(HERE, '..');
@@ -435,4 +436,69 @@ test('SCEN-GSC-09: Lite (mode:none) oversize diffs require review across risk-sc
   });
   assert.equal(prePush.status, 1, `lite-oversize without review must be blocked on push: ${prePush.stdout} ${prePush.stderr}`);
   assert.match(prePush.stderr, /anchasi PASS|HUMAN_ACCEPT/);
+});
+
+test('SCEN-GSC-06 (cross-case): signed review cannot launder a matching non-closure receipt at pre-push, and absence of receipt still allows signed push', (t) => {
+  const { repo, wt, slug } = makeEnv(t, 'signed-push');
+  writeContract(wt, slug, { scenPrefix: 'SGP', ui: false, checked: true });
+  const bind = cli(wt, ['bind-change', slug, '--cwd', wt]);
+  assert.equal(bind.status, 0, bind.stderr);
+  write(wt, 'test/a.test.mjs', '// SCEN-SGP-01 SCEN-SGP-02\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'test: trace scenarios');
+  const head = git(wt, 'rev-parse', 'HEAD');
+  const baseMain = git(repo, 'rev-parse', 'main');
+  const gd = gitDirOf(wt);
+
+  const rv = recordReview({ cwd: wt, mode: 'tier2', verdict: 'PASS', reviewer: 'anchasi-push-test', sha: head });
+  assert.equal(rv.ok, true);
+
+  const runPush = () => spawnSync(process.execPath, [MERGE_GATE_HOOK, '--hook=pre-push', 'origin', 'file:///tmp/origin'], {
+    cwd: wt,
+    input: `refs/heads/feat/${slug} ${head} refs/heads/main ${baseMain}\n`,
+    encoding: 'utf8',
+    env: { ...GIT_ENV, PIPELINE_HOME: PIPELINE_ROOT },
+  });
+
+  // Deadlock 1 preserved: no receipt file at all + signed PASS -> allowed
+  fs.rmSync(path.join(gd, 'paseo-tier2-verify.json'), { force: true });
+  assert.equal(runPush().status, 0, 'signed push without receipt file should still pass (Deadlock 1)');
+
+  // Signed PASS + matching non-closure receipt at tip -> blocked
+  fs.writeFileSync(path.join(gd, 'paseo-tier2-verify.json'), JSON.stringify({ tip: head, allVerifyPassed: true, closureOk: true, closureRequested: false, at: Date.now() }));
+  const badPush = runPush();
+  assert.equal(badPush.status, 1, `signed push must not launder non-closure receipt: ${badPush.stderr}`);
+  assert.match(badPush.stderr, /lacks closure verification/);
+
+  // Signed PASS + matching closure receipt -> allowed
+  fs.writeFileSync(path.join(gd, 'paseo-tier2-verify.json'), JSON.stringify({ tip: head, allVerifyPassed: true, closureOk: true, closureRequested: true, at: Date.now() }));
+  const goodPush = runPush();
+  assert.equal(goodPush.status, 0, goodPush.stderr);
+});
+
+test('SCEN-GSC-09 (cross-checkout): pre-push invoked from primary checkout still enforces branch lite-oversize review', (t) => {
+  const { repo, wt } = makeEnv(t, 'lite-xco', { files: ['src/app.mjs'] });
+  assert.equal(cli(wt, ['bind-change', '--none', 'lite cross checkout', '--cwd', wt]).status, 0);
+  for (let i = 1; i <= 6; i++) write(wt, `src/f${i}.mjs`, `export const v${i} = ${i};\n`);
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'lite 6 files');
+  const head = git(wt, 'rev-parse', 'HEAD');
+  const baseMain = git(repo, 'rev-parse', 'main');
+  const gd = gitDirOf(wt);
+
+  // scanRepo called directly from primary checkout cwd without explicit binding also resolves branch binding
+  const fromPrimary = scanRepo({ cwd: repo, base: 'main', head, trackedOnly: true });
+  assert.equal(fromPrimary.reviewRequired, true);
+  assert.ok(fromPrimary.reviewTriggers.includes('lite-oversize'), fromPrimary.reviewTriggers.join(','));
+
+  // Supply valid tier2-verify receipt so ONLY missing review could block (isolates review check from verify receipt)
+  fs.writeFileSync(path.join(gd, 'paseo-tier2-verify.json'), JSON.stringify({ tip: head, allVerifyPassed: true, closureOk: true, closureRequested: false, at: Date.now() }));
+  const prePushFromMain = spawnSync(process.execPath, [MERGE_GATE_HOOK, '--hook=pre-push', 'origin', 'file:///tmp/origin'], {
+    cwd: repo,
+    input: `refs/heads/feat/lite-xco ${head} refs/heads/main ${baseMain}\n`,
+    encoding: 'utf8',
+    env: { ...GIT_ENV, PIPELINE_HOME: PIPELINE_ROOT },
+  });
+  assert.equal(prePushFromMain.status, 1, `pre-push from primary checkout must block oversized Lite without review: ${prePushFromMain.stderr}`);
+  assert.match(prePushFromMain.stderr, /anchasi PASS|HUMAN_ACCEPT/);
 });
