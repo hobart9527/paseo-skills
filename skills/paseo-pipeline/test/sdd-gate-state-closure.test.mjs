@@ -46,7 +46,7 @@ function write(root, rel, content) {
   return full;
 }
 
-function makeEnv(t, slug, { files = ['src/app.mjs'] } = {}) {
+function makeEnv(t, slug, { files = ['src/app.mjs', 'Dockerfile', 'Makefile', 'scripts/runner'] } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gsc-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repo = path.join(tmp, 'repo');
@@ -358,10 +358,24 @@ test('SCEN-GSC-07 & SCEN-GSC-08: baseline-facts path:line verification and hard 
   // Baseline valid -> ok
   assert.equal(checkContractStructure({ dir, repoRoot: wt, requireFilledFacts: true, base: 'main' }).ok, true);
 
-  // Missing file -> ERR_EMPTY_BASELINE_FACTS and CLI bind-change rejects
   const factsRel = `openspec/changes/${slug}/baseline-facts.md`;
   const factsAbs = path.join(wt, factsRel);
   const savedFacts = fs.readFileSync(factsAbs, 'utf8');
+
+  // Extensionless real files at base (Dockerfile, Makefile) count as valid facts
+  write(wt, factsRel, '## Verified Code Facts\n- `Dockerfile:1` base image\n- Makefile:1 build entry\n- `scripts/runner:2` nested extensionless launcher\n');
+  const extless = checkContractStructure({ dir, repoRoot: wt, requireFilledFacts: true, base: 'main' });
+  assert.equal(extless.ok, true, JSON.stringify(extless.errors));
+
+  // Nonexistent extensionless path at base still fails ERR_INVALID_BASELINE_FACTS
+  write(wt, factsRel, '## Verified Code Facts\n- `Dockerfile-missing:1` does not exist\n');
+  assert.ok(checkContractStructure({ dir, repoRoot: wt, requireFilledFacts: true, base: 'main' }).errors.some((e) => e.code === 'ERR_INVALID_BASELINE_FACTS'));
+
+  // Restore valid baseline facts
+  write(wt, factsRel, savedFacts);
+
+
+  // Missing file -> ERR_EMPTY_BASELINE_FACTS and CLI bind-change rejects
   fs.rmSync(factsAbs);
   assert.ok(checkContractStructure({ dir, repoRoot: wt, requireFilledFacts: true, base: 'main' }).errors.some((e) => e.code === 'ERR_EMPTY_BASELINE_FACTS'));
   const bindMissing = cli(wt, ['bind-change', slug, '--cwd', wt]);

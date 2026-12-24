@@ -518,7 +518,7 @@ function validateBaselineFacts(absDir, repoRoot, baseRef = null) {
   }
   const sectionLines = lines.slice(start + 1, end).filter((l) => l.trim().length > 0);
   const refs = [];
-  const refRe = /`?((?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z0-9]+):(\d+)(?:-\d+)?`?/g;
+  const refRe = /`?((?:[\w.@+-]+\/)*[\w.@+-]+):(\d+)(?:-\d+)?`?/g;
   for (const line of sectionLines) {
     for (const m of line.matchAll(refRe)) {
       refs.push({ rel: normalizeRelPath(m[1]), line: Number(m[2]) });
