@@ -38,6 +38,8 @@ import {
   classifyOrchestrationRoute,
   dispatchLeasedWorker,
   getWarmReviewer,
+  isProviderHealthyForReuse,
+  providerFamily,
   selectProviderPair,
 } from "./scheduler";
 import type { ControlStateStore, QueuedWaveTask, TrackedSliceRecord } from "./state";
@@ -1136,15 +1138,15 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       let workspaceId: string | null = null;
       let reusedAgentId: string | null = null;
       let reviewerReused = false;
-      // Attempt warm reuse of prior anchasi session on R2/R3 when healthy and heterogeneous.
-      if (
-        prevBlockedSha
-        && priorBlockedReview?.agentId
-        && priorBlockedReview.providerPair
-        && !isProviderCoolingDown(priorBlockedReview.providerPair)
+      // Attempt warm reuse of prior anchasi session on R2/R3 ONLY when healthy, SDK-available, and family-independent.
+      const excludedFamilies = new Set(excludedPairs.map(providerFamily).filter((f) => f && f !== "unknown"));
+      const warmCandidate =
+        prevBlockedSha && priorBlockedReview?.agentId && priorBlockedReview.providerPair
         && !excludedSet.has(priorBlockedReview.providerPair)
-        && typeof paseo.agents?.ref === "function"
-      ) {
+        && !excludedFamilies.has(providerFamily(priorBlockedReview.providerPair))
+        && await isProviderHealthyForReuse(paseo, priorBlockedReview.providerPair)
+        && typeof paseo.agents?.ref === "function";
+      if (warmCandidate && prevBlockedSha && priorBlockedReview?.agentId && priorBlockedReview.providerPair) {
         try {
           const prevRef = paseo.agents.ref(priorBlockedReview.agentId);
           const refreshed = await prevRef.refresh();

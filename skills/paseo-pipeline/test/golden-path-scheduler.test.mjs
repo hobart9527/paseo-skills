@@ -118,6 +118,26 @@ test('SCEN-GPS-01: selectProviderPair honors quota, diagnostic, family heterogen
   const selNoSdk = await schedMod.selectProviderPair({ role: 'anchasi', excludedPairs: ['claude/flash'], requireHeterogeneousFrom: ['claude/flash'] });
   assert.equal(selNoSdk.pair, 'codex/gpt');
   assert.equal(selNoSdk.family, 'openai');
+
+  // Exhausted router MUST fail closed in dispatchLeasedWorker (never silently dispatch onto exhausted profile)
+  const { home, wt } = setupEnv(t);
+  const failStore = new stateMod.ControlStateStore(home);
+  let createCalls = 0;
+  const failRes = await schedMod.dispatchLeasedWorker({
+    store: failStore,
+    paseo: {
+      providers: { diagnostic: async () => [{ provider: 'claude', available: false }, { provider: 'codex', available: false }, { provider: 'antigravity', available: false }] },
+      workspaces: { open: async () => ({ id: 'ws-x', agents: { create: async () => { createCalls += 1; return { id: 'bad' }; } } }) },
+    },
+    parentAgentId: 'coord-1',
+    wt: cfgMod.inspectWorktreeFast(wt),
+    bound: null,
+    item: { slug: 'fail-closed', goal: 'x', scopes: ['src/a.mjs'], role: 'gongbu', change: null },
+    enqueuedAt: Date.now(),
+  });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.stage, 'provider-unavailable');
+  assert.equal(createCalls, 0);
 });
 
 test('SCEN-GPS-02: wave_dispatch queues under backpressure & dependsOn, drains automatically, and emits single wave-complete wake', async (t) => {
@@ -172,6 +192,26 @@ test('SCEN-GPS-02: wave_dispatch queues under backpressure & dependsOn, drains a
   // Finish t-b -> NOW emit single Wave complete wakeup
   await wdMod.auditLeaseTurn(store.findLeaseByAgent('w-2'), { kind: 'completed' }, paseo, store);
   assert.equal(sent.filter((s) => /Wave complete/.test(s.msg)).length, 1);
+
+  // Concurrent completions must reserve queued task t-c exactly once (no duplicate dispatch race)
+  process.env.PIPELINE_MAX_CONCURRENT_WRITERS = '2';
+  const beforeCount = created.length;
+  await waveDispatch.execute(waveDispatch.input.parse({
+    tasks: [
+      { slug: 'p-1', goal: 'p1', scope: ['src/a.mjs'] },
+      { slug: 'p-2', goal: 'p2', scope: ['src/b.mjs'] },
+      { slug: 't-c', goal: 'c after backpressure', scope: ['src/c.mjs'] },
+    ],
+  }), { agent: parent, paseo });
+  assert.equal(created.length, beforeCount + 2);
+  const l1 = store.listLeases(wt, false).find((l) => l.slug === 'p-1');
+  const l2 = store.listLeases(wt, false).find((l) => l.slug === 'p-2');
+  await Promise.all([
+    wdMod.auditLeaseTurn(l1, { kind: 'completed' }, paseo, store),
+    wdMod.auditLeaseTurn(l2, { kind: 'completed' }, paseo, store),
+  ]);
+  const cDispatches = created.filter((c) => c.labels?.['pipeline.lease-slug'] === 't-c');
+  assert.equal(cDispatches.length, 1, 'queued task t-c must be dispatched exactly once under concurrent completions');
 });
 
 test('SCEN-GPS-03: slice_review persists structured BLOCKED findings and warm-reuses prior anchasi on R2', async (t) => {
@@ -241,6 +281,24 @@ test('SCEN-GPS-03: slice_review persists structured BLOCKED findings and warm-re
   assert.match(sent[0].msg, /DELTA RECHECK/);
   assert.match(sent[0].msg, /wrong initial value/);
   assert.match(sent[0].msg, /\+export const a = 3;/);
+
+  // Warm reuse MUST reject same-family contributor (codex/gpt-5.4 excludes prior codex/gpt)
+  assert.equal(schedMod.getWarmReviewer(store, repo, 'feat/sched', r2Sha, new Set(['codex/gpt-5.4'])), null);
+
+  // Consume R1 first, then complete R2 PASS on reused rev-prev -> wave_status MUST consume R2!
+  const r1Key = store.reviewKey(repo, 'feat/sched', r1Sha);
+  const r2Key = store.reviewKey(repo, 'feat/sched', r2Sha);
+  store.updateReview(r1Key, { consumedAt: Date.now() - 500 });
+  store.updateReview(r2Key, {
+    status: 'completed',
+    verdict: 'PASS',
+    result: { report: 'PASS\nAdvisory\nCounts: P0=0 P1=0 P2=0', counts: { p0: 0, p1: 0, p2: 0 }, budgetExhausted: false, hardCapReached: false, converging: false, completedAt: Date.now() },
+  });
+  const waveStatus = tools.find((x) => x.name === 'wave_status');
+  const consumed = await waveStatus.execute({ consumeReviewAgentId: 'rev-prev' }, { agent: { id: 'coord-1', cwd: wt, metadata: {} }, paseo });
+  assert.equal(consumed.structuredContent.ok, true);
+  assert.equal(consumed.structuredContent.verdict, 'PASS');
+  assert.equal(consumed.structuredContent.sha, r2Sha);
 
   // SCEN-GPS-04: archiveWorkspaceSafe invokes workspace.archive and tolerates failures
   assert.equal(await schedMod.archiveWorkspaceSafe(paseo, 'ws-rev-1'), true);

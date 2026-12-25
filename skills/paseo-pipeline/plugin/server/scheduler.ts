@@ -107,8 +107,22 @@ export async function selectProviderPair(opts: {
   return best;
 }
 
-export const getWarmReviewer = (store: ControlStateStore, repoRoot: string, branch: string, tip: string, excludedSet: Set<string>): TrackedReviewRecord | null =>
-  store.listReviews(repoRoot, true).find((r) => r.branch === branch && r.status === "completed" && r.verdict === "BLOCKED" && r.sha && r.sha !== tip && Boolean(r.agentId && r.providerPair) && !isProviderCoolingDown(r.providerPair!) && !excludedSet.has(r.providerPair!)) || null;
+export const getWarmReviewer = (store: ControlStateStore, repoRoot: string, branch: string, tip: string, excludedSet: Set<string>): TrackedReviewRecord | null => {
+  const excludedFamilies = new Set([...excludedSet].map(providerFamily).filter((f) => f && f !== "unknown"));
+  return store.listReviews(repoRoot, true).find((r) =>
+    r.branch === branch && r.status === "completed" && r.verdict === "BLOCKED" && r.sha && r.sha !== tip
+    && Boolean(r.agentId && r.providerPair) && !isProviderCoolingDown(r.providerPair!)
+    && !excludedSet.has(r.providerPair!) && !excludedFamilies.has(providerFamily(r.providerPair!)),
+  ) || null;
+};
+
+export async function isProviderHealthyForReuse(paseo: PaseoApi | null | undefined, pair: string | null | undefined): Promise<boolean> {
+  if (!pair || isProviderCoolingDown(pair)) return false;
+  const signals = await readSdkSignals(paseo);
+  const full = pair.toLowerCase(); const bare = full.split("/")[0] || full;
+  if (signals.unavailable.has(full) || signals.unavailable.has(bare)) return false;
+  return !(signals.usage.get(full) ?? signals.usage.get(bare))?.exhausted;
+}
 
 export async function archiveWorkspaceSafe(paseo: PaseoApi | null | undefined, workspaceId: string | null | undefined): Promise<boolean> {
   try {
@@ -131,7 +145,10 @@ export function pickReadyQueuedTasks(store: ControlStateStore, wtRoot: string, a
     if (picked.length >= availableSlots) break;
     if ((task.dependsOn || []).some((d) => !doneIds.has(d))) continue;
     if (task.scopes.some((s) => reserved.some((rs) => rs.some((x) => x === s || x.startsWith(`${s}/`) || s.startsWith(`${x}/`))))) continue;
-    picked.push(task); reserved.push(task.scopes);
+    // Synchronously reserve before any async create call to prevent duplicate dispatch under concurrent completions.
+    const claimed = store.updateQueuedTask(task.key, { status: "dispatched", dispatchedAt: Date.now() });
+    if (!claimed) continue;
+    picked.push(claimed); reserved.push(claimed.scopes);
   }
   return picked;
 }
@@ -162,10 +179,14 @@ export async function dispatchLeasedWorker(opts: {
   const branch = wt.branch || "HEAD";
   const baseline = await captureDirtyBaseline(wt.wtRoot);
   const selected = await selectProviderPair({ paseo, role: item.role, fallbackPair: "claude/flash" });
+  if (!selected) {
+    if (queueKey) store.updateQueuedTask(queueKey, { status: "failed" });
+    return { ok: false, stage: "provider-unavailable", error: `No healthy provider available for role \`${item.role}\` (all candidates cooling down, unavailable, or quota-exhausted).` };
+  }
   const prof = resolveProfileForRole(item.role);
-  const pair = selected?.pair || profilePair(prof) || "claude/flash";
-  const modeId = selected?.modeId ?? prof?.modeId;
-  const thinkingOptionId = selected?.thinkingOptionId ?? prof?.thinkingOptionId;
+  const pair = selected.pair;
+  const modeId = selected.modeId ?? prof?.modeId;
+  const thinkingOptionId = selected.thinkingOptionId ?? prof?.thinkingOptionId;
   const ws = await paseo.workspaces.open(wt.wtRoot);
   const prompt = [
     `# Same-Worktree File-Lease Task: ${item.slug}`, "", "## Goal", item.goal, "", "## File Lease Rules (ADR-0019/0021)",
@@ -183,7 +204,10 @@ export async function dispatchLeasedWorker(opts: {
       labels: { "pipeline.role": item.role, "pipeline.lease": item.scopes.join(","), "pipeline.lease-slug": item.slug, ...(item.change ? { "openspec.change": item.change } : {}), ...(item.task ? { "openspec.task": item.task } : {}) },
       metadata: { "pipeline.control": { via: "wave_dispatch", managed: true, leaseSlug: item.slug, role: item.role, access: "writer", isOrchestrator: false, parentAgentId, providerPair: pair, repoRoot: wt.primaryRoot, wtRoot: wt.wtRoot, branch, writeScope: item.scopes } },
     });
-  } catch (err) { return { ok: false, stage: "agent-create", error: `Failed to create leased worker for \`${item.slug}\`: ${err instanceof Error ? err.message : String(err)}` }; }
+  } catch (err) {
+    if (queueKey) store.updateQueuedTask(queueKey, { status: "failed" });
+    return { ok: false, stage: "agent-create", error: `Failed to create leased worker for \`${item.slug}\`: ${err instanceof Error ? err.message : String(err)}` };
+  }
   const now = Date.now(); const queueWaitMs = Math.max(0, now - enqueuedAt);
   const guardPath = writeAgentGuardFile(wt.gitDir, created.id, { taskId: `lease:${item.slug}`, role: item.role, ...(item.change ? { change: item.change } : {}), sharedWorktree: true, scopes: item.scopes, immutablePaths: item.role !== "ceshi" && bound?.immutableTests ? [...bound.immutableTests] : [] });
   const key = store.leaseKey(wt.wtRoot, created.id);

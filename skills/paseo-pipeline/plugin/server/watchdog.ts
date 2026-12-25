@@ -446,12 +446,14 @@ export async function auditLeaseTurn(
 
   // Auto-drain any queued DAG tasks whose dependencies & concurrency slots just cleared.
   const remainingBeforeDrain = store.listLeases(lease.worktree, false);
-  const availSlots = Math.max(0, maxConcurrentWriters() - store.countActiveWritersForRepo(lease.repoRoot).length);
+  const inFlightQueued = store.listQueuedTasks(lease.worktree, false).filter((q) => q.status === "dispatched");
+  const activeCount = Math.max(store.countActiveWritersForRepo(lease.repoRoot).length, remainingBeforeDrain.length + inFlightQueued.filter((q) => !remainingBeforeDrain.some((l) => l.slug === q.slug)).length);
+  const availSlots = Math.max(0, maxConcurrentWriters() - activeCount);
   const readyQueued = pickReadyQueuedTasks(
     store,
     lease.worktree,
     availSlots,
-    remainingBeforeDrain.map((l) => l.scopes),
+    [...remainingBeforeDrain.map((l) => l.scopes), ...inFlightQueued.map((q) => q.scopes)],
   );
   if (readyQueued.length > 0) {
     const wtInfo = inspectWorktreeFast(lease.worktree);

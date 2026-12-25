@@ -161,7 +161,15 @@ export class ControlStateStore {
 
   upsertReview(review: TrackedReviewRecord): void { this.state.reviews[review.key] = review; this.save(); }
   getReview = (key: string | null | undefined) => (key ? this.state.reviews[key] || null : null);
-  findReviewByAgent = (agentId: string) => Object.values(this.state.reviews).find((r) => r.agentId === agentId) || null;
+  findReviewByAgent(agentId: string): TrackedReviewRecord | null {
+    const matches = Object.values(this.state.reviews).filter((r) => r.agentId === agentId);
+    if (!matches.length) return null;
+    matches.sort((a, b) => {
+      const rank = (r: TrackedReviewRecord) => (r.status === "running" ? 2 : (r.result && !r.consumedAt ? 1 : 0));
+      return rank(b) - rank(a) || b.updatedAt - a.updatedAt;
+    });
+    return matches[0];
+  }
   updateReview = (key: string, patch: Partial<TrackedReviewRecord>) => this.patch("reviews", key, patch);
   removeReview(key: string): void { if (this.state.reviews[key]) { delete this.state.reviews[key]; this.save(); } }
   listReviews(repoRoot?: string | null, includeCompleted = false): TrackedReviewRecord[] {
