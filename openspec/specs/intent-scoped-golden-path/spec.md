@@ -7,7 +7,7 @@ Harden the ADR-0019 Direct-Worktree Golden Path into an intent-scoped Phase deli
 ## Requirements
 
 ### Requirement: Ordered Outer Gate (`tasks.md` closure -> `tier2-verify` -> `slice_review`)
-On a bound change, final `slice_review` SHALL require checked `tasks.md` and a HEAD `tier2-verify` PASS receipt before snapshot creation; `incremental: true` bypasses these checks, and `tier2-verify` SHALL reuse cached `treeSha` receipts on unchanged trees across both outer-gate and incremental runs.
+On a bound change, final `slice_review` SHALL require checked `tasks.md`, passing HEAD static `contract-check --closure`, and a HEAD verify PASS receipt before snapshot creation. R1 requires a full closure receipt; R2/R3 (`blockedRounds > 0`) MAY accept a HEAD incremental receipt when an ancestor full closure PASS receipt exists. `tier2-ship` into `main` always requires full `--closure`, and explicit `--incremental` runs MUST NOT overwrite `paseo-tier2-verify.json`.
 
 #### Scenario: SCEN-ISGP-01 Pre-review closure and verify ordering gate
 - **WHEN** `slice_review` is invoked without `incremental: true` on a bound change whose `tasks.md` has unchecked tasks or whose `paseo-tier2-verify.json` receipt is missing/stale for HEAD
@@ -16,6 +16,11 @@ On a bound change, final `slice_review` SHALL require checked `tasks.md` and a H
 #### Scenario: SCEN-ISGP-06 Incremental and repair-round verify reuse cached receipts
 - **WHEN** `tier2-verify --incremental` runs twice on the same clean commit/tree SHA with matching commands, OR runs on a single-file repair after a previous PASS on unchanged sibling scopes
 - **THEN** the unchanged tree hits the cached incremental verify receipt (`verifyCached: true`) without re-running the full baseline suite, while outer-gate `tier2-verify --closure` still enforces full suite + `immutableTests` GREEN verification
+
+#### Scenario: SCEN-ISGP-07 R2/R3 incremental receipt acceleration without relaxing R1 or main merge gate
+- **WHEN** `slice_review` is invoked at R1 (`blockedRounds === 0`) with only `paseo-tier2-verify-incremental.json`, OR at R2 (`blockedRounds > 0`) with an ancestor full closure PASS receipt plus a HEAD-matching `paseo-tier2-verify-incremental.json`
+- **THEN** R1 rejects the incremental-only receipt with stage `pre-review-verify`, whereas R2 accepts the HEAD incremental receipt after HEAD static `contract-check --closure` passes; when R2 lacks a HEAD receipt but has an ancestor full closure receipt, the error message hints `--incremental` acceleration
+- **AND** explicit `--incremental` verification without `--closure` MUST NOT overwrite `paseo-tier2-verify.json`, and `tier2-ship` into `main` MUST continue requiring full `--closure` verification
 
 ### Requirement: Watermarked Incremental Phase Review Isolation
 The review ledger and `tier2-review` brief compiler SHALL support recording mid-intent incremental reviews (`incremental: true`) as PASS watermarks (`--since <sha>`) for subsequent reviews without allowing an incremental PASS to satisfy the final `feat/* -> main` outer gate.
