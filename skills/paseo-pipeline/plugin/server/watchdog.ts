@@ -27,7 +27,7 @@ import {
   writerStallMs,
 } from "./config";
 import { notifyParentQueued, runPipelineJson, type MergeTrain } from "./merge-train";
-import { archiveWorkspaceSafe, dispatchLeasedWorker, pickReadyQueuedTasksForRepo } from "./scheduler";
+import { archiveWorkspaceSafe, dispatchLeasedWorker, listImmediateReservations, pickReadyQueuedTasksForRepo } from "./scheduler";
 import type { ControlStateStore, StructuredReviewFinding, TrackedAgentRecord, TrackedLeaseRecord, TrackedReviewRecord } from "./state";
 
 async function inspectSliceCommits(worktree: string, baseBranch: string): Promise<{ clean: boolean; ahead: number }> {
@@ -449,50 +449,80 @@ export async function auditLeaseTurn(
     );
   }
 
-  // Auto-drain any queued DAG tasks across ALL worktrees belonging to lease.repoRoot.
+  // Auto-drain any queued DAG tasks across ALL worktrees belonging to lease.repoRoot, backfilling any creation failure.
   const normRepo = realOr(lease.repoRoot);
-  const repoRunningLeases = store.listLeases(null, false).filter((l) => realOr(l.repoRoot) === normRepo);
-  const repoDispatchedQueue = store.listQueuedTasks(null, false).filter((q) => realOr(q.repoRoot) === normRepo && q.status === "dispatched");
-  const unmaterializedDispatched = repoDispatchedQueue.filter((q) => !repoRunningLeases.some((l) => realOr(l.worktree) === realOr(q.worktree) && l.slug === q.slug));
-  const activeCount = Math.max(
-    store.countActiveWritersForRepo(lease.repoRoot).length,
-    repoRunningLeases.length + unmaterializedDispatched.length,
-  );
-  const availSlots = Math.max(0, maxConcurrentWriters() - activeCount);
-  const readyQueued = pickReadyQueuedTasksForRepo(store, lease.repoRoot, availSlots);
-  for (const nextTask of readyQueued) {
-    const wtInfo = inspectWorktreeFast(nextTask.worktree);
-    if (!wtInfo) {
-      store.updateQueuedTask(nextTask.key, { status: "failed" });
-      continue;
+  const failedDrainTasks: Array<{ slug: string; error: string }> = [];
+  for (;;) {
+    const repoRunningLeases = store.listLeases(null, false).filter((l) => realOr(l.repoRoot) === normRepo);
+    const repoReserved = listImmediateReservations(lease.repoRoot);
+    const repoDispatchedQueue = store.listQueuedTasks(null, false).filter((q) => realOr(q.repoRoot) === normRepo && q.status === "dispatched");
+    const unmaterializedDispatched = repoDispatchedQueue.filter((q) => !repoRunningLeases.some((l) => realOr(l.worktree) === realOr(q.worktree) && l.slug === q.slug));
+    const activeCount = Math.max(
+      store.countActiveWritersForRepo(lease.repoRoot).length,
+      repoRunningLeases.length + unmaterializedDispatched.length + repoReserved.length,
+    );
+    const availSlots = Math.max(0, maxConcurrentWriters() - activeCount);
+    const readyQueued = pickReadyQueuedTasksForRepo(store, lease.repoRoot, availSlots);
+    if (readyQueued.length === 0) break;
+    let hadFailure = false;
+    for (const nextTask of readyQueued) {
+      const wtInfo = inspectWorktreeFast(nextTask.worktree);
+      if (!wtInfo) {
+        store.updateQueuedTask(nextTask.key, { status: "failed" });
+        const errMsg = `worktree missing: ${nextTask.worktree}`;
+        failedDrainTasks.push({ slug: nextTask.slug, error: errMsg });
+        await notifyParentQueued(paseo, nextTask.parentAgentId, `[pipeline-control] Queued task \`${nextTask.slug}\` failed to dispatch: ${errMsg}.`);
+        hadFailure = true;
+        continue;
+      }
+      const bound = readBoundChange(wtInfo.gitDir);
+      const dispRes = await dispatchLeasedWorker({
+        store,
+        paseo: paseo as Parameters<typeof dispatchLeasedWorker>[0]["paseo"],
+        parentAgentId: nextTask.parentAgentId,
+        wt: wtInfo,
+        bound,
+        item: { slug: nextTask.slug, goal: nextTask.goal, scopes: nextTask.scopes, role: nextTask.role, verify: nextTask.verify, change: nextTask.change ?? null, task: nextTask.task ?? null, dependsOn: nextTask.dependsOn },
+        enqueuedAt: nextTask.enqueuedAt,
+        queueKey: nextTask.key,
+      });
+      if (!dispRes.ok) {
+        store.updateQueuedTask(nextTask.key, { status: "failed" });
+        const errMsg = dispRes.error || dispRes.stage || "dispatch failed";
+        failedDrainTasks.push({ slug: nextTask.slug, error: String(errMsg) });
+        await notifyParentQueued(paseo, nextTask.parentAgentId, `[pipeline-control] Queued task \`${nextTask.slug}\` failed to dispatch: ${errMsg}.`);
+        hadFailure = true;
+      }
     }
-    const bound = readBoundChange(wtInfo.gitDir);
-    await dispatchLeasedWorker({
-      store,
-      paseo: paseo as Parameters<typeof dispatchLeasedWorker>[0]["paseo"],
-      parentAgentId: nextTask.parentAgentId,
-      wt: wtInfo,
-      bound,
-      item: { slug: nextTask.slug, goal: nextTask.goal, scopes: nextTask.scopes, role: nextTask.role, verify: nextTask.verify, change: nextTask.change ?? null, task: nextTask.task ?? null, dependsOn: nextTask.dependsOn },
-      enqueuedAt: nextTask.enqueuedAt,
-      queueKey: nextTask.key,
-    });
+    if (!hadFailure) break;
   }
 
-  // Wave is complete ONLY when running leases, queued tasks, AND in-flight dispatched reservations are all 0.
+  // Wake parent once no running leases, in-flight dispatched reservations, or runnable queued tasks remain.
   const remaining = store.listLeases(lease.worktree, false);
-  const remainingPending = store.listQueuedTasks(lease.worktree, false).filter((q) => q.status === "queued" || q.status === "dispatched");
-  if (remaining.length === 0 && remainingPending.length === 0 && lease.parentAgentId) {
-    const waveLeases = store
-      .listLeases(lease.worktree, true)
-      .filter((l) => l.createdAt >= lease.createdAt - 60 * 60_000 && l.branch === lease.branch);
+  const remainingReserved = listImmediateReservations(lease.repoRoot).filter((r) => realOr(r.worktree) === realOr(lease.worktree));
+  const remainingDispatched = store.listQueuedTasks(lease.worktree, false).filter((q) => q.status === "dispatched");
+  const remainingQueued = store.listQueuedTasks(lease.worktree, false).filter((q) => q.status === "queued");
+  const allWtTasks = store.listQueuedTasks(lease.worktree, true);
+  const allWtLeases = store.listLeases(lease.worktree, true);
+  const doneSlugs = new Set([
+    ...allWtTasks.filter((t) => t.status === "completed").map((t) => t.slug),
+    ...allWtLeases.filter((l) => l.status === "completed").map((l) => l.slug),
+  ]);
+  const blockedQueued = remainingQueued.filter((q) => (q.dependsOn || []).some((d) => !doneSlugs.has(d)));
+  const noInFlight = remaining.length === 0 && remainingReserved.length === 0 && remainingDispatched.length === 0;
+  const noRunnableQueued = remainingQueued.length === 0 || (remainingQueued.length === blockedQueued.length);
+  if (noInFlight && noRunnableQueued && lease.parentAgentId) {
+    const waveLeases = allWtLeases.filter((l) => l.createdAt >= lease.createdAt - 60 * 60_000 && l.branch === lease.branch);
     const okCount = waveLeases.filter((l) => l.status === "completed").length;
     const violCount = waveLeases.filter((l) => l.status === "violation").length;
-    const failCount = waveLeases.filter((l) => l.status === "failed" || l.status === "canceled").length;
+    const failCount = waveLeases.filter((l) => l.status === "failed" || l.status === "canceled").length + failedDrainTasks.length;
+    const blockedNote = blockedQueued.length > 0
+      ? ` Blocked queued task(s): ${blockedQueued.map((q) => `${q.slug} (depends on ${(q.dependsOn || []).filter((d) => !doneSlugs.has(d)).join(", ")})`).join("; ")}.`
+      : "";
     await notifyParentQueued(
       paseo,
       lease.parentAgentId,
-      `[pipeline-control] Wave complete on \`${lease.branch}\`: 0 active leases, 0 queued (${okCount} completed, ${violCount} violation, ${failCount} failed/canceled). Integrate, run targeted verification, and commit a single Phase checkpoint.`,
+      `[pipeline-control] Wave complete on \`${lease.branch}\`: 0 active leases, ${remainingQueued.length} queued (${okCount} completed, ${violCount} violation, ${failCount} failed/canceled).${blockedNote} Integrate, run targeted verification, and commit a single Phase checkpoint.`,
     );
   }
 }

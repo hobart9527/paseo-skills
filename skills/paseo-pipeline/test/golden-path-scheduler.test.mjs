@@ -90,25 +90,74 @@ test('SCEN-GPS-01: selectProviderPair honors quota, diagnostic, family heterogen
   assert.equal(schedMod.providerFamily('claude/sonnet'), 'anthropic');
   assert.equal(schedMod.providerFamily('antigravity/gemini-4-neon'), 'google');
 
+  // P1 #1: exact @getpaseo/protocol ProviderUsageListResponse & ListAvailableProvidersResponse shapes
   const sel = await schedMod.selectProviderPair({
     role: 'anchasi',
     excludedPairs: ['claude/opus'],
     requireHeterogeneousFrom: ['claude/sonnet', 'codex/gpt'],
     paseo: {
       providers: {
-        listUsage: async () => [{ pair: 'codex/gpt', remainingPct: 1, exhausted: true }, { pair: 'antigravity/gemini-4-neon', remainingPct: 80 }],
-        diagnostic: async () => [{ provider: 'claude', available: true }, { provider: 'antigravity', available: true }],
+        listUsage: async () => ({
+          requestId: 'req-1',
+          fetchedAt: new Date().toISOString(),
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'available', planLabel: 'Pro', windows: [{ id: '5h', label: '5h', usedPct: 100, remainingPct: 0, tone: 'danger' }] },
+            { providerId: 'antigravity', displayName: 'Antigravity', status: 'available', planLabel: 'Pro', windows: [{ id: 'w1', label: 'daily', usedPct: 20, remainingPct: 80 }] },
+            { providerId: 'claude', displayName: 'Claude', status: 'unavailable', planLabel: null, windows: [] },
+          ],
+        }),
+        listAvailable: async () => ({
+          requestId: 'req-2',
+          fetchedAt: new Date().toISOString(),
+          providers: [
+            { provider: 'codex', available: true },
+            { provider: 'antigravity', available: true },
+            { provider: 'claude', available: true },
+          ],
+        }),
       },
     },
   });
-  assert.equal(sel.pair, 'antigravity/gemini-4-neon');
+  assert.equal(sel.pair, 'antigravity/gemini-4-hydrogen');
   assert.equal(sel.family, 'google');
+  assert.equal(sel.remainingPct, 80);
   assert.equal(sel.source, 'sdk');
 
+  // Usage status "unavailable" (no usage source) MUST NOT mark a provider offline!
+  const selNoUsageSource = await schedMod.selectProviderPair({
+    role: 'gongbu',
+    paseo: {
+      providers: {
+        listUsage: async () => ({
+          requestId: 'req-u',
+          fetchedAt: new Date().toISOString(),
+          providers: [{ providerId: 'claude', displayName: 'Claude', status: 'unavailable', planLabel: null, windows: [] }],
+        }),
+        listAvailable: async () => ({
+          requestId: 'req-a',
+          fetchedAt: new Date().toISOString(),
+          providers: [{ provider: 'claude', available: true }],
+        }),
+      },
+    },
+  });
+  assert.equal(selNoUsageSource.pair, 'claude/flash');
+
+  // Diagnostic fallback accepts concrete provider string and returns { provider, diagnostic: string }; listUsage throws -> graceful fallback
+  const diagCalls = [];
   const selFallback = await schedMod.selectProviderPair({
     role: 'anchasi', excludedPairs: [], requireHeterogeneousFrom: ['claude/flash'],
-    paseo: { providers: { diagnostic: async () => [{ provider: 'codex', status: 'unavailable' }], listUsage: async () => { throw new Error('SDK timeout'); } } },
+    paseo: {
+      providers: {
+        diagnostic: async (provider) => {
+          diagCalls.push(provider);
+          return { requestId: 'd-1', provider, diagnostic: provider === 'codex' ? 'codex: not available (missing binary)' : 'ok' };
+        },
+        listUsage: async () => { throw new Error('SDK timeout'); },
+      },
+    },
   });
+  assert.ok(diagCalls.includes('codex'), 'diagnostic must be called with concrete provider name');
   assert.ok(selFallback);
   assert.notEqual(selFallback.pair, 'codex/gpt');
   assert.notEqual(selFallback.family, 'anthropic');
@@ -122,7 +171,13 @@ test('SCEN-GPS-01: selectProviderPair honors quota, diagnostic, family heterogen
   const failRes = await schedMod.dispatchLeasedWorker({
     store: failStore,
     paseo: {
-      providers: { diagnostic: async () => [{ provider: 'claude', available: false }, { provider: 'codex', available: false }, { provider: 'antigravity', available: false }] },
+      providers: {
+        listAvailable: async () => ({
+          requestId: 'req-f',
+          fetchedAt: new Date().toISOString(),
+          providers: [{ provider: 'claude', available: false }, { provider: 'codex', available: false }, { provider: 'antigravity', available: false }],
+        }),
+      },
       workspaces: { open: async () => ({ id: 'ws-x', agents: { create: async () => { createCalls += 1; return { id: 'bad' }; } } }) },
     },
     parentAgentId: 'coord-1', wt: cfgMod.inspectWorktreeFast(wt), bound: null,
@@ -200,6 +255,76 @@ test('SCEN-GPS-02: cross-worktree queue drain & no premature wave-complete wake 
   assert.equal(cCreated.length, 1, 't-c must be dispatched exactly once');
   await wdMod.auditLeaseTurn(store.findLeaseByAgent(cCreated[0].id), { kind: 'completed' }, paseo, store);
   assert.equal(sent.filter((s) => /Wave complete/.test(s.msg)).length, 1, 'must emit single Wave complete once t-c finishes');
+
+  // R3 P1 #2: concurrent immediate wave_dispatch with cap=1 and identical scope creates ONLY 1 worker
+  process.env.PIPELINE_MAX_CONCURRENT_WRITERS = '1';
+  let releaseImm;
+  const immGate = new Promise((r) => { releaseImm = r; });
+  const immCreated = [];
+  const immPaseo = {
+    workspaces: {
+      open: async () => ({
+        id: 'ws-imm',
+        agents: {
+          create: async (spec) => {
+            await immGate;
+            const id = `imm-${immCreated.length + 1}`;
+            immCreated.push({ id, ...spec });
+            return { id, workspaceId: 'ws-imm' };
+          },
+        },
+      }),
+    },
+    agents: { ref: (id) => ({ send: async (msg) => { sent.push({ id, msg }); } }) },
+  };
+  const bothPromise = Promise.all([
+    waveDispatch.execute(waveDispatch.input.parse({ slug: 'same-1', goal: 'first', scope: ['src/a.mjs'] }), { agent: parentA, paseo: immPaseo }),
+    waveDispatch.execute(waveDispatch.input.parse({ slug: 'same-2', goal: 'second', scope: ['src/a.mjs'] }), { agent: parentA, paseo: immPaseo }),
+  ]);
+  await new Promise((r) => setTimeout(r, 30));
+  releaseImm();
+  const [imm1, imm2] = await bothPromise;
+  assert.equal(immCreated.length, 1, 'concurrent immediate wave_dispatch must only create 1 worker for same.txt');
+  assert.ok([imm1, imm2].some((r) => r.isError || r.structuredContent?.queued?.length === 1 || r.structuredContent?.queueDepth >= 1));
+  await wdMod.auditLeaseTurn(store.findLeaseByAgent(immCreated[0].id), { kind: 'completed' }, immPaseo, store);
+  for (const q of store.listQueuedTasks(wt, false)) store.updateQueuedTask(q.key, { status: 'canceled' });
+
+  // R3 P1 #3: queued B fails creation -> C automatically backfills; when only D (depends on failed B) remains -> parent is woken!
+  process.env.PIPELINE_MAX_CONCURRENT_WRITERS = '1';
+  sent.length = 0;
+  const backfillCreated = [];
+  const bfPaseo = {
+    workspaces: {
+      open: async () => ({
+        id: 'ws-bf',
+        agents: {
+          create: async (spec) => {
+            const slug = spec.labels?.['pipeline.lease-slug'];
+            if (slug === 'bf-b') throw new Error('simulated spawn failure');
+            const id = `bf-${backfillCreated.length + 1}`;
+            backfillCreated.push({ id, slug });
+            return { id, workspaceId: 'ws-bf' };
+          },
+        },
+      }),
+    },
+    agents: { ref: (id) => ({ send: async (msg) => { sent.push({ id, msg }); } }) },
+  };
+  await waveDispatch.execute(waveDispatch.input.parse({
+    tasks: [
+      { slug: 'bf-a', goal: 'a', scope: ['src/a.mjs'] },
+      { slug: 'bf-b', goal: 'b fails', scope: ['src/b.mjs'] },
+      { slug: 'bf-c', goal: 'c backfills', scope: ['src/c.mjs'] },
+      { slug: 'bf-d', goal: 'd blocked on b', scope: ['src/d.mjs'], dependsOn: ['bf-b'] },
+    ],
+  }), { agent: parentA, paseo: bfPaseo });
+  await wdMod.auditLeaseTurn(store.listLeases(wt, false).find((l) => l.slug === 'bf-a'), { kind: 'completed' }, bfPaseo, store);
+  assert.equal(backfillCreated.filter((x) => x.slug === 'bf-c').length, 1, 'bf-c must automatically backfill after bf-b fails creation');
+  assert.equal(store.listQueuedTasks(wt, true).find((q) => q.slug === 'bf-b').status, 'failed');
+  assert.ok(sent.some((s) => /bf-b.*failed/i.test(s.msg)), 'parent must be notified of bf-b creation failure');
+
+  await wdMod.auditLeaseTurn(store.listLeases(wt, false).find((l) => l.slug === 'bf-c'), { kind: 'completed' }, bfPaseo, store);
+  assert.ok(sent.some((s) => /Wave complete/.test(s.msg) && /bf-d/.test(s.msg)), 'parent must be woken with blocked bf-d summary when no runnable tasks remain');
 });
 
 test('SCEN-GPS-03: real end-to-end warm snapshot retention, in-place retarget, PASS release/archive, and missing-snapshot cold fallback', async (t) => {

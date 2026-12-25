@@ -66,8 +66,9 @@ export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capt
   return new Promise((resolve) => {
     const childEnv = { ...process.env, ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}) };
     if (childEnv.NODE_TEST_CONTEXT) {
-      // Preserve telemetry isolation across nested node --test runners (which require NODE_TEST_CONTEXT stripped for accurate exit codes).
-      if (!childEnv.PIPELINE_TELEMETRY_FILE && !childEnv.PIPELINE_TELEMETRY) childEnv.PIPELINE_TELEMETRY = '0';
+      // Force telemetry off whenever NODE_TEST_CONTEXT is present without an explicit PIPELINE_TELEMETRY_FILE,
+      // even if PIPELINE_TELEMETRY=1 was passed; strip NODE_TEST_CONTEXT so nested node --test exit codes remain accurate.
+      if (!String(childEnv.PIPELINE_TELEMETRY_FILE || '').trim()) childEnv.PIPELINE_TELEMETRY = '0';
       delete childEnv.NODE_TEST_CONTEXT;
     }
     const child = spawn('/bin/bash', ['-c', `set -o pipefail; ${command}`], { cwd, env: childEnv, detached: true, stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit' });

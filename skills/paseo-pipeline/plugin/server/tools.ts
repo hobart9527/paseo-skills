@@ -39,7 +39,10 @@ import {
   dispatchLeasedWorker,
   getWarmReviewer,
   isProviderHealthyForReuse,
+  listImmediateReservations,
   providerFamily,
+  releaseImmediateLease,
+  reserveImmediateLease,
   selectProviderPair,
 } from "./scheduler";
 import type { ControlStateStore, QueuedWaveTask, TrackedSliceRecord } from "./state";
@@ -468,15 +471,18 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       }
 
       const cap = maxConcurrentWriters();
+      const normRepo = realOr(wt.primaryRoot);
+      const normWt = realOr(wt.wtRoot);
       const activeLeases = store.listLeases(wt.wtRoot, false);
+      const activeReservedHere = listImmediateReservations(wt.primaryRoot).filter((r) => realOr(r.worktree) === normWt);
       // Preserve explicit error for immediate overlapping single-task dispatches with no dependencies.
       if (!isBatch && validated[0].dependsOn.length === 0) {
-        for (const existing of activeLeases) {
+        for (const existing of [...activeLeases, ...activeReservedHere]) {
           const hits = leaseScopesOverlap(validated[0].scopes, existing.scopes);
           if (hits.length > 0) {
             return {
               isError: true,
-              text: `File-lease overlap with active lease \`${existing.slug}\` (${existing.agentId.slice(0, 8)}): ${hits.join(", ")}. Choose disjoint file paths or wait for completion.`,
+              text: `File-lease overlap with active lease \`${existing.slug}\`: ${hits.join(", ")}. Choose disjoint file paths or wait for completion.`,
               structuredContent: { ok: false, stage: "lease-overlap", conflictWith: existing.slug, hits },
             };
           }
@@ -492,15 +498,19 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       ]);
 
       for (const item of validated) {
+        // Synchronously evaluate AND reserve before any await so concurrent wave_dispatch calls cannot bypass cap or scope overlap.
         const activeWriters = store.countActiveWritersForRepo(wt.primaryRoot);
-        const normRepo = realOr(wt.primaryRoot);
         const repoActiveLeases = store.listLeases(null, false).filter((l) => realOr(l.repoRoot) === normRepo);
+        const repoReserved = listImmediateReservations(wt.primaryRoot);
         const repoDispatched = store.listQueuedTasks(null, false).filter((q) => realOr(q.repoRoot) === normRepo && q.status === "dispatched");
         const unmaterialized = repoDispatched.filter((q) => !repoActiveLeases.some((l) => realOr(l.worktree) === realOr(q.worktree) && l.slug === q.slug));
-        const curActiveLeases = repoActiveLeases.filter((l) => realOr(l.worktree) === realOr(wt.wtRoot));
+        const curActiveScopes = [
+          ...repoActiveLeases.filter((l) => realOr(l.worktree) === normWt).map((l) => l.scopes),
+          ...repoReserved.filter((r) => realOr(r.worktree) === normWt).map((r) => r.scopes),
+        ];
         const depsReady = item.dependsOn.every((dep) => doneSlugs.has(dep));
-        const hasOverlap = curActiveLeases.some((ex) => leaseScopesOverlap(item.scopes, ex.scopes).length > 0);
-        const slotsFree = Math.max(activeWriters.length, repoActiveLeases.length + unmaterialized.length) < cap;
+        const hasOverlap = curActiveScopes.some((sc) => leaseScopesOverlap(item.scopes, sc).length > 0);
+        const slotsFree = Math.max(activeWriters.length, repoActiveLeases.length + unmaterialized.length + repoReserved.length) < cap;
         if (!depsReady || !slotsFree || hasOverlap) {
           const qKey = store.queueKey(wt.wtRoot, item.slug);
           const qTask: QueuedWaveTask = {
@@ -527,7 +537,13 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           emitTelemetry({ event: "wave_dispatch", dispatchMode: "queued_dag", delegated: true, queueWaitMs: 0, slug: item.slug, cwd: wt.wtRoot });
           continue;
         }
-        const res = await dispatchLeasedWorker({ store, paseo, parentAgentId: agent.id, wt, bound, item, enqueuedAt: now });
+        const resId = reserveImmediateLease({ repoRoot: wt.primaryRoot, worktree: wt.wtRoot, slug: item.slug, scopes: item.scopes });
+        let res;
+        try {
+          res = await dispatchLeasedWorker({ store, paseo, parentAgentId: agent.id, wt, bound, item, enqueuedAt: now });
+        } finally {
+          releaseImmediateLease(resId);
+        }
         if (!res.ok) {
           if (!isBatch) return { isError: true, text: res.error || "Failed to dispatch leased worker.", structuredContent: res };
           queued.push({ slug: item.slug, status: "failed", error: res.error });

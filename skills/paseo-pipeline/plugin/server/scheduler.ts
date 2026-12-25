@@ -38,31 +38,86 @@ export interface ProviderSelection {
   thinkingOptionId?: string; remainingPct?: number | null; source: "sdk" | "fallback" | "primary";
 }
 
-async function readSdkSignals(paseo: PaseoApi | null | undefined) {
+export interface ImmediateLeaseReservation {
+  id: string;
+  repoRoot: string;
+  worktree: string;
+  slug: string;
+  scopes: string[];
+}
+
+const immediateReservations = new Map<string, ImmediateLeaseReservation>();
+let reservationSeq = 0;
+
+export function listImmediateReservations(repoRoot?: string | null): ImmediateLeaseReservation[] {
+  const norm = repoRoot ? realOr(repoRoot) : null;
+  return [...immediateReservations.values()].filter((r) => !norm || realOr(r.repoRoot) === norm);
+}
+
+export function reserveImmediateLease(opts: Omit<ImmediateLeaseReservation, "id">): string {
+  const id = `res-${Date.now()}-${++reservationSeq}`;
+  immediateReservations.set(id, { ...opts, id, repoRoot: realOr(opts.repoRoot), worktree: realOr(opts.worktree), scopes: [...opts.scopes] });
+  return id;
+}
+
+export function releaseImmediateLease(id: string | null | undefined): void {
+  if (id) immediateReservations.delete(id);
+}
+
+function minWindowRemainingPct(windows: unknown): number | null {
+  if (!Array.isArray(windows)) return null;
+  let minRem: number | null = null;
+  for (const w of windows as Array<Record<string, unknown>>) {
+    if (!w || typeof w !== "object") continue;
+    const rem = typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct)
+      ? w.remainingPct
+      : typeof w.usedPct === "number" && Number.isFinite(w.usedPct)
+        ? Math.max(0, 100 - w.usedPct)
+        : null;
+    if (rem === null) continue;
+    if (minRem === null || rem < minRem) minRem = rem;
+  }
+  return minRem;
+}
+
+async function readSdkSignals(paseo: PaseoApi | null | undefined, candidateProviders: readonly string[] = []) {
   const usage = new Map<string, { remainingPct: number | null; exhausted: boolean }>();
   const unavailable = new Set<string>();
-  const providers = (paseo as { providers?: { listUsage?: () => Promise<unknown>; diagnostic?: () => Promise<unknown> } } | null)?.providers;
+  const providers = (paseo as {
+    providers?: {
+      listAvailable?: () => Promise<{ providers?: Array<{ provider?: string; available?: boolean; error?: string | null }> }>;
+      listUsage?: () => Promise<{ providers?: Array<{ providerId?: string; status?: string; windows?: unknown[] }> }>;
+      diagnostic?: (provider: string) => Promise<{ provider?: string; diagnostic?: string }>;
+    };
+  } | null)?.providers;
   if (!providers) return { usage, unavailable };
-  const asList = (raw: unknown, keys: string[]): Array<Record<string, unknown>> => {
-    if (Array.isArray(raw)) return raw as Array<Record<string, unknown>>;
-    const o = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-    for (const k of keys) if (Array.isArray(o[k])) return o[k] as Array<Record<string, unknown>>;
-    return [];
-  };
-  if (typeof providers.diagnostic === "function") try {
-    for (const item of asList(await providers.diagnostic(), ["providers"])) {
-      const id = String(item?.provider || item?.id || "").trim().toLowerCase();
-      if (id && (item?.available === false || item?.ok === false || item?.status === "unavailable" || item?.status === "error")) unavailable.add(id);
+
+  if (typeof providers.listAvailable === "function") try {
+    const res = await providers.listAvailable();
+    for (const item of Array.isArray(res?.providers) ? res.providers : []) {
+      const id = String(item?.provider || "").trim().toLowerCase();
+      if (id && item?.available === false) unavailable.add(id);
     }
   } catch {}
+  else if (typeof providers.diagnostic === "function" && candidateProviders.length > 0) {
+    for (const prov of [...new Set(candidateProviders.map((p) => p.trim().toLowerCase()).filter(Boolean))]) {
+      try {
+        const res = await providers.diagnostic(prov);
+        if (typeof res?.diagnostic === "string" && /(?:not available|unavailable|not installed|missing binary|error:)/i.test(res.diagnostic)) {
+          unavailable.add(prov);
+        }
+      } catch {}
+    }
+  }
+
   if (typeof providers.listUsage === "function") try {
-    for (const item of asList(await providers.listUsage(), ["usage", "providers"])) {
-      const id = String(item?.pair || item?.provider || item?.id || "").trim().toLowerCase();
+    const res = await providers.listUsage();
+    for (const item of Array.isArray(res?.providers) ? res.providers : []) {
+      const id = String(item?.providerId || "").trim().toLowerCase();
       if (!id) continue;
-      const rem = typeof item?.remainingPct === "number" ? item.remainingPct
-        : typeof item?.remainingPercent === "number" ? item.remainingPercent
-        : typeof item?.usedPct === "number" ? Math.max(0, 100 - item.usedPct) : null;
-      usage.set(id, { remainingPct: rem, exhausted: item?.exhausted === true || (rem !== null && rem <= 5) });
+      // Usage status "unavailable" only means no usage source exists — NEVER mark the provider offline for it.
+      const rem = minWindowRemainingPct(item?.windows);
+      if (rem !== null) usage.set(id, { remainingPct: rem, exhausted: rem <= 5 });
     }
   } catch {}
   return { usage, unavailable };
@@ -74,7 +129,6 @@ export async function selectProviderPair(opts: {
 }): Promise<ProviderSelection | null> {
   const excluded = new Set((opts.excludedPairs || []).map((p) => p.trim()).filter(Boolean));
   const forbiddenFamilies = new Set((opts.requireHeterogeneousFrom || []).map(providerFamily).filter((f) => f && f !== "unknown"));
-  const signals = await readSdkSignals(opts.paseo);
   const primaryProf = resolveProfileForRole(opts.role);
   const candidates: Array<{ pair: string; profile: ProfileEntry | null; source: "primary" | "fallback" }> = [];
   const seen = new Set<string>();
@@ -84,6 +138,7 @@ export async function selectProviderPair(opts: {
   for (let i = 0, fb = resolveHealthyFallback(opts.role, []); i < 6 && fb; i += 1, fb = resolveHealthyFallback(opts.role, tried)) {
     push(fb.pair, fb.profile, "fallback"); tried.push(fb.pair);
   }
+  const signals = await readSdkSignals(opts.paseo, candidates.map((c) => c.pair.split("/")[0] || ""));
 
   let best: ProviderSelection | null = null;
   for (const cand of candidates) {
@@ -118,8 +173,8 @@ export const getWarmReviewer = (store: ControlStateStore, repoRoot: string, bran
 
 export async function isProviderHealthyForReuse(paseo: PaseoApi | null | undefined, pair: string | null | undefined): Promise<boolean> {
   if (!pair || isProviderCoolingDown(pair)) return false;
-  const signals = await readSdkSignals(paseo);
   const full = pair.toLowerCase(); const bare = full.split("/")[0] || full;
+  const signals = await readSdkSignals(paseo, [bare]);
   if (signals.unavailable.has(full) || signals.unavailable.has(bare)) return false;
   return !(signals.usage.get(full) ?? signals.usage.get(bare))?.exhausted;
 }
