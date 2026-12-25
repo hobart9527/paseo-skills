@@ -1802,3 +1802,67 @@ test('R1 Blocker 3: slice_review enforces heterogeneous reviewer selection and f
   assert.equal(okRes.structuredContent.ok, true);
   assert.equal(okRes.structuredContent.provider, 'deepseek/r1');
 });
+
+test('write-mode sessions mentioning review words are not misclassified and review parent bypasses self-budget block', (t) => {
+  assert.equal(
+    guardsMod.recoverSessionIntent({ title: 'Wave 1: 两阶段审查、前馈 Linter 与 D5 埋点', modeId: 'full-access' }).access,
+    'writer',
+  );
+  assert.equal(
+    guardsMod.recoverSessionIntent({ title: 'Add audit log table', modeId: 'auto' }).access,
+    'writer',
+  );
+  assert.equal(
+    guardsMod.recoverSessionIntent({ title: '[Review] tier2 feat/x', modeId: 'full-access' }).access,
+    'reviewer',
+  );
+  assert.equal(
+    guardsMod.recoverSessionIntent({ title: '普通标题', role: 'anchasi', modeId: 'full-access' }).access,
+    'reviewer',
+  );
+  assert.equal(
+    guardsMod.recoverSessionIntent({ title: '审查 PR' }).access,
+    'reviewer',
+  );
+
+  const { repo, home, worktrees } = makeRepoWithWorktrees(t, ['feat/parent-wake']);
+  const wt = worktrees['feat/parent-wake'];
+  const tip = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wt, encoding: 'utf8' }).trim();
+  const ledger = path.join(repo, '.git', 'paseo-reviews.jsonl');
+  fs.writeFileSync(ledger, [
+    JSON.stringify({ ts: 1, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'r1', sha: '0'.repeat(40), branch: 'feat/parent-wake' }),
+    JSON.stringify({ ts: 2, mode: 'tier2', verdict: 'BLOCKED', reviewer: 'r2', sha: '1'.repeat(40), branch: 'feat/parent-wake' }),
+  ].join('\n') + '\n');
+
+  const store = new stateMod.ControlStateStore(home);
+  const now = Date.now();
+  store.upsertReview({
+    key: store.reviewKey(repo, 'feat/parent-wake', tip),
+    repoRoot: repo,
+    sourceWorktree: wt,
+    reviewWorktree: wt,
+    workspaceId: null,
+    branch: 'feat/parent-wake',
+    baseBranch: 'main',
+    sha: tip,
+    change: null,
+    agentId: 'rev-1',
+    parentAgentId: 'parent-1',
+    providerPair: 'codex/gpt-5',
+    status: 'completed',
+    verdict: 'BLOCKED',
+    round: 2,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  // Dispatching parent waking on its own branch must NOT self-block with review_budget_exceeded.
+  assert.doesNotThrow(() =>
+    guardsMod.checkAdmission(wt, { access: 'reviewer', isOrchestrator: false }, store, 'parent-1'),
+  );
+  // Actual reviewer on the exhausted branch MUST still be rejected.
+  assert.throws(
+    () => guardsMod.checkAdmission(wt, { access: 'reviewer', isOrchestrator: false }, store, 'rev-2'),
+    (err) => err instanceof cfgMod.PolicyError && err.code === 'review_budget_exceeded',
+  );
+});

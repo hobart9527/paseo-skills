@@ -70,6 +70,7 @@ export interface AdmissionOptions {
 }
 
 const PIPELINE_TITLE_ROLE_RE = /^\[(?:Pipeline|Slice)\]\s+([a-z]+)\b/i;
+const EXPLICIT_REVIEW_PREFIX_RE = /^\[(?:review|tier2-review|r0|anchasi|审查|评审|复审|复核|按察司?)(?:[\s\]:-]|$)/i;
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -132,12 +133,14 @@ export function recoverSessionIntent(signals: {
     access = metaAccess;
   } else if (STRICT_READ_ONLY_MODES.has(modeId)) {
     access = "reader";
+  } else if (EXPLICIT_REVIEW_PREFIX_RE.test(title)) {
+    access = "reviewer";
+  } else if (WRITE_MODES.has(modeId)) {
+    access = "writer";
   } else if (REVIEW_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title)) {
     access = "reviewer";
   } else if (READ_ONLY_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title)) {
     access = "reader";
-  } else if (WRITE_MODES.has(modeId)) {
-    access = "writer";
   } else {
     access = "writer";
   }
@@ -303,7 +306,12 @@ export function checkAdmission(
         );
       }
     }
-    if (intent.access === "reviewer") {
+    const isReviewParent = Boolean(
+      self &&
+      wt.branch &&
+      store.listReviews(wt.primaryRoot, true).some((r) => r.parentAgentId === self && r.branch === wt.branch),
+    );
+    if (intent.access === "reviewer" && !isReviewParent) {
       const blockedState = getActiveBlockedReviewState(wt, "tier2");
       const isSnapshot = Boolean(guard?.taskId?.startsWith("review:"));
       const roundCheck = canAllowNextReviewRound(blockedState, {

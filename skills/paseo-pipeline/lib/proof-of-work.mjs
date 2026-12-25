@@ -22,7 +22,7 @@ import {
   scanScenarios,
 } from './openspec.mjs';
 import { filterDirtyPorcelain, isTestPath } from './paths.mjs';
-import { findReviewSignoff, readReviewLedger } from './review-record.mjs';
+import { activeBlockedStateInfo, findReviewSignoff, readReviewLedger } from './review-record.mjs';
 import { scanRepo } from './risk-scan.mjs';
 import { isFixtureTelemetryRow, summarizeUsageRows } from './scorecard.mjs';
 import { fail, parseOrFail } from './worktree-ops.mjs';
@@ -247,6 +247,7 @@ export function buildProofOfWork({ base = null, cwd = process.cwd(), telemetryFi
   }));
   const signoff = findReviewSignoff({ cwd: root, changeDir, sha: headSha, baseRef: baseSha, mode: 'tier2' });
   const signoffOk = Boolean(signoff && ['PASS', 'HUMAN_ACCEPT'].includes(String(signoff.verdict || '').toUpperCase()));
+  const blockedState = activeBlockedStateInfo({ cwd: root, mode: 'tier2', branch, gitDirs: [commonDir, gitDir] });
 
   const warnings = [];
   if (!clean) warnings.push({ code: 'DIRTY_WORKTREE', severity: 'blocking', message: `Working tree has ${dirtyFiles.length} uncommitted file(s).` });
@@ -258,6 +259,12 @@ export function buildProofOfWork({ base = null, cwd = process.cwd(), telemetryFi
   }
   if (risk.reviewRequired && !signoffOk) {
     warnings.push({ code: 'REVIEW_UNSATISFIED', severity: 'blocking', message: `risk-scan requires review (${risk.reviewTriggers.join(', ')}), but no valid PASS/HUMAN_ACCEPT signoff matches HEAD.` });
+  } else if (blockedState.count > 0 && !signoffOk) {
+    warnings.push({
+      code: 'REVIEW_BLOCKED_UNRESOLVED',
+      severity: 'blocking',
+      message: `Branch has ${blockedState.count} unresolved BLOCKED review round(s) in ledger without a matching PASS/HUMAN_ACCEPT signoff at HEAD.`,
+    });
   }
   if (tasks.uncheckedIds.length > 0) {
     warnings.push({ code: 'INCOMPLETE_TASKS', severity: 'blocking', message: `Unchecked OpenSpec tasks: ${tasks.uncheckedIds.join(', ')}.` });

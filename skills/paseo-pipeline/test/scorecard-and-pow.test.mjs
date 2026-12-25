@@ -312,3 +312,52 @@ test('SCEN-HSP-05 architecture principles doc, entry docs, and SKILL.md stay ali
   assert.match(skill, /`scorecard/);
   assert.match(skill, /`proof-of-work/);
 });
+
+test('proof-of-work blocks unresolved BLOCKED review rounds even when risk-scan is clean and clears after PASS', () => {
+  const tmp = mkTmp('paseo-pow-blocked-');
+  const repo = path.join(tmp, 'pow-blocked');
+  fs.mkdirSync(repo, { recursive: true });
+  initGitRepo(repo);
+  git(repo, ['checkout', '-b', 'feat/low-risk']);
+
+  fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'src', 'greet.mjs'), 'export const greet = () => "hi";\n', 'utf8');
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'feat: add greet helper']);
+  const headSha = git(repo, ['rev-parse', 'HEAD']);
+  const treeSha = git(repo, ['rev-parse', 'HEAD^{tree}']);
+
+  fs.writeFileSync(path.join(repo, '.git', 'paseo-change-binding.json'), JSON.stringify({ mode: 'none', reason: 'low-risk helper' }), 'utf8');
+  fs.writeFileSync(path.join(repo, '.git', 'paseo-tier2-verify.json'), JSON.stringify({
+    tip: headSha,
+    treeSha,
+    allVerifyPassed: true,
+    closureRequested: true,
+    closureOk: true,
+    verifyResults: [{ command: 'node --test', durationMs: 120, ok: true }],
+  }), 'utf8');
+  const ledgerPath = path.join(repo, '.git', 'paseo-reviews.jsonl');
+  fs.writeFileSync(ledgerPath, `${JSON.stringify({
+    ts: Date.now() - 1000, mode: 'tier2', branch: 'feat/low-risk', verdict: 'BLOCKED', reviewer: 'codex', sha: '1'.repeat(40), counts: { p0: 0, p1: 1, p2: 0 },
+  })}\n`, 'utf8');
+
+  try {
+    const blockedRes = runCli(['proof-of-work', 'main', '--cwd', repo, '--json']);
+    assert.equal(blockedRes.status, 0, blockedRes.stderr);
+    const blockedPow = JSON.parse(blockedRes.stdout);
+    assert.equal(blockedPow.riskAndReview.reviewRequired, false);
+    assert.equal(blockedPow.readyToShip, false);
+    assert.ok(blockedPow.warnings.some((w) => w.code === 'REVIEW_BLOCKED_UNRESOLVED'));
+
+    fs.appendFileSync(ledgerPath, `${JSON.stringify({
+      ts: Date.now(), mode: 'tier2', branch: 'feat/low-risk', verdict: 'PASS', reviewer: 'codex', sha: headSha, counts: { p0: 0, p1: 0, p2: 0 },
+    })}\n`, 'utf8');
+    const passRes = runCli(['proof-of-work', 'main', '--cwd', repo, '--json']);
+    assert.equal(passRes.status, 0, passRes.stderr);
+    const passPow = JSON.parse(passRes.stdout);
+    assert.equal(passPow.readyToShip, true);
+    assert.equal(passPow.warnings.some((w) => w.code === 'REVIEW_BLOCKED_UNRESOLVED'), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
