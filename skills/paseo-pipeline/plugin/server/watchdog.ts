@@ -402,6 +402,7 @@ export async function auditLeaseTurn(
 ): Promise<void> {
   const liveLease = store.getLease(lease.key);
   if (!liveLease || liveLease.status !== "running") return;
+  if (store.getAgent(lease.agentId)?.inTurn) store.touchAgent(lease.agentId, { inTurn: false });
   clearAgentGuardFile(lease.gitDir, lease.agentId);
   const currentDirty: string[] = [];
   try {
@@ -760,6 +761,11 @@ export async function handleTurnAfter(
     return;
   }
 
+  const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
+  const isChanpinReader = Boolean(
+    !review && !slice && existing?.role === "chanpin" && existing?.access === "reader" && existing?.readerBatchId && existing?.parentAgentId,
+  );
+
   if (outcome.kind === "failed") {
     const errMsg = outcome.error?.message || "";
     const pair = tracked?.providerPair || agent.provider;
@@ -778,7 +784,10 @@ export async function handleTurnAfter(
       await finishReview(store, paseo, review, "failed", errMsg.slice(0, 160));
       return;
     }
-    const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
+    if (isChanpinReader && existing) {
+      await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
+      return;
+    }
     if (slice) store.updateSlice(slice.key, { status: "failed", lastError: errMsg.slice(0, 200) });
     return;
   }
@@ -788,7 +797,10 @@ export async function handleTurnAfter(
       await finishReview(store, paseo, review, "canceled", outcome.reason || "Review canceled");
       return;
     }
-    const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
+    if (isChanpinReader && existing) {
+      await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
+      return;
+    }
     if (slice && slice.status === "running") store.updateSlice(slice.key, { status: "canceled", lastError: outcome.reason });
     return;
   }
@@ -798,9 +810,8 @@ export async function handleTurnAfter(
     return;
   }
 
-  const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
   if (!slice) {
-    if (existing?.role === "chanpin" && existing?.access === "reader" && existing?.readerBatchId && existing?.parentAgentId) {
+    if (isChanpinReader && existing) {
       await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
       return;
     }

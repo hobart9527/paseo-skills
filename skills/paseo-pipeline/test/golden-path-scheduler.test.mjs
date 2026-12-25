@@ -621,12 +621,17 @@ test('SCEN-HH-15: reconcileOnBoot resets dispatched queue, close/archive drains 
   const runningAgentId = disp.structuredContent.dispatched[0].agentId;
   const runLeaseKey = store.leaseKey(wt, runningAgentId);
   const nextQKey = store.queueKey(wt, 'next-after-close');
+  // Simulate live tracked writer agent (inTurn: true, access: "writer") before abnormal close.
+  const turnBefore = hooks.get('agent.turn.before');
+  if (turnBefore) {
+    await turnBefore({ agent: { id: runningAgentId, cwd: wt, provider: 'claude/flash', parentAgentId: 'coord-1', workspaceId: 'ws-next', title: '[Lease] gongbu close-slug', background: true, labels: { 'pipeline.role': 'gongbu', 'pipeline.lease': 'src/close.mjs' }, metadata: { 'pipeline.control': { via: 'wave_dispatch', managed: true, role: 'gongbu', access: 'writer', isOrchestrator: false, parentAgentId: 'coord-1', repoRoot: repo, wtRoot: wt, branch: 'feat/sched', writeScope: ['src/close.mjs'] } } } }, { paseo: closePaseo });
+  }
 
   await hooks.get('agent.close.after')({ agent: { id: runningAgentId, cwd: wt } }, { paseo: closePaseo });
   const afterStore = new stateMod.ControlStateStore(home);
   assert.equal(afterStore.getLease(runLeaseKey).status, 'canceled');
   assert.equal(afterStore.listQueuedTasks(wt, true).find((q) => q.key === nextQKey).status, 'dispatched');
-  assert.equal(drainedIds.length, 2, 'abnormal close must drain next ready queued task');
+  assert.equal(drainedIds.length, 2, 'abnormal close must drain next ready queued task even when tracked writer was inTurn=true');
 });
 
 test('SCEN-GPS-06: wave_dispatch allows constrained module globs, rejects overbroad globs/dirs, and runs parallel read-only chanpin recon', async (t) => {
@@ -680,6 +685,25 @@ test('SCEN-GPS-06: wave_dispatch allows constrained module globs, rejects overbr
   assert.equal(parentMsgs.some((m) => /Read-only chanpin recon batch/.test(m.msg)), false);
   await wdMod.handleTurnAfter({ agent: { id: cpAgents[1].id, cwd: wt, provider: 'claude/flash', parentAgentId: 'coord-gps06', workspaceId: 'ws-r', title: cpAgents[1].title, background: true, metadata: cpAgents[1].metadata }, outcome: { kind: 'completed' } }, paseo, store, mt);
   assert.equal(parentMsgs.filter((m) => /Read-only chanpin recon batch/.test(m.msg)).length, 1);
+
+  // Verify failed and canceled final chanpin readers also wake batch parent
+  for (const terminal of [{ kind: 'failed', error: { message: 'boom' } }, { kind: 'canceled', reason: 'stopped' }]) {
+    const beforeWakes = parentMsgs.filter((m) => /Read-only chanpin recon batch/.test(m.msg)).length;
+    const bRes = await waveDispatch.execute(waveDispatch.input.parse({
+      cwd: wt,
+      tasks: [
+        { slug: `term-a-${terminal.kind}`, goal: 'a', role: 'chanpin' },
+        { slug: `term-b-${terminal.kind}`, goal: 'b', role: 'chanpin' },
+      ],
+    }), { agent: caller, paseo });
+    const [aId, bId] = bRes.structuredContent.dispatched.map((d) => d.agentId);
+    const aMeta = created.find((c) => c.id === aId).metadata;
+    const bMeta = created.find((c) => c.id === bId).metadata;
+    await wdMod.handleTurnAfter({ agent: { id: aId, cwd: wt, provider: 'claude/flash', parentAgentId: 'coord-gps06', workspaceId: 'ws-r', title: 'a', background: true, metadata: aMeta }, outcome: { kind: 'completed' } }, paseo, store, mt);
+    assert.equal(parentMsgs.filter((m) => /Read-only chanpin recon batch/.test(m.msg)).length, beforeWakes);
+    await wdMod.handleTurnAfter({ agent: { id: bId, cwd: wt, provider: 'claude/flash', parentAgentId: 'coord-gps06', workspaceId: 'ws-r', title: 'b', background: true, metadata: bMeta }, outcome: terminal }, paseo, store, mt);
+    assert.equal(parentMsgs.filter((m) => /Read-only chanpin recon batch/.test(m.msg)).length, beforeWakes + 1, `${terminal.kind} final reader must wake batch parent`);
+  }
 
   // toolReminder reflects ADR-0021 routing
   const load = createRequire(path.join(PLUGIN_DIR, 'package.json'));

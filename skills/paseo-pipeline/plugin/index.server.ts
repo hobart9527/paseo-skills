@@ -226,6 +226,7 @@ export default function contribute(server: PluginServerContext) {
     const tracked = store.getAgent(agentId);
     const lease = store.findLeaseByAgent(agentId);
     if (lease) {
+      if (tracked?.inTurn) store.touchAgent(agentId, { inTurn: false });
       if (lease.status === "running" && paseo) {
         await auditLeaseTurn(lease, { kind: "canceled", reason: `agent ${trigger}` }, paseo, store);
       } else {
