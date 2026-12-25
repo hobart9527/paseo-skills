@@ -25,7 +25,7 @@
 | **D4 状态持久性与环境隔离** (Durability & Isolation) | `watchdog` 恢复/告警数、`merge_train` 次数与成功率 | `harness-metrics.jsonl`（已采集） | `watchdog` 低噪自愈；`merge_train` 零脏合并 | 频繁 `orphan_slice` / `stall` 人工介入；跨树逃逸 |
 | **D5 上下文经济学与 ACI 信噪比** (Token & Context) | `step_budget_exceeded`、`tool_guard` deny/rewrite、`totalCostUsd`/`avgCostPerBranchUsd`、`peakContextPct`/`p90ContextPct`（40% 甜点区）、`avgTurnDurationMs` | `harness-metrics.jsonl`（已采集：含 `AgentUsage` 按 `(branch, agentId)` 去重聚合；无样本时诚实 `null`/`UNVERIFIED`） | 步数超限趋零；低误杀 deny 率；P90 上下文 `<=40%`；Token 成本单调下降 | 高 override/误杀率（`>20%`）；无节制大输出灌入上下文 |
 | **D6 人类终审杠杆与 Proof-of-Work** (Human Leverage) | `proof-of-work` 生成覆盖率、单 Change 人类审阅耗时、单次终审直通率 | `pipeline-run.mjs proof-of-work` 实时汇编；审阅耗时埋点 **`[PLANNED — Wave 1]`** | `<60s` 可读完证据包；1 Intent 仅 1 次最终交付确认 | 中途反复打断用户确认或凭裸 diff 盲审 |
-| **D7 熵增治理与控制面瘦身** (Entropy GC) | `skills/paseo-pipeline/` 生产 LOC（`.mjs/.js/.ts/.sh`，排除 `test/`、`dist/`、`node_modules/`）；orphan workspace 数 | `scorecard` 实时静态扫描 + `pipeline-run.mjs entropy-gc`（W2-A2 已落地；当前 **~12,999 LOC**，较 W2-A1 基线 `14,699` 净减 **~1,700 LOC**） | 收敛至 `<=7,000` LOC；归档零孤儿 workspace | 连续两个迭代 LOC 净增且未删旧轨；孤儿 workspace 堆积 |
+| **D7 熵增治理与控制面瘦身** (Entropy GC) | `skills/paseo-pipeline/` 生产 LOC（`.mjs/.js/.ts/.sh`，排除 `test/`、`dist/`、`node_modules/`）；orphan workspace 数 | `scorecard` 实时静态扫描 + `pipeline-run.mjs entropy-gc`（W2-A2 已落地；当前 **12,996 LOC**，较 W2-A1 基线 `14,699` 净减 **1,703 LOC**） | 收敛至 `<=7,000` LOC；归档零孤儿 workspace | 连续两个迭代 LOC 净增且未删旧轨；孤儿 workspace 堆积 |
 | **D8 离线基准与回归回放** (Golden Eval Replay) | 固定历史缺陷集回放通过率、审查召回率/误报率、路由准确率 | **`[PLANNED — Wave 3]`**（当前状态：`UNVERIFIED`） | 关键回归用例 `100%` 通过、零静默退化 | 调整策略/Prompt 无基准对比即上线 |
 
 ## 3. 必须长期恪守的 8 条核心架构设计原则与护城河不变量

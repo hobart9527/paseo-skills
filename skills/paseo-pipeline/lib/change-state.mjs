@@ -1,4 +1,4 @@
-// Unified per-worktree state file (<gitDir>/paseo-change-state.json) with transparent legacy fallback.
+// Unified per-worktree state file (<gitDir>/paseo-change-state.json) with transparent legacy fallback & dir-lock RMW.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -9,6 +9,32 @@ export const LEGACY_STATE_FILES = {
   verifyIncremental: 'paseo-tier2-verify-incremental.json',
   risk: 'paseo-risk-state.json',
 };
+
+const SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+const sleepMsSync = (ms) => {
+  const wait = Math.max(1, Math.floor(Number(ms) || 1));
+  if (SLEEP_BUF) try { Atomics.wait(SLEEP_BUF, 0, 0, wait); return; } catch {}
+  const end = Date.now() + wait;
+  while (Date.now() < end) {}
+};
+
+export function withDirLock(lockDir, fn, { timeoutMs = 2500, staleMs = 10_000, pollMs = 25 } = {}) {
+  fs.mkdirSync(path.dirname(lockDir), { recursive: true });
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let acquired = false;
+  for (;;) {
+    try { fs.mkdirSync(lockDir); acquired = true; break; }
+    catch (err) {
+      if (err?.code !== 'EEXIST') break;
+      try { if (Date.now() - fs.statSync(lockDir).mtimeMs > staleMs) fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+      if (Date.now() >= deadline) break;
+      sleepMsSync(pollMs);
+    }
+  }
+  if (!acquired) return { acquired: false, value: undefined };
+  try { return { acquired: true, value: fn() }; }
+  finally { try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {} }
+}
 
 const readObj = (file) => {
   try {
@@ -27,36 +53,31 @@ export function readChangeState(gitDir) {
   }
   return state;
 }
-
 export function readChangeStateField(gitDir, key) {
   if (!gitDir || !Object.hasOwn(LEGACY_STATE_FILES, key)) return null;
   const unified = readObj(path.join(gitDir, CHANGE_STATE_FILE));
-  if (unified && Object.hasOwn(unified, key)) {
-    const val = unified[key];
-    return val && typeof val === 'object' && !Array.isArray(val) ? val : null;
-  }
+  if (unified && Object.hasOwn(unified, key)) return unified[key] && typeof unified[key] === 'object' && !Array.isArray(unified[key]) ? unified[key] : null;
   return readObj(path.join(gitDir, LEGACY_STATE_FILES[key]));
 }
-
 export function patchChangeState(gitDir, patch) {
   if (!gitDir || !patch || typeof patch !== 'object') return null;
   const filePath = path.join(gitDir, CHANGE_STATE_FILE);
-  const next = { ...(readObj(filePath) || {}), version: 1 };
-  const written = [];
-  for (const [key, val] of Object.entries(patch)) {
-    if (!Object.hasOwn(LEGACY_STATE_FILES, key)) continue;
-    written.push(key);
-    if (val === undefined || val === null) delete next[key];
-    else next[key] = val;
-  }
-  fs.mkdirSync(gitDir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmp, filePath);
-  for (const key of written) {
-    try { fs.rmSync(path.join(gitDir, LEGACY_STATE_FILES[key]), { force: true }); } catch {}
-  }
-  return filePath;
+  const res = withDirLock(`${filePath}.lock`, () => {
+    const next = { ...(readObj(filePath) || {}), version: 1 };
+    const written = [];
+    for (const [key, val] of Object.entries(patch)) {
+      if (!Object.hasOwn(LEGACY_STATE_FILES, key)) continue;
+      written.push(key);
+      if (val == null) delete next[key]; else next[key] = val;
+    }
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, filePath);
+    for (const key of written) try { fs.rmSync(path.join(gitDir, LEGACY_STATE_FILES[key]), { force: true }); } catch {}
+    return filePath;
+  }, { timeoutMs: 5000, staleMs: 10_000, pollMs: 15 });
+  if (!res.acquired) throw new Error(`Timed out acquiring lock for ${filePath}`);
+  return res.value;
 }
 
 export const readVerifyReceipt = (gitDir) => readChangeStateField(gitDir, 'verify');

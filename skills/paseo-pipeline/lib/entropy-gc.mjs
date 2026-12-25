@@ -45,15 +45,16 @@ export function runEntropyGcData({ repo = process.cwd(), apply = false, ttlMin =
 
   const activeAgentPaths = new Set();
   for (const a of Object.values(controlState.raw.agents || {})) {
-    if (!a?.inTurn) continue;
-    if (typeof a.wtRoot === 'string' && a.wtRoot) activeAgentPaths.add(realOrResolved(a.wtRoot));
-    if (typeof a.cwd === 'string' && a.cwd) activeAgentPaths.add(realOrResolved(a.cwd));
+    if (!a) continue;
+    if (a.activeWorktree) activeAgentPaths.add(realOrResolved(a.activeWorktree));
+    if (a.inTurn) for (const p of [a.wtRoot, a.cwd]) if (p) activeAgentPaths.add(realOrResolved(p));
   }
-  const activeReviewPaths = new Set(
-    Object.values(controlState.raw.reviews || {})
-      .filter((r) => r?.status === 'running' && typeof r.reviewWorktree === 'string' && r.reviewWorktree)
-      .map((r) => realOrResolved(r.reviewWorktree)),
-  );
+  const activeReviewPaths = new Set();
+  for (const r of Object.values(controlState.raw.reviews || {})) {
+    if (r?.status !== 'running') continue;
+    if (r.reviewWorktree) activeReviewPaths.add(realOrResolved(r.reviewWorktree));
+    if (r.sourceWorktree) activeAgentPaths.add(realOrResolved(r.sourceWorktree));
+  }
 
   const worktrees = listWorktreesMaybe(root);
   const mergedWorktrees = [];

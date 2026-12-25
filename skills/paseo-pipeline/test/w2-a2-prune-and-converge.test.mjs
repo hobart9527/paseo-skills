@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { patchChangeState, readChangeState, CHANGE_STATE_FILE, LEGACY_STATE_FILES } from '../lib/change-state.mjs';
@@ -127,22 +127,27 @@ test('SCEN-W2A2-02: unified paseo-change-state.json round-trips all 4 fields wit
   assert.equal(runCli(wt, ['risk-scan', 'main', '--cwd', wt], { PASEO_HOME: home }).status, 0);
   assert.equal(fs.existsSync(path.join(gitDir, LEGACY_STATE_FILES.risk)), false);
 
-  patchChangeState(gitDir, {
-    verify: { tip, allVerifyPassed: true, closureRequested: true, closureOk: true, at: Date.now() },
-    verifyIncremental: { tip, allVerifyPassed: true, at: Date.now() },
-  });
+  fs.mkdirSync(path.join(wt, 'test'), { recursive: true });
+  fs.writeFileSync(path.join(wt, 'test', 'smoke.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; test("smoke", () => assert.equal(1, 1));\n');
+  git(wt, ['add', '.']);
+  git(wt, ['commit', '-m', 'add smoke test']);
+  const tip2 = git(wt, ['rev-parse', 'HEAD']);
+  const verifyRes = runCli(wt, ['tier2-verify', 'main', '--verify', 'node --test test/smoke.test.mjs', '--cwd', wt, '--json'], { PASEO_HOME: home });
+  assert.equal(verifyRes.status, 0, verifyRes.stderr + verifyRes.stdout);
   assert.equal(fs.existsSync(path.join(gitDir, LEGACY_STATE_FILES.verify)), false);
+  const incRes = runCli(wt, ['tier2-verify', 'main', '--incremental', '--no-cache', '--verify', 'node --test test/smoke.test.mjs', '--cwd', wt, '--json'], { PASEO_HOME: home });
+  assert.equal(incRes.status, 0, incRes.stderr + incRes.stdout);
   assert.equal(fs.existsSync(path.join(gitDir, LEGACY_STATE_FILES.verifyIncremental)), false);
 
   const unified = JSON.parse(fs.readFileSync(path.join(gitDir, CHANGE_STATE_FILE), 'utf8'));
   assert.equal(unified.version, 1);
   assert.equal(unified.binding.reason, 'unified lite');
-  assert.equal(unified.verify.tip, tip);
-  assert.equal(unified.verifyIncremental.tip, tip);
+  assert.equal(unified.verify.tip, tip2);
+  assert.equal(unified.verifyIncremental.tip, tip2);
   assert.equal(unified.risk.tip, tip);
 
   assert.equal(cfgMod.readBoundChange(gitDir).reason, 'unified lite');
-  assert.equal(cfgMod.readVerifyReceipt(gitDir).closureOk, true);
+  assert.equal(cfgMod.readVerifyReceipt(gitDir).allVerifyPassed, true);
   assert.equal(cfgMod.readIncrementalVerifyReceipt(gitDir).allVerifyPassed, true);
   assert.equal(cfgMod.readRiskState(gitDir).reviewRequired, false);
 
@@ -151,6 +156,29 @@ test('SCEN-W2A2-02: unified paseo-change-state.json round-trips all 4 fields wit
   const pow = JSON.parse(powRes.stdout);
   assert.equal(pow.verify.main.status, 'MATCH');
   assert.equal(pow.verify.incremental.status, 'MATCH');
+});
+
+test('SCEN-W2A2-02 (concurrency): overlapping patchChangeState child processes do not lose unrelated updates', async (t) => {
+  const { repo } = makeTempRepo(t);
+  const gitDir = path.join(repo, '.git');
+  const modUrl = new URL('../lib/change-state.mjs', import.meta.url).href;
+  const runWriter = (key, count) => new Promise((resolve, reject) => {
+    const code = `import { patchChangeState } from ${JSON.stringify(modUrl)}; for (let i = 0; i < ${count}; i += 1) patchChangeState(${JSON.stringify(gitDir)}, { ${key}: { seq: i, tip: 'abc' } });`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: 'inherit' });
+    child.on('exit', (status) => (status === 0 ? resolve() : reject(new Error(`${key} exited ${status}`))));
+  });
+  await Promise.all([
+    runWriter('binding', 25),
+    runWriter('verify', 25),
+    runWriter('verifyIncremental', 25),
+    runWriter('risk', 25),
+  ]);
+  const finalState = JSON.parse(fs.readFileSync(path.join(gitDir, CHANGE_STATE_FILE), 'utf8'));
+  assert.equal(finalState.binding?.seq, 24);
+  assert.equal(finalState.verify?.seq, 24);
+  assert.equal(finalState.verifyIncremental?.seq, 24);
+  assert.equal(finalState.risk?.seq, 24);
+  assert.equal(fs.existsSync(path.join(gitDir, `${CHANGE_STATE_FILE}.lock`)), false);
 });
 
 test('SCEN-W2A2-03: ControlStateStore prunes 6h completed records, 24h continuations, and clears findingsReportSummary on terminal consume', async (t) => {
@@ -297,6 +325,7 @@ test('SCEN-W2A2-06: change_start emits sessionHygieneWarning on 2nd distinct fea
 test('SCEN-W2A2-07: entropy-gc reports candidates in dry-run and --apply removes only clean merged worktrees and expired review snapshots', (t) => {
   const { dir, repo, home } = makeTempRepo(t);
   const mergedWt = path.join(dir, 'repo-wt-merged');
+  const pinnedWt = path.join(dir, 'repo-wt-pinned');
   const dirtyWt = path.join(dir, 'repo-wt-dirty');
   const unmergedWt = path.join(dir, 'repo-wt-unmerged');
   const snapWt = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-review-gc-')));
@@ -309,6 +338,7 @@ test('SCEN-W2A2-07: entropy-gc reports candidates in dry-run and --apply removes
   git(repo, ['commit', '-m', 'add open change']);
 
   git(repo, ['worktree', 'add', '-q', '-b', 'feat/merged', mergedWt, 'main']);
+  git(repo, ['worktree', 'add', '-q', '-b', 'feat/pinned', pinnedWt, 'main']);
   git(repo, ['worktree', 'add', '-q', '-b', 'feat/dirty', dirtyWt, 'main']);
   fs.writeFileSync(path.join(dirtyWt, 'src', 'app.mjs'), 'dirty\n');
   git(repo, ['worktree', 'add', '-q', '-b', 'feat/unmerged', unmergedWt, 'main']);
@@ -319,7 +349,18 @@ test('SCEN-W2A2-07: entropy-gc reports candidates in dry-run and --apply removes
   const twoHoursAgo = new Date(Date.now() - 120 * 60_000);
   fs.utimesSync(snapWt, twoHoursAgo, twoHoursAgo);
 
-  const env = { PASEO_HOME: home, PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json') };
+  const stateFile = path.join(home, 'state.json');
+  fs.writeFileSync(stateFile, JSON.stringify({
+    version: 1,
+    agents: {
+      'coord-1': { agentId: 'coord-1', cwd: repo, wtRoot: repo, activeWorktree: pinnedWt, inTurn: false },
+    },
+    reviews: {},
+    leases: {},
+    queue: {},
+    continuations: {},
+  }));
+  const env = { PASEO_HOME: home, PIPELINE_CONTROL_STATE_FILE: stateFile };
   const dry = runCli(repo, ['entropy-gc', '--repo', repo, '--ttl-min', '60', '--json'], env);
   assert.equal(dry.status, 0, dry.stderr);
   const dryData = JSON.parse(dry.stdout);
@@ -338,7 +379,8 @@ test('SCEN-W2A2-07: entropy-gc reports candidates in dry-run and --apply removes
   assert.equal(appData.removed.staleSnapshots.length, 1);
   assert.equal(fs.existsSync(mergedWt), false);
   assert.equal(fs.existsSync(snapWt), false);
-  // Dirty, unmerged, branches, and openspec/changes/* are all spared.
+  // Coordinator's pinned activeWorktree, dirty, unmerged, branches, and openspec/changes/* are all spared.
+  assert.equal(fs.existsSync(pinnedWt), true);
   assert.equal(fs.existsSync(dirtyWt), true);
   assert.equal(fs.existsSync(unmergedWt), true);
   assert.equal(fs.existsSync(path.join(repo, 'openspec', 'changes', 'still-open')), true);

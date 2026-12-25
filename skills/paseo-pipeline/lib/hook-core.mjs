@@ -2,7 +2,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { readChangeStateField } from './change-state.mjs';
+import { readChangeStateField, withDirLock } from './change-state.mjs';
+export { withDirLock };
 
 let POLICY = {
   taskBranchPattern: '^(?:task|slice)/[^/]+',
@@ -459,30 +460,4 @@ export function emitTelemetry(record) {
     try { if (fs.statSync(file).size >= TELEMETRY_MAX_BYTES) fs.renameSync(file, `${file}.1`); } catch {}
     fs.appendFileSync(file, `${line}\n`, 'utf8');
   } catch {}
-}
-
-const SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
-export function sleepMsSync(ms) {
-  const wait = Math.max(1, Math.floor(Number(ms) || 1));
-  if (SLEEP_BUF) try { Atomics.wait(SLEEP_BUF, 0, 0, wait); return; } catch {}
-  const end = Date.now() + wait;
-  while (Date.now() < end) {}
-}
-
-export function withDirLock(lockDir, fn, { timeoutMs = 2500, staleMs = 10_000, pollMs = 25 } = {}) {
-  fs.mkdirSync(path.dirname(lockDir), { recursive: true });
-  const deadline = Date.now() + Math.max(0, timeoutMs);
-  let acquired = false;
-  for (;;) {
-    try { fs.mkdirSync(lockDir); acquired = true; break; }
-    catch (err) {
-      if (err?.code !== 'EEXIST') break;
-      try { if (Date.now() - fs.statSync(lockDir).mtimeMs > staleMs) fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
-      if (Date.now() >= deadline) break;
-      sleepMsSync(pollMs);
-    }
-  }
-  if (!acquired) return { acquired: false, value: undefined };
-  try { return { acquired: true, value: fn() }; }
-  finally { try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {} }
 }
