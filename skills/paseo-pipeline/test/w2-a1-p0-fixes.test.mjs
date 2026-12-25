@@ -38,7 +38,7 @@ before(() => {
   fs.mkdirSync(path.join(outDir, 'server'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog', 'tools']) {
+  for (const name of ['config', 'state', 'guards', 'scheduler', 'watchdog', 'tools']) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -49,7 +49,6 @@ before(() => {
   cfgMod = load(path.join(outDir, 'server', 'config.js'));
   stateMod = load(path.join(outDir, 'server', 'state.js'));
   guardsMod = load(path.join(outDir, 'server', 'guards.js'));
-  mtMod = load(path.join(outDir, 'server', 'merge-train.js'));
   wdMod = load(path.join(outDir, 'server', 'watchdog.js'));
   toolsMod = load(path.join(outDir, 'server', 'tools.js'));
 });
@@ -162,7 +161,7 @@ function makeFakePaseo({ createIdPrefix = 'agent-', refreshImpl = null, sendImpl
 test('SCEN-W2A1-01 (SCEN-GPS-02, SCEN-GPS-06): wave_dispatch allows chanpin on main, blocks writers on main, and rejects frozen OpenSpec change scope upfront', async (t) => {
   const { home, repo, wt } = setupEnv(t);
   const store = new stateMod.ControlStateStore(home);
-  const tools = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  const tools = toolsMod.createPipelineTools(store);
   const waveDispatch = tools.find((x) => x.name === 'wave_dispatch');
   const paseo = makeFakePaseo();
   const parentMain = { id: 'parent-main', cwd: repo, provider: 'claude/flash', metadata: {} };
@@ -238,7 +237,7 @@ test('SCEN-W2A1-01 (SCEN-GPS-02, SCEN-GPS-06): wave_dispatch allows chanpin on m
 test('SCEN-W2A1-02: atomic wave_extend_lease, tracked scratch exemption in auditLeaseTurn, and active_child_lease_parent_write guard', async (t) => {
   const { home, wt } = setupEnv(t);
   const store = new stateMod.ControlStateStore(home);
-  const tools = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  const tools = toolsMod.createPipelineTools(store);
   const waveDispatch = tools.find((x) => x.name === 'wave_dispatch');
   const waveExtend = tools.find((x) => x.name === 'wave_extend_lease');
   assert.ok(waveExtend, 'wave_extend_lease tool must be registered');
@@ -419,7 +418,7 @@ test('SCEN-W2A1-03: pre-merge-commit-gate blocks raw git merge when bound OpenSp
 test('SCEN-W2A1-04 (SCEN-ISGP-01, SCEN-ISGP-06, SCEN-ISGP-07): wave_status hints on PASS/BLOCKED and checkContractStructure emitSizeTelemetry gate', async (t) => {
   const { home, repo, wt, telFile } = setupEnv(t);
   const store = new stateMod.ControlStateStore(home);
-  const tools = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  const tools = toolsMod.createPipelineTools(store);
   const waveStatus = tools.find((x) => x.name === 'wave_status');
   const headSha = git(wt, 'rev-parse', 'HEAD');
 
@@ -719,7 +718,7 @@ test('SCEN-W2A1-08: R2 budgetExhausted retains snapshot for R3 extraRound, R3 ha
     createIdPrefix: 'cold-',
     sendImpl: async () => { throw new Error('warm session disconnected'); },
   });
-  const tools = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  const tools = toolsMod.createPipelineTools(store);
   const sliceReview = tools.find((x) => x.name === 'slice_review');
   const revRes = await sliceReview.execute(
     sliceReview.input.parse({ cwd: wtFb, base: 'main', sha: fbS2 }),

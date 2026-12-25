@@ -17,6 +17,7 @@ import {
   isReviewSatisfiedAtSha,
   markProviderUnhealthy,
   maxConcurrentWriters,
+  notifyParentQueued,
   readBoundChange,
   readRiskState,
   readSharedAgentActiveWorktree,
@@ -26,22 +27,11 @@ import {
   resolveHealthyFallback,
   retainedSnapshotTtlMs,
   reviewStallMs,
+  runPipelineJson,
   writerStallMs,
 } from "./config";
-import { notifyParentQueued, runPipelineJson, type MergeTrain } from "./merge-train";
 import { archiveWorkspaceSafe, dispatchLeasedWorker, listImmediateReservations, pickReadyQueuedTasksForRepo } from "./scheduler";
 import type { ControlStateStore, StructuredReviewFinding, TrackedAgentRecord, TrackedLeaseRecord, TrackedReviewRecord } from "./state";
-
-async function inspectSliceCommits(worktree: string, baseBranch: string): Promise<{ clean: boolean; ahead: number }> {
-  try {
-    const status = await execCommand("git", ["status", "--porcelain"], { cwd: worktree, timeout: 5_000 });
-    const rev = await execCommand("git", ["rev-list", "--count", `${baseBranch}..HEAD`], { cwd: worktree, timeout: 5_000 });
-    const ahead = Number(rev.stdout.trim());
-    return { clean: status.stdout.trim().length === 0, ahead: Number.isFinite(ahead) ? ahead : 0 };
-  } catch {
-    return { clean: false, ahead: 0 };
-  }
-}
 
 function timelineItemOf(entry: unknown): Record<string, unknown> | null {
   if (!entry || typeof entry !== "object") return null;
@@ -90,20 +80,6 @@ async function collectTurnEntries(
   } catch {
     return null;
   }
-}
-
-async function isSilentEmptyExit(paseo: PaseoApi, agentId: string, turnStartedAt: number | null = null): Promise<boolean> {
-  const turnEntries = await collectTurnEntries(paseo, agentId, turnStartedAt, 20);
-  if (!turnEntries) return false;
-  let sawToolCall = false;
-  let sawAssistantText = false;
-  for (const entry of turnEntries) {
-    const item = timelineItemOf(entry);
-    if (!item) continue;
-    if (item.type === "tool_call") sawToolCall = true;
-    if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim().length > 0) sawAssistantText = true;
-  }
-  return !sawToolCall && !sawAssistantText;
 }
 
 async function fetchTailAssistantText(paseo: PaseoApi, agentId: string, turnStartedAt: number | null = null): Promise<string> {
@@ -401,32 +377,17 @@ const turnDurationFrom = (startedAt: number | null | undefined, now = Date.now()
 export async function readAgentUsageSnapshot(paseo: PaseoApi, agentId: string | null | undefined): Promise<NormalizedAgentUsage | null> {
   if (!agentId) return null;
   try {
-    const res = await paseo?.agents?.ref?.(agentId)?.refresh?.();
-    const u = res?.agent?.lastUsage;
+    const u = (await paseo?.agents?.ref?.(agentId)?.refresh?.())?.agent?.lastUsage;
     if (!u || typeof u !== "object") return null;
-    const inputTokens = finiteNonNeg(u.inputTokens);
-    const cachedInputTokens = finiteNonNeg(u.cachedInputTokens);
-    const outputTokens = finiteNonNeg(u.outputTokens);
-    const totalCostUsd = finiteNonNeg(u.totalCostUsd);
-    const contextWindowUsedTokens = finiteNonNeg(u.contextWindowUsedTokens);
-    const contextWindowMaxTokens = finiteNonNeg(u.contextWindowMaxTokens);
-    const contextPct =
-      contextWindowUsedTokens !== undefined && contextWindowMaxTokens !== undefined && contextWindowMaxTokens > 0
-        ? Number(((contextWindowUsedTokens / contextWindowMaxTokens) * 100).toFixed(1))
-        : undefined;
-    const out: NormalizedAgentUsage = {
-      ...(inputTokens !== undefined ? { inputTokens } : {}),
-      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
-      ...(outputTokens !== undefined ? { outputTokens } : {}),
-      ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
-      ...(contextWindowUsedTokens !== undefined ? { contextWindowUsedTokens } : {}),
-      ...(contextWindowMaxTokens !== undefined ? { contextWindowMaxTokens } : {}),
-      ...(contextPct !== undefined ? { contextPct } : {}),
-    };
+    const out: NormalizedAgentUsage = {};
+    for (const k of ["inputTokens", "cachedInputTokens", "outputTokens", "totalCostUsd", "contextWindowUsedTokens", "contextWindowMaxTokens"] as const) {
+      const v = finiteNonNeg(u[k]); if (v !== undefined) out[k] = v;
+    }
+    if (out.contextWindowUsedTokens !== undefined && out.contextWindowMaxTokens) {
+      out.contextPct = Number(((out.contextWindowUsedTokens / out.contextWindowMaxTokens) * 100).toFixed(1));
+    }
     return Object.keys(out).length > 0 ? out : null;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: TrackedReviewRecord,
@@ -440,91 +401,57 @@ async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: T
   const findingsReportSummary = verdict === "BLOCKED" && report.trim() ? report.trim().slice(0, 2500) : undefined;
   const done = store.updateReview(review.key, {
     status, verdict, parentAgentId: review.parentAgentId, consumedAt: undefined, enqueuedAt: undefined,
-    ...(findings.length ? { findings } : {}),
-    ...(findingsReportSummary ? { findingsReportSummary } : {}),
-    result: { report, counts, ...(findings.length ? { findings } : {}), completedAt: Date.now(), budgetExhausted: budget?.budgetExhausted === true,
-      hardCapReached: budget?.hardCapReached === true, converging: budget?.converging === true },
+    ...(findings.length ? { findings } : {}), ...(findingsReportSummary ? { findingsReportSummary } : {}),
+    result: { report, counts, ...(findings.length ? { findings } : {}), completedAt: Date.now(), budgetExhausted: budget?.budgetExhausted === true, hardCapReached: budget?.hardCapReached === true, converging: budget?.converging === true },
   });
   emitTelemetry({
-    event: "review_completed",
-    verdict,
-    status,
-    branch: review.branch,
-    sha: review.sha.slice(0, 12),
-    reviewRound: review.round ?? 1,
-    reviewerReused: Boolean(review.reviewerReused),
-    findingsCount: findings.length,
-    ...(review.agentId ? { agentId: review.agentId } : {}),
-    ...(turnDurationMs !== undefined ? { turnDurationMs } : {}),
-    ...(usage ? { usage } : {}),
-    cwd: review.repoRoot,
+    event: "review_completed", verdict, status, branch: review.branch, sha: review.sha.slice(0, 12), reviewRound: review.round ?? 1,
+    reviewerReused: Boolean(review.reviewerReused), findingsCount: findings.length,
+    ...(review.agentId ? { agentId: review.agentId } : {}), ...(turnDurationMs !== undefined ? { turnDurationMs } : {}),
+    ...(usage ? { usage } : {}), cwd: review.repoRoot,
   });
   if (done) {
-    const retainForWarmRecheck =
-      status === "completed"
-      && verdict === "BLOCKED"
-      && budget?.hardCapReached !== true;
-    if (!retainForWarmRecheck) await archiveWorkspaceSafe(paseo, review.workspaceId);
+    if (!(status === "completed" && verdict === "BLOCKED" && budget?.hardCapReached !== true)) await archiveWorkspaceSafe(paseo, review.workspaceId);
     await wakeReviewParent(store, paseo, done);
   }
 }
 
+const NOT_FOUND_ERROR_RE = /\b(?:not[_\s-]?found|404|no such agent|unknown agent|missing agent|does not exist)\b/i;
+const isNotFoundError = (err: unknown): boolean => {
+  const e = err as { code?: unknown; status?: unknown };
+  const msg = err instanceof Error ? err.message : String(err);
+  return e?.code === "NOT_FOUND" || e?.code === "ENOENT" || e?.status === 404 || NOT_FOUND_ERROR_RE.test(msg);
+};
+
 async function handleReviewTurnCompleted(
-  review: TrackedReviewRecord,
-  agent: PluginHookAgent,
-  tracked: TrackedAgentRecord | null,
-  turnStartedAt: number | null,
-  paseo: PaseoApi,
-  store: ControlStateStore,
+  review: TrackedReviewRecord, agent: PluginHookAgent, tracked: TrackedAgentRecord | null,
+  turnStartedAt: number | null, paseo: PaseoApi, store: ControlStateStore,
 ): Promise<void> {
   const existing = reconcilingReviews.get(review.key);
-  if (existing) {
-    await existing;
-    return;
-  }
+  if (existing) { await existing; return; }
   const live = store.getReview(review.key);
   if (!live || live.status !== "running") return;
   const run = (async () => {
-  const text = await fetchTailAssistantText(paseo, agent.id, turnStartedAt);
-  const parsed = parseReviewVerdictText(text);
-  const verdict = parsed.verdict ?? "INCOMPLETE";
-  const reason = parsed.reason.replace(/\r?\n+/g, " ").trim().slice(0, 200);
-  const parentId = review.parentAgentId || tracked?.parentAgentId || agent.parentAgentId;
-
-  const args = [
-    "record-review",
-    "--mode", "tier2",
-    "--cwd", review.reviewWorktree,
-    "--sha", review.sha,
-    "--reviewer", agent.id,
-    "--verdict", verdict,
-  ];
-  if (parsed.counts) {
-    args.push("--p0", String(parsed.counts.p0), "--p1", String(parsed.counts.p1), "--p2", String(parsed.counts.p2));
-  }
-  if (reason) args.push("--reason", reason);
-  if (review.extraRound === true) args.push("--extra-round");
-  if (review.incremental === true) args.push("--incremental");
-  if (review.change && fs.existsSync(path.join(review.sourceWorktree, "openspec", "changes", review.change))) {
-    args.push("--change-dir", `openspec/changes/${review.change}`);
-  }
-  args.push("--json");
-
-  const recRes = await runPipelineJson(args, { cwd: review.repoRoot, timeout: 60_000 });
-  const ok = recRes.status === 0 && recRes.data?.ok === true;
-  if (!ok) {
-    const errText = (typeof recRes.data?.error === "string" ? recRes.data.error : recRes.stderr.trim() || "record-review failed").slice(0, 200);
-    await finishReview(store, paseo, { ...review, parentAgentId: parentId }, "failed", `record-review failed: ${errText}`);
-    return;
-  }
-  await finishReview(store, paseo, { ...review, parentAgentId: parentId }, "completed", text || reason, verdict, parsed.counts, recRes.data);
+    const text = await fetchTailAssistantText(paseo, agent.id, turnStartedAt);
+    const parsed = parseReviewVerdictText(text);
+    const verdict = parsed.verdict ?? "INCOMPLETE";
+    const reason = parsed.reason.replace(/\r?\n+/g, " ").trim().slice(0, 200);
+    const parentId = review.parentAgentId || tracked?.parentAgentId || agent.parentAgentId;
+    const args = ["record-review", "--mode", "tier2", "--cwd", review.reviewWorktree, "--sha", review.sha, "--reviewer", agent.id, "--verdict", verdict,
+      ...(parsed.counts ? ["--p0", String(parsed.counts.p0), "--p1", String(parsed.counts.p1), "--p2", String(parsed.counts.p2)] : []),
+      ...(reason ? ["--reason", reason] : []), ...(review.extraRound === true ? ["--extra-round"] : []), ...(review.incremental === true ? ["--incremental"] : []),
+      ...(review.change && fs.existsSync(path.join(review.sourceWorktree, "openspec", "changes", review.change)) ? ["--change-dir", `openspec/changes/${review.change}`] : []),
+      "--json"];
+    const recRes = await runPipelineJson(args, { cwd: review.repoRoot, timeout: 60_000 });
+    if (recRes.status !== 0 || recRes.data?.ok !== true) {
+      const errText = (typeof recRes.data?.error === "string" ? recRes.data.error : recRes.stderr.trim() || "record-review failed").slice(0, 200);
+      await finishReview(store, paseo, { ...review, parentAgentId: parentId }, "failed", `record-review failed: ${errText}`);
+      return;
+    }
+    await finishReview(store, paseo, { ...review, parentAgentId: parentId }, "completed", text || reason, verdict, parsed.counts, recRes.data);
   })();
   reconcilingReviews.set(review.key, run);
-  try {
-    await run;
-  } finally {
-    if (reconcilingReviews.get(review.key) === run) reconcilingReviews.delete(review.key);
-  }
+  try { await run; } finally { if (reconcilingReviews.get(review.key) === run) reconcilingReviews.delete(review.key); }
 }
 
 function fileSha256(absPath: string): string | null {
@@ -801,9 +728,7 @@ export async function auditMainSessionTurn(
   }
 
   if (madeNewCommit || tracked?.hasLocalEdits) {
-    const hasBranchLeasesOrSlices =
-      store.listLeases(wt.wtRoot, true).some((l) => l.branch === wt.branch) ||
-      store.listSlices(wt.primaryRoot, true).some((s) => s.branch === wt.branch || s.baseBranch === wt.branch);
+    const hasBranchLeases = store.listLeases(wt.wtRoot, true).some((l) => l.branch === wt.branch);
     const usage = await readAgentUsageSnapshot(paseo, agent.id);
     const turnDurationMs = turnDurationFrom(turnStartedAt);
     emitTelemetry({
@@ -818,7 +743,7 @@ export async function auditMainSessionTurn(
       reviewSatisfied,
       uncheckedTasks: tasksSummary?.unchecked.length ?? 0,
       hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits),
-      delegated: Boolean(hasBranchLeasesOrSlices),
+      delegated: Boolean(hasBranchLeases),
       ...(turnDurationMs !== undefined ? { turnDurationMs } : {}),
       ...(usage ? { usage } : {}),
       cwd: wt.wtRoot,
@@ -903,7 +828,6 @@ export async function handleTurnAfter(
   { agent, outcome }: { agent: PluginHookAgent; outcome: PluginTurnOutcome },
   paseo: PaseoApi,
   store: ControlStateStore,
-  mergeTrain: MergeTrain,
 ): Promise<void> {
   if (isPluginBypassed()) return;
   const existing = store.getAgent(agent.id);
@@ -925,9 +849,8 @@ export async function handleTurnAfter(
     return;
   }
 
-  const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
   const isChanpinReader = Boolean(
-    !review && !slice && existing?.role === "chanpin" && existing?.access === "reader" && existing?.readerBatchId && existing?.parentAgentId,
+    !review && existing?.role === "chanpin" && existing?.access === "reader" && existing?.readerBatchId && existing?.parentAgentId,
   );
 
   if (outcome.kind === "failed") {
@@ -950,9 +873,7 @@ export async function handleTurnAfter(
     }
     if (isChanpinReader && existing) {
       await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
-      return;
     }
-    if (slice) store.updateSlice(slice.key, { status: "failed", lastError: errMsg.slice(0, 200) });
     return;
   }
 
@@ -963,9 +884,7 @@ export async function handleTurnAfter(
     }
     if (isChanpinReader && existing) {
       await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
-      return;
     }
-    if (slice && slice.status === "running") store.updateSlice(slice.key, { status: "canceled", lastError: outcome.reason });
     return;
   }
 
@@ -974,62 +893,11 @@ export async function handleTurnAfter(
     return;
   }
 
-  if (!slice) {
-    if (isChanpinReader && existing) {
-      await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
-      return;
-    }
-    await auditMainSessionTurn(agent, tracked, turnStartedAt, paseo, store);
+  if (isChanpinReader && existing) {
+    await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
     return;
   }
-  if (slice.status === "landed" || slice.status === "landing") return;
-
-  const commits = await inspectSliceCommits(slice.worktree, slice.baseBranch);
-  if (commits.clean && commits.ahead === 0 && await isSilentEmptyExit(paseo, agent.id, turnStartedAt)) {
-    const pair = tracked?.providerPair || agent.provider;
-    if (pair) {
-      markProviderUnhealthy(pair, { reason: "silent_empty_exit", cooldownMs: 5 * 60_000 });
-      emitTelemetry({ event: "provider_circuit_breaker", action: "trip", pair, reason: "silent_empty_exit", cwd: agent.cwd });
-    }
-    store.updateSlice(slice.key, { status: "failed", lastError: "silent_empty_exit" });
-    const role = tracked?.role || slice.role || "gongbu";
-    const fb = pair ? resolveHealthyFallback(role, pair) : null;
-    await notifyParentQueued(
-      paseo,
-      slice.parentAgentId || tracked?.parentAgentId || agent.parentAgentId,
-      `[pipeline-control] Slice \`${slice.branch}\` exited silently (0 commits, 0 tool calls, empty assistant output). Marked slice failed; provider \`${pair || "unknown"}\` cooling down 5m${fb ? `; next dispatch for \`${role}\` will fail over to \`${fb.pair}\`` : ""}.`,
-    );
-    return;
-  }
-
-  store.updateSlice(slice.key, { status: "ready_to_land" });
-  if (slice.autoLand) {
-    if (commits.clean && commits.ahead > 0) {
-      mergeTrain.enqueue(
-        {
-          repoRoot: slice.repoRoot,
-          branch: slice.branch,
-          baseBranch: slice.baseBranch,
-          verify: slice.verify,
-          parentAgentId: slice.parentAgentId || agent.parentAgentId,
-          sliceKey: slice.key,
-        },
-        paseo,
-      );
-    } else {
-      await notifyParentQueued(
-        paseo,
-        slice.parentAgentId || agent.parentAgentId,
-        `[pipeline-control] Slice \`${slice.branch}\` finished turn without clean commits ahead of \`${slice.baseBranch}\`; skipped auto-land. Inspect worktree \`${slice.worktree}\`.`,
-      );
-    }
-  } else {
-    await notifyParentQueued(
-      paseo,
-      slice.parentAgentId || tracked?.parentAgentId || agent.parentAgentId,
-      `[pipeline-control] Slice \`${slice.branch}\` completed turn (${commits.ahead} commit(s) ahead of \`${slice.baseBranch}\`, ${commits.clean ? "clean" : "dirty"}). Review diff/verify and call slice_land.`,
-    );
-  }
+  await auditMainSessionTurn(agent, tracked, turnStartedAt, paseo, store);
 }
 
 export async function stopAndConfirm(rec: TrackedAgentRecord, store: ControlStateStore, paseo: PaseoApi): Promise<boolean> {
@@ -1048,95 +916,43 @@ export async function stopAndConfirm(rec: TrackedAgentRecord, store: ControlStat
   }
 }
 
-export async function reconcileReviewCompletion(
-  review: TrackedReviewRecord,
-  tracked: TrackedAgentRecord | null,
-  paseo: PaseoApi,
-  store: ControlStateStore,
-  status: string,
-): Promise<boolean> {
+export async function reconcileReviewCompletion(review: TrackedReviewRecord, tracked: TrackedAgentRecord | null, paseo: PaseoApi, store: ControlStateStore, status: string): Promise<boolean> {
   const inflight = reconcilingReviews.get(review.key);
-  if (inflight) {
-    await inflight;
-    return true;
-  }
+  if (inflight) { await inflight; return true; }
   const latest = store.getReview(review.key);
   if (!latest || latest.status !== "running" || !latest.agentId || latest.agentId !== review.agentId) return false;
   const effTracked = tracked || store.getAgent(latest.agentId);
   if (effTracked) store.touchAgent(latest.agentId, { inTurn: false });
   const synthAgent: PluginHookAgent = {
-    id: latest.agentId,
-    cwd: latest.reviewWorktree,
-    provider: latest.providerPair || effTracked?.providerPair || "unknown",
-    parentAgentId: latest.parentAgentId,
-    workspaceId: latest.workspaceId || effTracked?.workspaceId || "",
-    title: effTracked?.title || `[Review] ${latest.branch}`,
-    background: true,
-    metadata: {},
+    id: latest.agentId, cwd: latest.reviewWorktree, provider: latest.providerPair || effTracked?.providerPair || "unknown",
+    parentAgentId: latest.parentAgentId, workspaceId: latest.workspaceId || effTracked?.workspaceId || "",
+    title: effTracked?.title || `[Review] ${latest.branch}`, background: true, metadata: {},
   };
-  await handleReviewTurnCompleted(
-    latest,
-    synthAgent,
-    effTracked,
-    effTracked?.startedAt ?? latest.createdAt,
-    paseo,
-    store,
-  );
-  emitTelemetry({
-    event: "watchdog",
-    action: "review_completion_reconciled",
-    agentId: latest.agentId,
-    branch: latest.branch,
-    sha: latest.sha.slice(0, 12),
-    status,
-    cwd: latest.repoRoot,
-  });
+  await handleReviewTurnCompleted(latest, synthAgent, effTracked, effTracked?.startedAt ?? latest.createdAt, paseo, store);
+  emitTelemetry({ event: "watchdog", action: "review_completion_reconciled", agentId: latest.agentId, branch: latest.branch, sha: latest.sha.slice(0, 12), status, cwd: latest.repoRoot });
   return true;
 }
 
 export async function checkReviewers(store: ControlStateStore, notifications: PluginNotifications, paseo: PaseoApi) {
-  // 1. Self-heal missed agent.turn.after completions for any running tracked review whose reviewer is now idle/closed/error/missing.
   for (const review of store.listReviews(null, true)) {
-    if (review.status !== "running") {
-      await wakeReviewParent(store, paseo, review);
-      continue;
-    }
+    if (review.status !== "running") { await wakeReviewParent(store, paseo, review); continue; }
     if (!review.agentId || reconcilingReviews.has(review.key)) continue;
     try {
-      const ref = paseo.agents.ref(review.agentId);
-      const res = await ref.refresh();
+      const res = await paseo.agents.ref(review.agentId).refresh();
       const status = res?.agent?.status;
       const latest = store.getReview(review.key);
       if (!latest || latest.status !== "running" || latest.agentId !== review.agentId || reconcilingReviews.has(latest.key)) continue;
-      if (!res?.agent) {
-        store.touchAgent(latest.agentId, { inTurn: false });
-        await finishReview(store, paseo, latest, "failed", "Reviewer no longer exists");
-        continue;
-      }
+      if (!res?.agent) { store.touchAgent(latest.agentId, { inTurn: false }); await finishReview(store, paseo, latest, "failed", "Reviewer no longer exists"); continue; }
       if (!status || status === "running") continue;
-      if (status === "idle" || status === "closed") {
-        await reconcileReviewCompletion(latest, store.getAgent(latest.agentId), paseo, store, status);
-      } else if (status === "error") {
-        store.touchAgent(latest.agentId, { inTurn: false });
-        await finishReview(store, paseo, latest, "failed", "Reviewer entered status=error");
-      }
+      if (status === "idle" || status === "closed") await reconcileReviewCompletion(latest, store.getAgent(latest.agentId), paseo, store, status);
+      else if (status === "error") { store.touchAgent(latest.agentId, { inTurn: false }); await finishReview(store, paseo, latest, "failed", "Reviewer entered status=error"); }
     } catch (err) {
-      const e = err as { code?: unknown; status?: unknown; message?: unknown };
-      const msg = err instanceof Error ? err.message : String(err);
-      const isNotFound = e?.code === "NOT_FOUND" || e?.code === "ENOENT" || e?.status === 404 || NOT_FOUND_ERROR_RE.test(msg);
-      if (isNotFound) {
+      if (isNotFoundError(err)) {
         const latest = store.getReview(review.key);
-        if (latest && latest.status === "running" && latest.agentId === review.agentId) {
-          store.touchAgent(latest.agentId, { inTurn: false });
-          await finishReview(store, paseo, latest, "failed", "Reviewer not found");
-        }
-      } else {
-        console.error("[pipeline-control] review completion reconcile unavailable", review.agentId, msg);
-      }
+        if (latest && latest.status === "running" && latest.agentId === review.agentId) { store.touchAgent(latest.agentId, { inTurn: false }); await finishReview(store, paseo, latest, "failed", "Reviewer not found"); }
+      } else console.error("[pipeline-control] review completion reconcile unavailable", review.agentId, err instanceof Error ? err.message : String(err));
     }
   }
-
-  // 2. Detect stalled in-turn reviewers past reviewStallMs.
   const threshold = reviewStallMs();
   for (const rec of store.listActiveAgents()) {
     if (!rec.inTurn || rec.access !== "reviewer" || rec.stallHandled || Date.now() - rec.lastActivityAt < threshold) continue;
@@ -1175,74 +991,6 @@ export async function checkReviewers(store: ControlStateStore, notifications: Pl
   }
 }
 
-async function isSliceAlreadyLanded(slice: { worktree: string; repoRoot: string; branch: string; baseBranch: string }): Promise<boolean> {
-  if (!slice.worktree || !fs.existsSync(slice.worktree)) {
-    try {
-      await execCommand("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${slice.branch}`], { cwd: slice.repoRoot, timeout: 5_000 });
-      const ahead = await execCommand("git", ["rev-list", "--count", `${slice.baseBranch}..${slice.branch}`], { cwd: slice.repoRoot, timeout: 5_000 });
-      return Number(ahead.stdout.trim()) === 0;
-    } catch {
-      return true;
-    }
-  }
-  try {
-    const status = await execCommand("git", ["status", "--porcelain"], { cwd: slice.worktree, timeout: 5_000 });
-    if (status.stdout.trim().length > 0) return false;
-    const ahead = await execCommand("git", ["rev-list", "--count", `${slice.baseBranch}..${slice.branch}`], { cwd: slice.repoRoot, timeout: 5_000 });
-    if (Number(ahead.stdout.trim()) !== 0) return false;
-    await execCommand("git", ["merge-base", "--is-ancestor", slice.branch, slice.baseBranch], { cwd: slice.repoRoot, timeout: 5_000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export async function checkOrphanSlices(
-  store: ControlStateStore,
-  paseo: PaseoApi,
-  { idleThresholdMs = 90_000 }: { idleThresholdMs?: number } = {},
-): Promise<void> {
-  const now = Date.now();
-  for (const slice of store.listSlices(null, false)) {
-    if (slice.status !== "ready_to_land" || slice.nudgeSentAt || !slice.parentAgentId) continue;
-    if (await isSliceAlreadyLanded(slice)) {
-      store.updateSlice(slice.key, { status: "landed", nudgeSentAt: now });
-      continue;
-    }
-    const elapsedMs = now - slice.updatedAt;
-    if (elapsedMs < idleThresholdMs) continue;
-    try {
-      const status = (await paseo.agents.ref(slice.parentAgentId).refresh())?.agent?.status;
-      if (status !== "idle") continue;
-      // Re-read live slice state after async refresh to prevent stale-snapshot nudges racing with slice_land.
-      const latest = store.getSlice(slice.key);
-      if (!latest || latest.status !== "ready_to_land" || latest.nudgeSentAt || !latest.parentAgentId) continue;
-      if (store.findActiveInWorktree(latest.worktree).length > 0) continue;
-      if (await isSliceAlreadyLanded(latest)) {
-        store.updateSlice(latest.key, { status: "landed", nudgeSentAt: Date.now() });
-        continue;
-      }
-      store.updateSlice(latest.key, { nudgeSentAt: Date.now() });
-      const elapsedSec = Math.floor((Date.now() - latest.updatedAt) / 1000);
-      try {
-        await notifyParentQueued(
-          paseo,
-          latest.parentAgentId,
-          `[pipeline-control] Reminder: slice \`${latest.branch}\` has been ready_to_land for ${elapsedSec}s while parent is idle. Run \`slice_land\` or inspect \`${latest.worktree}\`.`,
-        );
-      } catch (sendErr) {
-        store.updateSlice(latest.key, { nudgeSentAt: null });
-        throw sendErr;
-      }
-      emitTelemetry({ event: "watchdog", action: "orphan_slice_parent_nudge", branch: latest.branch, cwd: latest.repoRoot });
-    } catch (err) {
-      console.error("[pipeline-control] orphan slice check unavailable", slice.branch, String(err));
-    }
-  }
-}
-
-const NOT_FOUND_ERROR_RE = /\b(?:not[_\s-]?found|404|no such agent|unknown agent|missing agent|does not exist)\b/i;
-
 export async function checkStaleWriters(store: ControlStateStore, paseo: PaseoApi): Promise<void> {
   const threshold = writerStallMs();
   for (const rec of store.listActiveAgents()) {
@@ -1253,21 +1001,11 @@ export async function checkStaleWriters(store: ControlStateStore, paseo: PaseoAp
     try {
       const res = await paseo.agents.ref(rec.agentId).refresh();
       if (store.getAgent(rec.agentId) !== rec) continue;
-      if (!res || !res.agent) {
-        reconcileReason = "missing";
-      } else if (res.agent.status && ["idle", "closed", "error"].includes(res.agent.status)) {
-        reconcileReason = res.agent.status;
-      }
+      if (!res?.agent) reconcileReason = "missing";
+      else if (res.agent.status && ["idle", "closed", "error"].includes(res.agent.status)) reconcileReason = res.agent.status;
     } catch (err) {
-      const e = err as { code?: unknown; status?: unknown; message?: unknown };
-      const msg = err instanceof Error ? err.message : String(err);
-      const isNotFound =
-        e?.code === "NOT_FOUND" ||
-        e?.code === "ENOENT" ||
-        e?.status === 404 ||
-        NOT_FOUND_ERROR_RE.test(msg);
-      if (!isNotFound) {
-        console.error("[pipeline-control] stale writer check unavailable", rec.agentId, msg);
+      if (!isNotFoundError(err)) {
+        console.error("[pipeline-control] stale writer check unavailable", rec.agentId, err instanceof Error ? err.message : String(err));
         continue;
       }
       if (store.getAgent(rec.agentId) !== rec) continue;
@@ -1350,7 +1088,6 @@ export function startWatchdog(store: ControlStateStore, notifications: PluginNot
     try {
       await checkReviewers(store, notifications, paseo);
       await checkStaleWriters(store, paseo);
-      await checkOrphanSlices(store, paseo);
       await reapExpiredRetainedSnapshots(store, paseo);
     } finally {
       busy = false;

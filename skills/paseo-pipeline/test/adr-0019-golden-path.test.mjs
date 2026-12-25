@@ -9,7 +9,6 @@ import { gitDirOf } from '../lib/git.mjs';
 import { readChangeBinding, amendChange, computeSpecHash, checkSpecIntegrity, writeChangeBinding } from '../lib/openspec.mjs';
 import { evaluateWriteBoundary, writeTaskGuard } from '../lib/hook-core.mjs';
 import { assessBashWriteEscape } from '../lib/bash-guard.mjs';
-import { dispatchSlice } from '../lib/slice-dispatch.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.resolve(HERE, '..', 'pipeline-run.mjs');
@@ -57,33 +56,6 @@ function makeFixture(t) {
   git(featWt, 'commit', '-qm', 'docs(openspec): add ux contract');
   return { tmp, repo, featWt, slices: path.join(tmp, 'slices') };
 }
-
-test('ADR-0019: default binding allows direct feat/* edits and skips RED_ORACLE_REQUIRED while keeping IMMUTABLE_TEST_IN_SCOPE', (t) => {
-  const { featWt, slices } = makeFixture(t);
-  const gDir = gitDirOf(featWt);
-  const changeDir = path.join(featWt, 'openspec/changes/ux');
-  writeChangeBinding(gDir, { mode: 'openspec', change: 'ux', specHash: computeSpecHash(changeDir), immutableTests: [] });
-
-  // Direct edit allowed on default (non-strict-tdd) bound feature worktree
-  assert.equal(evaluateWriteBoundary({ root: featWt, rel: 'src/a.mjs', gitDir: gDir, callerCwd: featWt }), null);
-
-  // Dispatch implementer without ceshi Red oracle allowed when strictTdd is false
-  const disp = dispatchSlice({
-    slug: 'direct-ux', goal: 'update layout', scope: ['src/a.mjs'],
-    role: 'gongbu', task: 'T-01', cwd: featWt, worktreeRoot: slices, prepareOnly: true, dryRun: true,
-  });
-  assert.equal(disp.ok, true, disp.error);
-
-  // If immutableTests IS present, implementer cannot overwrite it even without strictTdd
-  writeChangeBinding(gDir, { mode: 'openspec', change: 'ux', specHash: computeSpecHash(changeDir), immutableTests: ['test/locked.test.mjs'] });
-  const overlap = dispatchSlice({
-    slug: 'touch-locked', goal: 'tamper test', scope: ['src/a.mjs', 'test/locked.test.mjs'],
-    role: 'gongbu', task: 'T-01', cwd: featWt, worktreeRoot: slices, prepareOnly: true, dryRun: true,
-  });
-  assert.equal(overlap.ok, false);
-  assert.equal(overlap.code, 48);
-  assert.equal(overlap.reasonCode, 'IMMUTABLE_TEST_IN_SCOPE');
-});
 
 test('ADR-0019: amend-change appends Amendments, refreshes specHash, warns past 2 amendments', (t) => {
   const { featWt } = makeFixture(t);
@@ -301,7 +273,7 @@ test('ADR-0019 closure: wave_dispatch writes per-agent guards, exempts parent, c
   fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog', 'tools']) {
+  for (const name of ['config', 'state', 'guards', 'scheduler', 'watchdog', 'tools']) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -320,7 +292,6 @@ test('ADR-0019 closure: wave_dispatch writes per-agent guards, exempts parent, c
   });
 
   const { ControlStateStore } = req(path.join(outDir, 'server', 'state.js'));
-  const { MergeTrain } = req(path.join(outDir, 'server', 'merge-train.js'));
   const { createPipelineTools } = req(path.join(outDir, 'server', 'tools.js'));
   const { auditLeaseTurn } = req(path.join(outDir, 'server', 'watchdog.js'));
   const { checkAdmission } = req(path.join(outDir, 'server', 'guards.js'));
@@ -343,7 +314,7 @@ test('ADR-0019 closure: wave_dispatch writes per-agent guards, exempts parent, c
       }),
     },
   };
-  const tools = createPipelineTools(store, new MergeTrain(store, { send: async () => {} }));
+  const tools = createPipelineTools(store);
   const waveDispatch = tools.find((x) => x.name === 'wave_dispatch');
   const wt = fs.realpathSync(featWt);
   const parent = { id: 'parent-coord', cwd: wt, background: false, metadata: {} };
@@ -433,9 +404,9 @@ test('Anti-escape 5 pillars: dirty-base block, native git pre-merge-commit gate,
     env: { ...process.env, PIPELINE_TELEMETRY_FILE: telFile },
   });
   assert.equal(rs.status, 0, rs.stderr);
-  const riskStatePath = path.join(gitDirOf(featWt), 'paseo-risk-state.json');
-  assert.equal(fs.existsSync(riskStatePath), true);
-  assert.equal(JSON.parse(fs.readFileSync(riskStatePath, 'utf8')).reviewRequired, true);
+  const changeStatePath = path.join(gitDirOf(featWt), 'paseo-change-state.json');
+  assert.equal(fs.existsSync(changeStatePath), true);
+  assert.equal(JSON.parse(fs.readFileSync(changeStatePath, 'utf8')).risk.reviewRequired, true);
   assert.match(fs.readFileSync(telFile, 'utf8'), /"event":"risk_scan"/);
 
   // Pillar 4: native Git pre-merge-commit gate (works across ALL providers and human terminal!)
@@ -499,7 +470,7 @@ test('Anti-escape 5 pillars: dirty-base block, native git pre-merge-commit gate,
   fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog', 'tools']) {
+  for (const name of ['config', 'state', 'guards', 'scheduler', 'watchdog', 'tools']) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -514,7 +485,6 @@ test('Anti-escape 5 pillars: dirty-base block, native git pre-merge-commit gate,
   });
 
   const { ControlStateStore } = req(path.join(outDir, 'server', 'state.js'));
-  const { MergeTrain } = req(path.join(outDir, 'server', 'merge-train.js'));
   const { createPipelineTools } = req(path.join(outDir, 'server', 'tools.js'));
   const { auditMainSessionTurn } = req(path.join(outDir, 'server', 'watchdog.js'));
   const store = new ControlStateStore(tmp);
@@ -529,7 +499,7 @@ test('Anti-escape 5 pillars: dirty-base block, native git pre-merge-commit gate,
       }),
     },
   };
-  const tools = createPipelineTools(store, new MergeTrain(store, { send: async () => {} }));
+  const tools = createPipelineTools(store);
   const changeStart = tools.find((x) => x.name === 'change_start');
   const caller = { id: 'main-orch', cwd: repo, background: false, metadata: {} };
   store.upsertAgent({
@@ -667,7 +637,7 @@ test('P0/P1 closure: live risk-scan gate (merge + pre-push), shared activeWorktr
   fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog']) {
+  for (const name of ['config', 'state', 'guards', 'scheduler', 'watchdog']) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },

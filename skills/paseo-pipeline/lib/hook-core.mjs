@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { readChangeStateField } from './change-state.mjs';
 
 let POLICY = {
   taskBranchPattern: '^(?:task|slice)/[^/]+',
@@ -210,52 +211,16 @@ export const readTaskGuard = (gitDir) => (gitDir ? readJsonObject(path.join(gitD
 
 export const sanitizeAgentId = (agentId) => String(agentId || '').trim().replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 128);
 
-export function agentGuardPath(gitDir, agentId = String(process.env.PASEO_AGENT_ID || '').trim()) {
-  const safe = sanitizeAgentId(agentId);
-  return gitDir && safe ? path.join(gitDir, AGENT_GUARDS_DIR, `${safe}.json`) : null;
-}
-
-export function readAgentGuard(gitDir, agentId = String(process.env.PASEO_AGENT_ID || '').trim()) {
-  const p = agentGuardPath(gitDir, agentId);
-  return p ? readJsonObject(p) : null;
-}
-
 export function readEffectiveTaskGuard(gitDir, agentId = String(process.env.PASEO_AGENT_ID || '').trim()) {
   const envFile = String(process.env.PIPELINE_AGENT_GUARD_FILE || '').trim();
   if (envFile) {
     const envGuard = readJsonObject(envFile);
     if (envGuard) return envGuard;
   }
-  const perAgent = readAgentGuard(gitDir, agentId);
+  const safe = sanitizeAgentId(agentId);
+  const perAgent = gitDir && safe ? readJsonObject(path.join(gitDir, AGENT_GUARDS_DIR, `${safe}.json`)) : null;
   if (perAgent) return perAgent;
   return readTaskGuard(gitDir);
-}
-
-export function writeAgentGuard(gitDir, agentId, guard) {
-  const filePath = agentGuardPath(gitDir, agentId);
-  if (!filePath) return null;
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify({ version: 1, readOnly: false, sharedWorktree: true, agentId: String(agentId), ...guard, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8');
-  return filePath;
-}
-
-export function clearAgentGuard(gitDir, agentId) {
-  const filePath = agentGuardPath(gitDir, agentId);
-  if (filePath) try { fs.rmSync(filePath, { force: true }); } catch {}
-}
-
-export function listAgentGuards(gitDir) {
-  if (!gitDir) return [];
-  const dir = path.join(gitDir, AGENT_GUARDS_DIR);
-  let names;
-  try { names = fs.readdirSync(dir); } catch { return []; }
-  const out = [];
-  for (const name of names) {
-    if (!name.endsWith('.json')) continue;
-    const g = readJsonObject(path.join(dir, name));
-    if (g) out.push(g);
-  }
-  return out;
 }
 
 export function parseLeaseScope(raw) {
@@ -269,10 +234,6 @@ export function writeTaskGuard(gitDir, guard) {
   fs.mkdirSync(gitDir, { recursive: true });
   fs.writeFileSync(filePath, `${JSON.stringify({ version: 1, readOnly: false, ...guard, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8');
   return filePath;
-}
-
-export function clearTaskGuard(gitDir) {
-  if (gitDir) try { fs.rmSync(path.join(gitDir, 'paseo-task-guard.json'), { force: true }); } catch {}
 }
 
 export const encodePaseoDir = (dir) => String(dir || '').replace(/^\/+/, '').replace(/[\\/]+/g, '-');
@@ -327,7 +288,7 @@ export function evaluateWriteBoundary({
   }
   const guard = readEffectiveTaskGuard(gitDir);
   if (gitDir) {
-    const binding = readJsonObject(path.join(gitDir, 'paseo-change-binding.json'));
+    const binding = readChangeStateField(gitDir, 'binding');
     const normRel = normalizeRelPath(rel);
     const isSpecOrHandoff = !normRel || normRel === 'openspec' || normRel.startsWith('openspec/') || normRel === 'handoff-progress.md';
     // SDD contract-before-code lock: size="spec" changes lock non-openspec/ edits until bind-change completes.
@@ -342,7 +303,7 @@ export function evaluateWriteBoundary({
     if (!guard && binding?.mode === 'openspec' && binding?.strictTdd === true && !isSpecOrHandoff) {
       return {
         reasonCode: 'orchestrator_direct_code_edit',
-        reason: `${prefix} Orchestrator cannot directly edit non-spec path (${normRel}) on strict-tdd Tier 2-Spec feature worktree (${binding.change || 'openspec'}). Dispatch a slice via slice_dispatch (\`ceshi\` for tests, \`gongbu\`/\`gaogong\`/\`jiangzuo\` for implementation).`,
+        reason: `${prefix} Orchestrator cannot directly edit non-spec path (${normRel}) on strict-tdd Tier 2-Spec feature worktree (${binding.change || 'openspec'}). Dispatch a leased worker via \`wave_dispatch\` (\`ceshi\` for tests, \`gongbu\`/\`gaogong\`/\`jiangzuo\` for implementation).`,
       };
     }
   }

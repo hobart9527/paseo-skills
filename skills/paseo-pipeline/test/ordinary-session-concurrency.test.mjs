@@ -21,7 +21,7 @@ before(() => {
   fs.mkdirSync(path.join(outDir, 'server'));
   fs.copyFileSync(path.join(PLUGIN, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['index.server', ...['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog', 'tools'].map(n => `server/${n}`)]) {
+  for (const name of ['index.server', ...['config', 'state', 'guards', 'scheduler', 'watchdog', 'tools'].map(n => `server/${n}`)]) {
     const source = fs.readFileSync(path.join(PLUGIN, `${name}.ts`), 'utf8');
     const built = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } });
     fs.writeFileSync(path.join(outDir, `${name}.js`), built.outputText);
@@ -218,7 +218,7 @@ test('SCEN-HH-11 legacy top-level generated writer role stays ordinary on reopen
   const stored = f.state().agents[legacy.id];
   assert.equal(stored.role, 'gongbu');
   assert.equal(stored.access, 'writer');
-  assert.equal(stored.sliceKey, null);
+  assert.equal(stored.sliceKey, undefined);
   assert.equal(stored.parentAgentId, null);
 
   const peer = f.make('legacy-role-ordinary-peer', f.worktree, { provider: 'codex', model: 'gpt-5' });

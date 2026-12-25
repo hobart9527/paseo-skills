@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | **L1 规范契约层 (WHAT / SDD)** | `github/spec-kit`、`Fission-AI/OpenSpec` | 先写可验证黑盒契约（`WHEN/THEN` + `SCEN-*`）、能力增量复用（`MODIFIED`/`REMOVED`）、变更归档演进 | 拒绝多文档官僚模板（4-artifact `spec-driven`）与小修复强套重流程 | 单一 schema `paseo-tier2` + `Tier 2-Lite`/`Spec` 阶梯 + `baseline-facts.md` + `amend-change`（`<=2`） |
 | **L2 内循环工程纪律与确定性流转 (HOW)** | `obra/superpowers`、Stripe Minions、Princeton `mini-SWE-agent`、`BMAD-METHOD` | 两阶段审查（Spec 合规 + 代码质量）；确定性节点与 Agent 节点交替（Blueprints）；极简 ACI 与 Harbor 实测 2x–5x Token 成本杠杆 | 拒绝 `BMAD-METHOD` 式过度拟人化角色会议仪式与无休止提示词长卷 | `<500ms` 确定性 `contract-check` / `risk-scan` / `tier2-verify`；`<=3` 文件走 `fast_path_inline`；1+1 温热异构审查；输出折叠压缩 |
-| **L3 多 Agent 编队调度与状态控制面 (WHO / WHERE)** | `gastownhall/gastown` + `beads`、`openai/symphony`、`ComposioHQ/agent-orchestrator`、`Claude Code Agent Teams` | Git-backed 结构化状态与依赖就绪查询（Hash ID、Memory Decay）；Proof-of-Work 交付证据包与控制面看板；只读并行与受控写入隔离 | 拒绝跨工作树无约束并发改写、拒绝重型常驻数据库依赖（优先 Git/JSONL 文件原语） | `plugin/server/scheduler.ts`（quota×异构路由 + DAG 背压队列）、同树文件租约、`proof-of-work`、`slice_dispatch` 仅作互斥环境回退 |
+| **L3 多 Agent 编队调度与状态控制面 (WHO / WHERE)** | `gastownhall/gastown` + `beads`、`openai/symphony`、`ComposioHQ/agent-orchestrator`、`Claude Code Agent Teams` | Git-backed 结构化状态与依赖就绪查询（Hash ID、Memory Decay）；Proof-of-Work 交付证据包与控制面看板；只读并行与受控写入隔离 | 拒绝跨工作树无约束并发改写、拒绝重型常驻数据库依赖（优先 Git/JSONL 文件原语） | `plugin/server/scheduler.ts`（quota×异构路由 + DAG 背压队列）、同树文件租约、`proof-of-work`、统一 `<gitDir>/paseo-change-state.json` 与 `.git/paseo-repo-map.md`（旧 `slice_dispatch`/`MergeTrain` 已在 W2-A2 裁撤） |
 | **L4 运行时与顶层方法论** | `OpenHands`、OpenAI「Harness Engineering」、Martin Fowler「Guides & Sensors」 | 不可变 Event Stream + Context Condenser + Loop Watchdog；前馈 Guides + 反馈 Sensors；后台熵增清理（Entropy GC） | 拒绝靠堆砌 Deny Hook 替代环境自愈与前馈引导；拒绝元工程无限膨胀 | `paseo-reviews.jsonl` + `harness-metrics.jsonl`、PGID RSS/Timeout watchdog、reviewer stall 自愈、`tool-output-hook` 折叠与步数刹车、One-In-One-Out 剪枝 |
 
 ## 2. 8 维北极星指标体系（D1–D8）
@@ -25,7 +25,7 @@
 | **D4 状态持久性与环境隔离** (Durability & Isolation) | `watchdog` 恢复/告警数、`merge_train` 次数与成功率 | `harness-metrics.jsonl`（已采集） | `watchdog` 低噪自愈；`merge_train` 零脏合并 | 频繁 `orphan_slice` / `stall` 人工介入；跨树逃逸 |
 | **D5 上下文经济学与 ACI 信噪比** (Token & Context) | `step_budget_exceeded`、`tool_guard` deny/rewrite、`totalCostUsd`/`avgCostPerBranchUsd`、`peakContextPct`/`p90ContextPct`（40% 甜点区）、`avgTurnDurationMs` | `harness-metrics.jsonl`（已采集：含 `AgentUsage` 按 `(branch, agentId)` 去重聚合；无样本时诚实 `null`/`UNVERIFIED`） | 步数超限趋零；低误杀 deny 率；P90 上下文 `<=40%`；Token 成本单调下降 | 高 override/误杀率（`>20%`）；无节制大输出灌入上下文 |
 | **D6 人类终审杠杆与 Proof-of-Work** (Human Leverage) | `proof-of-work` 生成覆盖率、单 Change 人类审阅耗时、单次终审直通率 | `pipeline-run.mjs proof-of-work` 实时汇编；审阅耗时埋点 **`[PLANNED — Wave 1]`** | `<60s` 可读完证据包；1 Intent 仅 1 次最终交付确认 | 中途反复打断用户确认或凭裸 diff 盲审 |
-| **D7 熵增治理与控制面瘦身** (Entropy GC) | `skills/paseo-pipeline/` 生产 LOC（`.mjs/.js/.ts/.sh`，排除 `test/`、`dist/`、`node_modules/`）；orphan workspace 数 | `scorecard` 实时静态扫描（已采集）；自动 Entropy GC **`[PLANNED — Wave 2]`** | 收敛至 `<=7,000` LOC；归档零孤儿 workspace | 连续两个迭代 LOC 净增且未删旧轨；孤儿 workspace 堆积 |
+| **D7 熵增治理与控制面瘦身** (Entropy GC) | `skills/paseo-pipeline/` 生产 LOC（`.mjs/.js/.ts/.sh`，排除 `test/`、`dist/`、`node_modules/`）；orphan workspace 数 | `scorecard` 实时静态扫描 + `pipeline-run.mjs entropy-gc`（W2-A2 已落地；当前 **~12,999 LOC**，较 W2-A1 基线 `14,699` 净减 **~1,700 LOC**） | 收敛至 `<=7,000` LOC；归档零孤儿 workspace | 连续两个迭代 LOC 净增且未删旧轨；孤儿 workspace 堆积 |
 | **D8 离线基准与回归回放** (Golden Eval Replay) | 固定历史缺陷集回放通过率、审查召回率/误报率、路由准确率 | **`[PLANNED — Wave 3]`**（当前状态：`UNVERIFIED`） | 关键回归用例 `100%` 通过、零静默退化 | 调整策略/Prompt 无基准对比即上线 |
 
 ## 3. 必须长期恪守的 8 条核心架构设计原则与护城河不变量
@@ -42,7 +42,7 @@
 ## 4. Burn-in 驱动的后续完善路线图与坚决不做的边界
 
 - **Wave 1 — 观测闭环与 Burn-in 基线（进行中）：** 已落地两阶段分离审查契约、`<500ms` 前馈机械 Linter 以及 D5 真实 `AgentUsage` 上下文/Token/成本埋点（`watchdog.ts` → `scorecard` / `proof-of-work`）；仍待补齐终审耗时/直通率埋点（D6 `[PLANNED]`），持续积累干净遥测并校准 `scheduler.ts` 路由阈值。
-- **Wave 2 — 熵增治理与持续瘦身：** 落实 One-In-One-Out 重构与死代码清理，向 `<=7,000` LOC 收敛；常态化清理孤儿 worktree / workspace 与过期锁文件（Entropy GC）；依据 30 天遥测裁撤低采纳率/高误杀率规则。
+- **Wave 2 — 熵增治理与持续瘦身（W2-A2 进行中）：** 已裁撤零使用的 `slice_dispatch`/`slice_land`/`MergeTrain` 旧轨，收敛 `<gitDir>/paseo-change-state.json`（含旧文件透明回退）与 `.git/paseo-repo-map.md`，落地 `pipeline-run.mjs entropy-gc`（默认 dry-run，`--apply` 仅清理干净已合并 linked worktree 与过期 detached 审查快照），紧凑化 `pipeline-control-state.json`（6h/24h TTL + 消费后清空 `findingsReportSummary`），将 D7 生产 LOC 从 `14,699` 降至 `<= 13,000`；继续向 `<=7,000` LOC 收敛。
 - **Wave 3 — 离线基准回放（D8）：** 从真实生产事故沉淀脱敏 Golden Eval 集，在调整 `policy.json`、审查策略或路由器前做离线回归回放与误报/漏报对比。
 - **坚决不做的边界：**
   - 不重建重型静态 DAG `Tier 3` 编排器或恢复多套 schema；

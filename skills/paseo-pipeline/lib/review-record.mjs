@@ -126,19 +126,7 @@ function countActiveBlocked(entries, mode, branch) {
   return activeBlockedState(entries, mode, branch).count;
 }
 
-export function activeBlockedShas({ cwd = process.cwd(), mode = 'tier2', branch = null, gitDirs = null } = {}) {
-  const root = path.resolve(cwd);
-  const dirs = gitDirs || [commonGitDir(root), gitDirOf(root)];
-  const activeBranch = branch !== null ? branch : (runGit(root, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim() || null);
-  return activeBlockedState(readReviewLedger(dirs), String(mode || 'tier2').trim().toLowerCase(), activeBranch).shas;
-}
-
-export function countActiveBlockedReviews({ cwd = process.cwd(), mode = 'tier2', branch = null, gitDirs = null } = {}) {
-  const root = path.resolve(cwd);
-  const dirs = gitDirs || [commonGitDir(root), gitDirOf(root)];
-  const activeBranch = branch !== null ? branch : (runGit(root, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim() || null);
-  return countActiveBlocked(readReviewLedger(dirs), String(mode || 'tier2').trim().toLowerCase(), activeBranch);
-}
+export const countActiveBlockedReviews = (opts = {}) => activeBlockedStateInfo(opts).count;
 
 function checkReviewTree(dir, sha, branch) {
   const status = runGit(dir, ['status', '--porcelain=v1', '--untracked-files=all']);

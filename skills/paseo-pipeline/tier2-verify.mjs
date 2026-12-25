@@ -12,6 +12,7 @@ import { scanRepo } from './lib/risk-scan.mjs';
 import { findReviewSignoff, isSignoffOnlyDescendant, findScopedMergeReviewHint, recordReview, countActiveBlockedReviews, activeBlockedStateInfo, canAllowNextReviewRound, REVIEW_BUDGET_CONVERGED_HARD_CAP, releaseReviewSnapshot, isValidHumanAcceptReason } from './lib/review-record.mjs';
 import { hydrateWorktree } from './lib/worktree-ops.mjs';
 import { emitTelemetry } from './lib/hook-core.mjs';
+import { readChangeStateField, patchChangeState } from './lib/change-state.mjs';
 import { findOpenSpecChange, validateOpenSpecChange, checkContractStructure, findStaleChanges, checkSpecClosure, readChangeBinding, checkSpecIntegrity, computeSpecHash } from './lib/openspec.mjs';
 
 const USAGE = 'Usage: tier2-verify.mjs <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none <reason>] [--allow-preexisting-baseline-fail <reason>] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]';
@@ -337,33 +338,24 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const contractDigest = computeSpecHash(changeDir, { includeTasks: activeBinding?.specHashScope === 'specs+tasks' || activeBinding?.strictTdd === true }) || '';
   const treeRes = runGit(cwd, ['rev-parse', '--verify', 'HEAD^{tree}']);
   const treeSha = treeRes.status === 0 ? treeRes.stdout.trim() : null;
-  const rFile = (workingTreeMode || !gDir)
-    ? null
-    : path.join(gDir, (verifyLayer === 'incremental' || (explicitIncrementalMode && !closureRequested)) ? 'paseo-tier2-verify-incremental.json' : 'paseo-tier2-verify.json');
+  const receiptKey = (verifyLayer === 'incremental' || (explicitIncrementalMode && !closureRequested)) ? 'verifyIncremental' : 'verify';
 
   if (prechecksOk) {
     let cachedHit = null;
-    if (!workingTreeMode && !parsed.options['no-cache'] && rFile && fs.existsSync(rFile)) {
-      try {
-        const saved = JSON.parse(fs.readFileSync(rFile, 'utf8'));
-        const tipMatches = saved && (saved.tip === tip || (Boolean(treeSha) && saved.treeSha === treeSha) || isSignoffOnlyDescendant(ctx.root, saved.tip, tip, currentChangeName));
-        if (tipMatches && saved.contractDigest === contractDigest && JSON.stringify(saved.commands) === JSON.stringify(ordered) && saved.allVerifyPassed === true && (!closureRequested || (saved.closureRequested === true && saved.closureOk === true)) && (!saved.baselineWaived || Boolean(allowBaselineFailReason)) && saved.verifyResults?.length === ordered.length) cachedHit = saved;
-      } catch {}
+    if (!workingTreeMode && !parsed.options['no-cache'] && gDir) {
+      const saved = readChangeStateField(gDir, receiptKey);
+      const tipMatches = saved && (saved.tip === tip || (Boolean(treeSha) && saved.treeSha === treeSha) || isSignoffOnlyDescendant(ctx.root, saved.tip, tip, currentChangeName));
+      if (tipMatches && saved.contractDigest === contractDigest && JSON.stringify(saved.commands) === JSON.stringify(ordered) && saved.allVerifyPassed === true && (!closureRequested || (saved.closureRequested === true && saved.closureOk === true)) && (!saved.baselineWaived || Boolean(allowBaselineFailReason)) && saved.verifyResults?.length === ordered.length) cachedHit = saved;
     }
     // An outer-gate full PASS receipt on the same treeSha also satisfies incremental verification without re-running.
     if (!cachedHit && verifyLayer === 'incremental' && !workingTreeMode && !parsed.options['no-cache'] && gDir) {
-      const fullFile = path.join(gDir, 'paseo-tier2-verify.json');
-      if (fs.existsSync(fullFile)) {
-        try {
-          const savedFull = JSON.parse(fs.readFileSync(fullFile, 'utf8'));
-          const tipMatches = savedFull && (savedFull.tip === tip || (Boolean(treeSha) && savedFull.treeSha === treeSha) || isSignoffOnlyDescendant(ctx.root, savedFull.tip, tip, currentChangeName));
-          if (tipMatches && savedFull.contractDigest === contractDigest && savedFull.allVerifyPassed === true && (!savedFull.baselineWaived || Boolean(allowBaselineFailReason)) && ordered.every((c) => Array.isArray(savedFull.commands) && savedFull.commands.includes(c))) {
-            cachedHit = {
-              ...savedFull,
-              verifyResults: ordered.map((c) => savedFull.verifyResults.find((r) => r.command === c)).filter(Boolean),
-            };
-          }
-        } catch {}
+      const savedFull = readChangeStateField(gDir, 'verify');
+      const tipMatches = savedFull && (savedFull.tip === tip || (Boolean(treeSha) && savedFull.treeSha === treeSha) || isSignoffOnlyDescendant(ctx.root, savedFull.tip, tip, currentChangeName));
+      if (tipMatches && savedFull.contractDigest === contractDigest && savedFull.allVerifyPassed === true && (!savedFull.baselineWaived || Boolean(allowBaselineFailReason)) && ordered.every((c) => Array.isArray(savedFull.commands) && savedFull.commands.includes(c))) {
+        cachedHit = {
+          ...savedFull,
+          verifyResults: ordered.map((c) => savedFull.verifyResults.find((r) => r.command === c)).filter(Boolean),
+        };
       }
     }
     if (cachedHit && cachedHit.verifyResults?.length === ordered.length) {
@@ -404,8 +396,8 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         if (!effectiveOk) { allVerifyPassed = false; if (!parsed.options['no-fail-fast']) break; }
       }
       const anyBaselineWaived = verifyResults.some((r) => r.baselineWaived);
-      if (allVerifyPassed && closureOk && rFile && !workingTreeMode && filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText === '') {
-        try { fs.writeFileSync(rFile, JSON.stringify({ tip, ...(treeSha ? { treeSha } : {}), contractDigest, commands: ordered, allVerifyPassed: true, closureOk, closureRequested: Boolean(closureRequested), ...(anyBaselineWaived ? { baselineWaived: true, baselineFailReason: allowBaselineFailReason.slice(0, 240) } : {}), verifyResults, at: Date.now() })); } catch {}
+      if (allVerifyPassed && closureOk && gDir && !workingTreeMode && filterDirtyPorcelain(runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all']).stdout).dirtyText === '') {
+        try { patchChangeState(gDir, { [receiptKey]: { tip, ...(treeSha ? { treeSha } : {}), contractDigest, commands: ordered, allVerifyPassed: true, closureOk, closureRequested: Boolean(closureRequested), ...(anyBaselineWaived ? { baselineWaived: true, baselineFailReason: allowBaselineFailReason.slice(0, 240) } : {}), verifyResults, at: Date.now() } }); } catch {}
       }
     }
   }

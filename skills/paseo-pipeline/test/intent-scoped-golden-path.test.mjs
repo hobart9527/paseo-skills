@@ -48,7 +48,7 @@ function loadPluginModules(t, tmp) {
   fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog', 'tools']) {
+  for (const name of ['config', 'state', 'guards', 'scheduler', 'watchdog', 'tools']) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -79,7 +79,6 @@ function loadPluginModules(t, tmp) {
   return {
     config: req(path.join(outDir, 'server', 'config.js')),
     state: req(path.join(outDir, 'server', 'state.js')),
-    mergeTrain: req(path.join(outDir, 'server', 'merge-train.js')),
     tools: req(path.join(outDir, 'server', 'tools.js')),
     watchdog: req(path.join(outDir, 'server', 'watchdog.js')),
     indexServer: req(path.join(outDir, 'index.server.js')),
@@ -139,7 +138,7 @@ test('SCEN-ISGP-01: slice_review enforces tasks.md closure and HEAD tier2-verify
     agents: { ref: () => ({ send: async () => {} }) },
   };
   const caller = { id: 'orch-1', cwd: wt, provider: 'claude/flash', background: false, metadata: {} };
-  const reviewTool = tools.createPipelineTools(store, new mergeTrain.MergeTrain(store, { send: async () => {} })).find((x) => x.name === 'slice_review');
+  const reviewTool = tools.createPipelineTools(store).find((x) => x.name === 'slice_review');
   const call = (input) => reviewTool.execute(reviewTool.input.parse(input), { agent: caller, paseo, signal: new AbortController().signal });
 
   // 1. Final review rejected when tasks.md still has unchecked T-01
@@ -225,7 +224,7 @@ test('SCEN-RTY-02 SCEN-RTY-03: retry wake after restart; deliver full findings o
   assert.match(sends[1].msg, /wave_status.*consumeReviewAgentId.*rev-wake/);
   assert.doesNotMatch(sends[1].msg, /Wrong attachment|HUMAN_ACCEPT|repair --repo/);
   assert.equal(fs.readFileSync(path.join(repo, '.git/paseo-reviews.jsonl'), 'utf8').split('rev-wake').length, 2);
-  const tool = tools.createPipelineTools(store, new mergeTrain.MergeTrain(store, {})).find(x => x.name === 'wave_status');
+  const tool = tools.createPipelineTools(store).find(x => x.name === 'wave_status');
   const claim = async (id = 'owner', reviewer = 'rev-wake') => (await tool.execute(tool.input.parse({ consumeReviewAgentId: reviewer }), { agent: { id, cwd: repo } })).structuredContent;
   assert.equal((await claim('other')).ok, false);
   const pending = store.getReview(key);
@@ -333,7 +332,7 @@ test('SCEN-ISGP-02: incremental PASS writes watermark for subsequent reviews but
     agents: { ref: () => ({ send: async () => {} }) },
   };
   const caller = { id: 'orch-2', cwd: wt, provider: 'claude/flash', background: false, metadata: {} };
-  const reviewTool = tools.createPipelineTools(store, new mergeTrain.MergeTrain(store, { send: async () => {} })).find((x) => x.name === 'slice_review');
+  const reviewTool = tools.createPipelineTools(store).find((x) => x.name === 'slice_review');
   const res = await reviewTool.execute(reviewTool.input.parse({ base: 'main' }), { agent: caller, paseo, signal: new AbortController().signal });
   assert.equal(Boolean(res.isError), false, res.text);
   assert.equal(res.structuredContent.sinceSha, p1);
@@ -669,8 +668,8 @@ test('SCEN-ISGP-07: slice_review rejects incremental-only on R1, accepts increme
   const { tmp, repo, wt } = makeBoundRepo(t, 'r2-inc-gate');
   const { state, mergeTrain, tools } = loadPluginModules(t, tmp);
   const store = new state.ControlStateStore(tmp);
-  const mt = new mergeTrain.MergeTrain(store);
-  const sliceReview = tools.createPipelineTools(store, mt).find((x) => x.name === 'slice_review');
+  const mt = null;
+  const sliceReview = tools.createPipelineTools(store).find((x) => x.name === 'slice_review');
   const gDir = gitDirOf(wt);
   const r1Sha = git(wt, 'rev-parse', 'HEAD');
   const r1Tree = git(wt, 'rev-parse', 'HEAD^{tree}');

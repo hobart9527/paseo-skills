@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runGit, gitDirOf, commonGitDir, defaultBranchOf, listWorktreesMaybe, diffNamesZ } from '../lib/git.mjs';
-import { readJsonObject } from '../lib/hook-core.mjs';
+import { readChangeStateField } from '../lib/change-state.mjs';
 import { isDocPath, isTestPath } from '../lib/paths.mjs';
 import { scanRepo } from '../lib/risk-scan.mjs';
 import { isNonBehavioralReviewDescendant, cleanDriftMergeCarry } from '../lib/review-record.mjs';
@@ -90,9 +90,9 @@ function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, 
   if (!gDir) return 0;
   const wt = mergeBranch ? listWorktreesMaybe(cwd).find((w) => !w.prunable && w.branch === mergeBranch) : null;
   const branchGitDir = (wt?.path ? gitDirOf(wt.path) : null) || gDir;
-  const binding = readJsonObject(path.join(branchGitDir, 'paseo-change-binding.json'));
-  const riskState = readJsonObject(path.join(branchGitDir, 'paseo-risk-state.json'));
-  const receipt = readJsonObject(path.join(branchGitDir, 'paseo-tier2-verify.json'));
+  const binding = readChangeStateField(branchGitDir, 'binding');
+  const riskState = readChangeStateField(branchGitDir, 'risk');
+  const receipt = readChangeStateField(branchGitDir, 'verify');
 
   const changedFiles = diffNamesZ(cwd, [`${baseSha}...${targetSha}`]);
   const srcCount = changedFiles.filter((f) => f && !f.startsWith('openspec/') && !isDocPath(f) && !isTestPath(f)).length;
@@ -123,7 +123,7 @@ function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, 
   const receiptUsable = Boolean(receipt && receipt.allVerifyPassed === true && receipt.closureOk !== false && (binding?.mode !== 'openspec' || receipt.closureRequested === true));
   const verifyOk = Boolean(receiptUsable && matchesShaOrArchive(cwd, receipt.tip, candidateShas));
   // For pre-push after a verified tier2-ship archive commit, also accept matching receipt inside primary/branch gitDir
-  const altReceipt = branchGitDir !== gDir ? readJsonObject(path.join(gDir, 'paseo-tier2-verify.json')) : null;
+  const altReceipt = branchGitDir !== gDir ? readChangeStateField(gDir, 'verify') : null;
   const altBinding = binding?.mode === 'openspec' ? true : false;
   const altUsable = Boolean(altReceipt && altReceipt.allVerifyPassed === true && altReceipt.closureOk !== false && (!altBinding || altReceipt.closureRequested === true));
   const verifyOkFinal = verifyOk || Boolean(altUsable && matchesShaOrArchive(cwd, altReceipt.tip, candidateShas));

@@ -52,7 +52,6 @@ export interface AdmissionIntent {
   isOrchestrator: boolean;
   managed?: boolean;
   role?: string | null;
-  sliceKey?: string | null;
   parentAgentId?: string | null;
   title?: string | null;
   via?: string | null;
@@ -155,20 +154,16 @@ export function managedFromControlMeta(
   if (!meta) return titleManaged;
   if (typeof meta.managed === "boolean") return meta.managed || titleManaged;
   // Legacy records carry a plugin-inferred role with no assignment provenance; role alone is ordinary.
-  const sliceKey = nonEmptyString(meta.sliceKey);
-  const via = nonEmptyString(meta.via);
-  const parent = nonEmptyString(meta.parentAgentId);
-  return Boolean(sliceKey || via || parent || titleManaged);
+  return Boolean(nonEmptyString(meta.via) || nonEmptyString(meta.parentAgentId) || titleManaged);
 }
 
 // Explicit provenance wins; legacy records without it fall back to assignment signals.
 export function isManagedProvenance(
-  rec: Pick<AdmissionIntent, "managed" | "role" | "sliceKey" | "parentAgentId" | "title" | "via">,
+  rec: Pick<AdmissionIntent, "managed" | "role" | "parentAgentId" | "title" | "via">,
 ): boolean {
   if (typeof rec.managed === "boolean") return rec.managed;
-  const sliceKey = nonEmptyString(rec.sliceKey);
   const titleManaged = Boolean(rec.title && PIPELINE_TITLE_ROLE_RE.test(rec.title));
-  return Boolean(sliceKey || nonEmptyString(rec.parentAgentId) || nonEmptyString(rec.via) || titleManaged);
+  return Boolean(nonEmptyString(rec.parentAgentId) || nonEmptyString(rec.via) || titleManaged);
 }
 
 function isManagedTargetWorktree(wt: WorktreeInspection | null, guard: unknown): boolean {
@@ -189,9 +184,17 @@ export function classifyCreateIntent(
   const profiles = loadProfiles(home);
   const matchedProf = pair ? profiles.find((p) => profilePair(p) === pair) : null;
 
-  const metaRole = cleanRole(metaControl?.role);
+  const reqLabels = (request.config as { labels?: Readonly<Record<string, string>> }).labels
+    ?? (request as { labels?: Readonly<Record<string, string>> }).labels;
+  const metaRole = cleanRole(metaControl?.role) || cleanRole(reqLabels?.["pipeline.role"]);
   const title = typeof cfg.title === "string" ? cfg.title.trim() : "";
-  const role = metaRole || roleFromPipelineTitle(title) || roleForProfile(matchedProf) || null;
+  const titleRole = roleFromPipelineTitle(title);
+  const modeId = String(cfg.modeId ?? "").trim().toLowerCase();
+  const profileRole = roleForProfile(matchedProf);
+  const allowProfileRole = profileRole === "chanpin"
+    ? STRICT_READ_ONLY_MODES.has(modeId) || READ_ONLY_TITLE_RE.test(title)
+    : Boolean(profileRole);
+  const role = metaRole || titleRole || (allowProfileRole ? profileRole : null) || null;
   const managed = managedFromControlMeta(metaControl, title);
   const resolvedPair = resolveProviderPair(cfg.provider, cfg.model, role, home);
   const { access, isOrchestrator } = recoverSessionIntent({
@@ -199,10 +202,9 @@ export function classifyCreateIntent(
     role,
     isOrchestrator: metaControl?.isOrchestrator === true,
     modeId: cfg.modeId,
+    labels: reqLabels,
   });
 
-  const reqLabels = (request.config as { labels?: Readonly<Record<string, string>> }).labels
-    ?? (request as { labels?: Readonly<Record<string, string>> }).labels;
   const writeScope = extractLeaseScope(metaControl, reqLabels);
   return { role, access, isOrchestrator, managed: managed || writeScope.length > 0, providerPair: resolvedPair, writeScope };
 }
@@ -274,7 +276,7 @@ export function checkAdmission(
           emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
           throw new PolicyError(
             "worktree_concurrency_conflict",
-            `[pipeline-control] Writer agent ${desc(conflicting)} is already running in ${wt.wtRoot}. Use \`wave_dispatch\` (disjoint writeScope file leases; writers must not commit), wait for completion, or isolate via \`slice_dispatch\`.`,
+            `[pipeline-control] Writer agent ${desc(conflicting)} is already running in ${wt.wtRoot}. Use \`wave_dispatch\` (disjoint writeScope file leases; writers must not commit) or wait for completion.`,
           );
         }
       } else if (options.warnOnOrdinaryOverlap) {
@@ -499,7 +501,7 @@ export function evaluateAgentOpenBefore(
     if (!toAttach.length) return undefined;
 
     const toolReminder = [
-      "[pipeline-control] ADR-0019/0021 Golden Path 1-hop tools are mounted on this session: `change_start`, `wave_dispatch`, `wave_extend_lease`, `slice_review`, `wave_status` (plus fallback `slice_dispatch`/`slice_land`).",
+      "[pipeline-control] ADR-0019/0021 Golden Path 1-hop tools are mounted on this session: `change_start`, `wave_dispatch`, `wave_extend_lease`, `slice_review`, `wave_status`.",
       "Routing (ADR-0021): `<=3` file mechanical fixes use `fast_path_inline`; `>=4` files or cross-module work defaults to `wave_dispatch` (single task or batch `tasks: [...]` with `dependsOn` and automatic backpressure queuing), and parallel read-only recon uses `wave_dispatch` with `role: \"chanpin\"` (also allowed on `main`/`master`). Use `wave_extend_lease` to atomically widen an active child lease.",
       "If tools are deferred behind ToolSearch (e.g. Claude), load and use these tools instead of hand-rolling `git worktree add`, manual reviewer `create_agent`, or polling `get_agent_status`.",
       "After slice_review succeeds, end your turn when no independent work remains. This is automatic handoff, not a user stop. No sleep or polling. On wake, use wave_status with consumeReviewAgentId once; only act on a current result, never on a notification or old SHA.",

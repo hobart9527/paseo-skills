@@ -396,7 +396,7 @@ export async function dispatchReadOnlyWorker(opts: {
   store.upsertAgent({
     agentId: created.id, parentAgentId, workspaceId: created.workspaceId ?? ws.id ?? null, cwd: wt.wtRoot,
     repoRoot: wt.primaryRoot, wtRoot: wt.wtRoot, branch, role: "chanpin", access: "reader", isOrchestrator: false,
-    managed: true, providerPair: pair, title: `[Recon] chanpin ${item.slug}`.slice(0, 60), sliceKey: null,
+    managed: true, providerPair: pair, title: `[Recon] chanpin ${item.slug}`.slice(0, 60),
     writeScope: [], readerBatchId: batchId, readerSlug: item.slug,
     startedAt: now, lastActivityAt: now, inTurn: true, stallHandled: false,
   });

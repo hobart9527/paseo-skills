@@ -14,6 +14,7 @@ import {
   runGit,
 } from './git.mjs';
 import { readJsonObject } from './hook-core.mjs';
+import { CHANGE_STATE_FILE, readIncrementalVerifyReceipt, readVerifyReceipt } from './change-state.mjs';
 import {
   findOpenSpecChange,
   parseTier2Tasks,
@@ -41,9 +42,8 @@ function walkMarkdown(dir) {
   return out.sort();
 }
 
-function readReceiptStatus(filePath, headSha, treeSha) {
-  const rec = readJsonObject(filePath);
-  if (!rec) return { status: 'MISSING', file: filePath, receipt: null };
+function readReceiptStatus(rec, fileLabel, headSha, treeSha) {
+  if (!rec) return { status: 'MISSING', file: fileLabel, receipt: null };
   const matches = rec.tip === headSha || (Boolean(treeSha) && rec.treeSha === treeSha);
   const durationMs = typeof rec.durationMs === 'number'
     ? rec.durationMs
@@ -52,7 +52,7 @@ function readReceiptStatus(filePath, headSha, treeSha) {
       : null;
   return {
     status: matches ? 'MATCH' : 'STALE',
-    file: filePath,
+    file: fileLabel,
     tip: rec.tip || null,
     treeSha: rec.treeSha || null,
     allVerifyPassed: Boolean(rec.allVerifyPassed),
@@ -230,9 +230,10 @@ export function buildProofOfWork({ base = null, cwd = process.cwd(), telemetryFi
   }
   const scenarios = collectScenarioMap(root, changeDir, changedTestFiles);
 
-  const mainReceipt = readReceiptStatus(path.join(gitDir, 'paseo-tier2-verify.json'), headSha, treeSha);
-  const incPath = path.join(gitDir, 'paseo-tier2-verify-incremental.json');
-  const incReceipt = fs.existsSync(incPath) ? readReceiptStatus(incPath, headSha, treeSha) : null;
+  const stateFile = path.join(gitDir, CHANGE_STATE_FILE);
+  const mainReceipt = readReceiptStatus(readVerifyReceipt(gitDir), stateFile, headSha, treeSha);
+  const incObj = readIncrementalVerifyReceipt(gitDir);
+  const incReceipt = incObj ? readReceiptStatus(incObj, stateFile, headSha, treeSha) : null;
 
   const risk = scanRepo({ cwd: root, base: baseSha, head: clean ? headSha : null, workingTree: !clean, binding });
   const ledger = readReviewLedger([commonDir, gitDir]).filter((e) => (e.branch || 'detached') === branch);
@@ -260,7 +261,7 @@ export function buildProofOfWork({ base = null, cwd = process.cwd(), telemetryFi
 
   const warnings = [];
   if (!clean) warnings.push({ code: 'DIRTY_WORKTREE', severity: 'blocking', message: `Working tree has ${dirtyFiles.length} uncommitted file(s).` });
-  if (mainReceipt.status === 'MISSING') warnings.push({ code: 'VERIFY_MISSING', severity: 'blocking', message: 'No .git/paseo-tier2-verify.json receipt found.' });
+  if (mainReceipt.status === 'MISSING') warnings.push({ code: 'VERIFY_MISSING', severity: 'blocking', message: `No ${CHANGE_STATE_FILE} verify receipt found.` });
   else if (mainReceipt.status === 'STALE') warnings.push({ code: 'VERIFY_STALE', severity: 'blocking', message: `Verify receipt targets ${String(mainReceipt.tip || '').slice(0, 7)}, not HEAD ${headSha.slice(0, 7)}.` });
   else if (!mainReceipt.allVerifyPassed) warnings.push({ code: 'VERIFY_FAILED', severity: 'blocking', message: 'HEAD verify receipt did not pass all verification commands.' });
   else if (mainReceipt.closureRequested !== true || mainReceipt.closureOk !== true) {

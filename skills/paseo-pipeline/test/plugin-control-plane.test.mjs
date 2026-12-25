@@ -35,7 +35,7 @@ before(() => {
   fs.mkdirSync(path.join(outDir, 'server'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['index.server', ...['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog', 'tools'].map(n => `server/${n}`)]) {
+  for (const name of ['index.server', ...['config', 'state', 'guards', 'scheduler', 'watchdog', 'tools'].map(n => `server/${n}`)]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -46,7 +46,6 @@ before(() => {
   cfgMod = load(path.join(outDir, 'server', 'config.js'));
   stateMod = load(path.join(outDir, 'server', 'state.js'));
   guardsMod = load(path.join(outDir, 'server', 'guards.js'));
-  mergeTrainMod = load(path.join(outDir, 'server', 'merge-train.js'));
   watchdogMod = load(path.join(outDir, 'server', 'watchdog.js'));
 });
 
@@ -206,45 +205,6 @@ test('watchdog uses real timeline activity and keeps lock on failed stop', async
   assert.match(fs.readFileSync(stops, 'utf8'), /stop review-test/);
   assert.equal(state().agents['review-test'].inTurn, true);
   assert.equal(fs.existsSync(path.join(home, 'health.json')), false);
-});
-
-test('registered dispatch and land tools run real CLI, refuse overrides and default branch', async t => {
-  const { open, ctx, repo, worktrees, hooks } = runtime(t);
-  const agent = { id: 'caller', cwd: worktrees.feature };
-  const { tools } = await open(agent);
-  const dispatch = tools.find(tool => tool.name === 'slice_dispatch');
-  const land = tools.find(tool => tool.name === 'slice_land');
-  const call = (tool, input) => tool.execute(tool.input.parse(input), { ...ctx, agent, signal: new AbortController().signal });
-  const input = { slug: 'real', goal: 'update a', scope: ['src/a.ts'], contractNone: 'mechanical update', autoLand: false };
-  assert.equal(land.input.safeParse({ branch: 'slice/real', skipScopeAudit: true }).success, false);
-  assert.equal(dispatch.input.safeParse({ ...input, cleanup: true }).success, false);
-  let worker;
-  ctx.paseo.workspaces = { open: async directory => ({ id: 'ws', directory, agents: {
-    create: async req => (worker = { ...req, cwd: directory, id: 'worker' }),
-  } }) };
-  ctx.paseo.agents.create = async () => assert.fail('unbound create can inherit parent workspace');
-  const result = await call(dispatch, input);
-  assert.equal(result.structuredContent.ok, true, result.text);
-  assert.equal(result.structuredContent.autoLand, false);
-  assert.equal(worker.cwd, result.structuredContent.worktree);
-  assert.match(worker.prompt, /src\/a.ts/);
-  const branch = result.structuredContent.branch;
-  const git = (...args) => execFileSync('git', args, { cwd: worker.cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
-  const main = git('rev-parse', 'main');
-  fs.appendFileSync(path.join(worker.cwd, 'src/a.ts'), '// test\n');
-  git('commit', '-qam', 'test: update a');
-  await hooks['agent.turn.after']({ agent: worker, outcome: { kind: 'completed' } });
-  const blocked = await call(land, { branch, base: 'main' });
-  assert.equal(blocked.isError, true);
-  assert.equal(git('rev-parse', 'main'), main);
-  const result2 = await call(land, { branch, verify: ['node --test'], noArchive: true });
-  assert.equal(result2.isError, false, JSON.stringify(result2.structuredContent));
-  assert.equal(result2.structuredContent.cleanup?.removedWorktree, true);
-  assert.equal(result2.structuredContent.cleanup?.deletedBranch, false);
-  const repoGit = (...args) => execFileSync('git', args, { cwd: repo, env: GIT_ENV, encoding: 'utf8' }).trim();
-  assert.equal(repoGit('rev-parse', 'feature'), repoGit('rev-parse', branch));
-  assert.equal(fs.existsSync(worker.cwd), false);
-  assert.ok(fs.existsSync(repo));
 });
 
 test('plugin agent.create.before enforces cross-provider concurrency lock, per-repo writer cap, and 1+1 review budget', (t) => {
@@ -425,397 +385,6 @@ test('plugin handleTurnAfter trips provider circuit breaker on 429/503 and notif
   assert.equal(sent[0].id, 'parent-1');
   assert.equal(sent[0].opts.activeTurnBehavior, 'queue');
   assert.match(sent[0].msg, /Provider fault on `codex\/gpt-5`/);
-});
-
-test('SCEN-SDD-08: slice_dispatch forwards contractNone and wave_status reports boundChange', async t => {
-  const { open, ctx, worktrees } = runtime(t);
-  const caller = { id: 'caller', cwd: worktrees.feature };
-  const { tools } = await open(caller);
-  const dispatch = tools.find(tool => tool.name === 'slice_dispatch');
-  const wave = tools.find(tool => tool.name === 'wave_status');
-  const call = (tool, input) => tool.execute(tool.input.parse(input), { ...ctx, agent: caller, signal: new AbortController().signal });
-
-  assert.equal(dispatch.input.safeParse({ slug: 'x', goal: 'y', scope: ['src/a.ts'], contractNone: '' }).success, false);
-  ctx.paseo.workspaces = { open: async directory => ({ id: 'ws-cn', directory, agents: {
-    create: async req => ({ ...req, cwd: directory, id: 'worker-cn' }),
-  } }) };
-
-  const dispatched = await call(dispatch, {
-    slug: 'cn', goal: 'mechanical rename', scope: ['src/a.ts'], contractNone: 'mechanical rename', cwd: worktrees.feature,
-  });
-  assert.equal(dispatched.structuredContent.ok, true, dispatched.text);
-
-  fs.mkdirSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/specs/demo'), { recursive: true });
-  fs.writeFileSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/.openspec.yaml'), 'schema: paseo-tier2\ncreated: 2026-12-20\n');
-  fs.writeFileSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/specs/demo/spec.md'), '## Purpose\n\nMinimal valid spec for binding and wave_status reporting.\n\n## ADDED Requirements\n\n### Requirement: Binding\nThe system SHALL report boundChange.\n\n#### Scenario: SCEN-SDD-08 reports bound change\n- **WHEN** wave_status runs\n- **THEN** boundChange equals demo-sdd\n');
-  fs.writeFileSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/baseline-facts.md'), '## Verified Code Facts\n- `src/a.ts:1` exports a before change\n');
-  fs.writeFileSync(path.join(worktrees.feature, 'openspec/changes/demo-sdd/tasks.md'), '# Tier 2 Tasks\n\n- [ ] 1.1 T-01 Demo task\n  - Depends on: none\n  - Write scope: src/a.ts\n  - Entry: src/a.ts\n  - Verify with: node --test\n  - Scenarios: SCEN-SDD-08\n');
-  const bind = spawnSync('node', [path.join(SKILL_ROOT, 'pipeline-run.mjs'), 'bind-change', 'demo-sdd', '--json'], {
-    cwd: worktrees.feature, encoding: 'utf8', env: { ...GIT_ENV, ...process.env },
-  });
-  assert.equal(bind.status, 0, bind.stderr + bind.stdout);
-
-  const status = await call(wave, { cwd: worktrees.feature });
-  assert.equal(status.structuredContent.boundChange.mode, 'openspec');
-  assert.equal(status.structuredContent.boundChange.change, 'demo-sdd');
-  assert.equal(status.structuredContent.boundChange.reason, '');
-  assert.equal(status.structuredContent.boundChange.specFrozen, true);
-  assert.deepEqual(status.structuredContent.boundChange.immutableTests, []);
-  assert.match(status.text, /boundChange=demo-sdd/);
-});
-
-test('SCEN-SDD-08: silent empty exit fails slice, cools provider 5m, and notifies parent with fallback', async (t) => {
-  const { home, repo, worktrees } = makeRepoWithWorktrees(t, ['slice/empty']);
-  const healthFile = path.join(home, 'provider-health.json');
-  const prev = {
-    PASEO_HOME: process.env.PASEO_HOME,
-    PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
-    PIPELINE_PROVIDER_HEALTH_FILE: process.env.PIPELINE_PROVIDER_HEALTH_FILE,
-    PIPELINE_TELEMETRY: process.env.PIPELINE_TELEMETRY,
-    PIPELINE_PLUGIN_BYPASS: process.env.PIPELINE_PLUGIN_BYPASS,
-  };
-  Object.assign(process.env, {
-    PASEO_HOME: home,
-    PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json'),
-    PIPELINE_PROVIDER_HEALTH_FILE: healthFile,
-    PIPELINE_TELEMETRY: 'off',
-    PIPELINE_PLUGIN_BYPASS: '0',
-  });
-  t.after(() => {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]; else process.env[k] = v;
-    }
-  });
-
-  const store = new stateMod.ControlStateStore(home);
-  const sliceKey = store.sliceKey(repo, 'slice/empty');
-  const now = Date.now();
-  store.upsertSlice({
-    key: sliceKey, slug: 'empty', repoRoot: repo, branch: 'slice/empty', baseBranch: 'main',
-    worktree: worktrees['slice/empty'], workspaceId: 'ws-e', role: 'gongbu', scopes: ['src/a.ts'], readScopes: [],
-    agentId: 'worker-e', parentAgentId: 'parent-1', status: 'running', autoLand: false, verify: [],
-    createdAt: now, updatedAt: now,
-  });
-  store.upsertAgent({
-    agentId: 'worker-e', parentAgentId: 'parent-1', workspaceId: 'ws-e', cwd: worktrees['slice/empty'],
-    repoRoot: repo, wtRoot: worktrees['slice/empty'], branch: 'slice/empty', role: 'gongbu', access: 'writer',
-    isOrchestrator: false, providerPair: 'claude/flash', title: '[Slice] gongbu empty', sliceKey,
-    startedAt: now, lastActivityAt: now, inTurn: true, stallHandled: false,
-  });
-
-  const sent = [];
-  const refIds = [];
-  const timelineCalls = [];
-  const ref = {
-    refresh: async () => ({ agent: { status: 'idle' } }),
-    send: async (msg, opts) => sent.push({ msg, opts }),
-    timeline: { refetch: async (opts) => { timelineCalls.push(opts); return { entries: [] }; } },
-  };
-  const fakePaseo = { agents: { ref: id => { refIds.push(id); return ref; } } };
-  let enqueued = 0;
-  await watchdogMod.handleTurnAfter(
-    { agent: { id: 'worker-e', parentAgentId: 'parent-1', provider: 'claude/flash', cwd: worktrees['slice/empty'], metadata: {} }, outcome: { kind: 'completed' } },
-    fakePaseo, store, { enqueue: () => { enqueued += 1; } },
-  );
-
-  assert.equal(enqueued, 0);
-  assert.deepEqual(timelineCalls, [{ direction: 'tail', limit: 20 }]);
-  const health = cfgMod.readProviderHealth(home);
-  assert.equal(health['claude/flash'].reason, 'silent_empty_exit');
-  const remaining = health['claude/flash'].cooldownUntil - Date.now();
-  assert.ok(remaining > 4 * 60_000 && remaining <= 5 * 60_000 + 2_000, `cooldown remaining ${remaining}`);
-  assert.equal(store.getSlice(sliceKey).status, 'failed');
-  assert.equal(store.getSlice(sliceKey).lastError, 'silent_empty_exit');
-  assert.ok(refIds.includes('parent-1'));
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].opts.activeTurnBehavior, 'queue');
-  assert.match(sent[0].msg, /exited silently/);
-  assert.match(sent[0].msg, /claude\/opus/);
-});
-
-test('SCEN-SDD-08: completed non-autoLand slice wakes parent with completion summary', async (t) => {
-  const { home, repo, worktrees } = makeRepoWithWorktrees(t, ['slice/done']);
-  const wt = worktrees['slice/done'];
-  fs.appendFileSync(path.join(wt, 'src/a.ts'), '// done\n');
-  execFileSync('git', ['commit', '-qam', 'feat: done'], { cwd: wt, env: GIT_ENV });
-
-  const healthFile = path.join(home, 'provider-health.json');
-  const prev = {
-    PASEO_HOME: process.env.PASEO_HOME,
-    PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
-    PIPELINE_PROVIDER_HEALTH_FILE: process.env.PIPELINE_PROVIDER_HEALTH_FILE,
-    PIPELINE_TELEMETRY: process.env.PIPELINE_TELEMETRY,
-    PIPELINE_PLUGIN_BYPASS: process.env.PIPELINE_PLUGIN_BYPASS,
-  };
-  Object.assign(process.env, {
-    PASEO_HOME: home,
-    PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json'),
-    PIPELINE_PROVIDER_HEALTH_FILE: healthFile,
-    PIPELINE_TELEMETRY: 'off',
-    PIPELINE_PLUGIN_BYPASS: '0',
-  });
-  t.after(() => {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]; else process.env[k] = v;
-    }
-  });
-
-  const store = new stateMod.ControlStateStore(home);
-  const sliceKey = store.sliceKey(repo, 'slice/done');
-  const now = Date.now();
-  store.upsertSlice({
-    key: sliceKey, slug: 'done', repoRoot: repo, branch: 'slice/done', baseBranch: 'main',
-    worktree: wt, workspaceId: 'ws-d', role: 'gongbu', scopes: ['src/a.ts'], readScopes: [],
-    agentId: 'worker-d', parentAgentId: 'parent-2', status: 'running', autoLand: false, verify: [],
-    createdAt: now, updatedAt: now,
-  });
-  store.upsertAgent({
-    agentId: 'worker-d', parentAgentId: 'parent-2', workspaceId: 'ws-d', cwd: wt,
-    repoRoot: repo, wtRoot: wt, branch: 'slice/done', role: 'gongbu', access: 'writer',
-    isOrchestrator: false, providerPair: 'claude/flash', title: '[Slice] gongbu done', sliceKey,
-    startedAt: now, lastActivityAt: now, inTurn: true, stallHandled: false,
-  });
-
-  const sent = [];
-  const ref = {
-    refresh: async () => ({ agent: { status: 'idle' } }),
-    send: async (msg, opts) => sent.push({ msg, opts }),
-    timeline: { refetch: async () => ({ entries: [] }) },
-  };
-  await watchdogMod.handleTurnAfter(
-    { agent: { id: 'worker-d', parentAgentId: 'parent-2', provider: 'claude/flash', cwd: wt, metadata: {} }, outcome: { kind: 'completed' } },
-    { agents: { ref: () => ref } },
-    store,
-    { enqueue: () => assert.fail('non-autoLand slice must not enqueue') },
-  );
-
-  assert.equal(store.getSlice(sliceKey).status, 'ready_to_land');
-  assert.equal(fs.existsSync(healthFile), false);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].opts.activeTurnBehavior, 'queue');
-  assert.match(sent[0].msg, /slice\/done/);
-  assert.match(sent[0].msg, /1 commit\(s\) ahead of `main`/);
-  assert.match(sent[0].msg, /slice_land/);
-});
-
-test('SCEN-SDD-08 regression: silent empty exit scopes to current turn and ignores prior turn history', async (t) => {
-  const { home, repo, worktrees } = makeRepoWithWorktrees(t, ['slice/empty-turn2']);
-  const healthFile = path.join(home, 'provider-health.json');
-  const prev = {
-    PASEO_HOME: process.env.PASEO_HOME,
-    PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
-    PIPELINE_PROVIDER_HEALTH_FILE: process.env.PIPELINE_PROVIDER_HEALTH_FILE,
-    PIPELINE_TELEMETRY: process.env.PIPELINE_TELEMETRY,
-    PIPELINE_PLUGIN_BYPASS: process.env.PIPELINE_PLUGIN_BYPASS,
-  };
-  Object.assign(process.env, {
-    PASEO_HOME: home,
-    PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json'),
-    PIPELINE_PROVIDER_HEALTH_FILE: healthFile,
-    PIPELINE_TELEMETRY: 'off',
-    PIPELINE_PLUGIN_BYPASS: '0',
-  });
-  t.after(() => {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]; else process.env[k] = v;
-    }
-  });
-
-  const store = new stateMod.ControlStateStore(home);
-  const sliceKey = store.sliceKey(repo, 'slice/empty-turn2');
-  const turn2Start = Date.now();
-  store.upsertSlice({
-    key: sliceKey, slug: 'empty-turn2', repoRoot: repo, branch: 'slice/empty-turn2', baseBranch: 'main',
-    worktree: worktrees['slice/empty-turn2'], workspaceId: 'ws-e2', role: 'gongbu', scopes: ['src/a.ts'], readScopes: [],
-    agentId: 'worker-e2', parentAgentId: 'parent-1', status: 'running', autoLand: false, verify: [],
-    createdAt: turn2Start - 60_000, updatedAt: turn2Start,
-  });
-  store.upsertAgent({
-    agentId: 'worker-e2', parentAgentId: 'parent-1', workspaceId: 'ws-e2', cwd: worktrees['slice/empty-turn2'],
-    repoRoot: repo, wtRoot: worktrees['slice/empty-turn2'], branch: 'slice/empty-turn2', role: 'gongbu', access: 'writer',
-    isOrchestrator: false, providerPair: 'claude/flash', title: '[Slice] gongbu empty-turn2', sliceKey,
-    startedAt: turn2Start - 60_000, lastActivityAt: turn2Start, inTurn: true, stallHandled: false,
-  });
-
-  const sent = [];
-  const ref = {
-    refresh: async () => ({ agent: { status: 'idle' } }),
-    send: async (msg, opts) => sent.push({ msg, opts }),
-    timeline: {
-      refetch: async () => ({
-        entries: [
-          { timestamp: new Date(turn2Start - 30_000).toISOString(), item: { type: 'tool_call', name: 'Read' } },
-          { timestamp: new Date(turn2Start - 20_000).toISOString(), item: { type: 'assistant_message', text: 'earlier turn output' } },
-          { timestamp: new Date(turn2Start + 100).toISOString(), item: { type: 'user_message', text: 'retry now' } },
-          { timestamp: new Date(turn2Start + 500).toISOString(), item: { type: 'assistant_message', text: '   ' } },
-        ],
-      }),
-    },
-  };
-  await watchdogMod.handleTurnAfter(
-    { agent: { id: 'worker-e2', parentAgentId: 'parent-1', provider: 'claude/flash', cwd: worktrees['slice/empty-turn2'], metadata: {} }, outcome: { kind: 'completed' } },
-    { agents: { ref: () => ref } },
-    store,
-    { enqueue: () => assert.fail('silent empty exit must not enqueue') },
-  );
-
-  assert.equal(store.getSlice(sliceKey).status, 'failed');
-  assert.equal(store.getSlice(sliceKey).lastError, 'silent_empty_exit');
-  assert.ok(fs.existsSync(healthFile));
-  assert.equal(sent.length, 1);
-  assert.match(sent[0].msg, /exited silently/);
-
-  // Current-turn tool_call carrying agentMessage (not an inbound paseo-agent-message: delivery) must count as tool activity
-  const sliceKey2 = store.sliceKey(repo, 'slice/non-empty-msg-tool');
-  store.upsertSlice({
-    key: sliceKey2, slug: 'non-empty-msg-tool', repoRoot: repo, branch: 'slice/non-empty-msg-tool', baseBranch: 'main',
-    worktree: worktrees['slice/empty-turn2'], workspaceId: 'ws-e3', role: 'gongbu', scopes: ['src/a.ts'], readScopes: [],
-    agentId: 'worker-e3', parentAgentId: 'parent-1', status: 'running', autoLand: false, verify: [],
-    createdAt: turn2Start, updatedAt: turn2Start,
-  });
-  store.upsertAgent({
-    agentId: 'worker-e3', parentAgentId: 'parent-1', workspaceId: 'ws-e3', cwd: worktrees['slice/empty-turn2'],
-    repoRoot: repo, wtRoot: worktrees['slice/empty-turn2'], branch: 'slice/non-empty-msg-tool', role: 'gongbu', access: 'writer',
-    isOrchestrator: false, providerPair: 'claude/flash', title: '[Slice] gongbu non-empty-msg-tool', sliceKey: sliceKey2,
-    startedAt: turn2Start, lastActivityAt: turn2Start, inTurn: true, stallHandled: false,
-  });
-  const sent2 = [];
-  const ref2 = {
-    refresh: async () => ({ agent: { status: 'idle' } }),
-    send: async (msg, opts) => sent2.push({ msg, opts }),
-    timeline: {
-      refetch: async () => ({
-        entries: [
-          { timestamp: new Date(turn2Start + 100).toISOString(), item: { type: 'tool_call', callId: 'call_123', name: 'send_agent_prompt', agentMessage: { event: 'sent' } } },
-          { timestamp: new Date(turn2Start + 500).toISOString(), item: { type: 'assistant_message', text: '' } },
-        ],
-      }),
-    },
-  };
-  await watchdogMod.handleTurnAfter(
-    { agent: { id: 'worker-e3', parentAgentId: 'parent-1', provider: 'claude/flash', cwd: worktrees['slice/empty-turn2'], metadata: {} }, outcome: { kind: 'completed' } },
-    { agents: { ref: () => ref2 } },
-    store,
-    { enqueue: () => assert.fail('non-autoLand slice must not enqueue') },
-  );
-  assert.equal(store.getSlice(sliceKey2).status, 'ready_to_land');
-  assert.equal(sent2.length, 1);
-  assert.match(sent2[0].msg, /completed turn/);
-});
-
-test('slice_dispatch defaults autoLand to true on linked feature worktree and honors explicit opt-out', async (t) => {
-  const { open, ctx, worktrees, state } = runtime(t);
-  const caller = { id: 'caller', cwd: worktrees.feature };
-  const { tools } = await open(caller);
-  const dispatch = tools.find(tool => tool.name === 'slice_dispatch');
-  const call = (tool, input) => tool.execute(tool.input.parse(input), { ...ctx, agent: caller, signal: new AbortController().signal });
-  let idx = 0;
-  ctx.paseo.workspaces = { open: async directory => ({ id: `ws-auto-${++idx}`, directory, agents: {
-    create: async req => ({ ...req, cwd: directory, id: `worker-auto-${idx}` }),
-  } }) };
-
-  const defRes = await call(dispatch, { slug: 'auto-def', goal: 'default autoLand', scope: ['src/a.ts'], contractNone: 'mechanical' });
-  assert.equal(defRes.isError, undefined, defRes.text);
-  assert.equal(defRes.structuredContent.autoLand, true);
-  assert.match(defRes.text, /\[auto-land enabled\]/);
-  const defKey = Object.keys(state().slices).find(k => k.endsWith('::slice/auto-def'));
-  assert.equal(state().slices[defKey].autoLand, true);
-
-  const optOutRes = await call(dispatch, { slug: 'auto-off', goal: 'opt out autoLand', scope: ['src/b.ts'], contractNone: 'mechanical', autoLand: false });
-  assert.equal(optOutRes.isError, undefined, optOutRes.text);
-  assert.equal(optOutRes.structuredContent.autoLand, false);
-  assert.doesNotMatch(optOutRes.text, /\[auto-land enabled\]/);
-  const offKey = Object.keys(state().slices).find(k => k.endsWith('::slice/auto-off'));
-  assert.equal(state().slices[offKey].autoLand, false);
-});
-
-test('checkOrphanSlices nudges idle parent once after threshold, skips running parent, and never double-nudges', async (t) => {
-  const { home, repo, worktrees } = makeRepoWithWorktrees(t, ['slice/orphan-idle', 'slice/orphan-busy', 'slice/orphan-fresh', 'slice/orphan-merged', 'slice/orphan-race']);
-  for (const name of ['slice/orphan-idle', 'slice/orphan-busy', 'slice/orphan-fresh', 'slice/orphan-race']) {
-    const wt = worktrees[name];
-    fs.appendFileSync(path.join(wt, 'src/a.ts'), `// ${name}\n`);
-    execFileSync('git', ['commit', '-qam', `feat: ${name}`], { cwd: wt, env: GIT_ENV });
-  }
-  const prev = {
-    PASEO_HOME: process.env.PASEO_HOME,
-    PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
-    PIPELINE_TELEMETRY: process.env.PIPELINE_TELEMETRY,
-  };
-  Object.assign(process.env, {
-    PASEO_HOME: home,
-    PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json'),
-    PIPELINE_TELEMETRY: 'off',
-  });
-  t.after(() => {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]; else process.env[k] = v;
-    }
-  });
-
-  const store = new stateMod.ControlStateStore(home);
-  const now = Date.now();
-  const base = {
-    repoRoot: repo, baseBranch: 'main', workspaceId: 'ws', role: 'gongbu',
-    scopes: ['src/a.ts'], readScopes: [], agentId: 'w', status: 'ready_to_land',
-    autoLand: false, verify: [], createdAt: now - 200_000,
-  };
-  const idleKey = store.sliceKey(repo, 'slice/orphan-idle');
-  const busyKey = store.sliceKey(repo, 'slice/orphan-busy');
-  const freshKey = store.sliceKey(repo, 'slice/orphan-fresh');
-  const goneKey = store.sliceKey(repo, 'slice/orphan-gone');
-  const mergedKey = store.sliceKey(repo, 'slice/orphan-merged');
-  const raceKey = store.sliceKey(repo, 'slice/orphan-race');
-  store.upsertSlice({ ...base, key: idleKey, slug: 'orphan-idle', branch: 'slice/orphan-idle', worktree: worktrees['slice/orphan-idle'], parentAgentId: 'p-idle', updatedAt: now - 120_000 });
-  store.upsertSlice({ ...base, key: busyKey, slug: 'orphan-busy', branch: 'slice/orphan-busy', worktree: worktrees['slice/orphan-busy'], parentAgentId: 'p-busy', updatedAt: now - 120_000 });
-  store.upsertSlice({ ...base, key: freshKey, slug: 'orphan-fresh', branch: 'slice/orphan-fresh', worktree: worktrees['slice/orphan-fresh'], parentAgentId: 'p-idle', updatedAt: now - 10_000 });
-  store.upsertSlice({ ...base, key: goneKey, slug: 'orphan-gone', branch: 'slice/orphan-gone', worktree: path.join(home, 'removed-worktree'), parentAgentId: 'p-idle', updatedAt: now - 120_000 });
-  store.upsertSlice({ ...base, key: mergedKey, slug: 'orphan-merged', branch: 'slice/orphan-merged', worktree: worktrees['slice/orphan-merged'], parentAgentId: 'p-idle', updatedAt: now - 120_000 });
-  store.upsertSlice({ ...base, key: raceKey, slug: 'orphan-race', branch: 'slice/orphan-race', worktree: worktrees['slice/orphan-race'], parentAgentId: 'p-race', updatedAt: now - 120_000 });
-
-  const sent = [];
-  const fakePaseo = {
-    agents: {
-      ref: (id) => ({
-        refresh: async () => {
-          if (id === 'p-race') {
-            store.updateSlice(raceKey, { status: 'landed' });
-            return { agent: { status: 'idle' } };
-          }
-          return { agent: { status: id === 'p-idle' ? 'idle' : 'running' } };
-        },
-        send: async (msg, opts) => { sent.push({ id, msg, opts }); },
-      }),
-    },
-  };
-
-  await watchdogMod.checkOrphanSlices(store, fakePaseo, { idleThresholdMs: 90_000 });
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].id, 'p-idle');
-  assert.equal(sent[0].opts.activeTurnBehavior, 'queue');
-  assert.match(sent[0].msg, /slice\/orphan-idle/);
-  assert.match(sent[0].msg, /ready_to_land/);
-  assert.ok(store.getSlice(idleKey).nudgeSentAt);
-  assert.equal(store.getSlice(busyKey).nudgeSentAt ?? null, null);
-  assert.equal(store.getSlice(freshKey).nudgeSentAt ?? null, null);
-  assert.equal(store.getSlice(goneKey).status, 'landed');
-  assert.equal(store.getSlice(mergedKey).status, 'landed');
-  assert.equal(store.getSlice(raceKey).nudgeSentAt ?? null, null);
-
-  // Calling again must not double-nudge
-  await watchdogMod.checkOrphanSlices(store, fakePaseo, { idleThresholdMs: 90_000 });
-  assert.equal(sent.length, 1);
-});
-
-test('SCEN-HH-08: computeWaveNextCue formats structured nextWave cue from land-slice without regex parsing', () => {
-  assert.equal(mergeTrainMod.computeWaveNextCue(null), '');
-  assert.equal(mergeTrainMod.computeWaveNextCue(undefined), '');
-  assert.equal(mergeTrainMod.computeWaveNextCue({}), '');
-  assert.equal(mergeTrainMod.computeWaveNextCue({ cue: 'Next ready tasks: T-02, T-03 — dispatch immediately.' }), ' Next ready tasks: T-02, T-03 — dispatch immediately.');
-  assert.equal(mergeTrainMod.computeWaveNextCue({ cue: '  Next: T-04 (closure)  ' }), ' Next: T-04 (closure)');
-  // Confirm duplicate tasks.md regex parser is removed from merge-train.ts
-  const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', 'merge-train.ts'), 'utf8');
-  assert.doesNotMatch(src, /TASK_HEADER_RE|CLOSURE_TASK_RE|tasks\.md/);
-  assert.match(src, /"--feature-only",\s*"--cleanup"/);
 });
 
 test('SCEN-HH-03: emitTelemetry skips default file under NODE_TEST_CONTEXT unless PIPELINE_TELEMETRY_FILE is set', (t) => {
@@ -1102,7 +671,7 @@ test('SCEN-HH-07: state store review CRUD/pruning and handleTurnAfter async revi
   assert.doesNotMatch(sent[0].msg, /missing validation|brief\.mjs repair/);
   assert.match(sent[0].msg, /consumeReviewAgentId.*rev-blocked/);
   const { createPipelineTools } = createRequire(import.meta.url)(path.join(outDir, 'server', 'tools.js'));
-  const wave = createPipelineTools(store, new mergeTrainMod.MergeTrain(store, {})).find(x => x.name === 'wave_status');
+  const wave = createPipelineTools(store).find(x => x.name === 'wave_status');
   const result = await wave.execute(wave.input.parse({ consumeReviewAgentId: 'rev-blocked' }), { agent: { id: 'parent-r', cwd: repo } });
   assert.equal(result.structuredContent.report, '1. Bug in src/a.ts line 1.\nVERDICT: BLOCKED — missing validation');
   assert.match(result.structuredContent.repairBrief, /brief\.mjs repair/);
@@ -1208,128 +777,8 @@ test('SCEN-HH-04/05/07: index.server resolves providerPair, forces shangshu read
   const { tools } = await open({ id: 'orch-1', cwd: worktrees.feature });
   assert.deepEqual(
     tools.map((tool) => tool.name).sort(),
-    ['change_start', 'slice_dispatch', 'slice_land', 'slice_review', 'wave_dispatch', 'wave_extend_lease', 'wave_status'],
+    ['change_start', 'slice_review', 'wave_dispatch', 'wave_extend_lease', 'wave_status'],
   );
-});
-
-test('SCEN-HH-06: handoff-safe slice_land allows new orchestrator on feature base and blocks workers/wrong context', async (t) => {
-  const { open, ctx, repo, worktrees, hooks } = runtime(t);
-  const originalCaller = { id: 'old-orch', cwd: worktrees.feature, background: false, metadata: {} };
-  const { tools } = await open(originalCaller);
-  const dispatch = tools.find((tool) => tool.name === 'slice_dispatch');
-  const land = tools.find((tool) => tool.name === 'slice_land');
-  const callAs = (agent, tool, input) => tool.execute(tool.input.parse(input), { ...ctx, agent, signal: new AbortController().signal });
-
-  let worker;
-  ctx.paseo.workspaces = {
-    open: async (directory) => ({
-      id: 'ws-h', directory,
-      agents: { create: async (req) => (worker = { ...req, cwd: directory, id: 'worker-h' }) },
-    }),
-  };
-
-  const dispatched = await callAs(originalCaller, dispatch, {
-    slug: 'handoff', goal: 'handoff update', scope: ['src/a.ts'], contractNone: 'handoff test', autoLand: false,
-  });
-  assert.equal(dispatched.structuredContent.ok, true, dispatched.text);
-  const branch = dispatched.structuredContent.branch;
-  fs.appendFileSync(path.join(worker.cwd, 'src/a.ts'), '// handoff\n');
-  execFileSync('git', ['commit', '-qam', 'feat: handoff'], { cwd: worker.cwd, env: GIT_ENV });
-  await hooks['agent.turn.after']({ agent: worker, outcome: { kind: 'completed' } });
-
-  // Rejected: worker on slice/* branch
-  const workerAttempt = await callAs({ id: 'other-worker', cwd: worktrees['slice/s2'], background: false, metadata: {} }, land, {
-    branch, cwd: worktrees.feature, verify: ['node --test'], noArchive: true,
-  });
-  assert.equal(workerAttempt.isError, true);
-
-  // Rejected: agent with pipeline.slice label
-  const labeledAttempt = await callAs({ id: 'labeled-worker', cwd: worktrees.feature, background: false, labels: { 'pipeline.slice': 's2' }, metadata: {} }, land, {
-    branch, cwd: worktrees.feature, verify: ['node --test'], noArchive: true,
-  });
-  assert.equal(labeledAttempt.isError, true);
-
-  // Rejected: background agent
-  const bgAttempt = await callAs({ id: 'bg-agent', cwd: worktrees.feature, background: true, metadata: {} }, land, {
-    branch, cwd: worktrees.feature, verify: ['node --test'], noArchive: true,
-  });
-  assert.equal(bgAttempt.isError, true);
-
-  // Rejected: new orchestrator targeting primary checkout (main) instead of linked feature base
-  const mainAttempt = await callAs({ id: 'new-orch', cwd: repo, background: false, metadata: {} }, land, {
-    branch, cwd: repo, verify: ['node --test'], noArchive: true,
-  });
-  assert.equal(mainAttempt.isError, true);
-
-  // Rejected: new orchestrator from unrelated repo
-  const otherTmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'plg-other-')));
-  t.after(() => fs.rmSync(otherTmp, { recursive: true, force: true }));
-  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: otherTmp, env: GIT_ENV });
-  const otherRepoAttempt = await callAs({ id: 'new-orch', cwd: otherTmp, background: false, metadata: {} }, land, {
-    branch, cwd: worktrees.feature, verify: ['node --test'], noArchive: true,
-  });
-  assert.equal(otherRepoAttempt.isError, true);
-
-  // Allowed: new interactive non-worker orchestrator in same repo on recorded feature base worktree
-  const newOrch = { id: 'new-orch', cwd: worktrees.feature, background: false, metadata: {} };
-  const landed = await callAs(newOrch, land, { branch, verify: ['node --test'], noArchive: true });
-  assert.equal(landed.isError, false, JSON.stringify(landed.structuredContent));
-  assert.equal(landed.structuredContent.ok, true);
-  assert.equal(landed.structuredContent.cleanup?.removedWorktree, true);
-  assert.equal(landed.structuredContent.cleanup?.deletedBranch, false);
-  assert.equal(fs.existsSync(worker.cwd), false);
-});
-
-test('SCEN-HH-06: failed slice_dispatch rolls back guard, newly created worktree, and branch', async (t) => {
-  const { open, ctx, repo, home, worktrees, state } = runtime(t);
-  const stateFile = path.join(home, 'state.json');
-  const caller = { id: 'caller', cwd: worktrees.feature };
-  const { tools } = await open(caller);
-  const dispatch = tools.find((tool) => tool.name === 'slice_dispatch');
-  const call = (input) => dispatch.execute(dispatch.input.parse(input), { ...ctx, agent: caller, signal: new AbortController().signal });
-  const git = (...args) => execFileSync('git', args, { cwd: repo, env: GIT_ENV, encoding: 'utf8' }).trim();
-
-  // 1) workspace.open throws -> rollback guard, worktree, branch
-  ctx.paseo.workspaces = {
-    open: async () => { throw new Error('workspace open exploded'); },
-  };
-  const failOpen = await call({ slug: 'rb-open', goal: 'fail open', scope: ['src/a.ts'], contractNone: 'rollback test' });
-  assert.equal(failOpen.isError, true);
-  assert.equal(failOpen.structuredContent.stage, 'workspace-open');
-  assert.equal(failOpen.structuredContent.rollback.removedWorktree, true);
-  assert.equal(failOpen.structuredContent.rollback.deletedBranch, true);
-  assert.equal(failOpen.structuredContent.rollback.clearedGuard, true);
-  assert.equal(git('branch', '--list', 'slice/rb-open'), '');
-  assert.equal(fs.existsSync(stateFile) ? state().slices?.[`${repo}::slice/rb-open`] : undefined, undefined);
-
-  // 2) agents.create throws -> rollback guard, worktree, branch
-  ctx.paseo.workspaces = {
-    open: async (directory) => ({
-      id: 'ws-rb', directory,
-      agents: { create: async () => { throw new Error('agent create exploded'); } },
-    }),
-  };
-  const failCreate = await call({ slug: 'rb-create', goal: 'fail create', scope: ['src/a.ts'], contractNone: 'rollback test' });
-  assert.equal(failCreate.isError, true);
-  assert.equal(failCreate.structuredContent.stage, 'agent-create');
-  assert.equal(failCreate.structuredContent.rollback.removedWorktree, true);
-  assert.equal(failCreate.structuredContent.rollback.deletedBranch, true);
-  assert.equal(failCreate.structuredContent.rollback.clearedGuard, true);
-  assert.equal(git('branch', '--list', 'slice/rb-create'), '');
-  assert.equal(fs.existsSync(stateFile) ? state().slices?.[`${repo}::slice/rb-create`] : undefined, undefined);
-
-  // No orphaned radar lock: subsequent dispatch on the exact same scope succeeds!
-  let created;
-  ctx.paseo.workspaces = {
-    open: async (directory) => ({
-      id: 'ws-ok', directory,
-      agents: { create: async (req) => (created = { ...req, cwd: directory, id: 'worker-ok' }) },
-    }),
-  };
-  const okAfter = await call({ slug: 'rb-retry', goal: 'succeed after rollback', scope: ['src/a.ts'], contractNone: 'rollback test' });
-  assert.equal(okAfter.isError, undefined, okAfter.text);
-  assert.equal(okAfter.structuredContent.ok, true);
-  assert.ok(created?.id);
 });
 
 test('SCEN-HH-07: slice_review dispatches 1-hop anchasi, enforces budget before snapshot, fails over, cleans up on error, and completes via handleTurnAfter', async (t) => {
@@ -1446,81 +895,6 @@ test('SCEN-HH-07: slice_review dispatches 1-hop anchasi, enforces budget before 
   assert.equal(budgetRes.structuredContent.stage, 'review-budget');
   const wtCountAfter = git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
   assert.equal(wtCountAfter, wtCountBefore);
-});
-
-test('SCEN-HH-08: MergeTrain consumes land-slice nextWave cue, auto-cleans merged slice worktree, and preserves branch', async (t) => {
-  const { open, ctx, repo, home, worktrees, hooks } = runtime(t);
-  const caller = { id: 'caller', cwd: worktrees.feature };
-  const { tools } = await open(caller);
-  const dispatch = tools.find((tool) => tool.name === 'slice_dispatch');
-  const call = (tool, input) => tool.execute(tool.input.parse(input), { ...ctx, agent: caller, signal: new AbortController().signal });
-
-  // Bind OpenSpec change with T-01 (in progress) and T-02 (depends on T-01)
-  const changeDir = path.join(worktrees.feature, 'openspec', 'changes', 'demo-hh08');
-  fs.mkdirSync(path.join(changeDir, 'specs', 'demo'), { recursive: true });
-  fs.writeFileSync(path.join(changeDir, '.openspec.yaml'), 'schema: paseo-tier2\ncreated: 2026-12-20\n');
-  fs.writeFileSync(path.join(changeDir, 'proposal.md'), '# Demo HH08\n\n## Why\nTest nextWave.\n\n## What Changes\n- Update src/a.ts for demo\n\n## Scope\n- src/a.ts\n');
-  fs.writeFileSync(path.join(changeDir, 'specs', 'demo', 'spec.md'), '## Purpose\nDemo spec for nextWave cue testing.\n\n## ADDED Requirements\n\n### Requirement: Demo\nThe system SHALL report next ready tasks after landing a slice.\n\n#### Scenario: SCEN-DEMO-01\n- **WHEN** a slice lands\n- **THEN** nextWave reports T-02 ready\n');
-  fs.writeFileSync(path.join(changeDir, 'baseline-facts.md'), '## Verified Code Facts\n- `src/a.ts:1` exports a\n');
-  fs.writeFileSync(path.join(changeDir, 'tasks.md'), `# Tier 2 Tasks
-
-## Design Seams
-- Reused: src/a.ts\n\n- [ ] 1.1 T-01 Update a\n  - Depends on: none\n  - Scenarios: SCEN-DEMO-01\n  - Write scope: \`src/a.ts\`\n- [ ] 1.2 T-02 Follow-up task\n  - Depends on: T-01\n  - Scenarios: SCEN-DEMO-01\n  - Write scope: \`src/b.ts\`\n`);
-  const bind = spawnSync('node', [path.join(SKILL_ROOT, 'pipeline-run.mjs'), 'bind-change', 'demo-hh08', '--json'], {
-    cwd: worktrees.feature, encoding: 'utf8', env: { ...GIT_ENV, ...process.env },
-  });
-  assert.equal(bind.status, 0, bind.stderr + bind.stdout);
-  execFileSync('git', ['add', 'openspec'], { cwd: worktrees.feature, env: GIT_ENV });
-  execFileSync('git', ['commit', '-qm', 'chore: add demo-hh08 openspec'], { cwd: worktrees.feature, env: GIT_ENV });
-  // Seed a landed immutable Red test on the bound Tier 2-Spec change so implementer dispatch is unlocked.
-  const bindPath = path.join(cfgMod.inspectWorktreeFast(worktrees.feature).gitDir, 'paseo-change-binding.json');
-  const existingBind = JSON.parse(fs.readFileSync(bindPath, 'utf8'));
-  fs.writeFileSync(bindPath, JSON.stringify({ ...existingBind, immutableTests: ['a.test.mjs'] }, null, 2) + '\n', 'utf8');
-
-  let worker;
-  ctx.paseo.workspaces = {
-    open: async (directory) => ({
-      id: 'ws-hh08', directory,
-      agents: { create: async (req) => (worker = { ...req, cwd: directory, id: 'worker-hh08' }) },
-    }),
-  };
-
-  const dispatched = await call(dispatch, {
-    slug: 'hh08-t01', goal: 'update a for T-01', scope: ['src/a.ts'], change: 'demo-hh08', task: 'T-01', autoLand: false,
-  });
-  assert.equal(dispatched.structuredContent.ok, true, dispatched.text);
-  const branch = dispatched.structuredContent.branch;
-  fs.appendFileSync(path.join(worker.cwd, 'src/a.ts'), '// hh08\n');
-  execFileSync('git', ['commit', '-qam', 'feat: hh08 t01'], { cwd: worker.cwd, env: GIT_ENV });
-  await hooks['agent.turn.after']({ agent: worker, outcome: { kind: 'completed' } });
-
-  const sent = [];
-  const store = new stateMod.ControlStateStore(home);
-  const train = new mergeTrainMod.MergeTrain(store, { send: async () => {} });
-  const fakePaseo = { agents: { ref: (id) => ({ send: async (msg, opts) => sent.push({ id, msg, opts }) }) } };
-  const res = await train.enqueue(
-    { repoRoot: repo, branch, baseBranch: 'feature', verify: ['node --test'], noArchive: true, parentAgentId: 'caller' },
-    fakePaseo,
-  ).promise;
-
-  assert.equal(res.ok, true, JSON.stringify(res));
-  assert.equal(res.cleanup?.removedWorktree, true);
-  assert.equal(res.cleanup?.deletedBranch, false);
-  assert.equal(fs.existsSync(worker.cwd), false);
-  assert.equal(res.nextWave?.change, 'demo-hh08');
-  assert.deepEqual(res.nextWave?.ready, ['T-02']);
-  assert.match(res.nextWave?.cue || '', /T-02/);
-  // Branch ref still preserved and merged into feature
-  const repoGit = (...args) => execFileSync('git', args, { cwd: repo, env: GIT_ENV, encoding: 'utf8' }).trim();
-  assert.equal(repoGit('branch', '--list', branch), branch);
-  assert.equal(repoGit('merge-base', '--is-ancestor', branch, 'feature'), '');
-  // Queued parent notification includes both cleanup status and nextWave cue from land-slice
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].id, 'caller');
-  assert.equal(sent[0].opts.activeTurnBehavior, 'queue');
-  assert.match(sent[0].msg, /\(worktree cleaned\)/);
-  assert.match(sent[0].msg, /\[wave complete: 0 active writers, 0 queued\]/);
-  assert.match(sent[0].msg, /Next ready tasks: T-02/);
 });
 
 test('R1 Blocker 1: parseReviewVerdictText honors first-line BLOCKED over fenced/later PASS and records BLOCKED', async (t) => {
@@ -1715,33 +1089,9 @@ test('R1 Blocker 3: slice_review enforces heterogeneous reviewer selection and f
   const gitA = (cwd, ...args) => execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
   const callerA = { id: 'caller', cwd: rtA.worktrees.feature, background: false, metadata: {} };
   const { tools: toolsA } = await rtA.open(callerA);
-  const dispatchA = toolsA.find((tool) => tool.name === 'slice_dispatch');
-  const landA = toolsA.find((tool) => tool.name === 'slice_land');
   const reviewA = toolsA.find((tool) => tool.name === 'slice_review');
-  let workerA = null;
-  rtA.ctx.paseo.workspaces = {
-    open: async (directory) => ({
-      id: 'ws-gaogong-a', directory,
-      agents: {
-        create: async (req) => {
-          workerA = { ...req, id: 'worker-gaogong-a', cwd: directory };
-          await rtA.hooks['agent.create.after']({ agent: workerA });
-          return workerA;
-        },
-      },
-    }),
-  };
-  const dispA = await dispatchA.execute(dispatchA.input.parse({
-    slug: 'impl-gaogong', goal: 'gaogong impl', scope: ['src/a.ts'], role: 'gaogong', contractNone: 'blocker 3a', autoLand: false,
-  }), { ...rtA.ctx, agent: callerA, signal: new AbortController().signal });
-  assert.equal(dispA.structuredContent.ok, true, dispA.text);
-  fs.appendFileSync(path.join(workerA.cwd, 'src/a.ts'), '// blocker 3a\n');
-  gitA(workerA.cwd, 'commit', '-qam', 'feat: blocker 3a');
-  await rtA.hooks['agent.turn.after']({ agent: workerA, outcome: { kind: 'completed' } });
-  const landedA = await landA.execute(landA.input.parse({
-    branch: dispA.structuredContent.branch, verify: ['node --test'], noArchive: true,
-  }), { ...rtA.ctx, agent: callerA, signal: new AbortController().signal });
-  assert.equal(landedA.structuredContent.ok, true, JSON.stringify(landedA.structuredContent));
+  fs.appendFileSync(path.join(rtA.worktrees.feature, 'src/a.ts'), '// blocker 3a\n');
+  gitA(rtA.worktrees.feature, 'commit', '-qam', 'feat: blocker 3a\n\nPipeline-Role: gaogong');
 
   cfgMod.markProviderUnhealthy('codex/gpt-5', { reason: '429 Too Many Requests', home: rtA.home });
   cfgMod.markProviderUnhealthy('antigravity/gemini-4-hydrogen', { reason: '503 Service Unavailable', home: rtA.home });
@@ -1769,29 +1119,21 @@ test('R1 Blocker 3: slice_review enforces heterogeneous reviewer selection and f
   const gitB = (cwd, ...args) => execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
   const callerB = { id: 'caller', cwd: rtB.worktrees.feature, background: false, metadata: {} };
   const { tools: toolsB } = await rtB.open(callerB);
-  const dispatchB = toolsB.find((tool) => tool.name === 'slice_dispatch');
   const reviewB = toolsB.find((tool) => tool.name === 'slice_review');
-  let workerB = null;
   rtB.ctx.paseo.workspaces = {
     open: async (directory) => ({
       id: 'ws-b3b', directory,
       agents: {
         create: async (req) => {
-          const created = { ...req, id: req.labels?.['pipeline.role'] === 'anchasi' ? 'rev-b3b' : 'worker-gaogong-b', cwd: directory };
-          if (created.id === 'worker-gaogong-b') workerB = created;
+          const created = { ...req, id: 'rev-b3b', cwd: directory };
           await rtB.hooks['agent.create.after']({ agent: created });
           return created;
         },
       },
     }),
   };
-  const dispB = await dispatchB.execute(dispatchB.input.parse({
-    slug: 'impl-gaogong-b', goal: 'gaogong impl b', scope: ['src/a.ts'], role: 'gaogong', contractNone: 'blocker 3b', autoLand: false,
-  }), { ...rtB.ctx, agent: callerB, signal: new AbortController().signal });
-  assert.equal(dispB.structuredContent.ok, true, dispB.text);
-  await rtB.hooks['agent.turn.after']({ agent: workerB, outcome: { kind: 'completed' } });
   fs.appendFileSync(path.join(rtB.worktrees.feature, 'src/a.ts'), '// blocker 3b\n');
-  gitB(rtB.worktrees.feature, 'commit', '-qam', 'feat: blocker 3b');
+  gitB(rtB.worktrees.feature, 'commit', '-qam', 'feat: blocker 3b\n\nPipeline-Role: gaogong');
   cfgMod.markProviderUnhealthy('codex/gpt-5', { reason: '429 Too Many Requests', home: rtB.home });
   cfgMod.markProviderUnhealthy('antigravity/gemini-4-hydrogen', { reason: '503 Service Unavailable', home: rtB.home });
 

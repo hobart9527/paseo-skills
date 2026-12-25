@@ -1,7 +1,7 @@
 // Deterministic Code-Signature & Living Repo-Map Compiler for JIT briefs.
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGit } from './git.mjs';
+import { commonGitDir, runGit } from './git.mjs';
 import { isTestPath, walkFiles } from './paths.mjs';
 import { readJsonObject } from './hook-core.mjs';
 
@@ -268,7 +268,13 @@ export function generateRepoMap(repoRoot) {
 }
 
 export function loadRepoMap(repoRoot, maxChars = 4000) {
-  for (const p of [path.join(repoRoot, 'openspec', 'repo-map.md'), path.join(repoRoot, 'docs', 'repo-map.md')]) {
+  const cDir = commonGitDir(repoRoot);
+  const candidates = [
+    ...(cDir ? [path.join(cDir, 'paseo-repo-map.md')] : []),
+    path.join(repoRoot, 'openspec', 'repo-map.md'),
+    path.join(repoRoot, 'docs', 'repo-map.md'),
+  ];
+  for (const p of candidates) {
     try {
       const text = fs.readFileSync(p, 'utf8').trim();
       if (text) return text.length > maxChars ? `${text.slice(0, maxChars - 20)}\n... [truncated]` : text;

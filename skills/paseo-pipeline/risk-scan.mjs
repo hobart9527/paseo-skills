@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Deterministic diff risk & test-oracle scanner for Tier 1/2/3 delivery gates.
-import fs from 'node:fs';
 import path from 'node:path';
 import { parseOptions, isMain, emitOut } from './lib/cli.mjs';
 import { scanRepo } from './lib/risk-scan.mjs';
 import { gitDirOf, resolveCommit } from './lib/git.mjs';
 import { emitTelemetry } from './lib/hook-core.mjs';
+import { writeRiskState } from './lib/change-state.mjs';
 
 const USAGE = 'Usage: risk-scan.mjs <base> [<head>] [--cwd <dir>] [--working-tree] [--files <p1,p2>] [--tracked-only] [--json] [--require-clean]';
 
@@ -29,7 +29,7 @@ export function runRiskScan(args = process.argv.slice(2), { quiet = false } = {}
     const gDir = gitDirOf(report.repo || targetCwd);
     const tipSha = report.head || resolveCommit(report.repo || targetCwd, 'HEAD');
     if (gDir && tipSha) {
-      fs.writeFileSync(path.join(gDir, 'paseo-risk-state.json'), `${JSON.stringify({
+      writeRiskState(gDir, {
         ts: Date.now(),
         base: report.base,
         tip: tipSha,
@@ -40,7 +40,7 @@ export function runRiskScan(args = process.argv.slice(2), { quiet = false } = {}
         testMutationsCount: (report.testMutations || []).length,
         caveatRemovalsCount: (report.caveatRemovals || []).length,
         sourceFilesCount: (report.sourceFiles || []).length,
-      }, null, 2)}\n`, 'utf8');
+      });
     }
   } catch {}
   emitTelemetry({

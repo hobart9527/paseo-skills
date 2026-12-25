@@ -3,7 +3,6 @@ import path from "node:path";
 import { TASK_BRANCH_RE, paseoHome, readJsonObject, realOr } from "./config";
 
 export type AgentAccess = "writer" | "reviewer" | "reader";
-export type SliceStatus = "prepared" | "running" | "ready_to_land" | "landing" | "landed" | "failed" | "canceled";
 export type ReviewStatus = "running" | "completed" | "failed" | "canceled";
 export type LeaseStatus = "running" | "completed" | "violation" | "failed" | "canceled";
 
@@ -15,16 +14,10 @@ export interface TrackedLeaseRecord {
 export interface TrackedAgentRecord {
   agentId: string; parentAgentId: string | null; workspaceId: string | null; cwd: string; repoRoot: string | null;
   wtRoot: string | null; branch: string | null; role: string | null; access: AgentAccess; isOrchestrator: boolean;
-  managed?: boolean; providerPair: string | null; title: string | null; sliceKey: string | null; writeScope?: string[];
+  managed?: boolean; providerPair: string | null; title: string | null; writeScope?: string[];
   activeWorktree?: string | null; activeWorktreeUpdatedAt?: number; lastTurnHead?: string | null; hasLocalEdits?: boolean;
-  readerBatchId?: string | null; readerSlug?: string | null;
+  changesStartedBranches?: string[]; readerBatchId?: string | null; readerSlug?: string | null;
   startedAt: number; lastActivityAt: number; inTurn: boolean; stallHandled: boolean;
-}
-export interface TrackedSliceRecord {
-  key: string; slug: string; repoRoot: string; branch: string; baseBranch: string; worktree: string; workspaceId: string | null;
-  role: string; scopes: string[]; readScopes: string[]; agentId: string | null; parentAgentId: string | null;
-  status: SliceStatus; autoLand: boolean; verify: string[]; createdAt: number; updatedAt: number;
-  mergedSha?: string | null; lastError?: string | null; nudgeSentAt?: number | null;
 }
 export interface StructuredReviewFinding { severity: "P0" | "P1" | "P2"; location: string; summary: string; }
 export interface TrackedReviewRecord {
@@ -47,13 +40,14 @@ export interface QueuedWaveTask {
 }
 interface PersistedState {
   version: 1;
-  agents: Record<string, TrackedAgentRecord>; slices: Record<string, TrackedSliceRecord>;
-  reviews: Record<string, TrackedReviewRecord>; leases: Record<string, TrackedLeaseRecord>;
-  continuations: Record<string, ContinuationRecord>; queue: Record<string, QueuedWaveTask>;
+  agents: Record<string, TrackedAgentRecord>; reviews: Record<string, TrackedReviewRecord>;
+  leases: Record<string, TrackedLeaseRecord>; continuations: Record<string, ContinuationRecord>;
+  queue: Record<string, QueuedWaveTask>;
 }
 
 const STALE_AGENT_MS = 60 * 60_000;
-const STALE_DONE_MS = 24 * 60 * 60_000;
+const STALE_DONE_MS = 6 * 60 * 60_000;
+const STALE_CONTINUATION_MS = 24 * 60 * 60_000;
 const obj = <T>(v: unknown): Record<string, T> => (v && typeof v === "object" ? { ...(v as Record<string, T>) } : {});
 
 export class ControlStateStore {
@@ -62,12 +56,14 @@ export class ControlStateStore {
 
   constructor(home = paseoHome()) {
     this.filePath = process.env.PIPELINE_CONTROL_STATE_FILE || path.join(home, "pipeline-control-state.json");
-    const raw = readJsonObject<Partial<PersistedState>>(this.filePath);
+    const raw = readJsonObject<Partial<PersistedState> & { slices?: unknown }>(this.filePath);
+    const hadLegacySlices = Boolean(raw && Object.prototype.hasOwnProperty.call(raw, "slices"));
     this.state = {
-      version: 1, agents: obj(raw?.agents), slices: obj(raw?.slices), reviews: obj(raw?.reviews),
+      version: 1, agents: obj(raw?.agents), reviews: obj(raw?.reviews),
       leases: obj(raw?.leases), continuations: obj(raw?.continuations), queue: obj(raw?.queue),
     };
     this.prune();
+    if (hadLegacySlices) this.save();
   }
 
   private save(): void {
@@ -79,7 +75,7 @@ export class ControlStateStore {
     } catch {}
   }
 
-  private patch<K extends "slices" | "reviews" | "leases" | "queue">(bucket: K, key: string, patch: Partial<PersistedState[K][string]>): PersistedState[K][string] | null {
+  private patch<K extends "reviews" | "leases" | "queue">(bucket: K, key: string, patch: Partial<PersistedState[K][string]>): PersistedState[K][string] | null {
     const cur = this.state[bucket][key];
     if (!cur) return null;
     const next = { ...cur, ...patch, updatedAt: Date.now() } as PersistedState[K][string];
@@ -88,14 +84,12 @@ export class ControlStateStore {
     return next;
   }
 
-  sliceKey = (repoRoot: string, branch: string) => `${realOr(repoRoot)}::${branch}`;
   reviewKey = (repoRoot: string, branch: string, sha: string) => `${realOr(repoRoot)}::${branch}::${sha}`;
   leaseKey = (wtRoot: string, agentId: string) => `${realOr(wtRoot)}::${agentId}`;
   queueKey = (wtRoot: string, slug: string) => `${realOr(wtRoot)}::${slug}`;
 
   reconcileOnBoot(now = Date.now()): void {
     let changed = false;
-    for (const s of Object.values(this.state.slices)) if (s.status === "landing") { s.status = "failed"; s.lastError = s.lastError || "Daemon restarted mid-land; safe to retry slice_land."; s.updatedAt = now; changed = true; }
     for (const l of Object.values(this.state.leases)) if (l.status === "running") { l.status = "failed"; l.updatedAt = now; changed = true; }
     for (const q of Object.values(this.state.queue)) if (q.status === "dispatched") { q.status = "failed"; q.updatedAt = now; changed = true; }
     if (changed) this.save();
@@ -107,10 +101,15 @@ export class ControlStateStore {
       for (const [k, v] of Object.entries(rec)) if (!keep(v) && now - (v.updatedAt ?? 0) > ttl) { delete rec[k]; changed = true; }
     };
     for (const [id, r] of Object.entries(this.state.agents)) if (!r.inTurn && now - (r.lastActivityAt || r.startedAt) > STALE_AGENT_MS) { delete this.state.agents[id]; changed = true; }
-    drop(this.state.slices, (s) => s.status !== "landed" && s.status !== "canceled", STALE_DONE_MS);
     drop(this.state.reviews, (r) => r.status === "running", STALE_DONE_MS);
     drop(this.state.leases, (l) => l.status === "running", STALE_DONE_MS);
     drop(this.state.queue, (q) => q.status === "queued" || q.status === "dispatched", STALE_DONE_MS);
+    for (const [k, c] of Object.entries(this.state.continuations)) {
+      const repoPart = k.split("::")[0];
+      if (now - (c.updatedAt ?? 0) > STALE_CONTINUATION_MS || (repoPart && path.isAbsolute(repoPart) && !fs.existsSync(repoPart) && now - (c.updatedAt ?? 0) > 0)) {
+        delete this.state.continuations[k]; changed = true;
+      }
+    }
     if (changed) this.save();
   }
 
@@ -152,15 +151,6 @@ export class ControlStateStore {
     this.state.continuations[key] = next; this.save(); return next;
   }
   resetContinuation(key: string): void { if (this.state.continuations[key]) { delete this.state.continuations[key]; this.save(); } }
-
-  upsertSlice(slice: TrackedSliceRecord): void { this.state.slices[slice.key] = slice; this.save(); }
-  getSlice = (key: string | null | undefined) => (key ? this.state.slices[key] || null : null);
-  findSliceByAgent = (agentId: string) => Object.values(this.state.slices).find((s) => s.agentId === agentId) || null;
-  updateSlice = (key: string, patch: Partial<TrackedSliceRecord>) => this.patch("slices", key, patch);
-  listSlices(repoRoot?: string | null, includeCompleted = false): TrackedSliceRecord[] {
-    this.prune(); const n = repoRoot ? realOr(repoRoot) : null;
-    return Object.values(this.state.slices).filter((s) => (!n || s.repoRoot === n) && (includeCompleted || (s.status !== "landed" && s.status !== "canceled"))).sort((a, b) => b.updatedAt - a.updatedAt);
-  }
 
   upsertReview(review: TrackedReviewRecord): void { this.state.reviews[review.key] = review; this.save(); }
   getReview = (key: string | null | undefined) => (key ? this.state.reviews[key] || null : null);

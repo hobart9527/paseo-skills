@@ -8,6 +8,7 @@ import { runGit, worktreeForBranch, primaryWorktree, gitDirOf, commonGitDir, rep
 import { realOrResolved, filterDirtyPorcelain, isEphemeralScratch } from './paths.mjs';
 import { CliFail, fail, parseOrFail, relInside, shaOf, headBranchOf, hydrateWorktree } from './worktree-ops.mjs';
 import { findOpenSpecChange, validateOpenSpecChange, clearChangeBinding, writeChangeBinding, checkSpecClosure, readChangeBinding } from './openspec.mjs';
+import { readVerifyReceipt, writeVerifyReceipt } from './change-state.mjs';
 
 const UNMERGED_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
 
@@ -297,9 +298,8 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   const gitCommon = commonGitDir(root);
   const pendingDriftMarker = gitCommon ? path.join(gitCommon, `paseo-tier2-pending-${branch.replace(/[^A-Za-z0-9._-]/g, '_')}`) : null;
   const driftMarker = readDriftMarker(pendingDriftMarker);
-  const rFile = branchWt && gitDirOf(branchWt) ? path.join(gitDirOf(branchWt), 'paseo-tier2-verify.json') : null;
-  let receipt = null;
-  if (rFile && fs.existsSync(rFile)) try { receipt = JSON.parse(fs.readFileSync(rFile, 'utf8')); } catch {}
+  const branchGitDir = branchWt ? gitDirOf(branchWt) : null;
+  let receipt = branchGitDir ? readVerifyReceipt(branchGitDir) : null;
   const branchBinding = branchWt ? readChangeBinding(gitDirOf(branchWt)) : readChangeBinding(gitDirOf(checkCwd));
   const requireClosureReceipt = !nonDefaultBase && (Boolean(changeName) || branchBinding?.mode === 'openspec');
   const shaOk = (s, sha) => Boolean(s && s.allVerifyPassed === true && s.closureOk !== false && (!requireClosureReceipt || s.closureRequested === true) && s.tip && (s.tip === sha || isSignoffOnlyDescendant(checkCwd, s.tip, sha, changeName)));
@@ -367,7 +367,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
         driftVerifyResults.push({ command: cmd, ok: res.ok, status: res.status, durationMs: res.durationMs });
         if (!res.ok) fail(`synced ${baseBranch} drift into ${branch}, but post-sync Verify failed (command=${cmd}, status=${res.status}); ${baseBranch} was NOT updated`, 20);
       }
-      if (rFile && receipt) try { fs.writeFileSync(rFile, JSON.stringify({ ...receipt, tip: mergeTip, verifyResults: driftVerifyResults.map((r) => ({ command: r.command, ok: r.ok, status: r.status, durationMs: r.durationMs })), at: Date.now() })); } catch {}
+      if (branchGitDir && receipt) try { writeVerifyReceipt(branchGitDir, { ...receipt, tip: mergeTip, verifyResults: driftVerifyResults.map((r) => ({ command: r.command, ok: r.ok, status: r.status, durationMs: r.durationMs })), at: Date.now() }); } catch {}
       if (pendingDriftMarker && fs.existsSync(pendingDriftMarker)) fs.unlinkSync(pendingDriftMarker);
       driftVerified = true;
     }
@@ -386,7 +386,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   const mergedSha = shaOf(targetBaseWt, 'HEAD');
   // Persist verified receipt in commonGitDir so pre-push can verify even after --cleanup removes the branch worktree.
   if (!nonDefaultBase && gitCommon && receipt) {
-    try { fs.writeFileSync(path.join(gitCommon, 'paseo-tier2-verify.json'), JSON.stringify({ ...receipt, tip: mergedSha, at: Date.now() })); } catch {}
+    try { writeVerifyReceipt(gitCommon, { ...receipt, tip: mergedSha, at: Date.now() }); } catch {}
   }
   const archiveTarget = activeChange?.name || changeName || (() => { const names = new Set(); for (const rel of diffNamesZ(targetBaseWt, [`${baseShaBefore}..${mergedSha}`])) { const m = rel.replace(/\\/g, '/').match(/^openspec\/changes\/([^/]+)\//); if (m && m[1] !== 'archive') names.add(m[1]); } return names.size === 1 ? [...names][0] : null; })();
   const skipArchive = Boolean(parsed.options['no-archive']) || isSliceOntoFeature;

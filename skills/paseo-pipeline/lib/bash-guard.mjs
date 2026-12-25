@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { realOr, inspectWorktreeAt, primaryRootFromGitDir, readTaskGuard, readEffectiveTaskGuard, readJsonObject, detectPipelineAgentRole, evaluateWriteBoundary, isValidHumanAcceptReason, pathsOverlap } from './hook-core.mjs';
+import { realOr, inspectWorktreeAt, primaryRootFromGitDir, readTaskGuard, readEffectiveTaskGuard, detectPipelineAgentRole, evaluateWriteBoundary, isValidHumanAcceptReason, pathsOverlap } from './hook-core.mjs';
+import { readChangeStateField } from './change-state.mjs';
 
 const TMP_BASES = new Set([realOr(os.tmpdir()), '/tmp', '/private/tmp']);
 const DESTRUCTIVE_GIT_RE = /\bgit\s+(?:push\b|reset\s+--hard\b|clean\s+(?:[^\n;&|]*?(?:-[a-zA-Z]*f|--force\b))|apply\b|checkout\s+--|restore\b)/;
@@ -235,7 +236,7 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
 
   const info = hookCwd ? inspectWorktreeAt(hookCwd) : null;
   const guard = info?.isLinked ? readEffectiveTaskGuard(info.gitDir) : null;
-  const binding = info?.isLinked && !guard ? readJsonObject(path.join(info.gitDir, 'paseo-change-binding.json')) : null;
+  const binding = info?.isLinked && !guard ? readChangeStateField(info.gitDir, 'binding') : null;
   const isBoundSpecOrchestrator = Boolean(!guard && binding?.mode === 'openspec' && binding?.strictTdd === true);
   const isPendingSpec = Boolean(binding?.mode === 'openspec' && binding?.pendingSpec === true);
   const agentRole = detectPipelineAgentRole([primaryRootFromGitDir(info?.gitDir), hookCwd, info?.wtRoot]);
@@ -254,7 +255,7 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     return { reasonCode: 'hanlin_outside_openspec', reason: '[tool-guard] Author role (hanlin) may only modify files under openspec/; mutating command blocked.' };
   }
   if (isBoundSpecOrchestrator && (ORCHESTRATOR_DESTRUCTIVE_GIT_RE.test(unquoted) || INLINE_MUTATE_RE.test(unquoted))) {
-    return { reasonCode: 'orchestrator_direct_code_edit', reason: '[tool-guard] Orchestrator cannot run destructive or inline-mutating shell commands on a bound Tier 2-Spec feature worktree. Dispatch a slice via slice_dispatch.' };
+    return { reasonCode: 'orchestrator_direct_code_edit', reason: '[tool-guard] Orchestrator cannot run destructive or inline-mutating shell commands on a bound Tier 2-Spec feature worktree. Dispatch a leased worker via `wave_dispatch`.' };
   }
   if (guard && (WORKER_BLOCKED_GIT_RE.test(unquoted) || WORKER_INLINE_MUTATE_RE.test(unquoted))) {
     return { reasonCode: 'task_destructive_git', reason: `[tool-guard] Guarded task worker (${guard.taskId || 'task'}) cannot run destructive git or inline-mutating shell commands (patch/perl -i/truncate/git push/apply/checkout --/restore/reset/clean).` };
@@ -271,7 +272,7 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     if (hasOp && !targets.length) {
       if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: '[tool-guard] Author role (hanlin) may only modify files under openspec/.' };
       if (isPendingSpec) return { reasonCode: 'pending_spec_contract', reason: '[tool-guard] Contract-before-code lock: pending OpenSpec contract blocks unparsed mutating shell commands until bind-change completes.' };
-      if (isBoundSpecOrchestrator) return { reasonCode: 'orchestrator_direct_code_edit', reason: '[tool-guard] Orchestrator cannot run unparsed mutating shell commands on a bound Tier 2-Spec feature worktree. Dispatch a slice via slice_dispatch.' };
+      if (isBoundSpecOrchestrator) return { reasonCode: 'orchestrator_direct_code_edit', reason: '[tool-guard] Orchestrator cannot run unparsed mutating shell commands on a bound Tier 2-Spec feature worktree. Dispatch a leased worker via `wave_dispatch`.' };
       if (guard?.scopes?.length) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Unparsed mutating shell command blocked under ${guard.taskId || 'task'} Write scope guard.` };
     }
     for (const raw of targets) writeTargets.push({ raw, op: isPureRmSeg ? 'rm' : 'write' });
@@ -359,7 +360,7 @@ export function assessSliceMergeBypass(command, hookCwd = null) {
       if (!readTaskGuard(info?.gitDir)) continue;
       return {
         reasonCode: 'slice_merge_bypass',
-        reason: `[tool-guard] Bare \`git merge\` targeting guarded slice branch ${branch} bypasses slice landing gates. Use slice_land or run \`pipeline-run.mjs land-slice ${branch}\` instead.`,
+        reason: `[tool-guard] Bare \`git merge\` targeting guarded branch ${branch} bypasses outer delivery gates. Use \`wave_dispatch\` inside a single feature worktree and ship via \`tier2-ship\`.`,
       };
     }
   }

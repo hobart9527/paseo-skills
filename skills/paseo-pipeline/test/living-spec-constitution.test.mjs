@@ -92,12 +92,6 @@ test('SCEN-LSC-02: project constitution reaches author, slice, worker and review
   assert.ok(Buffer.byteLength(authorFacts.match(/## Project Domain Constitution[\s\S]*/)?.[0] || '', 'utf8') <= 2400);
   assert.ok(author);
 
-  const slice = cli(repo, 'dispatch-slice', 'constitution-worker', '--goal', 'verify constitution injection', '--scope', 'src/index.mjs', '--prepare-only', '--worktree-root', path.join(temp, 'slices'), '--json');
-  assert.equal(slice.status, 0, slice.stderr + slice.stdout);
-  const slicePrompt = JSON.parse(slice.stdout).createAgentPayload.initialPrompt;
-  assert.match(slicePrompt, /## Project Domain Constitution[\s\S]*living constitution context/);
-  assert.ok(Buffer.byteLength(slicePrompt.match(/## Project Domain Constitution[\s\S]*/)?.[0] || '', 'utf8') <= 2400);
-
   const tier2 = run(process.execPath, [brief, 'tier2', '--repo', repo, '--json'], repo);
   const tier2Prompt = constitutionText(tier2);
   assert.match(tier2Prompt, /## Project Domain Constitution[\s\S]*living constitution context/);

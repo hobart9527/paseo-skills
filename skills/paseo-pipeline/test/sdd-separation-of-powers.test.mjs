@@ -7,7 +7,6 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import * as openspec from '../lib/openspec.mjs';
-import { dispatchSlice, landSlice } from '../lib/slice-dispatch.mjs';
 import { recordReview, prepareReviewSnapshot, releaseReviewSnapshot } from '../lib/review-record.mjs';
 import { readTaskGuard } from '../lib/hook-core.mjs';
 
@@ -130,7 +129,7 @@ function transpilePluginModules(t) {
   fs.mkdirSync(path.join(outDir, 'server'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog', 'tools']) {
+  for (const name of ['config', 'state', 'guards', 'scheduler', 'watchdog', 'tools']) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -141,7 +140,6 @@ function transpilePluginModules(t) {
     cfg: req(path.join(outDir, 'server', 'config.js')),
     state: req(path.join(outDir, 'server', 'state.js')),
     guards: req(path.join(outDir, 'server', 'guards.js')),
-    mergeTrain: req(path.join(outDir, 'server', 'merge-train.js')),
     watchdog: req(path.join(outDir, 'server', 'watchdog.js')),
     tools: req(path.join(outDir, 'server', 'tools.js')),
   };
@@ -205,206 +203,10 @@ test('SCEN-SOP-01: post-hoc spec binding and silent spec drift are blocked while
 
   assert.notEqual(openspec.computeSpecHash(path.join(featWt, 'openspec/changes/sop-clean')), hashBefore);
 
-  const driftedDispatch = dispatchSlice({
-    slug: 'after-drift', goal: 'write red test', scope: ['test/multiply.test.mjs'],
-    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
-  });
-  assert.equal(driftedDispatch.ok, false);
-  assert.equal(driftedDispatch.code, 47);
-  assert.match(driftedDispatch.error, /SPEC_DRIFT/);
 
   const driftedVerify = runCli(featWt, ['tier2-verify', 'main', '--verify', 'node --test test/calc.test.mjs', '--json']);
   assert.equal(driftedVerify.status, 47, driftedVerify.stderr + driftedVerify.stdout);
   assert.match(driftedVerify.stdout + driftedVerify.stderr, /SPEC_DRIFT/);
-});
-
-test('SCEN-SOP-02: ceshi rejects non-test scope, rejects premature exit 0, and records landed Red tests in immutableTests', async (t) => {
-  const { repo, slices } = makeRepo(t);
-  const featWt = addFeatureWorktree(repo, 'feat/sop-02');
-  writeSpecChange(featWt, 'sop-red');
-  git(featWt, 'add', 'openspec');
-  git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-red');
-  assert.equal(runCli(featWt, ['bind-change', 'sop-red', '--json']).status, 0);
-
-  // Non-test file in ceshi scope MUST be rejected with code 2
-  const badScope = dispatchSlice({
-    slug: 'ceshi-bad-scope', goal: 'sneak prod edit', scope: ['src/calc.mjs'],
-    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
-  });
-  assert.equal(badScope.ok, false);
-  assert.equal(badScope.code, 2);
-
-  // Dispatch valid test-only ceshi slice
-  const redSlice = dispatchSlice({
-    slug: 'ceshi-red', goal: 'write failing red tests', scope: ['test/multiply.test.mjs'],
-    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
-  });
-  assert.equal(redSlice.ok, true, redSlice.error);
-  assert.equal(redSlice.role, 'ceshi');
-
-  // Prematurely passing test (exit 0) MUST be rejected with RED_TEST_PASSED_PREMATURELY
-  write(redSlice.worktree, 'test/multiply.test.mjs',
-    'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("SCEN-DEMO-01 fake pass", () => assert.equal(1, 1));\n');
-  git(redSlice.worktree, 'add', 'test/multiply.test.mjs');
-  git(redSlice.worktree, 'commit', '-qm', 'test: fake passing red test');
-
-  const fakeLand = await landSlice({
-    branch: redSlice.branch, base: 'feat/sop-02',
-    verify: ['node --test test/multiply.test.mjs'], cwd: featWt,
-  });
-  assert.equal(fakeLand.ok, false);
-  assert.match(fakeLand.error, /RED_TEST_PASSED_PREMATURELY/);
-
-  // Broken-import / SyntaxError before assertions execute MUST be rejected with RED_TEST_EXECUTION_FAULT
-  write(redSlice.worktree, 'test/multiply.test.mjs',
-    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { multiply } from "../src/calc.mjs";\ntest("SCEN-DEMO-01 broken import", () => assert.equal(multiply(2, 3), 6));\n');
-  git(redSlice.worktree, 'add', 'test/multiply.test.mjs');
-  git(redSlice.worktree, 'commit', '--amend', '-qm', 'test: broken named import syntax error');
-
-  const syntaxLand = await landSlice({
-    branch: redSlice.branch, base: 'feat/sop-02',
-    verify: ['node --test test/multiply.test.mjs'], cwd: featWt,
-  });
-  assert.equal(syntaxLand.ok, false);
-  assert.equal(syntaxLand.code, 48);
-  assert.equal(syntaxLand.reasonCode, 'RED_TEST_EXECUTION_FAULT');
-  assert.match(syntaxLand.error, /RED_TEST_EXECUTION_FAULT/);
-
-  // Real failing Red test tracing SCEN-DEMO-01 lands cleanly and populates immutableTests
-  write(redSlice.worktree, 'test/multiply.test.mjs',
-    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport * as calc from "../src/calc.mjs";\ntest("SCEN-DEMO-01 multiplies integers", () => { assert.equal(typeof calc.multiply, "function"); assert.equal(calc.multiply(2, 3), 6); });\n');
-  git(redSlice.worktree, 'add', 'test/multiply.test.mjs');
-  git(redSlice.worktree, 'commit', '--amend', '-qm', 'test(T-00): real failing red oracle');
-
-  const realLand = await landSlice({
-    branch: redSlice.branch, base: 'feat/sop-02',
-    verify: ['node --test test/multiply.test.mjs'], cleanup: true, cwd: featWt,
-  });
-  assert.equal(realLand.ok, true, realLand.error);
-  const updatedBinding = openspec.readChangeBinding(gitDirOf(featWt));
-  assert.deepEqual(updatedBinding.immutableTests, ['test/multiply.test.mjs']);
-  assert.match(fs.readFileSync(path.join(featWt, 'openspec/changes/sop-red/tasks.md'), 'utf8'), /- \[x\] 0\.1 T-00/);
-
-  // Auto-discovery with a TS package containing a passing `typecheck` script MUST ignore static checks and land the real Red test
-  const tsRepo = makeRepo(t);
-  write(tsRepo.repo, 'package.json', JSON.stringify({
-    name: 'sop-ts-demo',
-    type: 'module',
-    scripts: {
-      test: 'node --test test/calc.test.mjs',
-      typecheck: 'node -e "process.exit(0)"',
-    },
-  }));
-  write(tsRepo.repo, 'tsconfig.json', JSON.stringify({ compilerOptions: { noEmit: true } }));
-  git(tsRepo.repo, 'add', 'package.json', 'tsconfig.json');
-  git(tsRepo.repo, 'commit', '-qm', 'chore: add typecheck script and tsconfig');
-  const tsFeat = addFeatureWorktree(tsRepo.repo, 'feat/sop-02-ts');
-  writeSpecChange(tsFeat, 'sop-red-ts');
-  git(tsFeat, 'add', 'openspec');
-  git(tsFeat, 'commit', '-qm', 'docs(openspec): freeze sop-red-ts');
-  assert.equal(runCli(tsFeat, ['bind-change', 'sop-red-ts', '--json']).status, 0);
-
-  const tsRedSlice = dispatchSlice({
-    slug: 'ceshi-ts-auto', goal: 'write failing red test with typecheck present', scope: ['test/multiply.test.mjs'],
-    role: 'ceshi', task: 'T-00', cwd: tsFeat, worktreeRoot: tsRepo.slices, prepareOnly: true,
-  });
-  assert.equal(tsRedSlice.ok, true, tsRedSlice.error);
-  write(tsRedSlice.worktree, 'test/multiply.test.mjs',
-    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport * as calc from "../src/calc.mjs";\ntest("SCEN-DEMO-01 ts red", () => { assert.equal(typeof calc.multiply, "function"); assert.equal(calc.multiply(2, 3), 6); });\n');
-  git(tsRedSlice.worktree, 'add', 'test/multiply.test.mjs');
-  git(tsRedSlice.worktree, 'commit', '-qm', 'test(T-00): real failing red oracle');
-
-  const autoLand = await landSlice({
-    branch: tsRedSlice.branch, base: 'feat/sop-02-ts',
-    verify: [], cleanup: true, cwd: tsFeat,
-  });
-  assert.equal(autoLand.ok, true, autoLand.error);
-  assert.ok(autoLand.redVerifyResults.length >= 1);
-  assert.equal(autoLand.redVerifyResults.some((r) => /typecheck/i.test(r.command)), false);
-  assert.deepEqual(openspec.readChangeBinding(gitDirOf(tsFeat)).immutableTests, ['test/multiply.test.mjs']);
-});
-
-test('SCEN-SOP-03: implementers blocked before Red oracle, locked out of immutableTests, while ceshi and Tier 2-Lite remain unaffected', async (t) => {
-  const { repo, slices } = makeRepo(t);
-  const featWt = addFeatureWorktree(repo, 'feat/sop-03');
-  writeSpecChange(featWt, 'sop-lock');
-  git(featWt, 'add', 'openspec');
-  git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-lock');
-  assert.equal(runCli(featWt, ['bind-change', 'sop-lock', '--strict-tdd', '--json']).status, 0);
-
-  // Under --strict-tdd, before Red tests land, gongbu MUST fail code 48 RED_ORACLE_REQUIRED
-  const preRed = dispatchSlice({
-    slug: 'impl-early', goal: 'implement before red', scope: ['src/calc.mjs'],
-    role: 'gongbu', task: 'T-01', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
-  });
-  assert.equal(preRed.ok, false);
-  assert.equal(preRed.code, 48);
-  assert.match(preRed.error, /RED_ORACLE_REQUIRED/);
-
-  // Land Red test via ceshi
-  const red = dispatchSlice({
-    slug: 'ceshi-lock', goal: 'red oracle', scope: ['test/multiply.test.mjs'],
-    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
-  });
-  assert.equal(red.ok, true, red.error);
-  write(red.worktree, 'test/multiply.test.mjs',
-    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport * as calc from "../src/calc.mjs";\ntest("SCEN-DEMO-01", () => { assert.equal(typeof calc.multiply, "function"); assert.equal(calc.multiply(2, 3), 6); });\n');
-  git(red.worktree, 'add', 'test/multiply.test.mjs');
-  git(red.worktree, 'commit', '-qm', 'test: red');
-  const redLand = await landSlice({
-    branch: red.branch, base: 'feat/sop-03',
-    verify: ['node --test test/multiply.test.mjs'], cleanup: true, cwd: featWt,
-  });
-  assert.equal(redLand.ok, true, redLand.error);
-
-  // Implementer requesting immutableTests file in --scope MUST fail code 48 IMMUTABLE_TEST_IN_SCOPE
-  const overlap = dispatchSlice({
-    slug: 'impl-overlap', goal: 'tamper test', scope: ['src/calc.mjs', 'test/multiply.test.mjs'],
-    role: 'gongbu', task: 'T-01', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
-  });
-  assert.equal(overlap.ok, false);
-  assert.equal(overlap.code, 48);
-  assert.match(overlap.error, /IMMUTABLE_TEST_IN_SCOPE/);
-
-  // Valid implementer dispatch locks immutablePaths in paseo-task-guard.json
-  const impl = dispatchSlice({
-    slug: 'impl-ok', goal: 'implement multiply', scope: ['src/calc.mjs'],
-    role: 'gongbu', task: 'T-01', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
-  });
-  assert.equal(impl.ok, true, impl.error);
-  const guard = readTaskGuard(gitDirOf(impl.worktree));
-  assert.deepEqual(guard.immutablePaths, ['test/multiply.test.mjs']);
-
-  // Out-of-band edit to immutable test file is rejected at land-slice (code 42)
-  write(impl.worktree, 'src/calc.mjs', 'export const add = (a, b) => a + b;\nexport const multiply = (a, b) => a * b;\n');
-  write(impl.worktree, 'test/multiply.test.mjs', 'import test from "node:test"; test("SCEN-DEMO-01 weakened", () => {});\n');
-  git(impl.worktree, 'add', '.');
-  git(impl.worktree, 'commit', '-qm', 'feat: tamper immutable test');
-
-  const tamperLand = await landSlice({
-    branch: impl.branch, base: 'feat/sop-03',
-    verify: ['node --test test/multiply.test.mjs'], cwd: featWt,
-  });
-  assert.equal(tamperLand.ok, false);
-  assert.equal(tamperLand.code, 42);
-
-  // ceshi remains permitted to amend immutable test files
-  git(repo, 'worktree', 'remove', '--force', impl.worktree);
-  git(repo, 'branch', '-D', impl.branch);
-  const amendRed = dispatchSlice({
-    slug: 'ceshi-amend', goal: 'refine red oracle', scope: ['test/multiply.test.mjs'],
-    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
-  });
-  assert.equal(amendRed.ok, true, amendRed.error);
-
-  // Tier 2-Lite (mode === 'none') remains zero-friction without Red oracle
-  const liteWt = addFeatureWorktree(repo, 'feat/sop-lite');
-  assert.equal(runCli(liteWt, ['bind-change', '--none', 'mechanical refactor', '--json']).status, 0);
-  const liteImpl = dispatchSlice({
-    slug: 'lite-ok', goal: 'mechanical refactor', scope: ['src/other.mjs'],
-    role: 'gongbu', cwd: liteWt, worktreeRoot: slices, prepareOnly: true,
-  });
-  assert.equal(liteImpl.ok, true, liteImpl.error);
 });
 
 test('SCEN-SOP-04: closure hard-fails untraced SCEN IDs, deleted immutableTests, and drifted specHash', async (t) => {
@@ -436,21 +238,13 @@ test('SCEN-SOP-04: closure hard-fails untraced SCEN IDs, deleted immutableTests,
   git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-close');
   assert.equal(runCli(featWt, ['bind-change', 'sop-close', '--json']).status, 0);
 
-  // Land Red test that ONLY traces SCEN-CL-01 (misses SCEN-CL-02)
-  const red = dispatchSlice({
-    slug: 'ceshi-c', goal: 'red test', scope: ['test/multiply.test.mjs'],
-    role: 'ceshi', task: 'T-00', cwd: featWt, worktreeRoot: slices, prepareOnly: true,
-  });
-  assert.equal(red.ok, true, red.error);
-  write(red.worktree, 'test/multiply.test.mjs',
+  // Write partial Red test directly (ONLY traces SCEN-CL-01, misses SCEN-CL-02)
+  write(featWt, 'test/multiply.test.mjs',
     'import test from "node:test";\nimport assert from "node:assert/strict";\nimport * as calc from "../src/calc.mjs";\ntest("SCEN-CL-01", () => { assert.equal(typeof calc.multiply, "function"); assert.equal(calc.multiply(2, 3), 6); });\n');
-  git(red.worktree, 'add', 'test/multiply.test.mjs');
-  git(red.worktree, 'commit', '-qm', 'test: partial scen');
-  const redLand = await landSlice({
-    branch: red.branch, base: 'feat/sop-04',
-    verify: ['node --test test/multiply.test.mjs'], cleanup: true, cwd: featWt,
-  });
-  assert.equal(redLand.ok, true, redLand.error);
+  git(featWt, 'add', 'test/multiply.test.mjs');
+  git(featWt, 'commit', '-qm', 'test: partial scen');
+  const gDir4 = gitDirOf(featWt);
+  openspec.writeChangeBinding(gDir4, { ...openspec.readChangeBinding(gDir4), immutableTests: ['test/multiply.test.mjs'] });
 
   // Force all tasks checked to isolate SCEN traceability gate
   const tasksPath = path.join(featWt, 'openspec/changes/sop-close/tasks.md');
@@ -557,7 +351,7 @@ test('SCEN-SOP-05: orchestrator direct edits outside openspec/ denied on bound f
     tool_input: { file_path: path.join(featWt, 'src/calc.mjs'), content: 'bad' },
   });
   assert.equal(denyWrite.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
-  assert.match(denyWrite.parsed?.hookSpecificOutput?.permissionDecisionReason || '', /slice_dispatch/);
+  assert.match(denyWrite.parsed?.hookSpecificOutput?.permissionDecisionReason || '', /wave_dispatch/);
 
   // Edit tool targeting test/ outside openspec/ -> denied
   const denyEdit = runHook({
@@ -747,7 +541,7 @@ test('SCEN-SOP-06 admission: extraRound snapshot passes plugin checkAdmission an
   assert.equal(hookDeny.parsed?.hookSpecificOutput?.permissionDecision, 'deny');
 });
 
-test('SCEN-SOP-07: plugin slice_dispatch accepts role ceshi and wave_status exposes specFrozen and immutableTests', async (t) => {
+test('SCEN-SOP-07: plugin wave_dispatch accepts role ceshi and wave_status exposes specFrozen and immutableTests', async (t) => {
   const { repo } = makeRepo(t);
   const featWt = addFeatureWorktree(repo, 'feat/sop-07');
   writeSpecChange(featWt, 'sop-plugin');
@@ -755,19 +549,18 @@ test('SCEN-SOP-07: plugin slice_dispatch accepts role ceshi and wave_status expo
   git(featWt, 'commit', '-qm', 'docs(openspec): freeze sop-plugin');
   assert.equal(runCli(featWt, ['bind-change', 'sop-plugin', '--json']).status, 0);
 
-  const { cfg, state, mergeTrain, tools } = transpilePluginModules(t);
+  const { cfg, state, tools } = transpilePluginModules(t);
   const stateFile = path.join(path.dirname(repo), 'control-state.json');
   const store = new state.ControlStateStore(stateFile);
-  const mt = new mergeTrain.MergeTrain(store);
-  const toolList = tools.createPipelineTools(store, mt);
-  const dispatchTool = toolList.find((x) => x.name === 'slice_dispatch');
+  const toolList = tools.createPipelineTools(store);
+  const dispatchTool = toolList.find((x) => x.name === 'wave_dispatch');
   const waveTool = toolList.find((x) => x.name === 'wave_status');
 
-  // slice_dispatch Zod schema accepts role: "ceshi"
+  // wave_dispatch Zod schema accepts role: "ceshi"
   const parsedCeshi = dispatchTool.input.safeParse({
     slug: 'red-oracle', goal: 'write failing tests', scope: ['test/multiply.test.mjs'], role: 'ceshi', task: 'T-00', cwd: featWt,
   });
-  assert.equal(parsedCeshi.success, true, 'slice_dispatch must accept role: "ceshi"');
+  assert.equal(parsedCeshi.success, true, 'wave_dispatch must accept role: "ceshi"');
 
   // wave_status exposes specFrozen and immutableTests under boundChange
   const status = await waveTool.execute(

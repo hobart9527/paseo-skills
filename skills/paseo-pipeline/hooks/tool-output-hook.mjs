@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { emitTelemetry, inspectWorktreeAt, readLatestContextUsage, readStdinJson, readJsonObject, readEffectiveTaskGuard, readSessionActiveWorktree, recordSessionActiveWorktree, readWorktreeBranch, tierGateStateDir } from '../lib/hook-core.mjs';
+import { readChangeStateField } from '../lib/change-state.mjs';
 import { scanRepo } from '../lib/risk-scan.mjs';
 import { readReviewLedger, isNonBehavioralReviewDescendant } from '../lib/review-record.mjs';
 
@@ -172,7 +173,7 @@ export function evaluateInTurnReminders({ sessionId, transcriptPath, toolName, t
       if (commitWt?.isLinked) {
         recordSessionActiveWorktree(sessionId, commitWt.wtRoot);
         const branch = readWorktreeBranch(commitWt.gitDir) || '';
-        const hasBinding = Boolean(readJsonObject(path.join(commitWt.gitDir, 'paseo-change-binding.json')));
+        const hasBinding = Boolean(readChangeStateField(commitWt.gitDir, 'binding'));
         if (branch && !['main', 'master'].includes(branch)) {
           const baseRes = spawnSync('git', ['-C', commitWt.wtRoot, 'rev-parse', '--verify', '--quiet', 'refs/heads/main'], { encoding: 'utf8', timeout: 2000 });
           const baseBranch = baseRes.status === 0 ? 'main' : 'master';

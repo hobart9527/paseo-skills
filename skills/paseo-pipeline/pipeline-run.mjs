@@ -5,8 +5,6 @@ import path from 'node:path';
 import { emitOut } from './lib/cli.mjs';
 
 const USAGE = {
-  'dispatch-slice': 'dispatch-slice <slug> --goal "<text>" --scope "<p1,p2>" [--role gongbu|gaogong|jiangzuo|ceshi] [--change <openspec-change>] [--task <T-id>] [--contract-none "<reason>"] [--base main] [--verify <cmd>]... [--allow-overlap] [--prepare-only] [--dry-run] [--cli] [--worktree-root <dir>] [--cwd <dir>] [--json]',
-  'land-slice': 'land-slice <branch> [--base main] [--verify <cmd>]... [--auto-verify] [--auto-review] [--cleanup] [--no-archive] [--contract-none "<reason>"] [--skip-scope-audit] [--timeout ms] [--cwd <dir>] [--json]',
   'tier2-verify': 'tier2-verify <base> [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--fast] [--incremental] [--working-tree] [--no-fail-fast] [--auto-review] [--closure] [--contract-none "<reason>"] [--allow-preexisting-baseline-fail "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--no-cache] [--json]',
   'tier2-merge': 'tier2-merge <branch> [--base main] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--no-archive] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
   'tier2-ship': 'tier2-ship [<base>] [--base <name>] [--branch <name>] [--change-dir <dir>] [--verify <cmd>]... [--auto-verify] [--auto-review] [--no-archive] [--cleanup] [--closure] [--contract-none "<reason>"] [--allow-preexisting-baseline-fail "<reason>"] [--defer-review] [--cwd <dir>] [--timeout ms] [--skip-drift-verify] [--json]',
@@ -19,7 +17,8 @@ const USAGE = {
   brief: 'brief <tier2|tier2-review|repair> --repo <path> [--change <name>] [--base <sha>] [--goal <text>] [--inherit-facts <file>] [--findings <file>] [--json]',
   'record-review': 'record-review --mode tier2|tier1 --verdict PASS|BLOCKED|INCOMPLETE|HUMAN_ACCEPT --reviewer <id> [--sha <ref>] [--p0 <n>] [--p1 <n>] [--p2 <n>] [--change-dir <dir>] [--write-review-md] [--reason <text>] [--extra-round] [--incremental] [--cwd <dir>] [--json]',
   radar: 'radar [--base main] [--cwd <dir>] [--json]',
-  'repo-map': 'repo-map [--cwd <dir>] [--write] [--json]',
+  'repo-map': 'repo-map [--cwd <dir>] [--write [--tracked]] [--json]',
+  'entropy-gc': 'entropy-gc [--repo <path>] [--apply] [--ttl-min <n>] [--json]',
   hydrate: 'hydrate [<dir>] [--json]',
   'prepare-author': 'prepare-author <change-dir> [--repo <path>] [--schema paseo-tier2] [--scaffold] [--capability <cap>] [--hydrate] [--base main] [--json]',
   scorecard: 'scorecard [--days <n>] [--since <iso-or-ms>] [--repo <path>] [--telemetry <file>] [--cwd <dir>] [--json]',
@@ -48,6 +47,7 @@ const DIRECT = {
   'quick-fix': ['./lib/merge-ops.mjs', 'runQuickFix'],
   scorecard: ['./lib/scorecard.mjs', 'runScorecard'],
   'proof-of-work': ['./lib/proof-of-work.mjs', 'runProofOfWork'],
+  'entropy-gc': ['./lib/entropy-gc.mjs', 'runEntropyGc'],
 };
 
 async function dispatch() {
@@ -332,11 +332,14 @@ async function dispatch() {
     return 0;
   }
   if (command === 'repo-map') {
-    const parsed = parseOrFail({ cwd: 'value', write: 'boolean', json: 'boolean' }, rest);
+    const parsed = parseOrFail({ cwd: 'value', write: 'boolean', tracked: 'boolean', json: 'boolean' }, rest);
     if (parsed.positional.length) fail(`Usage: pipeline-run.mjs ${USAGE['repo-map']}`);
     const targetCwd = path.resolve(parsed.options.cwd || process.cwd());
     const generated = (await import('./lib/code-context.mjs')).generateRepoMap(targetCwd);
-    const outPath = parsed.options.write ? path.join(targetCwd, 'openspec', 'repo-map.md') : null;
+    const cDir = parsed.options.tracked ? null : (await git()).commonGitDir(targetCwd);
+    const outPath = parsed.options.write
+      ? (parsed.options.tracked || !cDir ? path.join(targetCwd, 'openspec', 'repo-map.md') : path.join(cDir, 'paseo-repo-map.md'))
+      : null;
     if (outPath) { fs.mkdirSync(path.dirname(outPath), { recursive: true }); fs.writeFileSync(outPath, generated.markdown, 'utf8'); }
     emitOut(parsed.options.json, { ok: true, outPath, ...generated }, () => console.log(outPath ? `[repo-map] wrote ${outPath} (${generated.markdown.length}B)` : generated.markdown));
     return 0;
@@ -358,27 +361,6 @@ async function dispatch() {
     const payload = { ok: true, role, profileId: p.id || null, name: p.name || null, provider: p.provider, model: p.model, pair: profilePair(p), modeId: p.modeId ?? null, thinkingOptionId: p.thinkingOptionId ?? null, isWriter: Boolean(entry?.[1]?.isWriter), paseoRunCmd: cmdParts.join(' ') };
     emitOut(parsed.options.json, payload, () => console.log(`${payload.role} (${payload.name || payload.profileId}): ${payload.pair}\ncmd: ${payload.paseoRunCmd}`));
     return 0;
-  }
-  if (command === 'dispatch-slice') {
-    const parsed = parseOrFail({ goal: 'value', scope: 'repeat', role: 'value', base: 'value', change: 'value', task: 'value', 'contract-none': 'value', verify: 'repeat', 'feature-only': 'boolean', 'allow-overlap': 'boolean', 'prepare-only': 'boolean', 'dry-run': 'boolean', cli: 'boolean', 'worktree-root': 'value', cwd: 'value', json: 'boolean' }, rest);
-    if (parsed.positional.length !== 1) fail(`Usage: pipeline-run.mjs ${USAGE['dispatch-slice']}`);
-    const out = (await import('./lib/slice-dispatch.mjs')).dispatchSlice({ slug: parsed.positional[0], goal: parsed.options.goal || '', scope: parsed.options.scope || [], role: parsed.options.role || 'gongbu', base: parsed.options.base || null, change: parsed.options.change || null, task: parsed.options.task || null, contractNone: parsed.options['contract-none'] || null, verify: parsed.options.verify || [], worktreeRoot: parsed.options['worktree-root'] || null, cwd: parsed.options.cwd || process.cwd(), featureOnly: Boolean(parsed.options['feature-only']), allowOverlap: Boolean(parsed.options['allow-overlap']), prepareOnly: Boolean(parsed.options['prepare-only']), dryRun: Boolean(parsed.options['dry-run']), cli: Boolean(parsed.options.cli), hydrateFn: hydrateWorktree });
-    emitOut(parsed.options.json, out, () => {
-      if (!out.ok) { console.error(`[dispatch-slice] FAILED (${out.stage}): ${out.error}`); return; }
-      const stateLabel = out.agentId ? ` agent=${out.agentId}` : (out.dryRun ? ' (dry-run)' : (out.workspaceId ? ` workspace=${out.workspaceId}` : ' (prepared)'));
-      console.log(`[dispatch-slice] ${out.slug}: branch=${out.branch} role=${out.role} worktree=${out.worktree}${stateLabel}`);
-      if (out.verifyCommands?.length) console.log(`  verify: ${out.verifyCommands.join(' ; ')}`);
-      if (out.cliWarning) console.log(`  warning: ${out.cliWarning}`);
-      if (!out.agentId && !out.dryRun && out.workspaceId) console.log(`  payload: ${JSON.stringify(out.createAgentPayload)}`);
-    });
-    return out.ok ? 0 : (out.code ?? 1);
-  }
-  if (command === 'land-slice') {
-    const parsed = parseOrFail({ base: 'value', verify: 'repeat', 'auto-verify': 'boolean', 'auto-review': 'boolean', cleanup: 'boolean', 'no-archive': 'boolean', 'feature-only': 'boolean', 'skip-scope-audit': 'boolean', 'contract-none': 'value', timeout: 'value', cwd: 'value', json: 'boolean' }, rest);
-    if (parsed.positional.length !== 1) fail(`Usage: pipeline-run.mjs ${USAGE['land-slice']}`);
-    const out = await (await import('./lib/slice-dispatch.mjs')).landSlice({ branch: parsed.positional[0], base: parsed.options.base || null, verify: parsed.options.verify || [], autoVerify: parsed.options['auto-verify'] !== false, autoReview: Boolean(parsed.options['auto-review']), cleanup: Boolean(parsed.options.cleanup), noArchive: Boolean(parsed.options['no-archive']), featureOnly: Boolean(parsed.options['feature-only']), skipScopeAudit: Boolean(parsed.options['skip-scope-audit']), contractNone: parsed.options['contract-none'] || null, timeout: parsed.options.timeout || null, cwd: parsed.options.cwd || process.cwd() });
-    emitOut(parsed.options.json, out, () => { if (!out.ok) { console.error(`[land-slice] FAILED (${out.stage}): ${out.error}`); return; } console.log(`[land-slice] ok: ${out.branch} -> ${out.base} @ ${out.mergedSha?.slice(0, 7) || 'HEAD'}${out.cleanup ? ` (cleanup wt=${out.cleanup.removedWorktree} branch=${out.cleanup.deletedBranch})` : ''}`); });
-    return out.ok ? 0 : (out.code ?? 1);
   }
   fail(`usage: pipeline-run.mjs ${Object.keys(USAGE).join('|')} ...`, 2);
 }

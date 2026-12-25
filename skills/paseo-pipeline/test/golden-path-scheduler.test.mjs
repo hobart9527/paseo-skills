@@ -25,7 +25,7 @@ before(() => {
   fs.mkdirSync(path.join(outDir, 'server'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog', 'tools']) {
+  for (const name of ['config', 'state', 'guards', 'scheduler', 'watchdog', 'tools']) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } });
     fs.writeFileSync(path.join(outDir, 'server', `${name}.js`), out.outputText, 'utf8');
@@ -37,7 +37,6 @@ before(() => {
   cfgMod = load(path.join(outDir, 'server', 'config.js'));
   stateMod = load(path.join(outDir, 'server', 'state.js'));
   schedMod = load(path.join(outDir, 'server', 'scheduler.js'));
-  mtMod = load(path.join(outDir, 'server', 'merge-train.js'));
   wdMod = load(path.join(outDir, 'server', 'watchdog.js'));
   toolsMod = load(path.join(outDir, 'server', 'tools.js'));
 });
@@ -214,7 +213,7 @@ test('SCEN-GPS-02: cross-worktree queue drain & no premature wave-complete wake 
     },
     agents: { ref: (id) => ({ send: async (msg) => { sent.push({ id, msg }); } }) },
   };
-  const tools = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  const tools = toolsMod.createPipelineTools(store);
   const waveDispatch = tools.find((x) => x.name === 'wave_dispatch');
   const parentA = { id: 'coord-a', cwd: wt, background: false, metadata: {} };
   const parentB = { id: 'coord-b', cwd: wtB, background: false, metadata: {} };
@@ -372,7 +371,7 @@ test('SCEN-GPS-03: real end-to-end warm snapshot retention, in-place retarget, P
   const r1Sha = g(wt, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(gDir, 'paseo-tier2-verify.json'), JSON.stringify({ tip: r1Sha, allVerifyPassed: true }));
 
-  const tools = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  const tools = toolsMod.createPipelineTools(store);
   const sliceReview = tools.find((x) => x.name === 'slice_review');
   const waveStatus = tools.find((x) => x.name === 'wave_status');
   const caller = { id: 'coord-1', cwd: wt, provider: 'claude', metadata: {} };
@@ -387,7 +386,7 @@ test('SCEN-GPS-03: real end-to-end warm snapshot retention, in-place retarget, P
 
   // R1 finishes BLOCKED via real handleTurnAfter -> record-review
   replies.set(agentId1, 'BLOCKED\nAdvisory evidence for the human\'s merge decision, not an autonomous loop; an unresolved BLOCKED verdict requires explicit human acceptance or fix before merge.\nCounts: P0=0 P1=1 P2=0\n- [P1] src/a.mjs:1: expected a = 3\n');
-  await wdMod.handleTurnAfter({ agent: { id: agentId1, cwd: snapDir, provider: 'codex/gpt', parentAgentId: 'coord-1', workspaceId: wsId1, title: '[Review] anchasi', background: true, metadata: {} }, outcome: { kind: 'completed' } }, paseo, store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  await wdMod.handleTurnAfter({ agent: { id: agentId1, cwd: snapDir, provider: 'codex/gpt', parentAgentId: 'coord-1', workspaceId: wsId1, title: '[Review] anchasi', background: true, metadata: {} }, outcome: { kind: 'completed' } }, paseo, store);
   assert.equal(fs.existsSync(snapDir), true, 'snapshot dir MUST be retained on non-exhausted BLOCKED');
   assert.equal(archived.includes(wsId1), false, 'workspace MUST NOT be archived on non-exhausted BLOCKED');
   const r1Claim = await waveStatus.execute({ consumeReviewAgentId: agentId1 }, { agent: caller, paseo });
@@ -416,7 +415,7 @@ test('SCEN-GPS-03: real end-to-end warm snapshot retention, in-place retarget, P
 
   // R2 finishes PASS -> snapshot dir MUST be deleted and workspace MUST be archived!
   replies.set(agentId1, 'PASS\nAdvisory evidence for the human\'s merge decision, not an autonomous loop; an unresolved BLOCKED verdict requires explicit human acceptance or fix before merge.\nCounts: P0=0 P1=0 P2=0\n');
-  await wdMod.handleTurnAfter({ agent: { id: agentId1, cwd: snapDir, provider: 'codex/gpt', parentAgentId: 'coord-1', workspaceId: wsId1, title: '[Review] anchasi', background: true, metadata: {} }, outcome: { kind: 'completed' } }, paseo, store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  await wdMod.handleTurnAfter({ agent: { id: agentId1, cwd: snapDir, provider: 'codex/gpt', parentAgentId: 'coord-1', workspaceId: wsId1, title: '[Review] anchasi', background: true, metadata: {} }, outcome: { kind: 'completed' } }, paseo, store);
   assert.equal(fs.existsSync(snapDir), false, 'snapshot dir MUST be removed after PASS');
   assert.equal(archived.includes(wsId1), true, 'workspace MUST be archived after PASS');
   const r2Claim = await waveStatus.execute({ consumeReviewAgentId: agentId1 }, { agent: caller, paseo });
@@ -501,8 +500,8 @@ test('SCEN-GPS-05: section-heading parseReviewFindingsText and findingsReportSum
     result: { report: 'full report cleared on consume', budgetExhausted: false, hardCapReached: false, converging: false, completedAt: Date.now() },
     createdAt: Date.now(), updatedAt: Date.now(),
   });
-  const mt = new mtMod.MergeTrain(store);
-  const tools = toolsMod.createPipelineTools(store, mt);
+  const mt = null;
+  const tools = toolsMod.createPipelineTools(store);
   const waveStatus = tools.find((x) => x.name === 'wave_status');
   const sliceReview = tools.find((x) => x.name === 'slice_review');
   const caller = { id: 'coord-1', cwd: wt, provider: 'claude/flash', background: false, metadata: {} };
@@ -638,8 +637,8 @@ test('SCEN-GPS-06: wave_dispatch allows constrained module globs, rejects overbr
   const { home, wt } = setupEnv(t);
   fs.mkdirSync(path.join(wt, 'src', 'components', 'modal'), { recursive: true });
   const store = new stateMod.ControlStateStore(home);
-  const mt = new mtMod.MergeTrain(store);
-  const tools = toolsMod.createPipelineTools(store, mt);
+  const mt = null;
+  const tools = toolsMod.createPipelineTools(store);
   const waveDispatch = tools.find((x) => x.name === 'wave_dispatch');
   const caller = { id: 'coord-gps06', cwd: wt, provider: 'claude/flash', background: false, metadata: {} };
   const created = [];

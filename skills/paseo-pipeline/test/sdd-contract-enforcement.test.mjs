@@ -91,7 +91,7 @@ function loadPluginHarness(t, tmp) {
   fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog', 'tools']) {
+  for (const name of ['config', 'state', 'guards', 'scheduler', 'watchdog', 'tools']) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -112,10 +112,9 @@ function loadPluginHarness(t, tmp) {
     if (prevPaseoHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = prevPaseoHome;
   });
   const stateMod = req(path.join(outDir, 'server', 'state.js'));
-  const mtMod = req(path.join(outDir, 'server', 'merge-train.js'));
   const toolsMod = req(path.join(outDir, 'server', 'tools.js'));
   const store = new stateMod.ControlStateStore(tmp);
-  const tools = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  const tools = toolsMod.createPipelineTools(store);
   return { tools, store };
 }
 

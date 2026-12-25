@@ -142,18 +142,19 @@ test('4. tier2-verify: incremental working-tree & --fast skip receipt, while ful
 
   sh(wt, 'add', '-A');
   sh(wt, 'commit', '-qm', 'update foo');
-  const receiptFile = path.join(sh(wt, 'rev-parse', '--git-dir'), 'paseo-tier2-verify.json');
-  const absReceipt = path.isAbsolute(receiptFile) ? receiptFile : path.join(wt, receiptFile);
+  const stateFile = path.join(sh(wt, 'rev-parse', '--git-dir'), 'paseo-change-state.json');
+  const absState = path.isAbsolute(stateFile) ? stateFile : path.join(wt, stateFile);
+  const hasKey = (k) => { try { return Boolean(JSON.parse(fs.readFileSync(absState, 'utf8'))[k]); } catch { return false; } };
 
   const fastRes = runNode(TIER2_VERIFY, ['main', '--fast', '--auto-verify', '--json'], wt, env);
   assert.equal(fastRes.status, 0, fastRes.out);
   assert.equal(JSON.parse(fastRes.stdout).verifyLayer, 'incremental');
-  assert.equal(fs.existsSync(absReceipt), false);
+  assert.equal(hasKey('verify'), false);
 
   const fullRes = runNode(TIER2_VERIFY, ['main', '--auto-verify', '--json'], wt, env);
   assert.equal(fullRes.status, 0, fullRes.out);
   assert.equal(JSON.parse(fullRes.stdout).verifyLayer, 'full');
-  assert.equal(fs.existsSync(absReceipt), true);
+  assert.equal(hasKey('verify'), true);
 
   fs.writeFileSync(path.join(wt, 'src/foo.mjs'), 'export const foo = () => { throw new Error("OVERSIZED_" + "x".repeat(3000)); };\n');
   sh(wt, 'add', 'src/foo.mjs');
@@ -313,6 +314,7 @@ test('SCEN-ISGP-06: tier2-verify --incremental caches receipt by treeSha without
   assert.equal(r2.verifyCached, true);
   const gDir = execFileSync('git', ['rev-parse', '--git-dir'], { cwd: wt, encoding: 'utf8' }).trim();
   const absGDir = path.resolve(wt, gDir);
-  assert.equal(fs.existsSync(path.join(absGDir, 'paseo-tier2-verify-incremental.json')), true);
-  assert.equal(fs.existsSync(path.join(absGDir, 'paseo-tier2-verify.json')), false);
+  const stateJson = JSON.parse(fs.readFileSync(path.join(absGDir, 'paseo-change-state.json'), 'utf8'));
+  assert.equal(Boolean(stateJson.verifyIncremental), true);
+  assert.equal(Boolean(stateJson.verify), false);
 });

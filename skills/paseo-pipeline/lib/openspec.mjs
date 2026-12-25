@@ -6,9 +6,9 @@ import { spawnSync } from 'node:child_process';
 import { runGit, repoTopLevel, gitDirOf, listWorktreesMaybe, resolveCommit, defaultBranchOf } from './git.mjs';
 import { normalizeRelPath, isTestPath, isDocPath, pathsOverlap, isEphemeralScratch } from './paths.mjs';
 import { emitTelemetry } from './hook-core.mjs';
+import { patchChangeState, readChangeStateField } from './change-state.mjs';
 
 export const OPENSPEC_MIN_VERSION = '2.4.1';
-const BINDING_FILE = 'paseo-change-binding.json';
 const SCEN_ID_RE = /SCEN-[A-Z0-9]+-\d+/gi;
 const matchScens = (text) => String(text || '').match(SCEN_ID_RE) || [];
 
@@ -19,70 +19,44 @@ function cleanChangeName(raw) {
 
 const normalizePathList = (list) => [...new Set((Array.isArray(list) ? list : []).map((p) => normalizeRelPath(p)).filter(Boolean))].sort();
 
+const cleanStr = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+
+function normalizeChangeBinding(raw, { requireNoneReason = false, includeUpdatedAt = false } = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.mode === 'none') {
+    const reason = String(raw.reason || '').trim();
+    if (requireNoneReason && !reason) return null;
+    return { mode: 'none', reason: requireNoneReason ? reason : String(raw.reason || '') };
+  }
+  const change = cleanChangeName(raw.change);
+  if (!change) return null;
+  const specHash = cleanStr(raw.specHash);
+  const specHashScope = raw.specHashScope === 'specs+tasks' || raw.specHashScope === 'specs' ? raw.specHashScope : null;
+  const adoptedReason = cleanStr(raw.adoptedReason);
+  const amendmentCount = Number.isInteger(raw.amendmentCount) && raw.amendmentCount > 0 ? raw.amendmentCount : 0;
+  return {
+    mode: 'openspec', change, immutableTests: normalizePathList(raw.immutableTests),
+    ...(specHash ? { specHash } : {}), ...(specHashScope ? { specHashScope } : {}),
+    ...(raw.strictTdd === true ? { strictTdd: true } : {}), ...(raw.pendingSpec === true ? { pendingSpec: true } : {}),
+    ...(raw.adoptedMidflight === true ? { adoptedMidflight: true } : {}), ...(adoptedReason ? { adoptedReason } : {}),
+    ...(amendmentCount ? { amendmentCount } : {}),
+    ...(includeUpdatedAt && typeof raw.updatedAt === 'string' ? { updatedAt: raw.updatedAt } : {}),
+  };
+}
+
 export function readChangeBinding(gitDir) {
   if (!gitDir) return null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(gitDir, BINDING_FILE), 'utf8'));
-    if (!parsed || typeof parsed !== 'object') return null;
-    if (parsed.mode === 'none') return { mode: 'none', reason: String(parsed.reason || '') };
-    if (parsed.mode === 'openspec') {
-      const change = cleanChangeName(parsed.change);
-      if (!change) return null;
-      const specHash = typeof parsed.specHash === 'string' && parsed.specHash.trim() ? parsed.specHash.trim() : null;
-      const specHashScope = parsed.specHashScope === 'specs+tasks' || parsed.specHashScope === 'specs' ? parsed.specHashScope : null;
-      const immutableTests = normalizePathList(parsed.immutableTests);
-      const strictTdd = parsed.strictTdd === true;
-      const adoptedMidflight = parsed.adoptedMidflight === true;
-      const pendingSpec = parsed.pendingSpec === true;
-      const adoptedReason = typeof parsed.adoptedReason === 'string' && parsed.adoptedReason.trim() ? parsed.adoptedReason.trim() : null;
-      const amendmentCount = Number.isInteger(parsed.amendmentCount) && parsed.amendmentCount > 0 ? parsed.amendmentCount : 0;
-      return {
-        mode: 'openspec',
-        change,
-        ...(specHash ? { specHash } : {}),
-        ...(specHashScope ? { specHashScope } : {}),
-        immutableTests,
-        ...(strictTdd ? { strictTdd: true } : {}),
-        ...(pendingSpec ? { pendingSpec: true } : {}),
-        ...(adoptedMidflight ? { adoptedMidflight: true } : {}),
-        ...(adoptedReason ? { adoptedReason } : {}),
-        ...(amendmentCount ? { amendmentCount } : {}),
-        ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {}),
-      };
-    }
-    return null;
+    const parsed = readChangeStateField(gitDir, 'binding');
+    if (!parsed || (parsed.mode !== 'none' && parsed.mode !== 'openspec')) return null;
+    return normalizeChangeBinding(parsed, { includeUpdatedAt: true });
   } catch { return null; }
 }
 
 export function writeChangeBinding(gitDir, binding, { allowInternal = false } = {}) {
   if (!gitDir) return null;
-  let entry;
-  if (binding?.mode === 'none') {
-    entry = { mode: 'none', reason: String(binding.reason || '').trim() };
-    if (!entry.reason) return null;
-  } else {
-    const change = cleanChangeName(binding?.change);
-    if (!change) return null;
-    const specHash = typeof binding?.specHash === 'string' && binding.specHash.trim() ? binding.specHash.trim() : null;
-    const specHashScope = binding?.specHashScope === 'specs+tasks' || binding?.specHashScope === 'specs' ? binding.specHashScope : null;
-    const strictTdd = binding?.strictTdd === true;
-    const pendingSpec = binding?.pendingSpec === true;
-    const adoptedMidflight = binding?.adoptedMidflight === true;
-    const adoptedReason = typeof binding?.adoptedReason === 'string' && binding.adoptedReason.trim() ? binding.adoptedReason.trim() : null;
-    const amendmentCount = Number.isInteger(binding?.amendmentCount) && binding.amendmentCount > 0 ? binding.amendmentCount : 0;
-    entry = {
-      mode: 'openspec',
-      change,
-      ...(specHash ? { specHash } : {}),
-      ...(specHashScope ? { specHashScope } : {}),
-      immutableTests: normalizePathList(binding?.immutableTests),
-      ...(strictTdd ? { strictTdd: true } : {}),
-      ...(pendingSpec ? { pendingSpec: true } : {}),
-      ...(adoptedMidflight ? { adoptedMidflight: true } : {}),
-      ...(adoptedReason ? { adoptedReason } : {}),
-      ...(amendmentCount ? { amendmentCount } : {}),
-    };
-  }
+  const entry = normalizeChangeBinding(binding, { requireNoneReason: true });
+  if (!entry) return null;
   if (!allowInternal) {
     const existing = readChangeBinding(gitDir);
     if (existing?.mode === 'openspec') {
@@ -96,10 +70,7 @@ export function writeChangeBinding(gitDir, binding, { allowInternal = false } = 
       }
     }
   }
-  fs.mkdirSync(gitDir, { recursive: true });
-  const filePath = path.join(gitDir, BINDING_FILE);
-  fs.writeFileSync(filePath, `${JSON.stringify({ ...entry, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8');
-  return filePath;
+  return patchChangeState(gitDir, { binding: { ...entry, updatedAt: new Date().toISOString() } });
 }
 
 // ADR-0019: WHAT vs HOW separation — default mode freezes specs/**/*.md only;
@@ -295,7 +266,7 @@ export function amendChange({ cwd = process.cwd(), dir, binding = null, reason =
 export function clearChangeBinding(gitDir, { allowInternal = false } = {}) {
   if (!gitDir) return false;
   if (!allowInternal && readChangeBinding(gitDir)?.mode === 'openspec') return false;
-  try { fs.rmSync(path.join(gitDir, BINDING_FILE), { force: true }); return true; }
+  try { patchChangeState(gitDir, { binding: null }); return true; }
   catch { return false; }
 }
 
@@ -1063,27 +1034,6 @@ export function readProjectConstitution(repoRoot, maxBytes = 2000) {
   if (!text) return '';
   const capped = capUtf8(text, maxBytes).trim();
   return capped;
-}
-
-export function markTaskCompleted({ dir, task, sha = null } = {}) {
-  if (!dir || !task) return { ok: false, changed: false, error: 'missing change dir or task id' };
-  const tasksPath = path.join(dir, 'tasks.md');
-  let raw;
-  try { raw = fs.readFileSync(tasksPath, 'utf8'); } catch { return { ok: false, changed: false, error: `missing tasks.md in OpenSpec change ${path.basename(dir)}` }; }
-  const lines = raw.split(/\r?\n/);
-  const wanted = String(task).trim().toUpperCase();
-  const esc = wanted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`\\b${esc}\\b`, 'i');
-  const hit = lines.findIndex((l) => /^\s*-\s*\[ \]/.test(l) && re.test(l));
-  if (hit < 0) {
-    const already = lines.some((l) => /^\s*-\s*\[[xX]\]/.test(l) && re.test(l));
-    return already
-      ? { ok: true, changed: false, task: wanted, alreadyCompleted: true, ...(sha ? { sha } : {}) }
-      : { ok: false, changed: false, error: `task ${task} not found in ${path.basename(dir)}/tasks.md` };
-  }
-  lines[hit] = lines[hit].replace(/^(\s*-\s*)\[ \]/, '$1[x]');
-  fs.writeFileSync(tasksPath, lines.join('\n'), 'utf8');
-  return { ok: true, changed: true, task: wanted, ...(sha ? { sha } : {}) };
 }
 
 export function collectSpecAcceptanceWaivers(dir) {

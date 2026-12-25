@@ -1,16 +1,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { PaseoApi } from "@getpaseo/client";
+import { execCommand } from "@getpaseo/plugin/server";
 import roleRegistry from "./roles.json";
 import sharedPolicy from "./policy.json";
 
 export const SHARED_POLICY = sharedPolicy;
 export const AGENT_GUARDS_DIR = sharedPolicy.agentGuardsDir || "paseo-task-guards";
 export const REVIEW_BUDGET_BLOCKED_MAX = Number(sharedPolicy.reviewBudgetBlockedMax) || 2;
-export const REVIEW_BUDGET_CONVERGED_HARD_CAP = Math.max(
-  REVIEW_BUDGET_BLOCKED_MAX,
-  Number((sharedPolicy as { reviewBudgetConvergedHardCap?: number }).reviewBudgetConvergedHardCap) || 3,
-);
+export const REVIEW_BUDGET_CONVERGED_HARD_CAP = Math.max(REVIEW_BUDGET_BLOCKED_MAX, Number((sharedPolicy as { reviewBudgetConvergedHardCap?: number }).reviewBudgetConvergedHardCap) || 3);
 export class PolicyError extends Error {
   readonly code: string;
   constructor(code: string, message: string) { super(message); this.name = "PolicyError"; this.code = code; }
@@ -50,11 +49,23 @@ const TELEMETRY_MAX_BYTES = Number(sharedPolicy.telemetryMaxBytes) || 5 * 1024 *
 const leasePatternMatches = (pat: string, target: string) =>
   new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*\//g, "\u0001").replace(/\*\*/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\u0001/g, "(?:.*/)?").replace(/\u0000/g, ".*")}(?:/.*)?$`).test(target);
 
+const CHANGE_STATE_FILE = "paseo-change-state.json";
+const LEGACY_STATE_FILES = { binding: "paseo-change-binding.json", verify: "paseo-tier2-verify.json", verifyIncremental: "paseo-tier2-verify-incremental.json", risk: "paseo-risk-state.json" } as const;
+
+export function readChangeStateField<T = Record<string, unknown>>(gitDir: string | null | undefined, key: keyof typeof LEGACY_STATE_FILES): T | null {
+  if (!gitDir) return null;
+  const unified = readJsonObject<Record<string, unknown>>(path.join(gitDir, CHANGE_STATE_FILE));
+  if (unified && Object.prototype.hasOwnProperty.call(unified, key)) {
+    const val = unified[key];
+    return val && typeof val === "object" && !Array.isArray(val) ? (val as T) : null;
+  }
+  return readJsonObject<T>(path.join(gitDir, LEGACY_STATE_FILES[key]));
+}
+
 export const paseoHome = (): string => process.env.PASEO_HOME || path.join(os.homedir(), ".paseo");
 export const maxConcurrentWriters = (): number => numEnv("PIPELINE_MAX_CONCURRENT_WRITERS", Number(sharedPolicy.maxConcurrentWritersDefault) || 3);
 export const retainedSnapshotTtlMs = (): number => numEnv("PIPELINE_RETAINED_SNAPSHOT_TTL_MS", 60 * 60_000, 1);
-export const isEphemeralScratchPath = (rel: string): boolean =>
-  EPHEMERAL_SCRATCH_RE.test(String(rel || "").trim().replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, ""));
+export const isEphemeralScratchPath = (rel: string): boolean => EPHEMERAL_SCRATCH_RE.test(String(rel || "").trim().replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, ""));
 export const reviewStallMs = (): number => numEnv("PIPELINE_REVIEW_STALL_MS", 4 * 60_000, 10_000);
 export const writerStallMs = (): number => numEnv("PIPELINE_WRITER_STALL_MS", 10 * 60_000, 10_000);
 export const isAutoContinueEnabled = (): boolean => !["0", "off", "false"].includes(String(process.env.PIPELINE_AUTO_CONTINUE ?? "").trim().toLowerCase());
@@ -66,9 +77,9 @@ export const profilePair = (p: ProfileEntry | null | undefined): string | null =
 export const providerHealthPath = (home = paseoHome()): string => process.env.PIPELINE_PROVIDER_HEALTH_FILE || path.join(home, "provider-health.json");
 export const readProviderHealth = (home = paseoHome()): Record<string, ProviderHealthEntry> => readJsonObject<Record<string, ProviderHealthEntry>>(providerHealthPath(home)) || {};
 export const readTaskGuard = (gitDir: string | null | undefined): TaskGuardData | null => (gitDir ? readJsonObject<TaskGuardData>(path.join(gitDir, "paseo-task-guard.json")) : null);
-export const readRiskState = (gitDir: string | null | undefined): RiskStateRecord | null => (gitDir ? readJsonObject<RiskStateRecord>(path.join(gitDir, "paseo-risk-state.json")) : null);
-export const readVerifyReceipt = (gitDir: string | null | undefined): VerifyReceiptRecord | null => (gitDir ? readJsonObject<VerifyReceiptRecord>(path.join(gitDir, "paseo-tier2-verify.json")) : null);
-export const readIncrementalVerifyReceipt = (gitDir: string | null | undefined): VerifyReceiptRecord | null => (gitDir ? readJsonObject<VerifyReceiptRecord>(path.join(gitDir, "paseo-tier2-verify-incremental.json")) : null);
+export const readRiskState = (gitDir: string | null | undefined): RiskStateRecord | null => readChangeStateField<RiskStateRecord>(gitDir, "risk");
+export const readVerifyReceipt = (gitDir: string | null | undefined): VerifyReceiptRecord | null => readChangeStateField<VerifyReceiptRecord>(gitDir, "verify");
+export const readIncrementalVerifyReceipt = (gitDir: string | null | undefined): VerifyReceiptRecord | null => readChangeStateField<VerifyReceiptRecord>(gitDir, "verifyIncremental");
 export const countActiveBlockedReviews = (wt: WorktreeInspection, mode = "tier2"): number => getActiveBlockedReviewState(wt, mode).count;
 
 export function isPluginBypassed(): boolean {
@@ -78,6 +89,32 @@ export function isPluginBypassed(): boolean {
 export function readJsonObject<T = Record<string, unknown>>(file: string): T | null {
   try { const p = JSON.parse(fs.readFileSync(file, "utf8")); return p && typeof p === "object" && !Array.isArray(p) ? (p as T) : null; } catch { return null; }
 }
+function parseJsonLoose(text: string | undefined): Record<string, unknown> | null {
+  const trimmed = (text || "").trim();
+  if (!trimmed) return null;
+  const tryParse = (s: string) => { try { const p = JSON.parse(s); return p && typeof p === "object" ? (p as Record<string, unknown>) : null; } catch { return null; } };
+  const direct = tryParse(trimmed);
+  if (direct) return direct;
+  const [a, b] = [trimmed.indexOf("{"), trimmed.lastIndexOf("}")];
+  return a >= 0 && b > a ? tryParse(trimmed.slice(a, b + 1)) : null;
+}
+export async function runPipelineJson(args: string[], { cwd, timeout = 300_000, signal }: { cwd: string; timeout?: number; signal?: AbortSignal }): Promise<{ status: number; data: Record<string, unknown> | null; stdout: string; stderr: string }> {
+  const cli = path.join(resolvePipelineHome(), "pipeline-run.mjs");
+  try {
+    const { stdout, stderr } = await execCommand("node", [cli, ...args], { cwd, timeout, signal });
+    return { status: 0, data: parseJsonLoose(stdout), stdout, stderr };
+  } catch (err) {
+    const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+    const stdout = typeof e.stdout === "string" ? e.stdout : "";
+    return { status: typeof e.code === "number" ? e.code : 1, data: parseJsonLoose(stdout), stdout, stderr: typeof e.stderr === "string" ? e.stderr : e.message || "" };
+  }
+}
+export async function notifyParentQueued(paseo: PaseoApi, parentAgentId: string | null | undefined, message: string): Promise<void> {
+  if (!parentAgentId) return;
+  try { await paseo.agents.ref(parentAgentId).send(message, { activeTurnBehavior: "queue" }); }
+  catch (err) { console.error(`[pipeline-control] failed queued notify to ${parentAgentId}:`, err); }
+}
+
 export function normalizeLeaseScope(input: unknown): string[] {
   const raw = Array.isArray(input) ? input : (typeof input === "string" ? input.split(",") : []);
   const out = new Set<string>();
@@ -269,7 +306,7 @@ export function readBoundChange(gitDir: string | null | undefined): {
   mode: "openspec" | "none"; change: string | null; reason: string; specFrozen?: boolean; specHashScope?: string;
   pendingSpec?: boolean; strictTdd?: boolean; adoptedMidflight?: boolean; amendmentCount?: number; immutableTests?: string[];
 } | null {
-  const p = gitDir ? readJsonObject<Record<string, unknown>>(path.join(gitDir, "paseo-change-binding.json")) : null;
+  const p = readChangeStateField<Record<string, unknown>>(gitDir, "binding");
   if (!p) return null;
   if (p.mode === "none") return { mode: "none", change: null, reason: String(p.reason || "") };
   if (p.mode !== "openspec" || typeof p.change !== "string" || !p.change.trim()) return null;

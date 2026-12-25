@@ -93,7 +93,7 @@ function loadPluginModules(t, tmp) {
   fs.symlinkSync(path.join(PLUGIN_DIR, 'node_modules'), path.join(outDir, 'node_modules'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN_DIR, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog', 'tools']) {
+  for (const name of ['config', 'state', 'guards', 'scheduler', 'watchdog', 'tools']) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, 'server', `${name}.ts`), 'utf8');
     const out = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } });
     fs.writeFileSync(path.join(outDir, 'server', `${name}.js`), out.outputText, 'utf8');
@@ -112,7 +112,6 @@ function loadPluginModules(t, tmp) {
   });
   return {
     state: req(path.join(outDir, 'server', 'state.js')),
-    mergeTrain: req(path.join(outDir, 'server', 'merge-train.js')),
     tools: req(path.join(outDir, 'server', 'tools.js')),
     watchdog: req(path.join(outDir, 'server', 'watchdog.js')),
   };
@@ -289,7 +288,7 @@ test('SCEN-GSC-06: non-closure verify receipts are rejected by slice_review, nat
     agents: { ref: () => ({ send: async () => {} }) },
   };
   const caller = { id: 'orch-gsc', cwd: wt, provider: 'claude/flash', background: false, metadata: {} };
-  const reviewTool = mods.tools.createPipelineTools(store, new mods.mergeTrain.MergeTrain(store, { send: async () => {} })).find((x) => x.name === 'slice_review');
+  const reviewTool = mods.tools.createPipelineTools(store).find((x) => x.name === 'slice_review');
   const callReview = (input) => reviewTool.execute(reviewTool.input.parse(input), { agent: caller, paseo, signal: new AbortController().signal });
 
   const rUiBlocked = await callReview({ base: 'main', branch: `feat/${slug}` });
@@ -311,7 +310,7 @@ test('SCEN-GSC-06: non-closure verify receipts are rejected by slice_review, nat
   assert.equal(nv.status, 0, nv.stderr + nv.stdout);
   const nvData = JSON.parse(nv.stdout);
   assert.equal(nvData.verdict, 'PASS', JSON.stringify(nvData));
-  const nonClosureReceipt = JSON.parse(fs.readFileSync(path.join(gd, 'paseo-tier2-verify.json'), 'utf8'));
+  const nonClosureReceipt = JSON.parse(fs.readFileSync(path.join(gd, 'paseo-change-state.json'), 'utf8')).verify;
   assert.equal(nonClosureReceipt.closureRequested, false);
   assert.equal(nonClosureReceipt.allVerifyPassed, true);
 
@@ -322,7 +321,7 @@ test('SCEN-GSC-06: non-closure verify receipts are rejected by slice_review, nat
   // 3. Cache hit must not reuse non-closure receipt for a --closure run; running --closure writes closureRequested: true
   const cRun = spawnSync(process.execPath, [path.join(PIPELINE_ROOT, 'tier2-verify.mjs'), 'main', '--closure', '--verify', 'node --test test/a.test.mjs', '--json'], { cwd: wt, encoding: 'utf8', env: GIT_ENV });
   assert.equal(cRun.status, 0, cRun.stderr + cRun.stdout);
-  const cReceipt = JSON.parse(fs.readFileSync(path.join(gd, 'paseo-tier2-verify.json'), 'utf8'));
+  const cReceipt = JSON.parse(fs.readFileSync(path.join(gd, 'paseo-change-state.json'), 'utf8')).verify;
   assert.equal(cReceipt.closureRequested, true);
 
   // 4. Native pre-merge-commit-gate (merge into main on primary checkout) refuses non-closure receipt and accepts closure receipt
@@ -332,12 +331,17 @@ test('SCEN-GSC-06: non-closure verify receipts are rejected by slice_review, nat
   t.after(() => { fs.rmSync(cmFile, { force: true }); fs.rmSync(path.join(repo, '.git', 'MERGE_HEAD'), { force: true }); });
   const gateEnv = { ...GIT_ENV, PIPELINE_HOME: PIPELINE_ROOT };
 
-  fs.writeFileSync(path.join(gd, 'paseo-tier2-verify.json'), JSON.stringify({ tip: cReceipt.tip, allVerifyPassed: true, closureOk: true, closureRequested: false, at: Date.now() }));
+  const writeVerify = (v) => {
+    const sp = path.join(gd, 'paseo-change-state.json');
+    const cur = fs.existsSync(sp) ? JSON.parse(fs.readFileSync(sp, 'utf8')) : { version: 1 };
+    fs.writeFileSync(sp, JSON.stringify({ ...cur, version: 1, verify: v }, null, 2));
+  };
+  writeVerify({ tip: cReceipt.tip, allVerifyPassed: true, closureOk: true, closureRequested: false, at: Date.now() });
   const mgNo = spawnSync(process.execPath, [MERGE_GATE_HOOK, '--hook=prepare-commit-msg', cmFile, 'merge'], { cwd: repo, encoding: 'utf8', env: gateEnv });
   assert.equal(mgNo.status, 1, `non-closure receipt must fail native merge gate: ${mgNo.stderr}`);
   assert.match(mgNo.stderr, /tier2-verify PASS receipt/);
 
-  fs.writeFileSync(path.join(gd, 'paseo-tier2-verify.json'), JSON.stringify({ tip: cReceipt.tip, allVerifyPassed: true, closureOk: true, closureRequested: true, at: Date.now() }));
+  writeVerify({ tip: cReceipt.tip, allVerifyPassed: true, closureOk: true, closureRequested: true, at: Date.now() });
   const mgUnarchived = spawnSync(process.execPath, [MERGE_GATE_HOOK, '--hook=prepare-commit-msg', cmFile, 'merge'], { cwd: repo, encoding: 'utf8', env: gateEnv });
   assert.equal(mgUnarchived.status, 1, `unarchived OpenSpec change must be blocked on raw merge: ${mgUnarchived.stderr}`);
   assert.match(mgUnarchived.stderr, /still unarchived/);
@@ -351,7 +355,7 @@ test('SCEN-GSC-06: non-closure verify receipts are rejected by slice_review, nat
   git(wt, 'commit', '-m', `chore(openspec): archive ${slug}`);
   const archSha = git(wt, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(repo, '.git', 'MERGE_HEAD'), `${archSha}\n`);
-  fs.writeFileSync(path.join(gd, 'paseo-tier2-verify.json'), JSON.stringify({ tip: archSha, allVerifyPassed: true, closureOk: true, closureRequested: true, at: Date.now() }));
+  writeVerify({ tip: archSha, allVerifyPassed: true, closureOk: true, closureRequested: true, at: Date.now() });
   const mgYes = spawnSync(process.execPath, [MERGE_GATE_HOOK, '--hook=prepare-commit-msg', cmFile, 'merge'], { cwd: repo, encoding: 'utf8', env: gateEnv });
   assert.equal(mgYes.status, 0, `archived closureRequested:true receipt must pass native merge gate: ${mgYes.stderr}`);
 

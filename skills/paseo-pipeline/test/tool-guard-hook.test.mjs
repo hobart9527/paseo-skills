@@ -188,7 +188,7 @@ test('SCEN-HH-09: read-only Bash cat/sed -n/head/tail pass through while write-e
   assert.equal(writeEscape.permissionDecision, 'deny');
   const mergeBypass = guard({ tool_name: 'Bash', cwd: repo, tool_input: { command: 'git merge slice/s1' } });
   assert.equal(mergeBypass.permissionDecision, 'deny');
-  assert.match(mergeBypass.permissionDecisionReason, /land-slice slice\/s1/);
+  assert.match(mergeBypass.permissionDecisionReason, /tier2-ship/);
   const busyWait = guard({ tool_name: 'Bash', cwd: wt, tool_input: { command: 'sleep 30' } });
   assert.equal(busyWait.permissionDecision, 'deny');
   assert.match(busyWait.permissionDecisionReason, /busy-wait/);
@@ -202,8 +202,8 @@ test('bare git merge of guarded slice branch is denied unless override or guard 
   assert.equal(assessSliceMergeBypass(cmd, repo)?.reasonCode, 'slice_merge_bypass');
   const denied = guard({ tool_name: 'Bash', cwd: repo, tool_input: { command: cmd } });
   assert.equal(denied.permissionDecision, 'deny');
-  assert.match(denied.permissionDecisionReason, /slice_land/);
-  assert.match(denied.permissionDecisionReason, /land-slice slice\/s1/);
+  assert.match(denied.permissionDecisionReason, /wave_dispatch/);
+  assert.match(denied.permissionDecisionReason, /tier2-ship/);
 
   assert.equal(assessSliceMergeBypass('git merge --no-ff slice/s1', repo)?.reasonCode, 'slice_merge_bypass');
   assert.equal(assessSliceMergeBypass('git merge main', repo), null);

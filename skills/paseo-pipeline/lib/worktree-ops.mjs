@@ -191,7 +191,8 @@ export async function prepareAuthor(argv, { quiet = false } = {}) {
   let repoMapPath = null;
   try {
     const rm = (await import('./code-context.mjs')).generateRepoMap(root);
-    if (rm?.markdown) { repoMapPath = path.join(root, 'openspec', 'repo-map.md'); fs.mkdirSync(path.dirname(repoMapPath), { recursive: true }); fs.writeFileSync(repoMapPath, rm.markdown, 'utf8'); }
+    const cDir = commonGitDir(root);
+    if (rm?.markdown && cDir) { repoMapPath = path.join(cDir, 'paseo-repo-map.md'); fs.mkdirSync(path.dirname(repoMapPath), { recursive: true }); fs.writeFileSync(repoMapPath, rm.markdown, 'utf8'); }
   } catch {}
 
   const existingCapabilities = listExistingCapabilities(root, { maxBytes: 0, query: change });

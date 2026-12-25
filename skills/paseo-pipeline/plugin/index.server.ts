@@ -7,7 +7,7 @@ import {
   emitTelemetry,
   inspectWorktreeFast,
   isPluginBypassed,
-  normalizeLeaseScope,
+  notifyParentQueued,
   resolveProviderPair,
 } from "./server/config";
 import {
@@ -21,7 +21,6 @@ import {
   recoverSessionIntent,
   type RecoveredSessionIntent,
 } from "./server/guards";
-import { MergeTrain, notifyParentQueued } from "./server/merge-train";
 import { ControlStateStore } from "./server/state";
 import { createPipelineTools } from "./server/tools";
 import { auditLeaseTurn, handleTurnAfter, isReviewReconciling, maybeWakeReaderBatchComplete, reconcileReviewCompletion, startWatchdog, stopAndConfirm } from "./server/watchdog";
@@ -54,7 +53,8 @@ function recordTrackedAgent(
       isOrchestrator: ctrl?.isOrchestrator,
     });
   } else {
-    const fromTitle = recoverSessionIntent({ title });
+    const modeId = typeof (agent as { modeId?: unknown }).modeId === "string" ? (agent as { modeId?: string }).modeId : null;
+    const fromTitle = recoverSessionIntent({ title, labels: (agent as { labels?: Readonly<Record<string, string>> }).labels, modeId });
     recovered =
       recoveredAtOpen && fromTitle.role === null && fromTitle.access === "writer" && !fromTitle.isOrchestrator
         ? recoveredAtOpen
@@ -88,8 +88,8 @@ function recordTrackedAgent(
     managed,
     providerPair,
     title: agent.title,
-    sliceKey: typeof ctrl?.sliceKey === "string" ? ctrl.sliceKey : null,
     ...(writeScope.length ? { writeScope } : {}),
+    ...(prev?.changesStartedBranches?.length ? { changesStartedBranches: prev.changesStartedBranches } : {}),
     ...(readerBatchId ? { readerBatchId } : {}),
     ...(readerSlug ? { readerSlug } : {}),
     startedAt: now,
@@ -101,8 +101,7 @@ function recordTrackedAgent(
 
 export default function contribute(server: PluginServerContext) {
   const store = new ControlStateStore();
-  const mergeTrain = new MergeTrain(store, server.notifications);
-  const tools = createPipelineTools(store, mergeTrain);
+  const tools = createPipelineTools(store);
   const openedSessions = new Map<string, RecoveredSessionIntent>();
   let lastPaseo: PaseoApi | null = null;
 
@@ -143,7 +142,6 @@ export default function contribute(server: PluginServerContext) {
                 labels: request.labels,
               }),
               managed: managedFromControlMeta(metaControl, request.title) || labelManaged,
-              sliceKey: typeof metaControl?.sliceKey === "string" ? metaControl.sliceKey : null,
               parentAgentId: typeof metaControl?.parentAgentId === "string" ? metaControl.parentAgentId : null,
               via: typeof metaControl?.via === "string" ? metaControl.via : null,
               title: request.title,
@@ -164,11 +162,11 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.create.after", async ({ agent }, ctx) => {
       lastPaseo = ctx.paseo;
       if (isPluginBypassed()) return;
-      // Defense-in-depth: if a tracked non-orchestrator slice worker bypassed create.before and spawned a child, stop it immediately.
+      // Defense-in-depth: if a tracked non-orchestrator worker bypassed create.before and spawned a child, stop it immediately.
       if (agent.parentAgentId) {
         const parent = store.getAgent(agent.parentAgentId);
         const parentIsWorker = Boolean(
-          parent && !parent.isOrchestrator && (parent.sliceKey || (parent.branch && TASK_BRANCH_RE.test(parent.branch))),
+          parent && !parent.isOrchestrator && (parent.writeScope?.length || (parent.branch && TASK_BRANCH_RE.test(parent.branch))),
         );
         if (parentIsWorker) {
           emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worker_nested_dispatch_post", cwd: agent.cwd });
@@ -218,7 +216,7 @@ export default function contribute(server: PluginServerContext) {
   unsubs.push(
     server.addHook("agent.turn.after", async ({ agent, outcome }, ctx) => {
       lastPaseo = ctx.paseo;
-      await handleTurnAfter({ agent, outcome }, ctx.paseo, store, mergeTrain);
+      await handleTurnAfter({ agent, outcome }, ctx.paseo, store);
     }),
   );
 

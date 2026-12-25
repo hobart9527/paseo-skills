@@ -10,7 +10,6 @@ import * as roles from '../lib/roles.mjs';
 import * as bashGuard from '../lib/bash-guard.mjs';
 import { evaluateInTurnReminders } from '../hooks/tool-output-hook.mjs';
 import { extractLineIndexedSymbols, summarizeScopeSymbols } from '../lib/code-context.mjs';
-import { dispatchSlice } from '../lib/slice-dispatch.mjs';
 import { runBrief } from '../brief.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -219,26 +218,3 @@ test('Plan A: large files emit line-indexed symbol outline within 1400B budget a
   assert.match(res.data.prompt, /do NOT create a new OpenSpec change/);
 });
 
-test('Plan A + SCEN-HH-10: dispatchSlice emits micro-slice/monolith advisories, hard stop 120, and shift-left self-check', (t) => {
-  const { repo } = makeGitRepo(t);
-  fs.writeFileSync(path.join(repo, 'src', 'huge.ts'), Array.from({ length: 1600 }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n');
-  const out = dispatchSlice({
-    slug: 'wide-slice', goal: 'refactor monolith',
-    scope: ['src/huge.ts', 'src/a.mjs', 'src/b.mjs', 'src/c.mjs', 'src/d.mjs', 'src/e.mjs'],
-    cwd: repo, dryRun: true,
-  });
-  assert.equal(out.ok, true);
-  assert.match(out.nextCommand, /pipeline-run\.mjs" land-slice slice\/wide-slice --base main --cleanup --json/);
-  assert.ok(out.advisories.some((a) => a.startsWith('ADVISORY_MICRO_SLICE_WIDE:')));
-  assert.ok(out.advisories.some((a) => a.startsWith('ADVISORY_MONOLITH_FILE: src/huge.ts')));
-  const prompt = out.createAgentPayload.initialPrompt;
-  assert.match(prompt, /\(hard stop at 120\)/);
-  assert.doesNotMatch(prompt, /\(hard stop at 100\)/);
-  assert.doesNotMatch(prompt, /blocked by PreToolUse/);
-  assert.match(prompt, /SCEN-\*/);
-  assert.match(prompt, /data\/money integrity/);
-  assert.match(prompt, /auth\/security/);
-  assert.match(prompt, /crash\/recovery/);
-  assert.match(prompt, /concurrency/);
-  assert.match(prompt, /fail if production code is reverted/);
-});

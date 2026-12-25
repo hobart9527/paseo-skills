@@ -10,7 +10,6 @@ import { isPathWithinScopes, writeTaskGuard, readTaskGuard } from '../lib/hook-c
 import { assessBashWriteEscape } from '../lib/bash-guard.mjs';
 import { scanChanges } from '../lib/risk-scan.mjs';
 import { proveVerifyCommand, buildNarrowTestCommandsForFiles, discoverIncrementalVerifyCommands } from '../lib/verify-runner.mjs';
-import { dispatchSlice, landSlice } from '../lib/slice-dispatch.mjs';
 import { runTier2Verify } from '../tier2-verify.mjs';
 import { gitDirOf } from '../lib/git.mjs';
 import { readChangeBinding, writeChangeBinding, computeSpecHash } from '../lib/openspec.mjs';
@@ -207,63 +206,3 @@ test('SCEN-P0-07 closure rejects static immutable coverage, treats default SHA a
   assert.doesNotMatch(source, /computeContractDigest/); assert.match(source, /computeSpecHash/);
 });
 
-test('SCEN-P0-09 landSlice uses narrow verification and leaves Red sibling for feature closure', async (t) => {
-  const r = repo(t); const feature = path.join(r.dir, 'feature');
-  run(r.main, 'worktree', 'add', '-q', '-b', 'feat/narrow', feature, 'main');
-  const changeDir = path.join(feature, 'openspec/changes/narrow');
-  fs.mkdirSync(path.join(changeDir, 'specs/example'), { recursive: true });
-  fs.mkdirSync(path.join(feature, 'test'), { recursive: true });
-  fs.writeFileSync(path.join(changeDir, '.openspec.yaml'), 'schema: paseo-tier2\n');
-  fs.writeFileSync(path.join(changeDir, 'tasks.md'), '# Tasks\n## Design Seams\n- Reused: narrow\n- [x] T1 narrow landing\n  - Scenarios: SCEN-P0-09\n- [x] T2 sibling closure\n');
-  fs.writeFileSync(path.join(changeDir, 'specs/example/spec.md'), '# Spec\n## ADDED Requirements\n### Requirement: Slice landing SHALL verify changed tests only\nWhen slice lands, incremental verification SHALL avoid unimplemented sibling immutable tests.\n#### Scenario: SCEN-P0-09 incremental slice landing\n- WHEN a slice lands\n- THEN sibling Red remains for closure\n');
-  fs.mkdirSync(path.join(feature, 'src'), { recursive: true });
-  fs.writeFileSync(path.join(feature, 'src/t1-implementation.mjs'), 'export const t1 = false;\n');
-  fs.writeFileSync(path.join(feature, 'test/t1.test.mjs'), "import test from 'node:test'; import assert from 'node:assert/strict'; import { t1 } from '../src/t1-implementation.mjs'; test('SCEN-P0-09 t1 green',()=>assert.equal(t1,true));\n");
-  fs.writeFileSync(path.join(feature, 'test/t2.test.mjs'), "import test from 'node:test'; import assert from 'node:assert/strict'; test('t2 red',()=>assert.equal(1,2));\n");
-  run(feature, 'add', '.'); run(feature, 'commit', '-qm', 'feature contract and Red siblings');
-  writeChangeBinding(gitDirOf(feature), { mode: 'openspec', change: 'narrow', specHash: computeSpecHash(changeDir), immutableTests: ['test/t1.test.mjs', 'test/t2.test.mjs'] });
-  const slice = path.join(r.dir, 'slice-t1'); run(r.main, 'worktree', 'add', '-q', '-b', 'slice/t1', slice, 'feat/narrow');
-  fs.writeFileSync(path.join(slice, 'src/t1-implementation.mjs'), 'export const t1 = true;\n');
-  run(slice, 'add', '.'); run(slice, 'commit', '-qm', 'slice t1 implementation');
-  writeTaskGuard(gitDirOf(slice), { taskId: 'slice:t1', role: 'gongbu', change: 'narrow', scopes: ['src/t1-implementation.mjs'], immutablePaths: ['test/t1.test.mjs', 'test/t2.test.mjs'] });
-  const landed = await landSlice({ branch: 'slice/t1', base: 'feat/narrow', verify: ['node --test test/t1.test.mjs'], autoVerify: false, cwd: slice });
-  assert.equal(landed.ok, true, JSON.stringify(landed));
-  assert.equal(landed.ship?.verify?.verifyLayer, 'incremental');
-  const closure = await runTier2Verify(['main', '--closure', '--verify', 'node --test test/t1.test.mjs', '--json'], { cwd: feature, quiet: true });
-  assert.equal(closure.data?.verdict, 'FAIL');
-  assert.equal(closure.data?.specClosure?.ok, true);
-  assert.ok(closure.data?.verifyResults.some((result) => result.command.includes('test/t2.test.mjs') && result.ok === false));
-});
-
-test('SCEN-P0-10 dispatch compiles scope, map, harness and incremental verify from base worktree', (t) => {
-  const r = repo(t); const feature = path.join(r.dir, 'feature');
-  run(r.main, 'worktree', 'add', '-q', '-b', 'feat/base-context', feature, 'main');
-  fs.writeFileSync(path.join(feature, 'src/newly-landed.mjs'), 'export function uniqueBaseExport() { return 1; }\n');
-  fs.writeFileSync(path.join(feature, 'src/consumer.mjs'), "import { uniqueBaseExport } from './newly-landed.mjs';\nexport const consume = () => uniqueBaseExport();\n");
-  fs.mkdirSync(path.join(feature, 'test'), { recursive: true });
-  fs.writeFileSync(path.join(feature, 'test/base.test.mjs'), "import { uniqueBaseExport } from '../src/newly-landed.mjs';\nassert.equal(uniqueBaseExport(), 1);\n");
-  fs.mkdirSync(path.join(feature, '.paseo'), { recursive: true });
-  fs.writeFileSync(path.join(feature, '.paseo/harness.json'), JSON.stringify({ verify: { fast: ['node --test test/base.test.mjs'] } }));
-  run(feature, 'add', '.'); run(feature, 'commit', '-qm', 'land base module');
-  const baseDispatch = path.join(r.dir, 'base-dispatch'); run(r.main, 'worktree', 'add', '-q', '-b', 'slice/base-dispatch', baseDispatch, 'feat/base-context');
-  const out = dispatchSlice({ slug: 'base-source', goal: 'test base context', scope: ['src/consumer.mjs'], cwd: baseDispatch, base: 'feat/base-context', dryRun: true, contractNone: 'test fixture', allowOverlap: true });
-  assert.equal(out.ok, true, JSON.stringify(out));
-  assert.ok(out.readScopes.includes('src/newly-landed.mjs'));
-  assert.match(out.createAgentPayload.initialPrompt, /uniqueBaseExport/);
-  assert.ok(out.verifyCommands.includes('node --test test/base.test.mjs'));
-});
-
-test('SCEN-P0-11 unbound ceshi guard stays null and land never fabricates change binding', async (t) => {
-  const r = repo(t);
-  const out = dispatchSlice({ slug: 'unbound-clean-slug', goal: 'test binding', role: 'ceshi', scope: ['test/unbound.test.mjs'], cwd: r.main, base: 'main', prepareOnly: true });
-  assert.equal(out.ok, true, JSON.stringify(out));
-  const sliceGitDir = gitDirOf(out.worktree);
-  const dispatchedChange = readTaskGuard(sliceGitDir)?.change ?? null;
-  fs.mkdirSync(path.join(out.worktree, 'test'), { recursive: true });
-  fs.writeFileSync(path.join(out.worktree, 'test/unbound.test.mjs'), "import test from 'node:test'; import assert from 'node:assert/strict'; test('red',()=>assert.equal(1,2));\n");
-  run(out.worktree, 'add', '.'); run(out.worktree, 'commit', '-qm', 'unbound Red oracle');
-  const landed = await landSlice({ branch: out.branch, base: 'main', verify: ['node --test test/unbound.test.mjs'], cwd: out.worktree });
-  assert.equal(landed.ok, true, JSON.stringify(landed));
-  assert.equal(dispatchedChange, null);
-  assert.equal(fs.existsSync(path.join(gitDirOf(r.main), 'paseo-change-binding.json')), false);
-});

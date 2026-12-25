@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runGit, repoTopLevel, resolveCommit, parseNameStatusZ, gitDirOf, listWorktreesMaybe } from './git.mjs';
 import { DEFAULT_LIMIT, EXEMPT, UNCOUNTED, FIXTURE_DIR, isTestPath, scopeKey } from './paths.mjs';
-import { normalizeRelPath, SHARED_POLICY, readJsonObject } from './hook-core.mjs';
+import { normalizeRelPath, SHARED_POLICY } from './hook-core.mjs';
+import { readChangeStateField } from './change-state.mjs';
 import { loadHarnessConfig, matchHarnessRiskPaths } from './harness-config.mjs';
 
 export const RISK_CLASSES = ['auth', 'concurrency', 'persistence', 'money', 'external-write'];
@@ -230,7 +231,7 @@ export function scanRepo({ cwd = process.cwd(), base, head = null, workingTree =
   let effectiveBinding = binding;
   if (effectiveBinding === undefined) {
     const gd = gitDirOf(root);
-    effectiveBinding = gd ? readJsonObject(path.join(gd, 'paseo-change-binding.json')) : null;
+    effectiveBinding = gd ? readChangeStateField(gd, 'binding') : null;
     // Cross-checkout callers (e.g. native push run on primary checkout scanning a branch SHA) must read the binding of the worktree owning headSha.
     if (headSha) {
       for (const w of listWorktreesMaybe(root)) {
@@ -238,7 +239,7 @@ export function scanRepo({ cwd = process.cwd(), base, head = null, workingTree =
         const wHead = runGit(w.path, ['rev-parse', 'HEAD']);
         if (wHead.status !== 0 || wHead.stdout.trim() !== headSha) continue;
         const wgd = gitDirOf(w.path);
-        const wb = wgd ? readJsonObject(path.join(wgd, 'paseo-change-binding.json')) : null;
+        const wb = wgd ? readChangeStateField(wgd, 'binding') : null;
         if (wb) { effectiveBinding = wb; break; }
       }
     }

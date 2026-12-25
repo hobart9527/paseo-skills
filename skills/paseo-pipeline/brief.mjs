@@ -149,7 +149,7 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
     }
     const { loadRepoMap } = await import('./lib/code-context.mjs');
     const mapText = loadRepoMap(repo, 3200) || (primaryRoot ? loadRepoMap(primaryRoot, 3200) : '');
-    if (mapText) appendSection(['## Living Repo Map (openspec/repo-map.md)', mapText]);
+    if (mapText) appendSection(['## Living Repo Map (.git/paseo-repo-map.md)', mapText]);
 
     const progress = [path.join(repo, 'handoff-progress.md'), gDir ? path.join(gDir, 'handoff-progress.md') : null].filter(Boolean)
       .map((p) => { try { const st = fs.statSync(p); return st.isFile() && st.size > 0 ? { p, m: st.mtimeMs } : null; } catch { return null; } }).filter(Boolean)

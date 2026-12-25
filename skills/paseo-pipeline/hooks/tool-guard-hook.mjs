@@ -157,7 +157,7 @@ function assessWorktreeConcurrency(targetDir, { isWriter, isReviewer, paseoHomeF
       return `[tool-guard] File-lease overlap with active writer ${desc(overlap)} in ${wtInfo.wtRoot}. Choose a disjoint pipeline.lease/writeScope or wait for completion.`;
     }
     const first = nonParentWriters[0];
-    return `[tool-guard] Writer agent ${desc(first)} is already running in ${wtInfo.wtRoot}. Declare disjoint labels["pipeline.lease"] (or use \`wave_dispatch\`) for same-worktree concurrency, wait for commit, or isolate mutually exclusive envs via \`slice_dispatch\`.`;
+    return `[tool-guard] Writer agent ${desc(first)} is already running in ${wtInfo.wtRoot}. Declare disjoint labels["pipeline.lease"] (or use \`wave_dispatch\`) for same-worktree concurrency, or wait for completion.`;
   }
   if (isReviewer && runningWriter) return `[tool-guard] Writer agent ${desc(runningWriter)} is still running in ${wtInfo.wtRoot}. Wait for a clean commit before dispatching an independent reviewer.`;
   return null;
