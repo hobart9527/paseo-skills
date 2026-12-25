@@ -4,7 +4,7 @@ import path from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
 import {
-  emitTelemetry, filterDirtyPorcelainText, isProviderCoolingDown, profilePair,
+  emitTelemetry, filterDirtyPorcelainText, isProviderCoolingDown, leaseScopesOverlap, profilePair,
   readBoundChange, realOr, resolveHealthyFallback, resolveProfileForRole, writeAgentGuardFile,
   type ProfileEntry, type WorktreeInspection,
 } from "./config";
@@ -31,6 +31,23 @@ export function classifyOrchestrationRoute(fileCount: number): { mode: "fast_pat
   return n <= 3
     ? { mode: "fast_path_inline", maxFilesInline: 3, reason: `${n} file(s) <= 3: inline mechanical fix fast path` }
     : { mode: "delegated_wave", maxFilesInline: 3, reason: `${n} file(s) >= 4: default delegated single-writer or disjoint wave` };
+}
+
+export function isConstrainedModuleGlob(scope: string): { ok: boolean; reason?: string } {
+  if (!scope.includes("*") && !scope.includes("?")) return { ok: true };
+  const parts = scope.split("/").filter(Boolean);
+  let staticPrefix = 0;
+  for (const part of parts) {
+    if (part.includes("*") || part.includes("?")) break;
+    staticPrefix += 1;
+  }
+  if (staticPrefix < 2) {
+    return {
+      ok: false,
+      reason: `Overly broad glob scope rejected: "${scope}". Use a constrained module glob with at least 2 directory segments before wildcards (e.g. "src/components/modal/*" or "packages/web/src/foo/**"), not "*", "**", or "src/**".`,
+    };
+  }
+  return { ok: true };
 }
 
 export interface ProviderSelection {
@@ -206,6 +223,9 @@ export function pickReadyQueuedTasksForRepo(store: ControlStateStore, repoRoot: 
     if (!arr) { arr = []; reservedByWt.set(k, arr); }
     return arr;
   };
+  for (const r of listImmediateReservations(repoRoot)) {
+    ensureScopes(r.worktree).push(r.scopes);
+  }
   for (const t of allRepoTasks) {
     if (t.status === "completed") ensureSet(t.worktree).add(t.slug);
     else if (t.status === "dispatched") ensureScopes(t.worktree).push(t.scopes);
@@ -221,7 +241,7 @@ export function pickReadyQueuedTasksForRepo(store: ControlStateStore, repoRoot: 
     const doneIds = ensureSet(wtKey);
     if ((task.dependsOn || []).some((d) => !doneIds.has(d))) continue;
     const reserved = ensureScopes(wtKey);
-    if (task.scopes.some((s) => reserved.some((rs) => rs.some((x) => x === s || x.startsWith(`${s}/`) || s.startsWith(`${x}/`))))) continue;
+    if (reserved.some((rs) => leaseScopesOverlap(task.scopes, rs).length > 0)) continue;
     // Synchronously reserve before any async create call to prevent duplicate dispatch under concurrent completions.
     const claimed = store.updateQueuedTask(task.key, { status: "dispatched", dispatchedAt: Date.now() });
     if (!claimed) continue;
@@ -243,7 +263,7 @@ export function pickReadyQueuedTasks(store: ControlStateStore, wtRoot: string, a
   for (const task of all.filter((t) => t.status === "queued").sort((a, b) => a.enqueuedAt - b.enqueuedAt)) {
     if (picked.length >= availableSlots) break;
     if ((task.dependsOn || []).some((d) => !doneIds.has(d))) continue;
-    if (task.scopes.some((s) => reserved.some((rs) => rs.some((x) => x === s || x.startsWith(`${s}/`) || s.startsWith(`${x}/`))))) continue;
+    if (reserved.some((rs) => leaseScopesOverlap(task.scopes, rs).length > 0)) continue;
     const claimed = store.updateQueuedTask(task.key, { status: "dispatched", dispatchedAt: Date.now() });
     if (!claimed) continue;
     picked.push(claimed); reserved.push(claimed.scopes);
@@ -325,4 +345,61 @@ export async function dispatchLeasedWorker(opts: {
   if (queueKey) store.updateQueuedTask(queueKey, { status: "dispatched", dispatchedAt: now, queueWaitMs, agentId: created.id });
   emitTelemetry({ event: "tool_guard", action: "allow", reasonCode: "same_worktree_lease_admitted", dispatchMode: queueKey ? "queued_dag" : "direct_lease", delegated: true, queueWaitMs, cwd: wt.wtRoot, scopeCount: item.scopes.length, activeLeases: store.listLeases(wt.wtRoot, false).length });
   return { ok: true, leaseKey: key, slug: item.slug, role: item.role, branch, worktree: wt.wtRoot, agentId: created.id, provider: pair, scopes: item.scopes, guardPath, change: item.change, queueWaitMs };
+}
+
+export async function dispatchReadOnlyWorker(opts: {
+  store: ControlStateStore; paseo: PaseoApi; parentAgentId: string; wt: WorktreeInspection;
+  item: { slug: string; goal: string; verify?: string[]; change: string | null; task?: string | null };
+  batchId: string;
+}): Promise<Record<string, unknown> & { ok: boolean; error?: string }> {
+  const { store, paseo, parentAgentId, wt, item, batchId } = opts;
+  const branch = wt.branch || "HEAD";
+  let selected;
+  try {
+    selected = await selectProviderPair({ paseo, role: "chanpin", fallbackPair: "claude/flash" });
+  } catch (err) {
+    return { ok: false, stage: "provider-unavailable", error: `Provider selection failed for \`chanpin\`: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (!selected) {
+    return { ok: false, stage: "provider-unavailable", error: "No healthy provider available for role `chanpin` (all candidates cooling down, unavailable, or quota-exhausted)." };
+  }
+  const prof = resolveProfileForRole("chanpin");
+  const pair = selected.pair;
+  const candidateMode = (selected.modeId ?? prof?.modeId ?? "").trim().toLowerCase();
+  const modeId = candidateMode === "plan" || candidateMode === "read-only" ? (selected.modeId ?? prof?.modeId) : "read-only";
+  const thinkingOptionId = selected.thinkingOptionId ?? prof?.thinkingOptionId;
+  let ws;
+  try {
+    ws = await paseo.workspaces.open(wt.wtRoot);
+  } catch (err) {
+    return { ok: false, stage: "workspace-open", error: `Failed to open workspace for \`${item.slug}\`: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const prompt = [
+    `# Read-Only Recon Task: ${item.slug}`, "", "## Goal", item.goal, "", "## Read-Only Rules",
+    `- Worktree: \`${wt.wtRoot}\` (branch: \`${branch}\`)`,
+    "- Strictly read-only: do NOT edit, create, delete, or commit files.",
+    "- Return concise findings with exact `path:line` evidence for the parent coordinator.",
+    ...(item.change ? [`- OpenSpec change: \`${item.change}\`${item.task ? ` (task \`${item.task}\`)` : ""}`] : []),
+  ].join("\n");
+  let created: { id: string; workspaceId?: string | null };
+  try {
+    created = await ws.agents.create({
+      config: { provider: pair, ...(modeId ? { modeId } : {}), ...(thinkingOptionId ? { thinkingOptionId } : {}) },
+      parent: parentAgentId, title: `[Recon] chanpin ${item.slug}`.slice(0, 60), prompt,
+      labels: { "pipeline.role": "chanpin", "pipeline.reader-slug": item.slug, "pipeline.reader-batch": batchId, ...(item.change ? { "openspec.change": item.change } : {}), ...(item.task ? { "openspec.task": item.task } : {}) },
+      metadata: { "pipeline.control": { via: "wave_dispatch", managed: true, readerSlug: item.slug, readerBatchId: batchId, role: "chanpin", access: "reader", isOrchestrator: false, parentAgentId, providerPair: pair, repoRoot: wt.primaryRoot, wtRoot: wt.wtRoot, branch, writeScope: [] } },
+    });
+  } catch (err) {
+    return { ok: false, stage: "agent-create", error: `Failed to create read-only chanpin agent for \`${item.slug}\`: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const now = Date.now();
+  store.upsertAgent({
+    agentId: created.id, parentAgentId, workspaceId: created.workspaceId ?? ws.id ?? null, cwd: wt.wtRoot,
+    repoRoot: wt.primaryRoot, wtRoot: wt.wtRoot, branch, role: "chanpin", access: "reader", isOrchestrator: false,
+    managed: true, providerPair: pair, title: `[Recon] chanpin ${item.slug}`.slice(0, 60), sliceKey: null,
+    writeScope: [], readerBatchId: batchId, readerSlug: item.slug,
+    startedAt: now, lastActivityAt: now, inTurn: true, stallHandled: false,
+  });
+  emitTelemetry({ event: "wave_dispatch", action: "allow", reasonCode: "readonly_reader_admitted", dispatchMode: "parallel_reader", delegated: true, cwd: wt.wtRoot, role: "chanpin", slug: item.slug });
+  return { ok: true, slug: item.slug, role: "chanpin", access: "reader", batchId, branch, worktree: wt.wtRoot, agentId: created.id, provider: pair, modeId, scopes: [] };
 }

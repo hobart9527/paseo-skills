@@ -130,3 +130,44 @@ test('SCEN-GPS-03: brief tier2-review fills Tier 2-Lite fields without placehold
   assert.match(deltaPrompt, /expected v = 3/);
   assert.match(deltaPrompt, /\+export const v = 3;/);
 });
+
+test('SCEN-GPS-05: brief tier2-review --snapshot forwards source worktree Tier 2-Lite binding.reason and strictTdd', (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'brief-snap-lite-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  write(cwd, 'src/widget.mjs', 'export const v = 1;\n');
+  git(cwd, ['init', '-b', 'main']);
+  git(cwd, ['add', '.']);
+  git(cwd, ['commit', '-m', 'init']);
+  const baseSha = String(git(cwd, ['rev-parse', 'HEAD']) || '').trim();
+  git(cwd, ['checkout', '-b', 'feat/snap-lite']);
+  const gDir = String(git(cwd, ['rev-parse', '--git-dir']) || '').trim();
+  // Test 1: Tier 2-Lite (mode: 'none') forwards binding.reason through --snapshot
+  fs.writeFileSync(path.resolve(cwd, gDir, 'paseo-change-binding.json'), JSON.stringify({
+    mode: 'none',
+    reason: 'Preserve snapshot lite binding reason',
+  }));
+  write(cwd, 'src/widget.mjs', 'export const v = 2;\n');
+  git(cwd, ['add', '.']);
+  git(cwd, ['commit', '-m', 'update widget']);
+  const tip = String(git(cwd, ['rev-parse', 'HEAD']) || '').trim();
+
+  const res = run(['tier2-review', '--snapshot', '--repo', cwd, '--base', baseSha, '--sha', tip, '--json'], cwd);
+  assert.equal(res.status, 0, res.stderr);
+  const data = JSON.parse(res.stdout);
+  t.after(() => { try { git(cwd, ['worktree', 'remove', '--force', data.reviewWorktree]); } catch {} });
+  assert.match(data.prompt, /Preserve snapshot lite binding reason/);
+  assert.match(data.prompt, /Tier 2-Lite/);
+  assert.doesNotMatch(data.prompt, /<R1\.\.R5/);
+
+  // Test 2: OpenSpec strictTdd: true binding is also forwarded through --snapshot
+  fs.writeFileSync(path.resolve(cwd, gDir, 'paseo-change-binding.json'), JSON.stringify({
+    mode: 'openspec',
+    change: 'snap-strict',
+    strictTdd: true,
+  }));
+  const resStrict = run(['tier2-review', '--snapshot', '--repo', cwd, '--base', baseSha, '--sha', tip, '--json'], cwd);
+  assert.equal(resStrict.status, 0, resStrict.stderr);
+  const dataStrict = JSON.parse(resStrict.stdout);
+  t.after(() => { try { git(cwd, ['worktree', 'remove', '--force', dataStrict.reviewWorktree]); } catch {} });
+  assert.match(dataStrict.prompt, /strict-tdd/);
+});

@@ -17,6 +17,7 @@ export interface TrackedAgentRecord {
   wtRoot: string | null; branch: string | null; role: string | null; access: AgentAccess; isOrchestrator: boolean;
   managed?: boolean; providerPair: string | null; title: string | null; sliceKey: string | null; writeScope?: string[];
   activeWorktree?: string | null; activeWorktreeUpdatedAt?: number; lastTurnHead?: string | null; hasLocalEdits?: boolean;
+  readerBatchId?: string | null; readerSlug?: string | null;
   startedAt: number; lastActivityAt: number; inTurn: boolean; stallHandled: boolean;
 }
 export interface TrackedSliceRecord {
@@ -31,6 +32,7 @@ export interface TrackedReviewRecord {
   branch: string; baseBranch: string; sha: string; change: string | null; agentId: string | null; parentAgentId: string | null;
   providerPair: string | null; status: ReviewStatus; verdict?: string | null; round?: number; reviewerReused?: boolean;
   reusedFromAgentId?: string | null; prevSha?: string | null; findings?: StructuredReviewFinding[];
+  findingsReportSummary?: string;
   result?: { report: string; counts?: { p0: number; p1: number; p2: number } | null; findings?: StructuredReviewFinding[]; budgetExhausted: boolean; hardCapReached: boolean; converging: boolean; completedAt: number; };
   enqueuedAt?: number; consumedAt?: number; extraRound?: boolean; incremental?: boolean; sinceSha?: string | null;
   createdAt: number; updatedAt: number;
@@ -95,6 +97,7 @@ export class ControlStateStore {
     let changed = false;
     for (const s of Object.values(this.state.slices)) if (s.status === "landing") { s.status = "failed"; s.lastError = s.lastError || "Daemon restarted mid-land; safe to retry slice_land."; s.updatedAt = now; changed = true; }
     for (const l of Object.values(this.state.leases)) if (l.status === "running") { l.status = "failed"; l.updatedAt = now; changed = true; }
+    for (const q of Object.values(this.state.queue)) if (q.status === "dispatched") { q.status = "failed"; q.updatedAt = now; changed = true; }
     if (changed) this.save();
   }
 

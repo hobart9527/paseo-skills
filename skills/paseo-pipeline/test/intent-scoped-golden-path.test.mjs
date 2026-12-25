@@ -663,3 +663,130 @@ test('SCEN-ISGP-05: tool-guard-hook blocks non-reviewer self-signed record-revie
   const humanAllowed = runHook(humanCmd, wt);
   assert.equal(humanAllowed.parsed, null);
 });
+
+test('SCEN-ISGP-07: slice_review rejects incremental-only on R1, accepts incremental on R2 with ancestor full closure PASS, and protects full receipt during --incremental', async (t) => {
+  const { tmp, repo, wt } = makeBoundRepo(t, 'r2-inc-gate');
+  const { state, mergeTrain, tools } = loadPluginModules(t, tmp);
+  const store = new state.ControlStateStore(tmp);
+  const mt = new mergeTrain.MergeTrain(store);
+  const sliceReview = tools.createPipelineTools(store, mt).find((x) => x.name === 'slice_review');
+  const gDir = gitDirOf(wt);
+  const r1Sha = git(wt, 'rev-parse', 'HEAD');
+  const r1Tree = git(wt, 'rev-parse', 'HEAD^{tree}');
+  const caller = { id: 'coord-inc', cwd: wt, provider: 'claude/flash', background: false, metadata: {} };
+  const paseo = {
+    providers: { listUsage: async () => ({ providers: [] }), listAvailable: async () => ({ providers: [] }) },
+    workspaces: { open: async (dir) => ({ id: 'ws-inc', directory: dir, agents: { create: async (req) => ({ id: 'rev-inc-1', ...req }) } }) },
+    agents: { ref: (id) => ({ refresh: async () => ({ agent: { id, status: 'idle' } }), send: async () => {} }) },
+  };
+
+  // Mark tasks checked so contract-check --closure passes
+  const tasksPath = path.join(wt, 'openspec', 'changes', 'r2-inc-gate', 'tasks.md');
+  fs.writeFileSync(tasksPath, fs.readFileSync(tasksPath, 'utf8').replace('- [ ]', '- [x]'));
+  write(wt, 'test/core.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("SCEN-DEMO-01 ok", () => assert.ok(true));\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'chore: check tasks and trace');
+  const checkedSha = git(wt, 'rev-parse', 'HEAD');
+  const checkedTree = git(wt, 'rev-parse', 'HEAD^{tree}');
+
+  // 1. R1 with only incremental receipt -> rejected with pre-review-verify
+  fs.writeFileSync(path.join(gDir, 'paseo-tier2-verify-incremental.json'), JSON.stringify({ tip: checkedSha, treeSha: checkedTree, allVerifyPassed: true, closureRequested: false, closureOk: true, at: Date.now() }));
+  const r1Reject = await sliceReview.execute(sliceReview.input.parse({ cwd: wt }), { agent: caller, paseo });
+  assert.equal(r1Reject.isError, true);
+  assert.equal(r1Reject.structuredContent?.stage, 'pre-review-verify');
+
+  // 2. Write ancestor full closure PASS receipt at checkedSha, record R1 BLOCKED, commit R2 fix
+  fs.writeFileSync(path.join(gDir, 'paseo-tier2-verify.json'), JSON.stringify({ tip: checkedSha, treeSha: checkedTree, allVerifyPassed: true, closureRequested: true, closureOk: true, at: Date.now() }));
+  fs.appendFileSync(path.join(gDir, 'paseo-reviews.jsonl'), `${JSON.stringify({ ts: Date.now(), mode: 'tier2', branch: 'feat/r2-inc-gate', sha: checkedSha, verdict: 'BLOCKED', reviewer: 'rev-r1', counts: { p0: 0, p1: 1, p2: 0 } })}\n`);
+  write(wt, 'src/core.mjs', 'export const v = 3;\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'fix: r2 repair');
+  const r2Sha = git(wt, 'rev-parse', 'HEAD');
+  const r2Tree = git(wt, 'rev-parse', 'HEAD^{tree}');
+
+  // Without HEAD incremental receipt, R2 error hints --incremental acceleration
+  const r2Hint = await sliceReview.execute(sliceReview.input.parse({ cwd: wt }), { agent: caller, paseo });
+  assert.equal(r2Hint.isError, true);
+  assert.equal(r2Hint.structuredContent?.stage, 'pre-review-verify');
+  assert.match(r2Hint.text, /--incremental/);
+
+  // With HEAD incremental receipt matching r2Sha, R2 accepts!
+  fs.writeFileSync(path.join(gDir, 'paseo-tier2-verify-incremental.json'), JSON.stringify({ tip: r2Sha, treeSha: r2Tree, allVerifyPassed: true, closureRequested: false, closureOk: true, at: Date.now() }));
+  const r2Ok = await sliceReview.execute(sliceReview.input.parse({ cwd: wt }), { agent: caller, paseo });
+  assert.equal(Boolean(r2Ok.isError), false, r2Ok.text);
+  assert.ok(r2Ok.structuredContent?.reviewWorktree);
+  try { git(repo, 'worktree', 'remove', '--force', r2Ok.structuredContent.reviewWorktree); } catch {}
+  // Verify explicit tier2-verify --incremental does NOT overwrite existing full paseo-tier2-verify.json
+  const incRun = spawnSync(process.execPath, [path.join(PIPELINE_ROOT, 'tier2-verify.mjs'), 'main', '--incremental', '--verify', 'node --test test/core.test.mjs', '--cwd', wt, '--json'], { encoding: 'utf8' });
+  assert.equal(incRun.status, 0, incRun.stdout + incRun.stderr);
+  const savedFull = JSON.parse(fs.readFileSync(path.join(gDir, 'paseo-tier2-verify.json'), 'utf8'));
+  assert.equal(savedFull.tip, checkedSha, 'explicit --incremental must not overwrite full closure receipt');
+  assert.equal(savedFull.closureRequested, true);
+  assert.equal(r1Sha.length > 0 && r1Tree.length > 0, true);
+});
+
+test('SCEN-GPS-06: auditMainSessionTurn emits delegated telemetry and guides ready>=2 tasks to wave_dispatch', async (t) => {
+  const { tmp, repo, wt } = makeBoundRepo(t, 'deleg-cue');
+  const { state, watchdog } = loadPluginModules(t, tmp);
+  const store = new state.ControlStateStore(tmp);
+  const telFile = path.join(tmp, 'metrics.jsonl');
+  const prevTel = process.env.PIPELINE_TELEMETRY_FILE;
+  process.env.PIPELINE_TELEMETRY_FILE = telFile;
+  t.after(() => {
+    if (prevTel === undefined) delete process.env.PIPELINE_TELEMETRY_FILE;
+    else process.env.PIPELINE_TELEMETRY_FILE = prevTel;
+  });
+
+  // Ensure tasks.md has 2 ready unchecked tasks
+  const tasksPath = path.join(wt, 'openspec', 'changes', 'deleg-cue', 'tasks.md');
+  fs.writeFileSync(tasksPath, [
+    '# Tier 2 Tasks',
+    '## 1. Phase 1',
+    '- [ ] 1.1 T-01 first task',
+    '  - Depends on: none',
+    '  - Write scope: src/a.mjs',
+    '  - Verify with: node --test test/a.test.mjs',
+    '- [ ] 1.2 T-02 second task',
+    '  - Depends on: none',
+    '  - Write scope: src/b.mjs',
+    '  - Verify with: node --test test/b.test.mjs',
+  ].join('\n'));
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'chore: two ready tasks');
+  const queued = [];
+  const paseo = {
+    agents: {
+      ref: (id) => ({
+        send: async (msg) => { queued.push({ id, msg }); },
+        timeline: { refetch: async () => ({ entries: [{ item: { type: 'assistant_message', text: '已完成本轮本地提交，继续执行。' } }] }) },
+      }),
+    },
+  };
+  store.upsertAgent({
+    agentId: 'orch-deleg', parentAgentId: null, workspaceId: 'ws-main', cwd: repo,
+    repoRoot: fs.realpathSync(repo), wtRoot: fs.realpathSync(repo), branch: 'main',
+    role: 'shangshu', access: 'reader', isOrchestrator: true, providerPair: 'claude/flash',
+    title: 'main', sliceKey: null, startedAt: Date.now(), lastActivityAt: Date.now(), inTurn: true, stallHandled: false,
+    activeWorktree: fs.realpathSync(wt), activeWorktreeUpdatedAt: Date.now(), lastTurnHead: null,
+  });
+  const res1 = await watchdog.auditMainSessionTurn({ id: 'orch-deleg', cwd: repo }, store.getAgent('orch-deleg'), null, paseo, store);
+  assert.equal(res1.continued, true);
+  assert.match(queued[0].msg, /wave_dispatch/);
+  const rows1 = fs.readFileSync(telFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const audit1 = rows1.filter((r) => r.event === 'change_turn_audit').at(-1);
+  assert.equal(audit1.delegated, false);
+
+  // Add a branch lease and verify delegated becomes true
+  store.upsertLease({
+    key: store.leaseKey(wt, 'w-deleg'), slug: 'w-deleg', repoRoot: fs.realpathSync(repo), worktree: fs.realpathSync(wt),
+    gitDir: gitDirOf(wt), branch: 'feat/deleg-cue', role: 'gongbu', agentId: 'w-deleg', parentAgentId: 'orch-deleg',
+    scopes: ['src/a.mjs'], baselineHashes: {}, baselineDirty: [], status: 'completed', createdAt: Date.now(), updatedAt: Date.now(),
+  });
+  write(wt, 'src/core.mjs', 'export const v = 99;\n');
+  git(wt, 'add', '.');
+  git(wt, 'commit', '-qm', 'feat: after lease');
+  await watchdog.auditMainSessionTurn({ id: 'orch-deleg', cwd: repo }, store.getAgent('orch-deleg'), null, paseo, store);
+  const rows2 = fs.readFileSync(telFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const audit2 = rows2.filter((r) => r.event === 'change_turn_audit').at(-1);
+  assert.equal(audit2.delegated, true);
+});

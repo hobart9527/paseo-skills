@@ -22,7 +22,7 @@ function loadTemplate(role) {
   return fs.existsSync(docFile) ? fs.readFileSync(docFile, 'utf8') : null;
 }
 
-export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd(), quiet = false } = {}) {
+export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd(), quiet = false, sourceBinding = undefined } = {}) {
   const fail = (msg, code = 2) => { if (!quiet) console.error(msg); return { status: code, data: null, stderr: msg }; };
   const json = args.includes('--json');
   const role = positionalArgs(args, ['change', 'repo', 'base', 'since', 'prev-sha', 'sha', 'goal', 'inherit-facts', 'findings'])[0];
@@ -43,6 +43,8 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
     if (sinceArg && !since) return fail(`Snapshot requires resolvable --since ref (got "${sinceArg}")`);
     let reviewWorktree;
     try {
+      const srcGitDir = gitMaybe(repo, ['rev-parse', '--is-inside-work-tree']) === 'true' ? gitDirOf(repo) : null;
+      const srcBinding = srcGitDir ? readChangeBinding(srcGitDir) : null;
       reviewWorktree = prepareReviewSnapshot(repo, tip, { extraRound: args.includes('--extra-round') });
       const effectiveSince = since && since !== base && since !== tip ? since : null;
       const result = await runBrief(['tier2-review', '--repo', reviewWorktree, '--base', base,
@@ -50,7 +52,7 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
         ...(prevSha && prevSha !== tip ? ['--prev-sha', prevSha] : []),
         ...(findingsArg ? ['--findings', findingsArg] : []),
         ...(incremental ? ['--incremental'] : []),
-        ...(change ? ['--change', change] : [])], { quiet: true });
+        ...(change ? ['--change', change] : [])], { quiet: true, sourceBinding: srcBinding });
       if (result.status !== 0) throw new Error(result.stderr);
       const patchedPrompt = result.data.prompt.replace(new RegExp(base, 'g'), (m, offset, str) => {
         const before = str.slice(Math.max(0, offset - 20), offset);
@@ -88,7 +90,7 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
 
   const headSha = isGit ? git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']) : null;
   const gDir = isGit ? gitDirOf(repo) : null;
-  const binding = gDir ? readChangeBinding(gDir) : null;
+  const binding = sourceBinding !== undefined ? sourceBinding : (gDir ? readChangeBinding(gDir) : null);
   const values = {
     change: effectiveChange, id: effectiveChange, base: base || '', sha: headSha || base || '',
     'change-dir': path.relative(repo, changeDir), workspace: repo, 'absolute path': repo,

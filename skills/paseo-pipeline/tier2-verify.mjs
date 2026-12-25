@@ -339,7 +339,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const treeSha = treeRes.status === 0 ? treeRes.stdout.trim() : null;
   const rFile = (workingTreeMode || !gDir)
     ? null
-    : path.join(gDir, verifyLayer === 'incremental' ? 'paseo-tier2-verify-incremental.json' : 'paseo-tier2-verify.json');
+    : path.join(gDir, (verifyLayer === 'incremental' || (explicitIncrementalMode && !closureRequested)) ? 'paseo-tier2-verify-incremental.json' : 'paseo-tier2-verify.json');
 
   if (prechecksOk) {
     let cachedHit = null;

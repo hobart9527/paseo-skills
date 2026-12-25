@@ -242,18 +242,42 @@ async function wakeReviewParent(store: ControlStateStore, paseo: PaseoApi, revie
   }
 }
 
-const FINDING_LINE_RE = /^\s*(?:[-*]\s*|\d+\.\s*)?\*{0,2}\[?(P[012])\]?\*{0,2}(?:\s*[:—-]\s*|\s+)(.+)$/i;
+const FINDING_LINE_RE = /^\s*(?:[-*+]\s*|\d+[.)]\s*)?\*{0,2}\[?(P[012])\]?\*{0,2}(?:\s*[:—-]\s*|\s+)(.+)$/i;
+const HEADING_RE = /^\s*#{1,6}\s+(.+)$/;
+const BOLD_SECTION_RE = /^\s*\*{2}(P[012])\s+(?:Blockers?|Findings?|Issues?|Advisories?)\*{2}(?:\s*[:—-].*)?$/i;
+const LIST_ITEM_RE = /^\s*(?:[-*+]|\d+[.)])\s+(.+)$/;
 const LOCATION_RE = /([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|json|ya?ml|md|sh):\d+(?:[-:]\d+)?)/;
 
 export function parseReviewFindingsText(text: string): StructuredReviewFinding[] {
   const out: StructuredReviewFinding[] = [];
   const seen = new Set<string>();
+  let headingSeverity: "P0" | "P1" | "P2" | null = null;
   for (const rawLine of stripFencedCodeBlocks(text).split(/\r?\n/)) {
-    const m = FINDING_LINE_RE.exec(rawLine);
-    if (!m) continue;
-    const severity = m[1].toUpperCase() as "P0" | "P1" | "P2";
-    const body = m[2].replace(/\*\*/g, "").trim();
-    if (!body || /^(?:blocking|advisory|non-blocking|\d+)\b/i.test(body)) continue;
+    const boldMatch = BOLD_SECTION_RE.exec(rawLine);
+    if (boldMatch) {
+      headingSeverity = boldMatch[1].toUpperCase() as "P0" | "P1" | "P2";
+      continue;
+    }
+    const headingMatch = HEADING_RE.exec(rawLine);
+    if (headingMatch) {
+      const sevMatch = /\b(P[012])\b/i.exec(headingMatch[1]);
+      headingSeverity = sevMatch ? (sevMatch[1].toUpperCase() as "P0" | "P1" | "P2") : null;
+      continue;
+    }
+    let severity: "P0" | "P1" | "P2" | null = null;
+    let body = "";
+    const inlineMatch = FINDING_LINE_RE.exec(rawLine);
+    if (inlineMatch) {
+      severity = inlineMatch[1].toUpperCase() as "P0" | "P1" | "P2";
+      body = inlineMatch[2].replace(/\*\*/g, "").trim();
+    } else if (headingSeverity) {
+      const listMatch = LIST_ITEM_RE.exec(rawLine);
+      if (listMatch) {
+        severity = headingSeverity;
+        body = listMatch[1].replace(/\*\*/g, "").trim();
+      }
+    }
+    if (!severity || !body || /^(?:blocking|advisory|non-blocking|\d+)\b/i.test(body)) continue;
     const locMatch = LOCATION_RE.exec(body);
     const location = locMatch ? locMatch[1] : "";
     const summary = body.slice(0, 260);
@@ -272,9 +296,11 @@ async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: T
   const live = store.getReview(review.key);
   if (!live || live.agentId !== review.agentId || live.status !== "running") return;
   const findings = verdict === "BLOCKED" ? parseReviewFindingsText(report) : [];
+  const findingsReportSummary = verdict === "BLOCKED" && report.trim() ? report.trim().slice(0, 2500) : undefined;
   const done = store.updateReview(review.key, {
     status, verdict, parentAgentId: review.parentAgentId, consumedAt: undefined, enqueuedAt: undefined,
     ...(findings.length ? { findings } : {}),
+    ...(findingsReportSummary ? { findingsReportSummary } : {}),
     result: { report, counts, ...(findings.length ? { findings } : {}), completedAt: Date.now(), budgetExhausted: budget?.budgetExhausted === true,
       hardCapReached: budget?.hardCapReached === true, converging: budget?.converging === true },
   });
@@ -374,6 +400,8 @@ export async function auditLeaseTurn(
   paseo: PaseoApi,
   store: ControlStateStore,
 ): Promise<void> {
+  const liveLease = store.getLease(lease.key);
+  if (!liveLease || liveLease.status !== "running") return;
   clearAgentGuardFile(lease.gitDir, lease.agentId);
   const currentDirty: string[] = [];
   try {
@@ -392,10 +420,10 @@ export async function auditLeaseTurn(
     }
   } catch {}
 
-  // Exclude scopes owned by other sibling leases in the same wave so concurrent in-scope edits are never misattributed.
+  // Exclude scopes owned by sibling leases that overlap temporally with this lease so concurrent in-scope edits are never misattributed without hiding regressions against earlier completed leases.
   const siblingScopes = store
     .listLeases(lease.worktree, true)
-    .filter((other) => other.key !== lease.key && other.createdAt >= lease.createdAt - 60 * 60_000 && other.status !== "canceled")
+    .filter((other) => other.key !== lease.key && other.status !== "canceled" && (other.status === "running" || other.updatedAt >= lease.createdAt))
     .flatMap((other) => other.scopes);
 
   const escapedFiles: string[] = [];
@@ -547,8 +575,12 @@ export async function auditMainSessionTurn(
   if (!wt || !wt.isLinked || !wt.branch || ["main", "master"].includes(wt.branch) || /^(?:slice|task)\//i.test(wt.branch)) {
     return { audited: false, continued: false };
   }
-  // Never auto-continue if active child leases/slices/reviews are already running.
-  if (store.listLeases(wt.wtRoot, false).length > 0 || store.listReviews(wt.primaryRoot, false).some((r) => r.branch === wt.branch)) {
+  // Never auto-continue if active child leases/slices/reviews/readers are already running.
+  if (
+    store.listLeases(wt.wtRoot, false).length > 0 ||
+    store.listReviews(wt.primaryRoot, false).some((r) => r.branch === wt.branch) ||
+    store.listActiveAgents(wt.primaryRoot).some((a) => a.inTurn && a.access === "reader" && a.role === "chanpin" && a.parentAgentId === agent.id)
+  ) {
     return { audited: false, continued: false };
   }
 
@@ -609,6 +641,9 @@ export async function auditMainSessionTurn(
   }
 
   if (madeNewCommit || tracked?.hasLocalEdits) {
+    const hasBranchLeasesOrSlices =
+      store.listLeases(wt.wtRoot, true).some((l) => l.branch === wt.branch) ||
+      store.listSlices(wt.primaryRoot, true).some((s) => s.branch === wt.branch || s.baseBranch === wt.branch);
     emitTelemetry({
       event: "change_turn_audit",
       branch: wt.branch,
@@ -620,6 +655,7 @@ export async function auditMainSessionTurn(
       reviewSatisfied,
       uncheckedTasks: tasksSummary?.unchecked.length ?? 0,
       hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits),
+      delegated: Boolean(hasBranchLeasesOrSlices),
       cwd: wt.wtRoot,
     });
   }
@@ -648,7 +684,10 @@ export async function auditMainSessionTurn(
   const needsOuterGate = bound?.mode === "openspec" || sourceFilesAhead > 5 || reviewRequired;
   let directive: string | null = null;
   if (tasksSummary && tasksSummary.ready.length > 0) {
-    directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): commit \`${headSha.slice(0, 7)}\` landed on \`${wt.branch}\`, and ready task(s) remain in \`tasks.md\`: ${tasksSummary.ready.join(", ")}. Continue executing remaining Phase/task work locally (local commits only — do NOT run tier2-ship, merge into \`${defaultBranch}\`, or git push without explicit user confirmation).`;
+    const waveHint = tasksSummary.ready.length >= 2 || sourceFilesAhead >= 4
+      ? " Use `wave_dispatch` (batch `tasks: [...]` DAG for disjoint modules or `role: \"chanpin\"` for parallel read-only recon) instead of doing all remaining work inline."
+      : "";
+    directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): commit \`${headSha.slice(0, 7)}\` landed on \`${wt.branch}\`, and ready task(s) remain in \`tasks.md\`: ${tasksSummary.ready.join(", ")}.${waveHint} Continue executing remaining Phase/task work locally (local commits only — do NOT run tier2-ship, merge into \`${defaultBranch}\`, or git push without explicit user confirmation).`;
   } else if (needsOuterGate && !verifiedAtHead) {
     directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): commit \`${headSha.slice(0, 7)}\` landed on \`${wt.branch}\` (${sourceFilesAhead} src files), but HEAD has no \`tier2-verify\` PASS receipt${bound ? "" : " and no contract binding (complete OpenSpec and run `bind-change <name>` before binding code, or revert unbound source edits; do not downgrade or adopt)"}. Run \`pipeline-run.mjs tier2-verify ${defaultBranch} --auto-verify --closure\` (and \`slice_review\` if high-risk) on \`${wt.branch}\` before stopping once for final merge/push confirmation (do NOT merge into \`${defaultBranch}\` or git push).`;
   } else if (reviewRequired && !reviewSatisfied) {
@@ -672,6 +711,29 @@ export async function auditMainSessionTurn(
   await notifyParentQueued(paseo, agent.id, directive);
   return { audited: true, continued: true, reason: "queued" };
 }
+export async function maybeWakeReaderBatchComplete(
+  reader: TrackedAgentRecord,
+  outcome: PluginTurnOutcome,
+  paseo: PaseoApi,
+  store: ControlStateStore,
+): Promise<boolean> {
+  if (!reader.readerBatchId || !reader.parentAgentId) return false;
+  const remaining = store
+    .listActiveAgents(reader.repoRoot)
+    .filter((a) => a.agentId !== reader.agentId && a.inTurn && a.access === "reader" && a.role === "chanpin" && a.readerBatchId === reader.readerBatchId && a.parentAgentId === reader.parentAgentId);
+  if (remaining.length > 0) return false;
+  const batchPeers = store
+    .listActiveAgents(reader.repoRoot)
+    .filter((a) => a.access === "reader" && a.role === "chanpin" && a.readerBatchId === reader.readerBatchId && a.parentAgentId === reader.parentAgentId);
+  const slugs = [...new Set([...batchPeers.map((a) => a.readerSlug || a.agentId.slice(0, 8)), reader.readerSlug || reader.agentId.slice(0, 8)])];
+  await notifyParentQueued(
+    paseo,
+    reader.parentAgentId,
+    `[pipeline-control] Read-only chanpin recon batch \`${reader.readerBatchId}\` complete (${slugs.length} task(s): ${slugs.join(", ")}; last outcome: ${outcome.kind}). Review findings and continue.`,
+  );
+  return true;
+}
+
 export async function handleTurnAfter(
   { agent, outcome }: { agent: PluginHookAgent; outcome: PluginTurnOutcome },
   paseo: PaseoApi,
@@ -738,6 +800,10 @@ export async function handleTurnAfter(
 
   const slice = tracked?.sliceKey ? store.getSlice(tracked.sliceKey) : store.findSliceByAgent(agent.id);
   if (!slice) {
+    if (existing?.role === "chanpin" && existing?.access === "reader" && existing?.readerBatchId && existing?.parentAgentId) {
+      await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
+      return;
+    }
     await auditMainSessionTurn(agent, tracked, turnStartedAt, paseo, store);
     return;
   }

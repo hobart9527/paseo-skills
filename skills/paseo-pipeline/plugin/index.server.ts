@@ -24,7 +24,7 @@ import {
 import { MergeTrain, notifyParentQueued } from "./server/merge-train";
 import { ControlStateStore } from "./server/state";
 import { createPipelineTools } from "./server/tools";
-import { handleTurnAfter, isReviewReconciling, reconcileReviewCompletion, startWatchdog, stopAndConfirm } from "./server/watchdog";
+import { auditLeaseTurn, handleTurnAfter, isReviewReconciling, maybeWakeReaderBatchComplete, reconcileReviewCompletion, startWatchdog, stopAndConfirm } from "./server/watchdog";
 
 function recordTrackedAgent(
   agent: PluginHookAgent,
@@ -72,6 +72,8 @@ function recordTrackedAgent(
   const labelLease = (agent as { labels?: Readonly<Record<string, string>> }).labels;
   const parsedLease = extractLeaseScope(ctrl, labelLease);
   const writeScope = parsedLease.length ? parsedLease : (prev?.writeScope ?? []);
+  const readerBatchId = typeof ctrl?.readerBatchId === "string" ? ctrl.readerBatchId : (prev?.readerBatchId ?? null);
+  const readerSlug = typeof ctrl?.readerSlug === "string" ? ctrl.readerSlug : (prev?.readerSlug ?? null);
   store.upsertAgent({
     agentId: agent.id,
     parentAgentId: agent.parentAgentId,
@@ -88,6 +90,8 @@ function recordTrackedAgent(
     title: agent.title,
     sliceKey: typeof ctrl?.sliceKey === "string" ? ctrl.sliceKey : null,
     ...(writeScope.length ? { writeScope } : {}),
+    ...(readerBatchId ? { readerBatchId } : {}),
+    ...(readerSlug ? { readerSlug } : {}),
     startedAt: now,
     lastActivityAt: now,
     inTurn: true,
@@ -222,8 +226,16 @@ export default function contribute(server: PluginServerContext) {
     const tracked = store.getAgent(agentId);
     const lease = store.findLeaseByAgent(agentId);
     if (lease) {
-      clearAgentGuardFile(lease.gitDir, agentId);
-      if (lease.status === "running") store.updateLease(lease.key, { status: "canceled" });
+      if (lease.status === "running" && paseo) {
+        await auditLeaseTurn(lease, { kind: "canceled", reason: `agent ${trigger}` }, paseo, store);
+      } else {
+        clearAgentGuardFile(lease.gitDir, agentId);
+        if (lease.status === "running") {
+          store.updateLease(lease.key, { status: "canceled" });
+          const qTask = store.listQueuedTasks(lease.worktree, true).find((t) => t.slug === lease.slug && (t.agentId === lease.agentId || t.status === "dispatched"));
+          if (qTask) store.updateQueuedTask(qTask.key, { status: "canceled" });
+        }
+      }
     } else if (tracked?.cwd) {
       const wt = inspectWorktreeFast(tracked.cwd);
       if (wt?.gitDir) clearAgentGuardFile(wt.gitDir, agentId);
@@ -243,7 +255,11 @@ export default function contribute(server: PluginServerContext) {
         }
       }
     }
+    const wasActiveReader = tracked && tracked.inTurn && tracked.access === "reader" && tracked.role === "chanpin" && tracked.readerBatchId && tracked.parentAgentId;
     store.removeAgent(agentId);
+    if (wasActiveReader && paseo) {
+      await maybeWakeReaderBatchComplete(tracked, { kind: "canceled", reason: `agent ${trigger}` }, paseo, store);
+    }
   };
 
   unsubs.push(

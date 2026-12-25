@@ -23,6 +23,7 @@ import {
   readProviderHealth,
   readSharedAgentActiveWorktree,
   readTasksSummary,
+  readIncrementalVerifyReceipt,
   readVerifyReceipt,
   realOr,
   resolveHealthyFallback,
@@ -37,7 +38,9 @@ import {
   archiveWorkspaceSafe,
   classifyOrchestrationRoute,
   dispatchLeasedWorker,
+  dispatchReadOnlyWorker,
   getWarmReviewer,
+  isConstrainedModuleGlob,
   isProviderHealthyForReuse,
   listImmediateReservations,
   providerFamily,
@@ -392,10 +395,10 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
   });
 
   const LeaseTaskSchema = z.strictObject({
-    slug: z.string().min(1).max(48).describe("Short kebab-case lease identifier"),
-    goal: z.string().min(1).describe("Concrete objective for the leased worker"),
-    scope: z.array(z.string().min(1)).min(1).describe("Explicit non-overlapping relative file paths (no directories)"),
-    role: z.enum(["gongbu", "gaogong", "jiangzuo", "ceshi"]).optional().describe("Worker role (default: gongbu)"),
+    slug: z.string().min(1).max(48).describe("Short kebab-case lease or recon identifier"),
+    goal: z.string().min(1).describe("Concrete objective for the worker or read-only chanpin agent"),
+    scope: z.array(z.string().min(1)).optional().describe("Explicit non-overlapping relative file paths or constrained module globs (e.g. src/components/modal/*, packages/web/src/foo/**; rejects *, **, src/**, and bare directories). Omit or pass [] for role='chanpin'."),
+    role: z.enum(["gongbu", "gaogong", "jiangzuo", "ceshi", "chanpin"]).optional().describe("Worker role (default: gongbu; use chanpin for parallel read-only recon without writer slots or file leases)"),
     verify: z.array(z.string().min(1)).optional().describe("Targeted verification command(s) for the worker to run"),
     change: z.string().optional().describe("Optional bound OpenSpec change name"),
     task: z.string().optional().describe("Optional task ID inside the OpenSpec change"),
@@ -406,17 +409,17 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
     name: "wave_dispatch",
     title: "Dispatch Same-Worktree File-Lease Writer / DAG Wave (ADR-0019/0021)",
     description:
-      "Primary scheduling primitive: dispatch one worker or a batch DAG wave directly into the current feat/* worktree with disjoint file leases. Queues tasks automatically behind maxConcurrentWriters or dependsOn prerequisites and drains ready tasks on slot release.",
+      "Primary scheduling primitive: dispatch one worker or a batch DAG wave directly into the current feat/* worktree with disjoint file leases (explicit files or constrained module globs like `src/components/modal/*` or `packages/web/src/foo/**`; bare directories and overly broad globs like `*`, `**`, `src/**` are rejected). Also supports parallel read-only `role: \"chanpin\"` recon tasks (omit/empty `scope`, zero writer slot/lease/guard usage, batch wake when finished). Queues writer tasks automatically behind maxConcurrentWriters or dependsOn prerequisites and drains ready tasks on slot release.",
     input: z.strictObject({
-      slug: z.string().min(1).max(48).optional().describe("Short kebab-case lease identifier (single-task mode)"),
-      goal: z.string().min(1).optional().describe("Concrete objective for the leased worker (single-task mode)"),
-      scope: z.array(z.string().min(1)).min(1).optional().describe("Explicit non-overlapping relative file paths (single-task mode)"),
-      role: z.enum(["gongbu", "gaogong", "jiangzuo", "ceshi"]).optional().describe("Worker role (default: gongbu)"),
+      slug: z.string().min(1).max(48).optional().describe("Short kebab-case lease or recon identifier (single-task mode)"),
+      goal: z.string().min(1).optional().describe("Concrete objective for the leased worker or read-only chanpin agent (single-task mode)"),
+      scope: z.array(z.string().min(1)).optional().describe("Explicit non-overlapping relative file paths or constrained module globs (e.g. src/components/modal/*, packages/web/src/foo/**). Omit or pass [] for role='chanpin'."),
+      role: z.enum(["gongbu", "gaogong", "jiangzuo", "ceshi", "chanpin"]).optional().describe("Worker role (default: gongbu; use chanpin for read-only recon)"),
       verify: z.array(z.string().min(1)).optional().describe("Targeted verification command(s)"),
       change: z.string().optional().describe("Optional bound OpenSpec change name"),
       task: z.string().optional().describe("Optional task ID inside the OpenSpec change"),
       dependsOn: z.array(z.string().min(1)).optional().describe("Optional prerequisite task slugs"),
-      tasks: z.array(LeaseTaskSchema).min(1).optional().describe("Optional batch DAG tasks sharing this worktree"),
+      tasks: z.array(LeaseTaskSchema).min(1).optional().describe("Optional batch DAG tasks (writers and/or read-only chanpin) sharing this worktree"),
       cwd: z.string().optional().describe("Target feature worktree directory (default: caller agent cwd)"),
     }),
     async execute(input, { agent, paseo }) {
@@ -429,38 +432,52 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
 
       const rawTasks = input.tasks?.length
         ? input.tasks
-        : (input.slug && input.goal && input.scope?.length
+        : (input.slug && input.goal && (input.role === "chanpin" || input.scope?.length)
             ? [{ slug: input.slug, goal: input.goal, scope: input.scope, role: input.role, verify: input.verify, change: input.change, task: input.task, dependsOn: input.dependsOn }]
             : []);
       if (!rawTasks.length) {
-        return { isError: true, text: "wave_dispatch requires either { slug, goal, scope } or { tasks: [...] }." };
+        return { isError: true, text: "wave_dispatch requires either { slug, goal, scope } (or role: 'chanpin' with omitted scope) or { tasks: [...] }." };
       }
 
       const bound = readBoundChange(wt.gitDir);
       const isBatch = Boolean(input.tasks?.length);
-      const validated: Array<{ slug: string; goal: string; scopes: string[]; role: "gongbu" | "gaogong" | "jiangzuo" | "ceshi"; verify?: string[]; change: string | null; task?: string; dependsOn: string[] }> = [];
+      type ValidatedWriterTask = { slug: string; goal: string; scopes: string[]; role: "gongbu" | "gaogong" | "jiangzuo" | "ceshi"; verify?: string[]; change: string | null; task?: string; dependsOn: string[] };
+      type ValidatedReaderTask = { slug: string; goal: string; role: "chanpin"; verify?: string[]; change: string | null; task?: string };
+      const validated: ValidatedWriterTask[] = [];
+      const readerTasks: ValidatedReaderTask[] = [];
       for (const t of rawTasks) {
-        const scopes = normalizeLeaseScope(t.scope);
-        if (!scopes.length) return { isError: true, text: `wave_dispatch requires valid relative file paths in scope for \`${t.slug}\`.` };
-        if (t.scope.some((raw) => raw.trim().endsWith("/"))) {
-          return { isError: true, text: "wave_dispatch requires explicit file paths (no trailing '/')." };
+        const role = t.role || "gongbu";
+        const effectiveChange = t.change || (bound?.mode === "openspec" ? bound.change : null);
+        if (role === "chanpin") {
+          readerTasks.push({ slug: t.slug, goal: t.goal, role: "chanpin", verify: t.verify, change: effectiveChange, task: t.task });
+          continue;
+        }
+        const rawScope = t.scope ?? [];
+        const scopes = normalizeLeaseScope(rawScope);
+        if (!scopes.length) return { isError: true, text: `wave_dispatch requires valid relative file paths or constrained module globs in scope for \`${t.slug}\`.` };
+        if (rawScope.some((raw) => raw.trim().endsWith("/"))) {
+          return { isError: true, text: "wave_dispatch requires explicit file paths or constrained module globs (no trailing '/')." };
         }
         for (const s of scopes) {
           if (s.startsWith("..") || path.isAbsolute(s)) {
             return { isError: true, text: `Invalid lease scope path (must stay inside worktree): ${s}` };
           }
-          try {
-            if (fs.existsSync(path.join(wt.wtRoot, s)) && fs.statSync(path.join(wt.wtRoot, s)).isDirectory()) {
-              return { isError: true, text: `wave_dispatch requires explicit file paths, not directory: ${s}` };
-            }
-          } catch {}
+          const globCheck = isConstrainedModuleGlob(s);
+          if (!globCheck.ok) {
+            return { isError: true, text: globCheck.reason!, structuredContent: { ok: false, stage: "validate", reasonCode: "OVERBROAD_GLOB_SCOPE", scope: s } };
+          }
+          if (!s.includes("*") && !s.includes("?")) {
+            try {
+              if (fs.existsSync(path.join(wt.wtRoot, s)) && fs.statSync(path.join(wt.wtRoot, s)).isDirectory()) {
+                return { isError: true, text: `wave_dispatch requires explicit file paths or constrained module globs, not directory: ${s}` };
+              }
+            } catch {}
+          }
         }
-        const role = t.role || "gongbu";
         if (role === "ceshi") {
           const nonTest = scopes.filter((s) => !isTestFilePath(s));
           if (nonTest.length > 0) return { isError: true, text: `ceshi lease may only scope test files; rejected: ${nonTest.join(", ")}` };
         }
-        const effectiveChange = t.change || (bound?.mode === "openspec" ? bound.change : null);
         if (role !== "ceshi" && bound?.mode === "openspec" && Array.isArray(bound.immutableTests) && bound.immutableTests.length > 0) {
           const overlapImm = leaseScopesOverlap(scopes, bound.immutableTests);
           if (overlapImm.length > 0) {
@@ -470,13 +487,34 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         validated.push({ slug: t.slug, goal: t.goal, scopes, role, verify: t.verify, change: effectiveChange, task: t.task, dependsOn: t.dependsOn ?? [] });
       }
 
+      const dispatched: Array<Record<string, unknown>> = [];
+      const queued: Array<Record<string, unknown>> = [];
+
+      // Dispatch parallel read-only chanpin recon tasks immediately (no writer slots, no leases, no write guards).
+      if (readerTasks.length > 0) {
+        const batchId = `recon-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const readerResults = await Promise.all(
+          readerTasks.map((item) => dispatchReadOnlyWorker({ store, paseo, parentAgentId: agent.id, wt, item, batchId })),
+        );
+        for (let i = 0; i < readerResults.length; i += 1) {
+          const res = readerResults[i];
+          if (res.ok) dispatched.push(res);
+          else {
+            if (!isBatch && validated.length === 0 && readerTasks.length === 1) {
+              return { isError: true, text: res.error || "Failed to dispatch read-only chanpin agent.", structuredContent: res };
+            }
+            queued.push({ slug: readerTasks[i].slug, status: "failed", error: res.error });
+          }
+        }
+      }
+
       const cap = maxConcurrentWriters();
       const normRepo = realOr(wt.primaryRoot);
       const normWt = realOr(wt.wtRoot);
       const activeLeases = store.listLeases(wt.wtRoot, false);
       const activeReservedHere = listImmediateReservations(wt.primaryRoot).filter((r) => realOr(r.worktree) === normWt);
       // Preserve explicit error for immediate overlapping single-task dispatches with no dependencies.
-      if (!isBatch && validated[0].dependsOn.length === 0) {
+      if (!isBatch && validated.length === 1 && validated[0].dependsOn.length === 0) {
         for (const existing of [...activeLeases, ...activeReservedHere]) {
           const hits = leaseScopesOverlap(validated[0].scopes, existing.scopes);
           if (hits.length > 0) {
@@ -490,8 +528,6 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       }
 
       const now = Date.now();
-      const dispatched: Array<Record<string, unknown>> = [];
-      const queued: Array<Record<string, unknown>> = [];
       const doneSlugs = new Set([
         ...store.listQueuedTasks(wt.wtRoot, true).filter((q) => q.status === "completed").map((q) => q.slug),
         ...store.listLeases(wt.wtRoot, true).filter((l) => l.status === "completed").map((l) => l.slug),
@@ -554,6 +590,12 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
 
       if (!isBatch && dispatched.length === 1) {
         const d = dispatched[0];
+        if (d.role === "chanpin") {
+          return {
+            text: `Dispatched read-only chanpin recon \`${String(d.slug)}\` on \`${wt.branch}\` (${String(d.provider)}, mode=${String(d.modeId || "read-only")}), agentId=${String(d.agentId)}. No writer slot or file lease used; coordinator will be woken on completion.`,
+            structuredContent: d,
+          };
+        }
         return {
           text: `Dispatched same-worktree file lease \`${String(d.slug)}\` on \`${wt.branch}\` (${(d.scopes as string[]).join(", ")}) to ${String(d.role)} (${String(d.provider)}), agentId=${String(d.agentId)}. Coordinator will be woken when the wave completes.`,
           structuredContent: d,
@@ -1014,7 +1056,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       const priorFindings = (priorBlockedReview?.findings ?? []).filter((f) => f.severity === "P0" || f.severity === "P1");
       const priorFindingsText = priorFindings.length > 0
         ? priorFindings.map((f) => `- [${f.severity}]${f.location ? ` ${f.location}` : ""}: ${f.summary}`).join("\n")
-        : priorBlockedReview?.result?.report?.slice(0, 2000) || "";
+        : priorBlockedReview?.findingsReportSummary || priorBlockedReview?.result?.report?.slice(0, 2000) || "";
       const prevBlockedSha = priorBlockedReview?.sha ?? null;
 
       const isIncremental = input.incremental === true;
@@ -1051,16 +1093,32 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         try {
           headTreeSha = (await execCommand("git", ["rev-parse", "--verify", `${tip}^{tree}`], { cwd: sourceWt.wtRoot, timeout: 5_000 })).stdout.trim();
         } catch {}
-        const receiptMatchesHead = Boolean(
+        const fullClosurePass = Boolean(
           receipt
           && receipt.allVerifyPassed === true
-          && (bound.mode !== "openspec" || (receipt.closureRequested === true && receipt.closureOk === true))
-          && (receipt.tip === tip || (Boolean(headTreeSha) && receipt.treeSha === headTreeSha)),
+          && (bound.mode !== "openspec" || (receipt.closureRequested === true && receipt.closureOk === true)),
         );
+        let receiptMatchesHead = fullClosurePass && (receipt!.tip === tip || (Boolean(headTreeSha) && receipt!.treeSha === headTreeSha));
+        let hasAncestorFullClosure = false;
+        if (!receiptMatchesHead && blockedRounds > 0 && fullClosurePass && receipt?.tip) {
+          try {
+            await execCommand("git", ["merge-base", "--is-ancestor", receipt.tip, tip], { cwd: sourceWt.wtRoot, timeout: 5_000 });
+            hasAncestorFullClosure = true;
+          } catch {}
+          if (hasAncestorFullClosure) {
+            const incReceipt = readIncrementalVerifyReceipt(sourceWt.gitDir);
+            if (incReceipt && incReceipt.allVerifyPassed === true && (incReceipt.tip === tip || (Boolean(headTreeSha) && incReceipt.treeSha === headTreeSha))) {
+              receiptMatchesHead = true;
+            }
+          }
+        }
         if (!receiptMatchesHead) {
+          const hint = hasAncestorFullClosure
+            ? `An ancestor full closure PASS receipt exists at \`${receipt!.tip!.slice(0, 7)}\`: for R${reviewRound} recheck acceleration run \`pipeline-run.mjs tier2-verify ${baseRef} --auto-verify --incremental --cwd "${sourceWt.wtRoot}"\` (full \`--closure\` remains required before \`tier2-ship\` into main).`
+            : `Run \`pipeline-run.mjs tier2-verify ${baseRef} --auto-verify --closure --cwd "${sourceWt.wtRoot}"\` before dispatching final slice_review, or pass \`incremental: true\` for a Phase checkpoint review.`;
           return {
             isError: true,
-            text: `Verify-before-review gate: HEAD \`${tip.slice(0, 7)}\` on \`${branchName}\` has no matching \`tier2-verify\` PASS receipt. Run \`pipeline-run.mjs tier2-verify ${baseRef} --auto-verify --closure --cwd "${sourceWt.wtRoot}"\` before dispatching final slice_review, or pass \`incremental: true\` for a Phase checkpoint review.`,
+            text: `Verify-before-review gate: HEAD \`${tip.slice(0, 7)}\` on \`${branchName}\` has no matching \`tier2-verify\` PASS receipt. ${hint}`,
             structuredContent: { ok: false, stage: "pre-review-verify", sha: tip, base: baseRef },
           };
         }

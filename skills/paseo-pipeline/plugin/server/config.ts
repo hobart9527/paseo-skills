@@ -65,6 +65,7 @@ export const readProviderHealth = (home = paseoHome()): Record<string, ProviderH
 export const readTaskGuard = (gitDir: string | null | undefined): TaskGuardData | null => (gitDir ? readJsonObject<TaskGuardData>(path.join(gitDir, "paseo-task-guard.json")) : null);
 export const readRiskState = (gitDir: string | null | undefined): RiskStateRecord | null => (gitDir ? readJsonObject<RiskStateRecord>(path.join(gitDir, "paseo-risk-state.json")) : null);
 export const readVerifyReceipt = (gitDir: string | null | undefined): VerifyReceiptRecord | null => (gitDir ? readJsonObject<VerifyReceiptRecord>(path.join(gitDir, "paseo-tier2-verify.json")) : null);
+export const readIncrementalVerifyReceipt = (gitDir: string | null | undefined): VerifyReceiptRecord | null => (gitDir ? readJsonObject<VerifyReceiptRecord>(path.join(gitDir, "paseo-tier2-verify-incremental.json")) : null);
 export const countActiveBlockedReviews = (wt: WorktreeInspection, mode = "tier2"): number => getActiveBlockedReviewState(wt, mode).count;
 
 export function isPluginBypassed(): boolean {
