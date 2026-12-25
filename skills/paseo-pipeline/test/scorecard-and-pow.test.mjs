@@ -349,6 +349,17 @@ test('proof-of-work blocks unresolved BLOCKED review rounds even when risk-scan 
     assert.equal(blockedPow.readyToShip, false);
     assert.ok(blockedPow.warnings.some((w) => w.code === 'REVIEW_BLOCKED_UNRESOLVED'));
 
+    // An incremental checkpoint PASS watermark must NOT retire an unresolved final BLOCKED verdict.
+    fs.appendFileSync(ledgerPath, `${JSON.stringify({
+      ts: Date.now() - 500, mode: 'tier2', branch: 'feat/low-risk', verdict: 'PASS', incremental: true, reviewer: 'codex', sha: headSha, counts: { p0: 0, p1: 0, p2: 0 },
+    })}\n`, 'utf8');
+    const incRes = runCli(['proof-of-work', 'main', '--cwd', repo, '--json']);
+    assert.equal(incRes.status, 0, incRes.stderr);
+    const incPow = JSON.parse(incRes.stdout);
+    assert.equal(incPow.riskAndReview.reviewRequired, false);
+    assert.equal(incPow.readyToShip, false);
+    assert.ok(incPow.warnings.some((w) => w.code === 'REVIEW_BLOCKED_UNRESOLVED'));
+
     fs.appendFileSync(ledgerPath, `${JSON.stringify({
       ts: Date.now(), mode: 'tier2', branch: 'feat/low-risk', verdict: 'PASS', reviewer: 'codex', sha: headSha, counts: { p0: 0, p1: 0, p2: 0 },
     })}\n`, 'utf8');

@@ -248,6 +248,15 @@ export function buildProofOfWork({ base = null, cwd = process.cwd(), telemetryFi
   const signoff = findReviewSignoff({ cwd: root, changeDir, sha: headSha, baseRef: baseSha, mode: 'tier2' });
   const signoffOk = Boolean(signoff && ['PASS', 'HUMAN_ACCEPT'].includes(String(signoff.verdict || '').toUpperCase()));
   const blockedState = activeBlockedStateInfo({ cwd: root, mode: 'tier2', branch, gitDirs: [commonDir, gitDir] });
+  let unresolvedFinalBlocked = 0;
+  for (const e of ledger) {
+    if (e.mode !== 'tier2' || e.incremental === true) continue;
+    const v = String(e.verdict || '').toUpperCase();
+    if (v === 'PASS' || v === 'HUMAN_ACCEPT') unresolvedFinalBlocked = 0;
+    else if (v === 'BLOCKED') unresolvedFinalBlocked += 1;
+  }
+  const signoffIsBlocked = String(signoff?.verdict || '').toUpperCase() === 'BLOCKED';
+  const unresolvedBlockedCount = Math.max(unresolvedFinalBlocked, blockedState.count, signoffIsBlocked ? 1 : 0);
 
   const warnings = [];
   if (!clean) warnings.push({ code: 'DIRTY_WORKTREE', severity: 'blocking', message: `Working tree has ${dirtyFiles.length} uncommitted file(s).` });
@@ -259,11 +268,11 @@ export function buildProofOfWork({ base = null, cwd = process.cwd(), telemetryFi
   }
   if (risk.reviewRequired && !signoffOk) {
     warnings.push({ code: 'REVIEW_UNSATISFIED', severity: 'blocking', message: `risk-scan requires review (${risk.reviewTriggers.join(', ')}), but no valid PASS/HUMAN_ACCEPT signoff matches HEAD.` });
-  } else if (blockedState.count > 0 && !signoffOk) {
+  } else if (unresolvedBlockedCount > 0 && !signoffOk) {
     warnings.push({
       code: 'REVIEW_BLOCKED_UNRESOLVED',
       severity: 'blocking',
-      message: `Branch has ${blockedState.count} unresolved BLOCKED review round(s) in ledger without a matching PASS/HUMAN_ACCEPT signoff at HEAD.`,
+      message: `Branch has ${unresolvedBlockedCount} unresolved BLOCKED review round(s) in ledger without a matching PASS/HUMAN_ACCEPT signoff at HEAD.`,
     });
   }
   if (tasks.uncheckedIds.length > 0) {
