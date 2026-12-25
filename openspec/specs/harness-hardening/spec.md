@@ -23,12 +23,12 @@ Scope dependency analysis, JIT symbol context, CLI provider health checks, and t
 - **THEN** the explicit scope files are resolved directly from the filesystem without being dropped by the 250-file repo-wide walk cap, and their 1-hop imported dependencies and symbol outlines are returned
 
 #### Scenario: SCEN-HH-03 Test runs do not pollute production harness telemetry
-- **WHEN** `emitTelemetry` runs under `node --test` (`NODE_TEST_CONTEXT` set) without an explicit `PIPELINE_TELEMETRY_FILE`
-- **THEN** no record is appended to `~/.paseo/harness-metrics.jsonl`, while explicit `PIPELINE_TELEMETRY_FILE` invocations still write normally
+- **WHEN** `emitTelemetry` runs under `node --test` (`NODE_TEST_CONTEXT` set) OR from a `cwd` inside `os.tmpdir()`, `/tmp/`, `/var/folders/`, `/private/var/folders/`, or a test fixture directory without an explicit `PIPELINE_TELEMETRY_FILE` — including inside subprocesses launched via `verify-runner.mjs#runShell`
+- **THEN** `runShell` preserves `NODE_TEST_CONTEXT` for child processes, no record is appended to `~/.paseo/harness-metrics.jsonl`, while explicit `PIPELINE_TELEMETRY_FILE` invocations still write normally and emit observability fields (`reviewRound`, `reviewerReused`, `dispatchMode`, `queueWaitMs`, `delegated`) when supplied
 
 #### Scenario: SCEN-HH-04 Provider circuit breaker matches both canonical pair and bare provider cooldowns
-- **WHEN** a provider cooldown entry is stored under a canonical `provider/model` key or a bare `provider` prefix key (such as `"prov-a"`)
-- **THEN** `isProviderCoolingDown("prov-a/model-x")` returns true in both CLI (`lib/paseo.mjs`) and plugin (`plugin/server/config.ts`), and `recordTrackedAgent` / `guards.ts` preserve full `provider/model` pairs whenever profile metadata is available
+- **WHEN** a provider cooldown entry is stored under a canonical `provider/model` key or a bare `provider` prefix key, OR an agent fails with model-unavailable/no-access (`selected model ... may not exist | not have access`), `unrecognized_model`, auth-expiry, or silent empty exit
+- **THEN** `isProviderCoolingDown("prov-a/model-x")` returns true in both CLI and plugin, `PROVIDER_FAULT_RE` trips the circuit breaker with cooldown, and the scheduler selects the next healthy fallback pair
 
 ### Requirement: Control-Plane Liveness, Role Hygiene & Session-Handoff Continuity
 The Paseo daemon plugin SHALL prevent permanent concurrency-slot deadlocks, misclassified orchestrator roles, and cross-session landing lockouts.
@@ -42,11 +42,11 @@ The Paseo daemon plugin SHALL prevent permanent concurrency-slot deadlocks, misc
 - **THEN** `slice_land` allows landing onto the recorded feature base; and if `slice_dispatch` fails during `ws.agents.create`, the newly prepared slice worktree and `paseo-task-guard.json` are rolled back so no orphaned radar lock remains
 
 ### Requirement: 1-Hop Async Review Tool & Automatic Merged-Slice Cleanup
-The plugin control plane SHALL support 1-hop asynchronous independent review and clean up merged temporary slice worktrees without duplicating `tasks.md` parsing.
+The plugin control plane SHALL support 1-hop asynchronous independent review with warm delta rechecks and archive temporary review snapshot workspaces on release.
 
 #### Scenario: SCEN-HH-07 1-hop async slice_review lifecycle
-- **WHEN** an orchestrator invokes the plugin `slice_review` tool on a clean committed branch
-- **THEN** the plugin prepares a detached read-only review snapshot via `brief tier2-review --snapshot`, dispatches an external heterogeneous `anchasi` reviewer (honoring 1+1 budget and circuit-breaker failover), and on `agent.turn.after` parses the verdict, records it via `record-review`, releases the clean snapshot, and notifies the parent (including repair guidance on `BLOCKED`)
+- **WHEN** an orchestrator invokes `slice_review` on a clean committed branch, receives `BLOCKED`, fixes findings on a new commit, and re-invokes `slice_review`
+- **THEN** the control plane persists structured P0/P1 findings (`sha`, `agentId`, `reviewWorktree`, `providerPair`, `round`), prefers warm-reusing the prior `anchasi` session with `priorFindings` and `prevSha..HEAD` fix diff (falling back to a cold-started heterogeneous reviewer carrying the exact same delta constraint if unavailable), never emits raw `<R1..R5>` placeholders on `Tier 2-Lite` (`mode: "none"`) branches, and archives the Paseo workspace when releasing the snapshot worktree
 
 #### Scenario: SCEN-HH-08 Safe slice worktree cleanup and single-source next-wave cues
 - **WHEN** `land-slice` lands a `slice/*` branch onto a linked feature branch via `MergeTrain`

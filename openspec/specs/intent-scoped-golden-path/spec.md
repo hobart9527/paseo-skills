@@ -7,11 +7,15 @@ Harden the ADR-0019 Direct-Worktree Golden Path into an intent-scoped Phase deli
 ## Requirements
 
 ### Requirement: Ordered Outer Gate (`tasks.md` closure -> `tier2-verify` -> `slice_review`)
-On a bound change worktree, final `slice_review` (`incremental !== true`) SHALL verify that all non-deferred OpenSpec tasks are checked and a matching `tier2-verify` PASS receipt exists for HEAD before creating a review snapshot; mid-intent Phase checkpoint reviews (`incremental: true`) SHALL bypass final closure/verify checks so high-risk or contract-freeze Phases can be audited incrementally.
+On a bound change, final `slice_review` SHALL require checked `tasks.md` and a HEAD `tier2-verify` PASS receipt before snapshot creation; `incremental: true` bypasses these checks, and `tier2-verify` SHALL reuse cached `treeSha` receipts on unchanged trees across both outer-gate and incremental runs.
 
 #### Scenario: SCEN-ISGP-01 Pre-review closure and verify ordering gate
 - **WHEN** `slice_review` is invoked without `incremental: true` on a bound change whose `tasks.md` has unchecked tasks or whose `paseo-tier2-verify.json` receipt is missing/stale for HEAD
 - **THEN** `slice_review` rejects before snapshot creation with structured stage `pre-review-tasks` or `pre-review-verify` and actionable recovery instructions; once tasks are checked and a valid HEAD verify receipt exists (or when `incremental: true` is passed for a Phase checkpoint), dispatch proceeds.
+
+#### Scenario: SCEN-ISGP-06 Incremental and repair-round verify reuse cached receipts
+- **WHEN** `tier2-verify --incremental` runs twice on the same clean commit/tree SHA with matching commands, OR runs on a single-file repair after a previous PASS on unchanged sibling scopes
+- **THEN** the unchanged tree hits the cached incremental verify receipt (`verifyCached: true`) without re-running the full baseline suite, while outer-gate `tier2-verify --closure` still enforces full suite + `immutableTests` GREEN verification
 
 ### Requirement: Watermarked Incremental Phase Review Isolation
 The review ledger and `tier2-review` brief compiler SHALL support recording mid-intent incremental reviews (`incremental: true`) as PASS watermarks (`--since <sha>`) for subsequent reviews without allowing an incremental PASS to satisfy the final `feat/* -> main` outer gate.
