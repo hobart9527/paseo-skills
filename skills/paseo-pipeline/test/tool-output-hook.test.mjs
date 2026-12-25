@@ -455,7 +455,10 @@ test('SCEN-HH-03: shouldDropProductionTelemetry blocks temp/fixture cwd and runS
   } finally {
     if (savedCtx !== undefined) process.env.NODE_TEST_CONTEXT = savedCtx;
   }
-  const probe = await runShell('node -e "console.log(process.env.PIPELINE_TELEMETRY || \"UNSET\")"', { maxRssMB: 4096 });
+  const probe = await runShell('node -e "console.log(process.env.PIPELINE_TELEMETRY || 9)"', {
+    maxRssMB: 4096,
+    extraEnv: { PIPELINE_TELEMETRY_FILE: '', PIPELINE_TELEMETRY: '', NODE_TEST_CONTEXT: 'child-v8' },
+  });
   assert.equal(probe.status, 0);
   assert.equal(probe.output.trim(), '0');
 });

@@ -21,7 +21,7 @@ before(() => {
   fs.mkdirSync(path.join(outDir, 'server'));
   fs.copyFileSync(path.join(PLUGIN, 'server', 'roles.json'), path.join(outDir, 'server', 'roles.json'));
   fs.copyFileSync(path.join(PLUGIN, 'server', 'policy.json'), path.join(outDir, 'server', 'policy.json'));
-  for (const name of ['index.server', ...['config', 'state', 'guards', 'merge-train', 'watchdog', 'tools'].map(n => `server/${n}`)]) {
+  for (const name of ['index.server', ...['config', 'state', 'guards', 'merge-train', 'scheduler', 'watchdog', 'tools'].map(n => `server/${n}`)]) {
     const source = fs.readFileSync(path.join(PLUGIN, `${name}.ts`), 'utf8');
     const built = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } });
     fs.writeFileSync(path.join(outDir, `${name}.js`), built.outputText);

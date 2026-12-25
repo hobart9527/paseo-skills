@@ -15,6 +15,7 @@ import {
   isPluginBypassed,
   isReviewSatisfiedAtSha,
   markProviderUnhealthy,
+  maxConcurrentWriters,
   readBoundChange,
   readRiskState,
   readSharedAgentActiveWorktree,
@@ -26,6 +27,7 @@ import {
   writerStallMs,
 } from "./config";
 import { notifyParentQueued, runPipelineJson, type MergeTrain } from "./merge-train";
+import { archiveWorkspaceSafe, dispatchLeasedWorker, pickReadyQueuedTasks } from "./scheduler";
 import type { ControlStateStore, StructuredReviewFinding, TrackedAgentRecord, TrackedLeaseRecord, TrackedReviewRecord } from "./state";
 
 async function inspectSliceCommits(worktree: string, baseBranch: string): Promise<{ clean: boolean; ahead: number }> {
@@ -240,7 +242,7 @@ async function wakeReviewParent(store: ControlStateStore, paseo: PaseoApi, revie
   }
 }
 
-const FINDING_LINE_RE = /^\s*(?:[-*]\s*|\d+\.\s*)?\*{0,2}\[?(P[012])\]?\*{0,2}\s*[:—-]\s*(.+)$/i;
+const FINDING_LINE_RE = /^\s*(?:[-*]\s*|\d+\.\s*)?\*{0,2}\[?(P[012])\]?\*{0,2}(?:\s*[:—-]\s*|\s+)(.+)$/i;
 const LOCATION_RE = /([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|json|ya?ml|md|sh):\d+(?:[-:]\d+)?)/;
 
 export function parseReviewFindingsText(text: string): StructuredReviewFinding[] {
@@ -287,7 +289,10 @@ async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: T
     findingsCount: findings.length,
     cwd: review.repoRoot,
   });
-  if (done) await wakeReviewParent(store, paseo, done);
+  if (done) {
+    await archiveWorkspaceSafe(paseo, review.workspaceId);
+    await wakeReviewParent(store, paseo, done);
+  }
 }
 
 async function handleReviewTurnCompleted(
@@ -408,6 +413,8 @@ export async function auditLeaseTurn(
           ? "canceled"
           : "completed";
   store.updateLease(lease.key, { status: nextStatus, escapedFiles });
+  const qTask = store.listQueuedTasks(lease.worktree, true).find((t) => t.slug === lease.slug && (t.agentId === lease.agentId || t.status === "dispatched"));
+  if (qTask) store.updateQueuedTask(qTask.key, { status: nextStatus === "violation" ? "failed" : nextStatus });
 
   if (escapedFiles.length > 0) {
     emitTelemetry({
@@ -437,8 +444,37 @@ export async function auditLeaseTurn(
     );
   }
 
+  // Auto-drain any queued DAG tasks whose dependencies & concurrency slots just cleared.
+  const remainingBeforeDrain = store.listLeases(lease.worktree, false);
+  const availSlots = Math.max(0, maxConcurrentWriters() - store.countActiveWritersForRepo(lease.repoRoot).length);
+  const readyQueued = pickReadyQueuedTasks(
+    store,
+    lease.worktree,
+    availSlots,
+    remainingBeforeDrain.map((l) => l.scopes),
+  );
+  if (readyQueued.length > 0) {
+    const wtInfo = inspectWorktreeFast(lease.worktree);
+    if (wtInfo) {
+      const bound = readBoundChange(wtInfo.gitDir);
+      for (const nextTask of readyQueued) {
+        await dispatchLeasedWorker({
+          store,
+          paseo: paseo as Parameters<typeof dispatchLeasedWorker>[0]["paseo"],
+          parentAgentId: nextTask.parentAgentId,
+          wt: wtInfo,
+          bound,
+          item: { slug: nextTask.slug, goal: nextTask.goal, scopes: nextTask.scopes, role: nextTask.role, verify: nextTask.verify, change: nextTask.change ?? null, task: nextTask.task ?? null, dependsOn: nextTask.dependsOn },
+          enqueuedAt: nextTask.enqueuedAt,
+          queueKey: nextTask.key,
+        });
+      }
+    }
+  }
+
   const remaining = store.listLeases(lease.worktree, false);
-  if (remaining.length === 0 && lease.parentAgentId) {
+  const remainingQueued = store.listQueuedTasks(lease.worktree, false).filter((q) => q.status === "queued");
+  if (remaining.length === 0 && remainingQueued.length === 0 && lease.parentAgentId) {
     const waveLeases = store
       .listLeases(lease.worktree, true)
       .filter((l) => l.createdAt >= lease.createdAt - 60 * 60_000 && l.branch === lease.branch);
@@ -448,7 +484,7 @@ export async function auditLeaseTurn(
     await notifyParentQueued(
       paseo,
       lease.parentAgentId,
-      `[pipeline-control] Wave complete on \`${lease.branch}\`: 0 active leases (${okCount} completed, ${violCount} violation, ${failCount} failed/canceled). Integrate, run targeted verification, and commit a single Phase checkpoint.`,
+      `[pipeline-control] Wave complete on \`${lease.branch}\`: 0 active leases, 0 queued (${okCount} completed, ${violCount} violation, ${failCount} failed/canceled). Integrate, run targeted verification, and commit a single Phase checkpoint.`,
     );
   }
 }

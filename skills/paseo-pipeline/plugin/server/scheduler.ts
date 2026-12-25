@@ -1,0 +1,194 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { PaseoApi } from "@getpaseo/client";
+import { execCommand } from "@getpaseo/plugin/server";
+import {
+  emitTelemetry, filterDirtyPorcelainText, isProviderCoolingDown, profilePair,
+  readBoundChange, resolveHealthyFallback, resolveProfileForRole, writeAgentGuardFile,
+  type ProfileEntry, type WorktreeInspection,
+} from "./config";
+import type { ControlStateStore, QueuedWaveTask, TrackedReviewRecord } from "./state";
+
+const FAMILY_RULES: Array<[RegExp, string]> = [
+  [/^(?:codex|openai)\/|\/(?:gpt|codex|o[134])(?:[-_.\d]|$)/i, "openai"],
+  [/^(?:claude|anthropic)\/(?:opus|sonnet|haiku|claude)/i, "anthropic"],
+  [/^(?:antigravity|google)\/.*gemini|\/gemini/i, "google"],
+  [/\/(?:glm|chatglm|zhipu)/i, "zhipu"],
+  [/\/(?:kimi|moonshot)/i, "moonshot"],
+  [/\/(?:meta|llama)/i, "meta"],
+];
+
+export function providerFamily(pair: string | null | undefined): string {
+  const s = String(pair || "").trim().toLowerCase();
+  if (!s) return "unknown";
+  for (const [re, fam] of FAMILY_RULES) if (re.test(s)) return fam;
+  return s.split("/")[0] || "unknown";
+}
+
+export function classifyOrchestrationRoute(fileCount: number): { mode: "fast_path_inline" | "delegated_wave"; maxFilesInline: number; reason: string } {
+  const n = Math.max(0, Math.floor(Number(fileCount) || 0));
+  return n <= 3
+    ? { mode: "fast_path_inline", maxFilesInline: 3, reason: `${n} file(s) <= 3: inline mechanical fix fast path` }
+    : { mode: "delegated_wave", maxFilesInline: 3, reason: `${n} file(s) >= 4: default delegated single-writer or disjoint wave` };
+}
+
+export interface ProviderSelection {
+  pair: string; family: string; profile: ProfileEntry | null; modeId?: string;
+  thinkingOptionId?: string; remainingPct?: number | null; source: "sdk" | "fallback" | "primary";
+}
+
+async function readSdkSignals(paseo: PaseoApi | null | undefined) {
+  const usage = new Map<string, { remainingPct: number | null; exhausted: boolean }>();
+  const unavailable = new Set<string>();
+  const providers = (paseo as { providers?: { listUsage?: () => Promise<unknown>; diagnostic?: () => Promise<unknown> } } | null)?.providers;
+  if (!providers) return { usage, unavailable };
+  const asList = (raw: unknown, keys: string[]): Array<Record<string, unknown>> => {
+    if (Array.isArray(raw)) return raw as Array<Record<string, unknown>>;
+    const o = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    for (const k of keys) if (Array.isArray(o[k])) return o[k] as Array<Record<string, unknown>>;
+    return [];
+  };
+  if (typeof providers.diagnostic === "function") try {
+    for (const item of asList(await providers.diagnostic(), ["providers"])) {
+      const id = String(item?.provider || item?.id || "").trim().toLowerCase();
+      if (id && (item?.available === false || item?.ok === false || item?.status === "unavailable" || item?.status === "error")) unavailable.add(id);
+    }
+  } catch {}
+  if (typeof providers.listUsage === "function") try {
+    for (const item of asList(await providers.listUsage(), ["usage", "providers"])) {
+      const id = String(item?.pair || item?.provider || item?.id || "").trim().toLowerCase();
+      if (!id) continue;
+      const rem = typeof item?.remainingPct === "number" ? item.remainingPct
+        : typeof item?.remainingPercent === "number" ? item.remainingPercent
+        : typeof item?.usedPct === "number" ? Math.max(0, 100 - item.usedPct) : null;
+      usage.set(id, { remainingPct: rem, exhausted: item?.exhausted === true || (rem !== null && rem <= 5) });
+    }
+  } catch {}
+  return { usage, unavailable };
+}
+
+export async function selectProviderPair(opts: {
+  paseo?: PaseoApi | null; role: string; excludedPairs?: readonly string[];
+  requireHeterogeneousFrom?: readonly string[]; fallbackPair?: string;
+}): Promise<ProviderSelection | null> {
+  const excluded = new Set((opts.excludedPairs || []).map((p) => p.trim()).filter(Boolean));
+  const forbiddenFamilies = new Set((opts.requireHeterogeneousFrom || []).map(providerFamily).filter((f) => f && f !== "unknown"));
+  const signals = await readSdkSignals(opts.paseo);
+  const primaryProf = resolveProfileForRole(opts.role);
+  const candidates: Array<{ pair: string; profile: ProfileEntry | null; source: "primary" | "fallback" }> = [];
+  const seen = new Set<string>();
+  const push = (pair: string | null, profile: ProfileEntry | null, source: "primary" | "fallback") => { if (pair && !seen.has(pair)) { seen.add(pair); candidates.push({ pair, profile, source }); } };
+  push(profilePair(primaryProf) || opts.fallbackPair || null, primaryProf, "primary");
+  const tried: string[] = [];
+  for (let i = 0, fb = resolveHealthyFallback(opts.role, []); i < 6 && fb; i += 1, fb = resolveHealthyFallback(opts.role, tried)) {
+    push(fb.pair, fb.profile, "fallback"); tried.push(fb.pair);
+  }
+
+  let best: ProviderSelection | null = null;
+  for (const cand of candidates) {
+    if (excluded.has(cand.pair) || isProviderCoolingDown(cand.pair)) continue;
+    const fam = providerFamily(cand.pair);
+    if (forbiddenFamilies.size > 0 && forbiddenFamilies.has(fam)) continue;
+    const full = cand.pair.toLowerCase(); const bare = full.split("/")[0] || full;
+    if (signals.unavailable.has(full) || signals.unavailable.has(bare)) continue;
+    const u = signals.usage.get(full) ?? signals.usage.get(bare);
+    if (u?.exhausted) continue;
+    const sel: ProviderSelection = {
+      pair: cand.pair, family: fam, profile: cand.profile, modeId: cand.profile?.modeId ?? primaryProf?.modeId,
+      thinkingOptionId: cand.profile?.thinkingOptionId ?? primaryProf?.thinkingOptionId,
+      remainingPct: u?.remainingPct ?? null, source: u?.remainingPct != null ? "sdk" : cand.source,
+    };
+    if (!best) {
+      best = sel;
+      if (cand.source === "primary" && (sel.remainingPct == null || sel.remainingPct > 20)) return sel;
+    } else if ((sel.remainingPct ?? 50) > (best.remainingPct ?? 50)) best = sel;
+  }
+  return best;
+}
+
+export const getWarmReviewer = (store: ControlStateStore, repoRoot: string, branch: string, tip: string, excludedSet: Set<string>): TrackedReviewRecord | null =>
+  store.listReviews(repoRoot, true).find((r) => r.branch === branch && r.status === "completed" && r.verdict === "BLOCKED" && r.sha && r.sha !== tip && Boolean(r.agentId && r.providerPair) && !isProviderCoolingDown(r.providerPair!) && !excludedSet.has(r.providerPair!)) || null;
+
+export async function archiveWorkspaceSafe(paseo: PaseoApi | null | undefined, workspaceId: string | null | undefined): Promise<boolean> {
+  try {
+    const refFn = (paseo?.workspaces as { ref?: (id: string) => { archive?: () => Promise<unknown> } } | undefined)?.ref;
+    if (workspaceId && typeof refFn === "function") { await refFn.call(paseo!.workspaces, workspaceId).archive?.(); return true; }
+  } catch {}
+  return false;
+}
+
+export function pickReadyQueuedTasks(store: ControlStateStore, wtRoot: string, availableSlots: number, activeScopes: readonly string[][]): QueuedWaveTask[] {
+  if (availableSlots <= 0) return [];
+  const all = store.listQueuedTasks(wtRoot, true);
+  const doneIds = new Set([
+    ...all.filter((t) => t.status === "completed").map((t) => t.slug),
+    ...store.listLeases(wtRoot, true).filter((l) => l.status === "completed").map((l) => l.slug),
+  ]);
+  const picked: QueuedWaveTask[] = [];
+  const reserved: string[][] = [...activeScopes];
+  for (const task of all.filter((t) => t.status === "queued").sort((a, b) => a.enqueuedAt - b.enqueuedAt)) {
+    if (picked.length >= availableSlots) break;
+    if ((task.dependsOn || []).some((d) => !doneIds.has(d))) continue;
+    if (task.scopes.some((s) => reserved.some((rs) => rs.some((x) => x === s || x.startsWith(`${s}/`) || s.startsWith(`${x}/`))))) continue;
+    picked.push(task); reserved.push(task.scopes);
+  }
+  return picked;
+}
+
+export async function captureDirtyBaseline(wtRoot: string): Promise<{ dirty: string[]; hashes: Record<string, string | null> }> {
+  const dirty: string[] = []; const hashes: Record<string, string | null> = {};
+  try {
+    const { stdout } = await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], { cwd: wtRoot, timeout: 5_000 });
+    for (const line of filterDirtyPorcelainText(stdout).realDirtyLines) {
+      let rel = line.slice(3).trim();
+      if (rel.includes(" -> ")) rel = rel.split(" -> ").at(-1)!.trim();
+      if (rel.startsWith('"') && rel.endsWith('"') && rel.length >= 2) rel = rel.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+      rel = rel.replace(/\\/g, "/"); if (!rel) continue;
+      dirty.push(rel);
+      try { const abs = path.join(wtRoot, rel); const st = fs.lstatSync(abs); hashes[rel] = st.isFile() ? crypto.createHash("sha256").update(fs.readFileSync(abs)).digest("hex") : (st.isSymbolicLink() ? `symlink:${fs.readlinkSync(abs)}` : null); } catch { hashes[rel] = null; }
+    }
+  } catch {}
+  return { dirty: [...new Set(dirty)].sort(), hashes };
+}
+
+export async function dispatchLeasedWorker(opts: {
+  store: ControlStateStore; paseo: PaseoApi; parentAgentId: string; wt: WorktreeInspection;
+  bound: ReturnType<typeof readBoundChange>;
+  item: { slug: string; goal: string; scopes: string[]; role: "gongbu" | "gaogong" | "jiangzuo" | "ceshi"; verify?: string[]; change: string | null; task?: string | null; dependsOn?: string[] };
+  enqueuedAt: number; queueKey?: string;
+}): Promise<Record<string, unknown> & { ok: boolean; error?: string }> {
+  const { store, paseo, parentAgentId, wt, bound, item, enqueuedAt, queueKey } = opts;
+  const branch = wt.branch || "HEAD";
+  const baseline = await captureDirtyBaseline(wt.wtRoot);
+  const selected = await selectProviderPair({ paseo, role: item.role, fallbackPair: "claude/flash" });
+  const prof = resolveProfileForRole(item.role);
+  const pair = selected?.pair || profilePair(prof) || "claude/flash";
+  const modeId = selected?.modeId ?? prof?.modeId;
+  const thinkingOptionId = selected?.thinkingOptionId ?? prof?.thinkingOptionId;
+  const ws = await paseo.workspaces.open(wt.wtRoot);
+  const prompt = [
+    `# Same-Worktree File-Lease Task: ${item.slug}`, "", "## Goal", item.goal, "", "## File Lease Rules (ADR-0019/0021)",
+    `- Worktree: \`${wt.wtRoot}\` (branch: \`${branch}\`)`, `- Leased Write scope (ONLY edit these files): ${item.scopes.join(", ")}`,
+    "- **Do NOT run `git commit`, `git reset`, `git rebase`, `git checkout --`, `git clean`, or `git restore`.**",
+    "- Concurrent sibling workers may share this worktree on disjoint leases. Report changed files + test output; the parent integrates and commits.",
+    ...(item.change ? [`- OpenSpec change: \`${item.change}\`${item.task ? ` (task \`${item.task}\`)` : ""}`] : []),
+    ...(item.verify?.length ? [`- Verify commands:\n${item.verify.map((v) => `  - \`${v}\``).join("\n")}`] : []),
+  ].join("\n");
+  let created: { id: string; workspaceId?: string | null };
+  try {
+    created = await ws.agents.create({
+      config: { provider: pair, ...(modeId ? { modeId } : {}), ...(thinkingOptionId ? { thinkingOptionId } : {}) },
+      parent: parentAgentId, title: `[Lease] ${item.role} ${item.slug}`.slice(0, 60), prompt,
+      labels: { "pipeline.role": item.role, "pipeline.lease": item.scopes.join(","), "pipeline.lease-slug": item.slug, ...(item.change ? { "openspec.change": item.change } : {}), ...(item.task ? { "openspec.task": item.task } : {}) },
+      metadata: { "pipeline.control": { via: "wave_dispatch", managed: true, leaseSlug: item.slug, role: item.role, access: "writer", isOrchestrator: false, parentAgentId, providerPair: pair, repoRoot: wt.primaryRoot, wtRoot: wt.wtRoot, branch, writeScope: item.scopes } },
+    });
+  } catch (err) { return { ok: false, stage: "agent-create", error: `Failed to create leased worker for \`${item.slug}\`: ${err instanceof Error ? err.message : String(err)}` }; }
+  const now = Date.now(); const queueWaitMs = Math.max(0, now - enqueuedAt);
+  const guardPath = writeAgentGuardFile(wt.gitDir, created.id, { taskId: `lease:${item.slug}`, role: item.role, ...(item.change ? { change: item.change } : {}), sharedWorktree: true, scopes: item.scopes, immutablePaths: item.role !== "ceshi" && bound?.immutableTests ? [...bound.immutableTests] : [] });
+  const key = store.leaseKey(wt.wtRoot, created.id);
+  store.upsertLease({ key, slug: item.slug, repoRoot: wt.primaryRoot, worktree: wt.wtRoot, gitDir: wt.gitDir, branch, role: item.role, agentId: created.id, parentAgentId, scopes: item.scopes, baselineHashes: baseline.hashes, baselineDirty: baseline.dirty, status: "running", createdAt: now, updatedAt: now });
+  if (queueKey) store.updateQueuedTask(queueKey, { status: "dispatched", dispatchedAt: now, queueWaitMs, agentId: created.id });
+  emitTelemetry({ event: "tool_guard", action: "allow", reasonCode: "same_worktree_lease_admitted", dispatchMode: queueKey ? "queued_dag" : "direct_lease", delegated: true, queueWaitMs, cwd: wt.wtRoot, scopeCount: item.scopes.length, activeLeases: store.listLeases(wt.wtRoot, false).length });
+  return { ok: true, leaseKey: key, slug: item.slug, role: item.role, branch, worktree: wt.wtRoot, agentId: created.id, provider: pair, scopes: item.scopes, guardPath, change: item.change, queueWaitMs };
+}

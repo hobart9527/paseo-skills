@@ -30,14 +30,14 @@
 
 ## 2. Phase 2 — Native Paseo Scheduler Plane & One-In-One-Out Pruning
 
-- [ ] 2.1 T-04 Native Paseo scheduler (`scheduler.ts`) with capability×quota×heterogeneity routing, DAG queue/backpressure in `wave_dispatch`, warm session affinity, and workspace archive hygiene
+- [x] 2.1 T-04 Native Paseo scheduler (`scheduler.ts`) with capability×quota×heterogeneity routing, DAG queue/backpressure in `wave_dispatch`, warm session affinity, and workspace archive hygiene
   - Depends on: T-01, T-02, T-03
   - Write scope: skills/paseo-pipeline/plugin/server/scheduler.ts, skills/paseo-pipeline/plugin/server/state.ts, skills/paseo-pipeline/plugin/server/tools.ts, skills/paseo-pipeline/plugin/server/watchdog.ts, skills/paseo-pipeline/plugin/index.server.ts, skills/paseo-pipeline/test/golden-path-scheduler.test.mjs
   - Entry: plugin `wave_dispatch`, `change_start`, `wave_status`, `slice_review`
   - Verify with: node --test skills/paseo-pipeline/test/golden-path-scheduler.test.mjs skills/paseo-pipeline/test/plugin-control-plane.test.mjs
   - Scenarios: SCEN-GPS-01, SCEN-GPS-02, SCEN-GPS-04, SCEN-HH-08
 
-- [ ] 2.2 T-05 One-In-One-Out pruning (collapse duplicate helpers, legacy guard fallback, unused dual-track paths) + ADR-0021 & doc alignment
+- [x] 2.2 T-05 One-In-One-Out pruning (collapse duplicate helpers, legacy guard fallback, unused dual-track paths) + ADR-0021 & doc alignment
   - Depends on: T-04
   - Write scope: skills/paseo-pipeline/plugin/server/config.ts, skills/paseo-pipeline/plugin/server/tools.ts, skills/paseo-pipeline/plugin/server/merge-train.ts, skills/paseo-pipeline/lib/hook-core.mjs, skills/paseo-pipeline/hooks/tool-guard-hook.mjs, skills/paseo-pipeline/lib/slice-dispatch.mjs, skills/paseo-pipeline/SKILL.md, skills/paseo-pipeline/plugin/OVERVIEW.md, docs/adr/README.md, docs/adr/0021-golden-path-scheduler-and-pruning.md
   - Entry: repo LOC check & plugin build/test suite

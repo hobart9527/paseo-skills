@@ -334,6 +334,31 @@ function computeNextWave(targetBase, baseBinding, sliceChange, hasSliceTask) {
   return { change: changeName, allChecked, ready, unchecked, cue };
 }
 
+function markSliceTask(targetBase, sliceGuard, mergedSha) {
+  if (!targetBase || !sliceGuard?.task || !sliceGuard?.change) return null;
+  const changeDir = path.join(targetBase, 'openspec', 'changes', sliceGuard.change);
+  if (!fs.existsSync(changeDir)) return null;
+  const marked = markTaskCompleted({ dir: changeDir, task: sliceGuard.task, sha: mergedSha || null });
+  if (!marked.ok || !marked.changed) return { attempted: true, ...marked };
+  const add = runGit(targetBase, ['add', path.posix.join('openspec', 'changes', sliceGuard.change, 'tasks.md')]);
+  const cm = add.status === 0 ? runGit(targetBase, ['commit', '-m', `chore(openspec): mark ${marked.task} complete`]) : null;
+  const committed = Boolean(cm && cm.status === 0);
+  return { attempted: true, ...marked, committed, ...(committed ? { commitSha: resolveCommit(targetBase, 'HEAD') } : {}), ...(add.status !== 0 ? { error: add.stderr.trim() } : (cm && cm.status !== 0 ? { error: cm.stderr.trim() } : {})) };
+}
+
+function cleanupSliceWorktree(originRoot, wtRaw, wtCwd, branch, baseBranch, { featureOnly = false, cleanup = false } = {}) {
+  if (!cleanup || !wtRaw || wtCwd === originRoot) return null;
+  const merged = runGit(originRoot, ['merge-base', '--is-ancestor', branch, baseBranch]).status === 0;
+  if (featureOnly && !merged) return { removedWorktree: false, deletedBranch: false };
+  const rmWt = (!featureOnly || merged) ? runGit(originRoot, ['worktree', 'remove', wtCwd]) : { status: 1 };
+  const delBr = !featureOnly && rmWt.status === 0 && merged ? runGit(originRoot, ['branch', '-D', branch]) : { status: 1 };
+  const wsArch = rmWt.status === 0 ? archiveLocalWorkspaceForPath(wtCwd) : null;
+  return {
+    removedWorktree: rmWt.status === 0, deletedBranch: !featureOnly && delBr.status === 0,
+    ...(wsArch && !wsArch.skipped ? { archivedWorkspace: wsArch.archived === true, ...(wsArch.workspaceId ? { workspaceId: wsArch.workspaceId } : {}) } : {}),
+  };
+}
+
 export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, cleanupSlice = false, noArchive = false, featureOnly = false, skipScopeAudit = false, timeout = null, contractNone = null, cwd = process.cwd() } = {}) {
   const root = repoTopLevel(path.resolve(cwd));
   if (!root) return { ok: false, code: 3, stage: 'git', error: `not a git repository: ${cwd}` };
@@ -443,19 +468,7 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
     const ff = runGit(targetBase, ['merge', '--ff-only', mergeTip]);
     if (ff.status !== 0) return { ok: false, code: 1, stage: 'merge', error: `fast-forward merge of ceshi slice failed: ${ff.stderr}` };
     const mergedSha = resolveCommit(targetBase, 'HEAD');
-    let taskLedger = null;
-    if (sliceGuard?.task && sliceGuard?.change) {
-      const changeDir = path.join(targetBase, 'openspec', 'changes', sliceGuard.change);
-      if (fs.existsSync(changeDir)) {
-        const marked = markTaskCompleted({ dir: changeDir, task: sliceGuard.task, sha: mergedSha });
-        if (marked.ok && marked.changed) {
-          const rel = path.posix.join('openspec', 'changes', sliceGuard.change, 'tasks.md');
-          const add = runGit(targetBase, ['add', rel]);
-          const cm = add.status === 0 ? runGit(targetBase, ['commit', '-m', `chore(openspec): mark ${marked.task} complete`]) : null;
-          taskLedger = { attempted: true, ...marked, committed: Boolean(cm && cm.status === 0), ...(cm && cm.status === 0 ? { commitSha: resolveCommit(targetBase, 'HEAD') } : {}) };
-        } else taskLedger = { attempted: true, ...marked };
-      }
-    }
+    const taskLedger = markSliceTask(targetBase, sliceGuard, mergedSha);
     const landedTests = changed.filter((f) => isTestPath(f));
     const currentBaseBinding = readChangeBinding(gitDirOf(targetBase));
     const bindingChange = (currentBaseBinding?.mode === 'openspec' ? currentBaseBinding.change : null) || sliceGuard.change || null;
@@ -483,16 +496,8 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
       } catch {}
     }
     const nextWave = computeNextWave(targetBase, updatedBaseBinding, sliceGuard?.change || null, Boolean(sliceGuard?.task));
-    const shouldCleanup = Boolean(cleanup || cleanupSlice);
-    let cleanupInfo = null;
     if (gDir) clearTaskGuard(gDir);
-    if (shouldCleanup && wtRaw && wtCwd !== originRoot) {
-      const isMergedIntoBase = runGit(originRoot, ['merge-base', '--is-ancestor', branch, baseBranch]).status === 0;
-      const rmWt = isMergedIntoBase ? runGit(originRoot, ['worktree', 'remove', wtCwd]) : { status: 1 };
-      const delBr = !featureOnly && rmWt.status === 0 && isMergedIntoBase ? runGit(originRoot, ['branch', '-D', branch]) : { status: 1 };
-      const wsArch = rmWt.status === 0 ? archiveLocalWorkspaceForPath(wtCwd) : null;
-      cleanupInfo = { removedWorktree: rmWt.status === 0, deletedBranch: !featureOnly && delBr.status === 0, ...(wsArch && !wsArch.skipped ? { archivedWorkspace: wsArch.archived === true, ...(wsArch.workspaceId ? { workspaceId: wsArch.workspaceId } : {}) } : {}) };
-    }
+    const cleanupInfo = cleanupSliceWorktree(originRoot, wtRaw, wtCwd, branch, baseBranch, { featureOnly, cleanup: Boolean(cleanup || cleanupSlice) });
     emitTelemetry({ event: 'slice_land', verdict: 'ceshi_red_landed', tier: '2', ok: true, cwd: originRoot });
     return { ok: true, role: 'ceshi', branch, base: baseBranch, mergedSha, immutableTests, ...(immutableTaskOverlaps.length ? { immutableTaskOverlaps } : {}), redVerifyResults, taskLedger, nextWave, cleanup: cleanupInfo };
   }
@@ -550,56 +555,11 @@ export async function landSlice({ branch, base = null, verify = [], autoVerify =
     return { ok: false, code: shipRes.status || 1, stage: shipRes.data?.stage || 'tier2-ship', branch, base: baseBranch, ship: shipRes.data, error: shipRes.data?.error || 'tier2-ship failed' };
   }
 
-  let taskLedger = null;
-  if (sliceGuard?.task && sliceGuard?.change) {
-    const changeDir = targetBase ? path.join(targetBase, 'openspec', 'changes', sliceGuard.change) : null;
-    if (changeDir && fs.existsSync(changeDir)) {
-      const marked = markTaskCompleted({ dir: changeDir, task: sliceGuard.task, sha: shipRes.data.merge?.mergedSha || null });
-      if (marked.ok && marked.changed) {
-        const rel = path.posix.join('openspec', 'changes', sliceGuard.change, 'tasks.md');
-        const add = runGit(targetBase, ['add', rel]);
-        const cm = add.status === 0 ? runGit(targetBase, ['commit', '-m', `chore(openspec): mark ${marked.task} complete`]) : null;
-        taskLedger = {
-          attempted: true, ...marked,
-          committed: Boolean(cm && cm.status === 0),
-          ...(cm && cm.status === 0 ? { commitSha: resolveCommit(targetBase, 'HEAD') } : {}),
-          ...(add.status !== 0 ? { error: add.stderr.trim() } : (cm && cm.status !== 0 ? { error: cm.stderr.trim() } : {})),
-        };
-      } else taskLedger = { attempted: true, ...marked };
-    }
-  }
+  const taskLedger = markSliceTask(targetBase, sliceGuard, shipRes.data.merge?.mergedSha || null);
   const updatedBaseBinding = targetBase ? readChangeBinding(gitDirOf(targetBase)) : null;
   const nextWave = computeNextWave(targetBase, updatedBaseBinding, sliceGuard?.change || null, Boolean(sliceGuard?.task));
-
-  const shouldCleanup = Boolean(cleanup || cleanupSlice);
-  let cleanupInfo = null;
   if (gDir) clearTaskGuard(gDir);
-  if (shouldCleanup && wtRaw && wtCwd !== originRoot) {
-    const isMergedIntoBase = runGit(originRoot, ['merge-base', '--is-ancestor', branch, baseBranch]).status === 0;
-    if (featureOnly) {
-      if (isMergedIntoBase) {
-        const rmWt = runGit(originRoot, ['worktree', 'remove', wtCwd]);
-        const wsArch = rmWt.status === 0 ? archiveLocalWorkspaceForPath(wtCwd) : null;
-        cleanupInfo = {
-          removedWorktree: rmWt.status === 0,
-          deletedBranch: false,
-          ...(wsArch && !wsArch.skipped ? { archivedWorkspace: wsArch.archived === true, ...(wsArch.workspaceId ? { workspaceId: wsArch.workspaceId } : {}) } : {}),
-        };
-      } else {
-        cleanupInfo = { removedWorktree: false, deletedBranch: false };
-      }
-    } else {
-      const rmWt = runGit(originRoot, ['worktree', 'remove', wtCwd]);
-      const mergedAfter = rmWt.status === 0 && isMergedIntoBase;
-      const delBr = mergedAfter ? runGit(originRoot, ['branch', '-D', branch]) : { status: 1 };
-      const wsArch = rmWt.status === 0 ? archiveLocalWorkspaceForPath(wtCwd) : null;
-      cleanupInfo = {
-        removedWorktree: rmWt.status === 0,
-        deletedBranch: delBr.status === 0,
-        ...(wsArch && !wsArch.skipped ? { archivedWorkspace: wsArch.archived === true, ...(wsArch.workspaceId ? { workspaceId: wsArch.workspaceId } : {}) } : {}),
-      };
-    }
-  }
+  const cleanupInfo = cleanupSliceWorktree(originRoot, wtRaw, wtCwd, branch, baseBranch, { featureOnly, cleanup: Boolean(cleanup || cleanupSlice) });
   emitTelemetry({ event: 'slice_land', verdict: 'landed', tier: '2', ok: true, cwd: originRoot });
   return { ok: true, branch, base: baseBranch, mergedSha: shipRes.data.merge?.mergedSha || null, archive: shipRes.data.merge?.archive || null, taskLedger, nextWave, cleanup: cleanupInfo, ship: shipRes.data };
 }

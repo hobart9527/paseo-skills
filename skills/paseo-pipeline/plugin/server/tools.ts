@@ -33,7 +33,14 @@ import {
   type WorktreeInspection,
 } from "./config";
 import { runPipelineJson, type MergeTrain } from "./merge-train";
-import type { ControlStateStore, TrackedSliceRecord } from "./state";
+import {
+  archiveWorkspaceSafe,
+  classifyOrchestrationRoute,
+  dispatchLeasedWorker,
+  getWarmReviewer,
+  selectProviderPair,
+} from "./scheduler";
+import type { ControlStateStore, QueuedWaveTask, TrackedSliceRecord } from "./state";
 
 const DEFAULT_BRANCHES = new Set(["main", "master"]);
 
@@ -74,13 +81,9 @@ async function rollbackPreparedSlice(
 async function releaseSnapshotWorktree(
   sourceRoot: string,
   reviewWorktree: string,
-  opts?: { paseo?: { workspaces?: { ref?: (id: string) => { archive?: () => Promise<unknown> } } }; workspaceId?: string | null },
+  opts?: { paseo?: Parameters<typeof archiveWorkspaceSafe>[0]; workspaceId?: string | null },
 ): Promise<boolean> {
-  if (opts?.workspaceId && opts?.paseo?.workspaces?.ref) {
-    try {
-      await opts.paseo.workspaces.ref(opts.workspaceId).archive?.();
-    } catch {}
-  }
+  await archiveWorkspaceSafe(opts?.paseo, opts?.workspaceId);
   try {
     await execCommand("git", ["worktree", "remove", reviewWorktree], { cwd: sourceRoot, timeout: 10_000 });
     return true;
@@ -154,40 +157,6 @@ const isTestFilePath = (rel: string): boolean =>
   /(?:^|\/)(?:test|tests|__tests__|spec|e2e|fixtures?|testdata|__snapshots__)(?:\/|$)/i.test(rel) ||
   /(?:^|\/)test_[^/]*\.py$/i.test(rel) ||
   /(?:\.|_)(?:test|spec|e2e)\.[^.]+$/i.test(rel);
-
-function snapshotWorktreeFileHash(absPath: string): string | null {
-  try {
-    const st = fs.lstatSync(absPath);
-    if (!st.isFile()) return st.isSymbolicLink() ? `symlink:${fs.readlinkSync(absPath)}` : null;
-    return crypto.createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
-  } catch {
-    return null;
-  }
-}
-
-async function captureDirtyBaseline(wtRoot: string): Promise<{ dirty: string[]; hashes: Record<string, string | null> }> {
-  const dirty: string[] = [];
-  const hashes: Record<string, string | null> = {};
-  try {
-    const { stdout } = await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], {
-      cwd: wtRoot,
-      timeout: 5_000,
-    });
-    const filtered = filterDirtyPorcelainText(stdout);
-    for (const line of filtered.realDirtyLines) {
-      let rel = line.slice(3).trim();
-      if (rel.includes(" -> ")) rel = rel.split(" -> ").at(-1)!.trim();
-      if (rel.startsWith('"') && rel.endsWith('"') && rel.length >= 2) {
-        rel = rel.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
-      }
-      rel = rel.replace(/\\/g, "/");
-      if (!rel) continue;
-      dirty.push(rel);
-      hashes[rel] = snapshotWorktreeFileHash(path.join(wtRoot, rel));
-    }
-  } catch {}
-  return { dirty: [...new Set(dirty)].sort(), hashes };
-}
 
 async function collectImplementerPairs(
   store: ControlStateStore,
@@ -397,10 +366,11 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       } catch {}
 
       store.touchAgent(agent.id, { activeWorktree: realWt, activeWorktreeUpdatedAt: Date.now(), hasLocalEdits: false });
-      emitTelemetry({ event: "change_start", verdict: size, ok: true, branch, base: baseBranch, cwd: realWt });
+      const routing = classifyOrchestrationRoute(size === "lite" ? 3 : 4);
+      emitTelemetry({ event: "change_start", verdict: size, ok: true, branch, base: baseBranch, dispatchMode: routing.mode, cwd: realWt });
 
       return {
-        text: `Started Change \`${branch}\` (base \`${baseBranch}\`) at \`${realWt}\` [${size}]${hydrateRes.data?.ok ? " (hydrated)" : ""}.${size === "spec" ? ` Next: ${String(contractInfo.nextStep)}` : " Bound as Tier 2-Lite; ready to build and verify."}`,
+        text: `Started Change \`${branch}\` (base \`${baseBranch}\`) at \`${realWt}\` [${size}]${hydrateRes.data?.ok ? " (hydrated)" : ""} [route: ${routing.mode}].${size === "spec" ? ` Next: ${String(contractInfo.nextStep)}` : " Bound as Tier 2-Lite; ready to build and verify."}`,
         structuredContent: {
           ok: true,
           branch,
@@ -408,6 +378,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           worktree: realWt,
           workspaceId,
           size,
+          routing,
           hydrated: hydrateRes.data ?? null,
           contract: contractInfo,
         },
@@ -415,19 +386,32 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
     },
   });
 
+  const LeaseTaskSchema = z.strictObject({
+    slug: z.string().min(1).max(48).describe("Short kebab-case lease identifier"),
+    goal: z.string().min(1).describe("Concrete objective for the leased worker"),
+    scope: z.array(z.string().min(1)).min(1).describe("Explicit non-overlapping relative file paths (no directories)"),
+    role: z.enum(["gongbu", "gaogong", "jiangzuo", "ceshi"]).optional().describe("Worker role (default: gongbu)"),
+    verify: z.array(z.string().min(1)).optional().describe("Targeted verification command(s) for the worker to run"),
+    change: z.string().optional().describe("Optional bound OpenSpec change name"),
+    task: z.string().optional().describe("Optional task ID inside the OpenSpec change"),
+    dependsOn: z.array(z.string().min(1)).optional().describe("Optional prerequisite task slugs in this wave"),
+  });
+
   const waveDispatchTool = defineAgentTool({
     name: "wave_dispatch",
-    title: "Dispatch Same-Worktree File-Lease Writer (ADR-0019 Default)",
+    title: "Dispatch Same-Worktree File-Lease Writer / DAG Wave (ADR-0019/0021)",
     description:
-      "Primary ADR-0019 concurrency primitive: dispatch a worker directly into the current feat/* worktree with an explicit disjoint file lease (no slice/* worktree or Merge Train overhead). Writes a per-agent guard slot, forbids git commit/reset/checkout inside the worker, runs a deterministic Post-Turn Lease Diff Audit, and wakes the coordinator when the wave completes.",
+      "Primary scheduling primitive: dispatch one worker or a batch DAG wave directly into the current feat/* worktree with disjoint file leases. Queues tasks automatically behind maxConcurrentWriters or dependsOn prerequisites and drains ready tasks on slot release.",
     input: z.strictObject({
-      slug: z.string().min(1).max(48).describe("Short kebab-case lease identifier"),
-      goal: z.string().min(1).describe("Concrete objective for the leased worker"),
-      scope: z.array(z.string().min(1)).min(1).describe("Explicit non-overlapping relative file paths (no directories)"),
+      slug: z.string().min(1).max(48).optional().describe("Short kebab-case lease identifier (single-task mode)"),
+      goal: z.string().min(1).optional().describe("Concrete objective for the leased worker (single-task mode)"),
+      scope: z.array(z.string().min(1)).min(1).optional().describe("Explicit non-overlapping relative file paths (single-task mode)"),
       role: z.enum(["gongbu", "gaogong", "jiangzuo", "ceshi"]).optional().describe("Worker role (default: gongbu)"),
-      verify: z.array(z.string().min(1)).optional().describe("Targeted verification command(s) for the worker to run"),
+      verify: z.array(z.string().min(1)).optional().describe("Targeted verification command(s)"),
       change: z.string().optional().describe("Optional bound OpenSpec change name"),
       task: z.string().optional().describe("Optional task ID inside the OpenSpec change"),
+      dependsOn: z.array(z.string().min(1)).optional().describe("Optional prerequisite task slugs"),
+      tasks: z.array(LeaseTaskSchema).min(1).optional().describe("Optional batch DAG tasks sharing this worktree"),
       cwd: z.string().optional().describe("Target feature worktree directory (default: caller agent cwd)"),
     }),
     async execute(input, { agent, paseo }) {
@@ -438,179 +422,125 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         return { isError: true, text: `wave_dispatch requires a non-default feature branch worktree (got ${wt.branch || "detached"}).` };
       }
 
-      const scopes = normalizeLeaseScope(input.scope);
-      if (!scopes.length) return { isError: true, text: "wave_dispatch requires at least one valid relative file path in scope." };
-      for (const s of scopes) {
-        if (s.startsWith("..") || path.isAbsolute(s)) {
-          return { isError: true, text: `Invalid lease scope path (must stay inside worktree): ${s}` };
-        }
-        try {
-          if (fs.existsSync(path.join(wt.wtRoot, s)) && fs.statSync(path.join(wt.wtRoot, s)).isDirectory()) {
-            return { isError: true, text: `wave_dispatch requires explicit file paths, not directory: ${s}` };
-          }
-        } catch {}
-        if (input.scope.some((raw) => raw.trim().endsWith("/"))) {
-          return { isError: true, text: "wave_dispatch requires explicit file paths (no trailing '/')." };
-        }
-      }
-
-      const role = input.role || "gongbu";
-      if (role === "ceshi") {
-        const nonTest = scopes.filter((s) => !isTestFilePath(s));
-        if (nonTest.length > 0) {
-          return { isError: true, text: `ceshi lease may only scope test files; rejected: ${nonTest.join(", ")}` };
-        }
+      const rawTasks = input.tasks?.length
+        ? input.tasks
+        : (input.slug && input.goal && input.scope?.length
+            ? [{ slug: input.slug, goal: input.goal, scope: input.scope, role: input.role, verify: input.verify, change: input.change, task: input.task, dependsOn: input.dependsOn }]
+            : []);
+      if (!rawTasks.length) {
+        return { isError: true, text: "wave_dispatch requires either { slug, goal, scope } or { tasks: [...] }." };
       }
 
       const bound = readBoundChange(wt.gitDir);
-      const effectiveChange = input.change || (bound?.mode === "openspec" ? bound.change : null);
-      if (role !== "ceshi" && bound?.mode === "openspec" && Array.isArray(bound.immutableTests) && bound.immutableTests.length > 0) {
-        const overlapImm = leaseScopesOverlap(scopes, bound.immutableTests);
-        if (overlapImm.length > 0) {
-          return {
-            isError: true,
-            text: `IMMUTABLE_TEST_IN_SCOPE: lease scope overlaps locked immutable Red test(s): ${overlapImm.join(", ")}.`,
-            structuredContent: { ok: false, reasonCode: "IMMUTABLE_TEST_IN_SCOPE", overlap: overlapImm },
-          };
+      const isBatch = Boolean(input.tasks?.length);
+      const validated: Array<{ slug: string; goal: string; scopes: string[]; role: "gongbu" | "gaogong" | "jiangzuo" | "ceshi"; verify?: string[]; change: string | null; task?: string; dependsOn: string[] }> = [];
+      for (const t of rawTasks) {
+        const scopes = normalizeLeaseScope(t.scope);
+        if (!scopes.length) return { isError: true, text: `wave_dispatch requires valid relative file paths in scope for \`${t.slug}\`.` };
+        if (t.scope.some((raw) => raw.trim().endsWith("/"))) {
+          return { isError: true, text: "wave_dispatch requires explicit file paths (no trailing '/')." };
         }
+        for (const s of scopes) {
+          if (s.startsWith("..") || path.isAbsolute(s)) {
+            return { isError: true, text: `Invalid lease scope path (must stay inside worktree): ${s}` };
+          }
+          try {
+            if (fs.existsSync(path.join(wt.wtRoot, s)) && fs.statSync(path.join(wt.wtRoot, s)).isDirectory()) {
+              return { isError: true, text: `wave_dispatch requires explicit file paths, not directory: ${s}` };
+            }
+          } catch {}
+        }
+        const role = t.role || "gongbu";
+        if (role === "ceshi") {
+          const nonTest = scopes.filter((s) => !isTestFilePath(s));
+          if (nonTest.length > 0) return { isError: true, text: `ceshi lease may only scope test files; rejected: ${nonTest.join(", ")}` };
+        }
+        const effectiveChange = t.change || (bound?.mode === "openspec" ? bound.change : null);
+        if (role !== "ceshi" && bound?.mode === "openspec" && Array.isArray(bound.immutableTests) && bound.immutableTests.length > 0) {
+          const overlapImm = leaseScopesOverlap(scopes, bound.immutableTests);
+          if (overlapImm.length > 0) {
+            return { isError: true, text: `IMMUTABLE_TEST_IN_SCOPE: lease scope overlaps locked immutable Red test(s): ${overlapImm.join(", ")}.`, structuredContent: { ok: false, reasonCode: "IMMUTABLE_TEST_IN_SCOPE", overlap: overlapImm } };
+          }
+        }
+        validated.push({ slug: t.slug, goal: t.goal, scopes, role, verify: t.verify, change: effectiveChange, task: t.task, dependsOn: t.dependsOn ?? [] });
       }
 
       const cap = maxConcurrentWriters();
-      const activeWriters = store.countActiveWritersForRepo(wt.primaryRoot);
-      if (activeWriters.length >= cap) {
-        const names = activeWriters.map((a) => a.branch || a.agentId.slice(0, 8)).join(", ");
-        return {
-          isError: true,
-          text: `Concurrent writer cap (${cap}) reached for ${wt.primaryRoot} (active: ${names}). Wait for an active writer/lease to finish.`,
-          structuredContent: { ok: false, stage: "concurrency-cap", cap },
-        };
-      }
-
       const activeLeases = store.listLeases(wt.wtRoot, false);
-      for (const existing of activeLeases) {
-        const hits = leaseScopesOverlap(scopes, existing.scopes);
-        if (hits.length > 0) {
-          return {
-            isError: true,
-            text: `File-lease overlap with active lease \`${existing.slug}\` (${existing.agentId.slice(0, 8)}): ${hits.join(", ")}. Choose disjoint file paths or wait for completion.`,
-            structuredContent: { ok: false, stage: "lease-overlap", conflictWith: existing.slug, hits },
-          };
+      // Preserve explicit error for immediate overlapping single-task dispatches with no dependencies.
+      if (!isBatch && validated[0].dependsOn.length === 0) {
+        for (const existing of activeLeases) {
+          const hits = leaseScopesOverlap(validated[0].scopes, existing.scopes);
+          if (hits.length > 0) {
+            return {
+              isError: true,
+              text: `File-lease overlap with active lease \`${existing.slug}\` (${existing.agentId.slice(0, 8)}): ${hits.join(", ")}. Choose disjoint file paths or wait for completion.`,
+              structuredContent: { ok: false, stage: "lease-overlap", conflictWith: existing.slug, hits },
+            };
+          }
         }
       }
 
-      const baseline = await captureDirtyBaseline(wt.wtRoot);
-      const { pair, modeId, thinkingOptionId } = resolveRoleDispatchProfile(role, "claude/flash");
-      const ws = await paseo.workspaces.open(wt.wtRoot);
-      const promptLines = [
-        `# Same-Worktree File-Lease Task: ${input.slug}`,
-        "",
-        `## Goal`,
-        input.goal,
-        "",
-        `## File Lease Rules (ADR-0019)`,
-        `- Worktree: \`${wt.wtRoot}\` (branch: \`${wt.branch}\`)`,
-        `- Leased Write scope (ONLY edit these files): ${scopes.join(", ")}`,
-        `- **Do NOT run \`git commit\`, \`git reset\`, \`git rebase\`, \`git checkout --\`, \`git clean\`, or \`git restore\`.**`,
-        `- Concurrent sibling workers may share this worktree on disjoint leases. When finished, run your targeted verification and report changed files + test output; the parent coordinator will integrate and commit the Phase checkpoint.`,
-        ...(effectiveChange ? [`- OpenSpec change: \`${effectiveChange}\`${input.task ? ` (task \`${input.task}\`)` : ""}`] : []),
-        ...(input.verify?.length ? [`- Verify commands:\n${input.verify.map((v) => `  - \`${v}\``).join("\n")}`] : []),
-      ];
+      const now = Date.now();
+      const dispatched: Array<Record<string, unknown>> = [];
+      const queued: Array<Record<string, unknown>> = [];
+      const doneSlugs = new Set([
+        ...store.listQueuedTasks(wt.wtRoot, true).filter((q) => q.status === "completed").map((q) => q.slug),
+        ...store.listLeases(wt.wtRoot, true).filter((l) => l.status === "completed").map((l) => l.slug),
+      ]);
 
-      let created;
-      try {
-        created = await ws.agents.create({
-          config: {
-            provider: pair,
-            ...(modeId ? { modeId } : {}),
-            ...(thinkingOptionId ? { thinkingOptionId } : {}),
-          },
-          parent: agent.id,
-          title: `[Lease] ${role} ${input.slug}`.slice(0, 60),
-          prompt: promptLines.join("\n"),
-          labels: {
-            "pipeline.role": role,
-            "pipeline.lease": scopes.join(","),
-            "pipeline.lease-slug": input.slug,
-            ...(effectiveChange ? { "openspec.change": effectiveChange } : {}),
-            ...(input.task ? { "openspec.task": input.task } : {}),
-          },
-          metadata: {
-            "pipeline.control": {
-              via: "wave_dispatch",
-              managed: true,
-              leaseSlug: input.slug,
-              role,
-              access: "writer",
-              isOrchestrator: false,
-              parentAgentId: agent.id,
-              providerPair: pair,
-              repoRoot: wt.primaryRoot,
-              wtRoot: wt.wtRoot,
-              branch: wt.branch,
-              writeScope: scopes,
-            },
-          },
-        });
-      } catch (err) {
-        return {
-          isError: true,
-          text: `Failed to create leased worker for \`${input.slug}\`: ${err instanceof Error ? err.message : String(err)}`,
-          structuredContent: { ok: false, stage: "agent-create" },
-        };
+      for (const item of validated) {
+        const activeWriters = store.countActiveWritersForRepo(wt.primaryRoot);
+        const curActiveLeases = store.listLeases(wt.wtRoot, false);
+        const depsReady = item.dependsOn.every((dep) => doneSlugs.has(dep));
+        const hasOverlap = curActiveLeases.some((ex) => leaseScopesOverlap(item.scopes, ex.scopes).length > 0);
+        const slotsFree = Math.max(activeWriters.length, curActiveLeases.length) < cap;
+        if (!depsReady || !slotsFree || hasOverlap) {
+          const qKey = store.queueKey(wt.wtRoot, item.slug);
+          const qTask: QueuedWaveTask = {
+            key: qKey,
+            slug: item.slug,
+            repoRoot: wt.primaryRoot,
+            worktree: wt.wtRoot,
+            gitDir: wt.gitDir,
+            branch: wt.branch,
+            role: item.role,
+            goal: item.goal,
+            scopes: item.scopes,
+            verify: item.verify,
+            change: item.change,
+            task: item.task ?? null,
+            dependsOn: item.dependsOn,
+            parentAgentId: agent.id,
+            status: "queued",
+            enqueuedAt: now,
+            updatedAt: now,
+          };
+          store.upsertQueuedTask(qTask);
+          queued.push({ slug: item.slug, queueKey: qKey, status: "queued", dependsOn: item.dependsOn, reason: !depsReady ? "dependencies" : (!slotsFree ? "backpressure" : "scope-wait") });
+          emitTelemetry({ event: "wave_dispatch", dispatchMode: "queued_dag", delegated: true, queueWaitMs: 0, slug: item.slug, cwd: wt.wtRoot });
+          continue;
+        }
+        const res = await dispatchLeasedWorker({ store, paseo, parentAgentId: agent.id, wt, bound, item, enqueuedAt: now });
+        if (!res.ok) {
+          if (!isBatch) return { isError: true, text: res.error || "Failed to dispatch leased worker.", structuredContent: res };
+          queued.push({ slug: item.slug, status: "failed", error: res.error });
+          continue;
+        }
+        dispatched.push(res);
       }
 
-      // Ensure per-agent guard file exists even if agent.open.before didn't run synchronously before return.
-      const guardPath = writeAgentGuardFile(wt.gitDir, created.id, {
-        taskId: `lease:${input.slug}`,
-        role,
-        ...(effectiveChange ? { change: effectiveChange } : {}),
-        sharedWorktree: true,
-        scopes,
-        immutablePaths: role !== "ceshi" && bound?.immutableTests ? [...bound.immutableTests] : [],
-      });
-      const key = store.leaseKey(wt.wtRoot, created.id);
-      const now = Date.now();
-      store.upsertLease({
-        key,
-        slug: input.slug,
-        repoRoot: wt.primaryRoot,
-        worktree: wt.wtRoot,
-        gitDir: wt.gitDir,
-        branch: wt.branch,
-        role,
-        agentId: created.id,
-        parentAgentId: agent.id,
-        scopes,
-        baselineHashes: baseline.hashes,
-        baselineDirty: baseline.dirty,
-        status: "running",
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      emitTelemetry({
-        event: "tool_guard",
-        action: "allow",
-        reasonCode: "same_worktree_lease_admitted",
-        cwd: wt.wtRoot,
-        scopeCount: scopes.length,
-        activeLeases: activeLeases.length + 1,
-      });
-
+      if (!isBatch && dispatched.length === 1) {
+        const d = dispatched[0];
+        return {
+          text: `Dispatched same-worktree file lease \`${String(d.slug)}\` on \`${wt.branch}\` (${(d.scopes as string[]).join(", ")}) to ${String(d.role)} (${String(d.provider)}), agentId=${String(d.agentId)}. Coordinator will be woken when the wave completes.`,
+          structuredContent: d,
+        };
+      }
+      const totalQueue = store.listQueuedTasks(wt.wtRoot, false).filter((t) => t.status === "queued").length;
       return {
-        text: `Dispatched same-worktree file lease \`${input.slug}\` on \`${wt.branch}\` (${scopes.join(", ")}) to ${role} (${pair}), agentId=${created.id}. Coordinator will be woken when the wave completes.`,
-        structuredContent: {
-          ok: true,
-          leaseKey: key,
-          slug: input.slug,
-          branch: wt.branch,
-          worktree: wt.wtRoot,
-          agentId: created.id,
-          provider: pair,
-          scopes,
-          guardPath,
-          change: effectiveChange,
-        },
+        text: `Wave scheduled on \`${wt.branch}\`: dispatched=${dispatched.length}, queued=${queued.length} (queueDepth=${totalQueue}, cap=${cap}). Ready queued tasks drain automatically on slot release.`,
+        structuredContent: { ok: true, branch: wt.branch, worktree: wt.wtRoot, dispatched, queued, queueDepth: totalQueue, dispatchMode: queued.length > 0 ? "queued_dag" : "direct_lease" },
       };
     },
   });
@@ -1023,17 +953,6 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
       const reviewRound = blockedRounds + 1;
       const roundCheck = canAllowNextReviewRound(blockedState, { sha: tip, extraRound: input.extraRound === true });
       const allowExtra = roundCheck.mode === "extra";
-      // Look up most recent completed BLOCKED review for this branch to enable warm delta recheck.
-      const priorBlockedReview = blockedRounds > 0
-        ? store
-            .listReviews(sourceWt.primaryRoot, true)
-            .find((r) => r.branch === branchName && r.status === "completed" && r.verdict === "BLOCKED" && r.sha && r.sha !== tip) || null
-        : null;
-      const priorFindings = (priorBlockedReview?.findings ?? []).filter((f) => f.severity === "P0" || f.severity === "P1");
-      const priorFindingsText = priorFindings.length > 0
-        ? priorFindings.map((f) => `- [${f.severity}]${f.location ? ` ${f.location}` : ""}: ${f.summary}`).join("\n")
-        : priorBlockedReview?.result?.report?.slice(0, 2000) || "";
-      const prevBlockedSha = priorBlockedReview?.sha ?? null;
       if (!roundCheck.allowed) {
         return {
           isError: true,
@@ -1048,24 +967,33 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
 
       const excludedPairs = await collectImplementerPairs(store, sourceWt.primaryRoot, sourceWt.wtRoot, branchName, baseRef, agent);
       const excludedSet = new Set(excludedPairs);
-      const primaryProf = resolveProfileForRole("anchasi");
-      const primaryPair = profilePair(primaryProf) || "codex/gpt-5";
-      let pair = primaryPair;
-      let modeId = primaryProf?.modeId;
-      let thinkingOptionId = primaryProf?.thinkingOptionId;
-      if (isProviderCoolingDown(primaryPair) || excludedSet.has(primaryPair)) {
-        const fb = resolveHealthyFallback("anchasi", [primaryPair, ...excludedPairs]);
-        if (!fb) {
-          return {
-            isError: true,
-            text: `No healthy heterogeneous reviewer provider available for \`${branchName}\` (primary \`${primaryPair}\` unavailable/excluded; excluded implementer pairs: ${excludedPairs.join(", ") || "none"}).`,
-            structuredContent: { ok: false, stage: "heterogeneity", excludedPairs },
-          };
-        }
-        pair = fb.pair;
-        modeId = fb.profile?.modeId ?? modeId;
-        thinkingOptionId = fb.profile?.thinkingOptionId ?? thinkingOptionId;
+      const selectedReviewer = await selectProviderPair({
+        paseo,
+        role: "anchasi",
+        excludedPairs,
+        requireHeterogeneousFrom: excludedPairs,
+        fallbackPair: "codex/gpt-5",
+      });
+      if (!selectedReviewer) {
+        return {
+          isError: true,
+          text: `No healthy heterogeneous reviewer provider available for \`${branchName}\` (excluded implementer pairs: ${excludedPairs.join(", ") || "none"}).`,
+          structuredContent: { ok: false, stage: "heterogeneity", excludedPairs },
+        };
       }
+      let pair = selectedReviewer.pair;
+      let modeId = selectedReviewer.modeId;
+      let thinkingOptionId = selectedReviewer.thinkingOptionId;
+      // Look up most recent completed BLOCKED review for this branch to enable warm delta recheck.
+      const priorBlockedReview = blockedRounds > 0
+        ? getWarmReviewer(store, sourceWt.primaryRoot, branchName, tip, excludedSet) ||
+          store.listReviews(sourceWt.primaryRoot, true).find((r) => r.branch === branchName && r.status === "completed" && r.verdict === "BLOCKED" && r.sha && r.sha !== tip) || null
+        : null;
+      const priorFindings = (priorBlockedReview?.findings ?? []).filter((f) => f.severity === "P0" || f.severity === "P1");
+      const priorFindingsText = priorFindings.length > 0
+        ? priorFindings.map((f) => `- [${f.severity}]${f.location ? ` ${f.location}` : ""}: ${f.summary}`).join("\n")
+        : priorBlockedReview?.result?.report?.slice(0, 2000) || "";
+      const prevBlockedSha = priorBlockedReview?.sha ?? null;
 
       const isIncremental = input.incremental === true;
       const bound = readBoundChange(sourceWt.gitDir);
@@ -1441,11 +1369,22 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         .map(([pair, v]) => ({ pair, remainingSec: Math.ceil((v.cooldownUntil - now) / 1000), reason: v.reason || "" }));
       const boundChange = wt?.gitDir ? readBoundChange(wt.gitDir) : null;
       const leases = store.listLeases(wt?.wtRoot ?? null, Boolean(input.includeCompleted));
+      const queuedTasks = store.listQueuedTasks(wt?.wtRoot ?? null, Boolean(input.includeCompleted));
+      const queueDepth = queuedTasks.filter((q) => q.status === "queued").length;
+      const reviewerPool = store.listReviews(repoRoot, true)
+        .filter((r) => r.status === "completed" && r.agentId)
+        .slice(0, 8)
+        .map((r) => ({ branch: r.branch, sha: r.sha.slice(0, 7), agentId: r.agentId, provider: r.providerPair, verdict: r.verdict, round: r.round ?? 1, reviewerReused: Boolean(r.reviewerReused) }));
+      const routing = classifyOrchestrationRoute(leases.length > 0 ? Math.max(4, leases.reduce((n, l) => n + l.scopes.length, 0)) : 0);
 
       const summary = {
         repoRoot,
         boundChange,
+        routing,
         concurrency: { activeWriters: activeWriters.length, maxConcurrentWriters: cap },
+        queueDepth,
+        queuedTasks: queuedTasks.map((q) => ({ slug: q.slug, status: q.status, role: q.role, dependsOn: q.dependsOn ?? [], scopes: q.scopes, queueWaitMs: q.queueWaitMs ?? null })),
+        reviewerPool,
         mergeTrainPending: repoRoot ? mergeTrain.queueDepth(repoRoot) : 0,
         leases: leases.map((l) => ({
           slug: l.slug,
@@ -1491,7 +1430,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         : "unbound";
       const activeLeaseCount = store.listLeases(wt?.wtRoot ?? null, false).length || activeAgents.filter((a) => Array.isArray(a.writeScope) && a.writeScope.length > 0).length;
       return {
-        text: `Wave status (${repoRoot || "global"}): writers ${activeWriters.length}/${cap}, activeLeases=${activeLeaseCount}, mergeQueue=${summary.mergeTrainPending}, trackedSlices=${slices.length}, coolingDown=${coolingDown.length}, boundChange=${boundLabel}.`,
+        text: `Wave status (${repoRoot || "global"}): writers ${activeWriters.length}/${cap}, activeLeases=${activeLeaseCount}, queueDepth=${queueDepth}, mergeQueue=${summary.mergeTrainPending}, trackedSlices=${slices.length}, coolingDown=${coolingDown.length}, boundChange=${boundLabel}.`,
         structuredContent: summary,
       };
     },
