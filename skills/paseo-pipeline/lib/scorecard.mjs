@@ -48,6 +48,111 @@ function percentile(sorted, p) {
   return Math.round(sorted[idx]);
 }
 
+function percentileOneDecimal(sorted, p) {
+  if (!sorted.length) return null;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return Number(sorted[idx].toFixed(1));
+}
+
+const CONTEXT_SWEET_SPOT_PCT = 40;
+const finiteNonNeg = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
+// Deduplicates cumulative AgentUsage snapshots per (branch, agentId) so cost/tokens are never double-counted.
+export function summarizeUsageRows(rows) {
+  const byKey = new Map();
+  let durationSum = 0;
+  let durationCount = 0;
+  let anonIdx = 0;
+  for (const r of rows) {
+    const dur = finiteNonNeg(r?.turnDurationMs);
+    if (dur !== null) { durationSum += dur; durationCount += 1; }
+    const u = r?.usage;
+    if (!u || typeof u !== 'object') continue;
+    const cost = finiteNonNeg(u.totalCostUsd);
+    const inTok = finiteNonNeg(u.inputTokens);
+    const cachedTok = finiteNonNeg(u.cachedInputTokens);
+    const outTok = finiteNonNeg(u.outputTokens);
+    const usedTok = finiteNonNeg(u.contextWindowUsedTokens);
+    const maxTok = finiteNonNeg(u.contextWindowMaxTokens);
+    let ctxPct = finiteNonNeg(u.contextPct);
+    if (ctxPct === null && usedTok !== null && maxTok !== null && maxTok > 0) {
+      ctxPct = Number(((usedTok / maxTok) * 100).toFixed(1));
+    }
+    if (cost === null && inTok === null && cachedTok === null && outTok === null && usedTok === null && maxTok === null && ctxPct === null) continue;
+    const branch = typeof r.branch === 'string' && r.branch.trim() ? r.branch.trim() : 'unknown';
+    const agentId = typeof r.agentId === 'string' && r.agentId.trim() ? r.agentId.trim() : `__anon_${anonIdx++}`;
+    const key = `${branch}::${agentId}`;
+    const ts = parseTs(r.ts) ?? -1;
+    const prev = byKey.get(key) || {
+      branch,
+      latestTs: -1,
+      totalCostUsd: null,
+      inputTokens: null,
+      cachedInputTokens: null,
+      outputTokens: null,
+      contextWindowUsedTokens: null,
+      contextWindowMaxTokens: null,
+      peakContextPct: null,
+    };
+    const pickMax = (cur, next) => (next === null ? cur : cur === null ? next : Math.max(cur, next));
+    prev.totalCostUsd = pickMax(prev.totalCostUsd, cost);
+    prev.inputTokens = pickMax(prev.inputTokens, inTok);
+    prev.cachedInputTokens = pickMax(prev.cachedInputTokens, cachedTok);
+    prev.outputTokens = pickMax(prev.outputTokens, outTok);
+    prev.contextWindowUsedTokens = pickMax(prev.contextWindowUsedTokens, usedTok);
+    prev.peakContextPct = pickMax(prev.peakContextPct, ctxPct);
+    if (maxTok !== null && (ts >= prev.latestTs || prev.contextWindowMaxTokens === null)) {
+      prev.contextWindowMaxTokens = maxTok;
+    }
+    if (ts >= prev.latestTs) prev.latestTs = ts;
+    byKey.set(key, prev);
+  }
+  const usageSamples = byKey.size;
+  const avgTurnDurationMs = durationCount > 0 ? Math.round(durationSum / durationCount) : null;
+  if (usageSamples === 0) {
+    return {
+      usageSamples: 0,
+      totalCostUsd: null,
+      avgCostPerBranchUsd: null,
+      peakContextPct: null,
+      p90ContextPct: null,
+      contextSweetSpotPct: CONTEXT_SWEET_SPOT_PCT,
+      contextSweetSpotStatus: 'UNVERIFIED',
+      avgTurnDurationMs,
+    };
+  }
+  let costSum = 0;
+  let hasCost = false;
+  const branchesWithCost = new Set();
+  const ctxValues = [];
+  for (const entry of byKey.values()) {
+    if (entry.totalCostUsd !== null) {
+      costSum += entry.totalCostUsd;
+      hasCost = true;
+      branchesWithCost.add(entry.branch);
+    }
+    if (entry.peakContextPct !== null) ctxValues.push(entry.peakContextPct);
+  }
+  ctxValues.sort((a, b) => a - b);
+  const totalCostUsd = hasCost ? Number(costSum.toFixed(4)) : null;
+  const avgCostPerBranchUsd = hasCost && branchesWithCost.size > 0 ? Number((costSum / branchesWithCost.size).toFixed(4)) : null;
+  const peakContextPct = ctxValues.length ? Number(ctxValues[ctxValues.length - 1].toFixed(1)) : null;
+  const p90ContextPct = percentileOneDecimal(ctxValues, 90);
+  const contextSweetSpotStatus = p90ContextPct === null
+    ? 'UNVERIFIED'
+    : (p90ContextPct <= CONTEXT_SWEET_SPOT_PCT ? 'WITHIN_SWEET_SPOT' : 'ABOVE_SWEET_SPOT');
+  return {
+    usageSamples,
+    totalCostUsd,
+    avgCostPerBranchUsd,
+    peakContextPct,
+    p90ContextPct,
+    contextSweetSpotPct: CONTEXT_SWEET_SPOT_PCT,
+    contextSweetSpotStatus,
+    avgTurnDurationMs,
+  };
+}
+
 function walkLoc(dir) {
   let lines = 0;
   let files = 0;
@@ -265,6 +370,7 @@ export function buildScorecard({
   }
 
   verifyDurations.sort((a, b) => a - b);
+  const d5Usage = summarizeUsageRows(cleanRows);
   const root = repoTopLevel(targetCwd);
   const gitDirs = root ? [commonGitDir(root), gitDirOf(root)] : [];
   const reviewEntries = gitDirs.length ? readReviewLedger(gitDirs) : [];
@@ -307,8 +413,9 @@ export function buildScorecard({
     d5: {
       stepBudgetExceeded,
       toolGuard,
-      tokenCostPerChange: null,
-      tokenCostStatus: 'UNVERIFIED (pending Wave 1 instrumentation)',
+      tokenCostPerChange: d5Usage.avgCostPerBranchUsd,
+      tokenCostStatus: d5Usage.usageSamples > 0 ? 'OBSERVED' : 'UNVERIFIED (no AgentUsage samples)',
+      ...d5Usage,
     },
     d6: { humanReviewSec: null, status: 'UNVERIFIED (use proof-of-work; timing planned Wave 1)' },
     d7: computeD7Loc(root || targetCwd),
@@ -338,7 +445,8 @@ export function renderScorecardMarkdown(s) {
     `| D3 | R1 PASS / R2-R3 converge / HUMAN_ACCEPT | ${fmtPct(r.r1PassRate)} / ${fmtPct(r.warmConvergenceRate)} / ${fmtPct(r.humanAcceptEscapeRate)} | avg=${fmtVal(r.avgRoundsToClose)} rounds |`,
     `| D3 | tier2_verify p50 / p90 | ${fmtVal(v.p50Ms, 'ms')} / ${fmtVal(v.p90Ms, 'ms')} | n=${v.count} ok=${v.okCount} |`,
     `| D4 | watchdog / merge_train (landed/failed) | ${d4.watchdogEvents} / ${d4.mergeTrain.total} (${d4.mergeTrain.landed}/${d4.mergeTrain.failed}) | Durability |`,
-    `| D5 | step_budget / guard (deny/rewrite) | ${d5.stepBudgetExceeded} / ${d5.toolGuard.deny}/${d5.toolGuard.rewrite} | tokenCost=UNVERIFIED (Wave 1) |`,
+    `| D5 | step_budget / guard (deny/rewrite) | ${d5.stepBudgetExceeded} / ${d5.toolGuard.deny}/${d5.toolGuard.rewrite} | cost=${d5.avgCostPerBranchUsd === null ? 'UNVERIFIED' : `$${d5.avgCostPerBranchUsd.toFixed(4)}/br`} (n=${d5.usageSamples}) |`,
+    `| D5 | context peak / p90 (sweet<=${d5.contextSweetSpotPct}%) / turnMs | ${fmtPct(d5.peakContextPct)} / ${fmtPct(d5.p90ContextPct)} / ${fmtVal(d5.avgTurnDurationMs, 'ms')} | ${d5.contextSweetSpotStatus} |`,
     `| D6 | humanReviewSec | UNVERIFIED | Use proof-of-work; timing Wave 1 |`,
     `| D7 | production LOC (target <=${d7.targetLoc}) | ${d7.productionLoc === null ? 'UNVERIFIED' : `${d7.productionLoc} (${d7.deltaFromTarget >= 0 ? '+' : ''}${d7.deltaFromTarget})`} | ${d7.productionLoc === null ? 'Non-paseo-skills repo' : `${d7.fileCount} files`} |`,
     `| D8 | goldenEvalPassRate | UNVERIFIED | Planned Wave 3 |`,

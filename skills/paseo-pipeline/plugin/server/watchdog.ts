@@ -290,11 +290,62 @@ export function parseReviewFindingsText(text: string): StructuredReviewFinding[]
   return out;
 }
 
+export interface NormalizedAgentUsage {
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  totalCostUsd?: number;
+  contextWindowUsedTokens?: number;
+  contextWindowMaxTokens?: number;
+  contextPct?: number;
+}
+
+const finiteNonNeg = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+
+const turnDurationFrom = (startedAt: number | null | undefined, now = Date.now()): number | undefined =>
+  typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0 && now >= startedAt
+    ? Math.round(now - startedAt)
+    : undefined;
+
+export async function readAgentUsageSnapshot(paseo: PaseoApi, agentId: string | null | undefined): Promise<NormalizedAgentUsage | null> {
+  if (!agentId) return null;
+  try {
+    const res = await paseo?.agents?.ref?.(agentId)?.refresh?.();
+    const u = res?.agent?.lastUsage;
+    if (!u || typeof u !== "object") return null;
+    const inputTokens = finiteNonNeg(u.inputTokens);
+    const cachedInputTokens = finiteNonNeg(u.cachedInputTokens);
+    const outputTokens = finiteNonNeg(u.outputTokens);
+    const totalCostUsd = finiteNonNeg(u.totalCostUsd);
+    const contextWindowUsedTokens = finiteNonNeg(u.contextWindowUsedTokens);
+    const contextWindowMaxTokens = finiteNonNeg(u.contextWindowMaxTokens);
+    const contextPct =
+      contextWindowUsedTokens !== undefined && contextWindowMaxTokens !== undefined && contextWindowMaxTokens > 0
+        ? Number(((contextWindowUsedTokens / contextWindowMaxTokens) * 100).toFixed(1))
+        : undefined;
+    const out: NormalizedAgentUsage = {
+      ...(inputTokens !== undefined ? { inputTokens } : {}),
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+      ...(contextWindowUsedTokens !== undefined ? { contextWindowUsedTokens } : {}),
+      ...(contextWindowMaxTokens !== undefined ? { contextWindowMaxTokens } : {}),
+      ...(contextPct !== undefined ? { contextPct } : {}),
+    };
+    return Object.keys(out).length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
 async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: TrackedReviewRecord,
   status: "completed" | "failed" | "canceled", report: string, verdict = "INCOMPLETE",
   counts?: NonNullable<TrackedReviewRecord["result"]>["counts"], budget?: Record<string, unknown> | null) {
   const live = store.getReview(review.key);
   if (!live || live.agentId !== review.agentId || live.status !== "running") return;
+  const usage = await readAgentUsageSnapshot(paseo, review.agentId);
+  const turnDurationMs = turnDurationFrom(store.getAgent(review.agentId)?.startedAt ?? review.createdAt);
   const findings = verdict === "BLOCKED" ? parseReviewFindingsText(report) : [];
   const findingsReportSummary = verdict === "BLOCKED" && report.trim() ? report.trim().slice(0, 2500) : undefined;
   const done = store.updateReview(review.key, {
@@ -313,6 +364,9 @@ async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: T
     reviewRound: review.round ?? 1,
     reviewerReused: Boolean(review.reviewerReused),
     findingsCount: findings.length,
+    ...(review.agentId ? { agentId: review.agentId } : {}),
+    ...(turnDurationMs !== undefined ? { turnDurationMs } : {}),
+    ...(usage ? { usage } : {}),
     cwd: review.repoRoot,
   });
   if (done) {
@@ -399,10 +453,12 @@ export async function auditLeaseTurn(
   outcome: PluginTurnOutcome,
   paseo: PaseoApi,
   store: ControlStateStore,
+  turnStartedAt: number | null = null,
 ): Promise<void> {
   const liveLease = store.getLease(lease.key);
   if (!liveLease || liveLease.status !== "running") return;
-  if (store.getAgent(lease.agentId)?.inTurn) store.touchAgent(lease.agentId, { inTurn: false });
+  const leaseAgent = store.getAgent(lease.agentId);
+  if (leaseAgent?.inTurn) store.touchAgent(lease.agentId, { inTurn: false });
   clearAgentGuardFile(lease.gitDir, lease.agentId);
   const currentDirty: string[] = [];
   try {
@@ -449,6 +505,19 @@ export async function auditLeaseTurn(
   store.updateLease(lease.key, { status: nextStatus, escapedFiles });
   const qTask = store.listQueuedTasks(lease.worktree, true).find((t) => t.slug === lease.slug && (t.agentId === lease.agentId || t.status === "dispatched"));
   if (qTask) store.updateQueuedTask(qTask.key, { status: nextStatus === "violation" ? "failed" : nextStatus });
+  const leaseUsage = await readAgentUsageSnapshot(paseo, lease.agentId);
+  const leaseDurationMs = turnDurationFrom(turnStartedAt ?? leaseAgent?.lastActivityAt ?? leaseAgent?.startedAt ?? lease.createdAt);
+  emitTelemetry({
+    event: "lease_turn_completed",
+    verdict: nextStatus,
+    slug: lease.slug,
+    branch: lease.branch,
+    agentId: lease.agentId,
+    escapedCount: escapedFiles.length,
+    ...(leaseDurationMs !== undefined ? { turnDurationMs: leaseDurationMs } : {}),
+    ...(leaseUsage ? { usage: leaseUsage } : {}),
+    cwd: lease.worktree,
+  });
 
   if (escapedFiles.length > 0) {
     emitTelemetry({
@@ -645,9 +714,12 @@ export async function auditMainSessionTurn(
     const hasBranchLeasesOrSlices =
       store.listLeases(wt.wtRoot, true).some((l) => l.branch === wt.branch) ||
       store.listSlices(wt.primaryRoot, true).some((s) => s.branch === wt.branch || s.baseBranch === wt.branch);
+    const usage = await readAgentUsageSnapshot(paseo, agent.id);
+    const turnDurationMs = turnDurationFrom(turnStartedAt);
     emitTelemetry({
       event: "change_turn_audit",
       branch: wt.branch,
+      agentId: agent.id,
       commitsAhead,
       sourceFilesAhead,
       boundMode: bound?.mode ?? "unbound",
@@ -657,6 +729,8 @@ export async function auditMainSessionTurn(
       uncheckedTasks: tasksSummary?.unchecked.length ?? 0,
       hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits),
       delegated: Boolean(hasBranchLeasesOrSlices),
+      ...(turnDurationMs !== undefined ? { turnDurationMs } : {}),
+      ...(usage ? { usage } : {}),
       cwd: wt.wtRoot,
     });
   }
@@ -749,7 +823,7 @@ export async function handleTurnAfter(
   const lease = store.findLeaseByAgent(agent.id);
 
   if (lease && lease.status === "running") {
-    await auditLeaseTurn(lease, outcome, paseo, store);
+    await auditLeaseTurn(lease, outcome, paseo, store, turnStartedAt);
     if (outcome.kind === "failed") {
       const errMsg = outcome.error?.message || "";
       const pair = tracked?.providerPair || agent.provider;

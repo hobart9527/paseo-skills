@@ -212,7 +212,11 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
         let tasks = [];
         try { tasks = parseTier2Tasks(fs.readFileSync(path.join(found.dir, 'tasks.md'), 'utf8')); } catch {}
         const allScenarios = contract.allScenarios?.length ? contract.allScenarios : contract.scenarios || [];
-        const lines = ['## Spec Contract & Scenarios', `- OpenSpec change: \`${found.name}\` (source: ${found.source || 'auto'})`];
+        const lines = [
+          '## Spec Contract & Scenarios',
+          `- OpenSpec change: \`${found.name}\` (source: ${found.source || 'auto'})`,
+          '- **Stage 1 check:** map every Requirement & declared `SCEN-*` above (`MET|NOT_MET|UNVERIFIABLE`) plus Oracle/Contract fidelity before Stage 2 (4 Safety Baselines).',
+        ];
         if (binding?.mode === 'openspec' && binding.change === found.name && binding.adoptedMidflight) {
           lines.push(`- **ADOPTED MID-FLIGHT:** Audit reverse spec conformance closely — code existed before spec binding${binding.adoptedReason ? ` (${binding.adoptedReason})` : ''}.`);
         }

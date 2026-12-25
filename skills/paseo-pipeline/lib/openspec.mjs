@@ -486,6 +486,106 @@ const CHANGE_MAX_TASKS = 5;
 const CHANGE_MAX_SRC_FILES = 15;
 const MIN_SCOPE_REASON_CHARS = 15;
 const PSEUDO_CLOSURE_TITLE_RE = /\b(?:closure|tier2-verify[^\n]*--closure)\b/i;
+const NORMATIVE_LINE_RE = /^\s*(?:[-*]\s+)?(?:\*\*)?(?:WHEN|THEN)\b/i;
+const UNRESOLVED_PLACEHOLDER_RE = /(?:<(?:\s*R1\.\.R5[^>]*|SCEN-[^>]*|TODO(?:\s[^>]*)?|TBD(?:\s[^>]*)?)>|(?:^|[\s(])(?:TODO|TBD)\s*:)/i;
+const MD_LINK_RE = /(?<!!)\[[^\]]*\]\(([^)]+)\)/g;
+const PROD_TELEMETRY_WRITE_RE = /(?:writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|openSync|>>|>\s*['"]?)[^\n]*(?:\.paseo[/\\]+harness-metrics\.jsonl|['"]\.paseo['"]\s*,\s*['"]harness-metrics\.jsonl['"])/;
+const TEST_SPAWN_OR_TELEMETRY_REF_RE = /harness-metrics\.jsonl|\b(?:pipeline-run\.mjs|tier2-verify|tool-guard-hook|tool-output-hook)\b/;
+const TEST_TELEMETRY_ISOLATION_ENV_RE = /\b(?:PIPELINE_TELEMETRY|PIPELINE_TELEMETRY_FILE|PASEO_HOME)\b/;
+
+const stripInlineCode = (line) => String(line || '').replace(/`+[^`]*`+/g, '');
+
+function lintMechanicalContract({ absDir, root, tasks, errors, advisories }) {
+  // 1. Unresolved template placeholders in normative WHEN/THEN lines of specs/**/*.md and tasks.md
+  const placeholderFiles = [
+    ...walkMarkdown(path.join(absDir, 'specs')),
+    ...(fs.existsSync(path.join(absDir, 'tasks.md')) ? [path.join(absDir, 'tasks.md')] : []),
+  ];
+  for (const file of placeholderFiles) {
+    let raw = '';
+    try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    const rel = path.relative(root, file).replace(/\\/g, '/');
+    const lines = visibleLines(raw);
+    for (let i = 0; i < lines.length; i += 1) {
+      const stripped = stripInlineCode(lines[i]);
+      if (!NORMATIVE_LINE_RE.test(stripped)) continue;
+      const m = UNRESOLVED_PLACEHOLDER_RE.exec(stripped);
+      if (m) {
+        errors.push({
+          code: 'ERR_UNRESOLVED_PLACEHOLDER',
+          scenarios: [],
+          message: `${rel}:${i + 1} has unresolved template placeholder "${m[0].trim()}" on normative WHEN/THEN line`,
+        });
+      }
+    }
+  }
+
+  // 2. Broken local relative Markdown links in openspec/changes/<name>/**/*.md and existing Write-scope .md files
+  const docFiles = new Set(walkMarkdown(absDir));
+  const testFiles = new Set();
+  for (const t of tasks) {
+    for (const rel of t.writeScope) {
+      const abs = path.resolve(root, rel);
+      if (!abs.startsWith(`${root}${path.sep}`) || !fs.existsSync(abs)) continue;
+      try { if (!fs.statSync(abs).isFile()) continue; } catch { continue; }
+      if (rel.toLowerCase().endsWith('.md')) docFiles.add(abs);
+      if (isTestPath(rel)) testFiles.add(abs);
+    }
+  }
+  const seenBroken = new Set();
+  for (const file of docFiles) {
+    let raw = '';
+    try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    const relFile = path.relative(root, file).replace(/\\/g, '/');
+    const baseDir = path.dirname(file);
+    const lines = visibleLines(raw);
+    for (let i = 0; i < lines.length; i += 1) {
+      const stripped = stripInlineCode(lines[i]);
+      if (!stripped.includes('](')) continue;
+      MD_LINK_RE.lastIndex = 0;
+      let m;
+      while ((m = MD_LINK_RE.exec(stripped)) !== null) {
+        let target = m[1].trim();
+        if (target.startsWith('<') && target.endsWith('>')) target = target.slice(1, -1).trim();
+        else target = target.split(/\s+/)[0] || '';
+        if (!target || target.startsWith('#') || /^(?:https?:\/\/|file:\/\/|mailto:|data:)/i.test(target)) continue;
+        const cleanTarget = target.split('#')[0].split('?')[0];
+        if (!cleanTarget) continue;
+        let decoded = cleanTarget;
+        try { decoded = decodeURIComponent(cleanTarget); } catch {}
+        const resolved = decoded.startsWith('/') ? path.resolve(root, decoded.slice(1)) : path.resolve(baseDir, decoded);
+        const relToRoot = path.relative(root, resolved);
+        const insideRepo = relToRoot && !relToRoot.startsWith('..') && !path.isAbsolute(relToRoot);
+        if (!insideRepo || !fs.existsSync(resolved)) {
+          const key = `${relFile}:${i + 1}:${target}`;
+          if (seenBroken.has(key)) continue;
+          seenBroken.add(key);
+          errors.push({
+            code: 'ERR_BROKEN_DOC_LINK',
+            scenarios: [],
+            message: `${relFile}:${i + 1} has broken local Markdown link "${target}"`,
+          });
+        }
+      }
+    }
+  }
+
+  // 3. Test telemetry isolation static check on existing test files in tasks.md Write scope
+  for (const file of testFiles) {
+    let raw = '';
+    try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    const relFile = path.relative(root, file).replace(/\\/g, '/');
+    if (PROD_TELEMETRY_WRITE_RE.test(raw)) {
+      errors.push({
+        code: 'ERR_TEST_PROD_TELEMETRY_WRITE',
+        scenarios: [],
+        message: `${relFile} hardcodes direct writes to .paseo/harness-metrics.jsonl; isolate telemetry via PIPELINE_TELEMETRY_FILE or temp PASEO_HOME`,
+      });
+    } else if (TEST_SPAWN_OR_TELEMETRY_REF_RE.test(raw) && !TEST_TELEMETRY_ISOLATION_ENV_RE.test(raw)) {
+      advisories.push(`ADVISORY_TEST_TELEMETRY_UNISOLATED: ${relFile} references harness-metrics.jsonl or spawns pipeline-run.mjs/hooks without configuring PIPELINE_TELEMETRY, PIPELINE_TELEMETRY_FILE, or PASEO_HOME`);
+    }
+  }
+}
 
 function isExistingDir(root, rel) {
   try { return fs.statSync(path.join(root, rel)).isDirectory(); } catch { return false; }
@@ -661,6 +761,7 @@ export function checkContractStructure({ dir, repoRoot = null, binding = null, r
   }
   const stale = findStaleChanges({ root, exclude: changeName });
   if (stale.length) advisories.push(`ADVISE_ARCHIVE_STALE: ${stale.length} other unarchived OpenSpec change(s): ${stale.join(', ')}`);
+  lintMechanicalContract({ absDir, root, tasks, errors, advisories });
   return {
     ok: errors.length === 0,
     errors, advisories,

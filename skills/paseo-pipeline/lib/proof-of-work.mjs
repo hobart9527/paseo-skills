@@ -24,7 +24,7 @@ import {
 import { filterDirtyPorcelain, isTestPath } from './paths.mjs';
 import { findReviewSignoff, readReviewLedger } from './review-record.mjs';
 import { scanRepo } from './risk-scan.mjs';
-import { isFixtureTelemetryRow } from './scorecard.mjs';
+import { isFixtureTelemetryRow, summarizeUsageRows } from './scorecard.mjs';
 import { fail, parseOrFail } from './worktree-ops.mjs';
 
 const UI_FILE_RE = /\.(?:tsx|jsx|css|scss|sass|less|vue|svelte)$/i;
@@ -154,6 +154,7 @@ function readBranchTelemetrySummary(branch, telemetryFile = null) {
   let turns = 0;
   let waveDispatches = 0;
   let queuedDispatches = 0;
+  const branchRows = [];
   try {
     const raw = fs.readFileSync(file, 'utf8');
     for (const line of raw.split('\n')) {
@@ -162,12 +163,25 @@ function readBranchTelemetrySummary(branch, telemetryFile = null) {
       try { r = JSON.parse(line); } catch { continue; }
       if (isFixtureTelemetryRow(r)) continue;
       if (branch && r.branch !== branch) continue;
+      branchRows.push(r);
       if (r.event === 'change_turn_audit') { turns += 1; if (r.delegated) delegatedTurns += 1; }
       else if (r.event === 'wave_dispatch') { waveDispatches += 1; if (r.dispatchMode === 'queued_dag') queuedDispatches += 1; }
     }
   } catch { return null; }
-  if (!turns && !waveDispatches) return null;
-  return { turns, delegatedTurns, waveDispatches, queuedDispatches };
+  const usage = summarizeUsageRows(branchRows);
+  if (!turns && !waveDispatches && usage.usageSamples === 0 && usage.avgTurnDurationMs === null) return null;
+  return {
+    turns,
+    delegatedTurns,
+    waveDispatches,
+    queuedDispatches,
+    ...(usage.usageSamples > 0 || usage.avgTurnDurationMs !== null ? {
+      usageSamples: usage.usageSamples,
+      peakContextPct: usage.peakContextPct,
+      estCostUsd: usage.totalCostUsd,
+      avgTurnDurationMs: usage.avgTurnDurationMs,
+    } : {}),
+  };
 }
 
 export function buildProofOfWork({ base = null, cwd = process.cwd(), telemetryFile = null } = {}) {
@@ -328,7 +342,15 @@ export function renderProofOfWorkMarkdown(pow) {
     `## 5. Diff Footprint`,
     `- **Totals:** ${df.fileCount} files (+${df.additions} / -${df.deletions})`,
     ...df.byTopDir.map((d) => `  - \`${d.dir}\`: ${d.files} file(s), +${d.additions}/-${d.deletions}`),
-    ...(pow.telemetrySummary ? [`- **Telemetry:** turns=${pow.telemetrySummary.turns}, delegated=${pow.telemetrySummary.delegatedTurns}, waves=${pow.telemetrySummary.waveDispatches}, queued=${pow.telemetrySummary.queuedDispatches}`] : []),
+    ...(pow.telemetrySummary ? [`- **Telemetry:** ${[
+      `turns=${pow.telemetrySummary.turns}`,
+      `delegated=${pow.telemetrySummary.delegatedTurns}`,
+      `waves=${pow.telemetrySummary.waveDispatches}`,
+      `queued=${pow.telemetrySummary.queuedDispatches}`,
+      ...(pow.telemetrySummary.peakContextPct !== undefined && pow.telemetrySummary.peakContextPct !== null ? [`peakContextPct=${pow.telemetrySummary.peakContextPct.toFixed(1)}%`] : []),
+      ...(pow.telemetrySummary.estCostUsd !== undefined && pow.telemetrySummary.estCostUsd !== null ? [`estCostUsd=$${pow.telemetrySummary.estCostUsd.toFixed(4)}`] : []),
+      ...(pow.telemetrySummary.avgTurnDurationMs !== undefined && pow.telemetrySummary.avgTurnDurationMs !== null ? [`avgTurnDurationMs=${pow.telemetrySummary.avgTurnDurationMs}ms`] : []),
+    ].join(', ')}`] : []),
     ``,
     `## 6. Gaps & Warnings`,
     ...(warnings.length ? warnings.map((w) => `- **[${w.code}]** (${w.severity}): ${w.message}`) : ['- None.']),

@@ -23,12 +23,17 @@ Read-only: leave files, commits, and workspace state untouched (report any exter
 **Severity-gated budget (default 2 rounds, hard cap 3 on strict convergence):** 1 initial verdict + 1 delta recheck (earlier blockers and fix-diff regressions only). A 3rd final round is allowed on a new repair SHA **only** when round 2 has `P0=0` and strictly fewer total blockers ending at `P1<=1`. Round 3 is the absolute hard cap — never exceed 3 rounds.
 When the target branch binds or contains an OpenSpec change, `brief.mjs tier2-review` appends `## Spec Contract & Scenarios` (change name, shared Purpose/Invariants, declared `SCEN-*`, and `tasks.md` checklist). Audit **Spec-Conformance** and **Contract Fidelity** alongside safety and the fixed standards below; report mismatches or hollow white-box specs as `P1` blockers at `path:line`.
 
-**Fast Risk-First Audit & Adversarial Falsification:**
-1. Start from JIT-inlined `Diff summary` and `Deterministic risk-scan summary` — skip rerunning supplied machine checks absent concrete suspicion.
-2. Read only changed hunks on boundaries, state transitions, error/rollback paths, and risky invariants plus direct callers; skip unchanged boilerplate.
-3. Test changed boundaries, state transitions, and risky hunks against **realistic caller inputs, races, or fallback paths**. Report only blockers with a concrete realistic trigger + wrong outcome at `path:line` on a Requirement or the 5 fixed standards (never speculative edge-case hunting).
-4. Audit **Oracle & Contract fidelity**: verify tests exercise the real entry (not source-text regex or mocked-out core logic) and fail if the production fix is reverted, with zero silent assertion weakening; for OpenSpec specs, flag white-box `THEN` clauses that only restate newly created internal component/file names without observable user/caller behavior (or omit negative/retirement invariants on refactored behavior) as `P1 BLOCKED`.
-5. If the target patch is unreadable, answer `INCOMPLETE` immediately (caller follow-up, not a code blocker).
+**Two-Stage Separated Audit & Adversarial Falsification:**
+Execute Stage 1 and Stage 2 distinctly before emitting the final verdict; skip rerunning supplied machine checks absent concrete suspicion.
+
+- **Stage 1: Spec & Contract Compliance**
+  1. Start from JIT-inlined `## Spec Contract & Scenarios` (when present) and Requirements `R1..R5`.
+  2. Build the Requirement matrix (`MET` | `NOT_MET` | `UNVERIFIABLE` + `path:line` evidence) and confirm every declared `SCEN-*` is covered by real caller behavior (not hollow assertions).
+  3. Audit **Oracle & Contract fidelity**: verify tests exercise the real entry (not source-text regex or mocked-out core logic) and fail if the production fix is reverted, with zero silent assertion weakening; for OpenSpec specs, flag white-box `THEN` clauses that only restate newly created internal component/file names without observable user/caller behavior (or omit negative/retirement invariants on refactored behavior) as `P1 BLOCKED`.
+- **Stage 2: Engineering Quality & 4 Safety Baselines**
+  1. Start from JIT-inlined `Diff summary` and `Deterministic risk-scan summary`; read only changed hunks on boundaries, state transitions, error/rollback paths, and risky invariants plus direct callers (skip unchanged boilerplate).
+  2. Falsify changed boundaries against **realistic caller inputs, races, or fallback paths** across the 4 fixed Safety Baselines: Data/Money, Auth/Security, Main-path Crash, and Concurrency/Idempotency.
+  3. Report only blockers with a concrete realistic trigger + wrong outcome at `path:line` (never speculative edge-case hunting). If the target patch is unreadable, answer `INCOMPLETE` immediately (caller follow-up, not a code blocker).
 
 ## Severity Classification (hard consequences, never speculative)
 - **P0 (blocking):** Baseline 1–2 (data loss / wrong external write / money semantics error; security / auth / privacy bypass) or unrecoverable main-path crash/deadlock.
@@ -39,13 +44,18 @@ When the target branch binds or contains an OpenSpec change, `brief.mjs tier2-re
 First line: `PASS` | `BLOCKED` | `INCOMPLETE`.
 Second line exactly: `Advisory evidence for the human's merge decision, not an autonomous loop; an unresolved BLOCKED verdict requires explicit human acceptance or fix before merge.`
 Third line exactly: `Counts: P0=<n> P1=<n> P2=<n>`
-Requirement matrix (primary): one row per R: `MET` | `NOT_MET` | `UNVERIFIABLE` + `path:line` evidence.
-Oracle fidelity: confirm real entry exercised and no silent assertion weakening (`OK` | `NOT_MET` + `path:line`).
-Baseline (fixed 4 rows — with Oracle fidelity above, forms the 5 fixed review standards):
+
+### Stage 1: Spec & Contract Compliance
+- Requirement matrix (primary): one row per R: `MET` | `NOT_MET` | `UNVERIFIABLE` + `path:line` evidence (plus `SCEN-*` coverage when bound).
+- Oracle & Contract fidelity: confirm real entry exercised and no silent assertion weakening (`OK` | `NOT_MET` + `path:line`).
+
+### Stage 2: Engineering Quality & 4 Safety Baselines
 1. Data loss / wrong external write / money semantics error
 2. Security / auth / privacy bypass
 3. Main-path crash or dead end without recovery
 4. Concurrency / idempotency race
+
+List blocking findings under `### P0 Blockers` / `### P1 Blockers` (or inline `P0:` / `P1:` lines with `path:line` + concrete trigger) and non-blocking items under `### P2 Advisories (non-blocking)`.
 
 Verdict rule: `PASS` = **0 P0 and 0 P1** (even if `P2 > 0`; list P2 items under `P2 Advisories (non-blocking)`); `BLOCKED` = `P0 > 0` or `P1 > 0`. `INCOMPLETE` only if target unreadable.
 Spec questions: undefined behavior for human (informational only). Limitations (only if target unreadable/unverified).
