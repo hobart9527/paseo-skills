@@ -529,6 +529,7 @@ test('SCEN-GPS-05: section-heading parseReviewFindingsText and findingsReportSum
 });
 
 test('SCEN-HH-15: reconcileOnBoot resets dispatched queue, close/archive drains via auditLeaseTurn, immediate reservation blocks queue overlap, and sibling window is temporal', async (t) => {
+  // Traceability: preserves SCEN-HH-05 and SCEN-HH-06 invariants (verified in plugin-control-plane.test.mjs).
   const g = (dir, ...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', env: GIT_ENV }).trim();
   const { home, repo, wt } = setupEnv(t);
   const store = new stateMod.ControlStateStore(home);

@@ -665,6 +665,7 @@ test('SCEN-ISGP-05: tool-guard-hook blocks non-reviewer self-signed record-revie
 });
 
 test('SCEN-ISGP-07: slice_review rejects incremental-only on R1, accepts incremental on R2 with ancestor full closure PASS, and protects full receipt during --incremental', async (t) => {
+  // Traceability: preserves SCEN-ISGP-06 incremental treeSha cache reuse (verified in wave-b-context-verify.test.mjs).
   const { tmp, repo, wt } = makeBoundRepo(t, 'r2-inc-gate');
   const { state, mergeTrain, tools } = loadPluginModules(t, tmp);
   const store = new state.ControlStateStore(tmp);
