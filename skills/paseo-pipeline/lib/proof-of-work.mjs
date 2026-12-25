@@ -239,6 +239,9 @@ export function buildProofOfWork({ base = null, cwd = process.cwd(), telemetryFi
   if (mainReceipt.status === 'MISSING') warnings.push({ code: 'VERIFY_MISSING', severity: 'blocking', message: 'No .git/paseo-tier2-verify.json receipt found.' });
   else if (mainReceipt.status === 'STALE') warnings.push({ code: 'VERIFY_STALE', severity: 'blocking', message: `Verify receipt targets ${String(mainReceipt.tip || '').slice(0, 7)}, not HEAD ${headSha.slice(0, 7)}.` });
   else if (!mainReceipt.allVerifyPassed) warnings.push({ code: 'VERIFY_FAILED', severity: 'blocking', message: 'HEAD verify receipt did not pass all verification commands.' });
+  else if (mainReceipt.closureRequested !== true || mainReceipt.closureOk !== true) {
+    warnings.push({ code: 'VERIFY_CLOSURE_MISSING', severity: 'blocking', message: `HEAD verify receipt lacks passing --closure gate (closureRequested=${mainReceipt.closureRequested}, closureOk=${mainReceipt.closureOk}).` });
+  }
   if (risk.reviewRequired && !signoffOk) {
     warnings.push({ code: 'REVIEW_UNSATISFIED', severity: 'blocking', message: `risk-scan requires review (${risk.reviewTriggers.join(', ')}), but no valid PASS/HUMAN_ACCEPT signoff matches HEAD.` });
   }

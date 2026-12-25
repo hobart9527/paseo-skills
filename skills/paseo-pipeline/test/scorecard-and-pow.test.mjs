@@ -73,6 +73,9 @@ test('SCEN-HSP-01 scorecard aggregates real telemetry/reviews and filters dirty 
     { ts: now - 2100_000, event: 'watchdog', action: 'reviewer_stalled', repo: 'real-app' },
     { ts: now - 2000_000, event: 'merge_train', verdict: 'landed', ok: true, repo: 'real-app' },
     { ts: now - 1900_000, event: 'step_budget_exceeded', count: 90, repo: 'real-app' },
+    // Legitimate repo names starting with "repo" must NOT be falsely filtered (even when run from /tmp)
+    { ts: now - 1800_000, event: 'change_start', verdict: 'spec', dispatchMode: 'delegated_wave', repo: 'reporting-service' },
+    { ts: now - 1700_000, event: 'change_start', verdict: 'lite', dispatchMode: 'fast_path_inline', repo: 'repository-api' },
   ];
   fs.writeFileSync(telFile, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf8');
 
@@ -93,14 +96,15 @@ test('SCEN-HSP-01 scorecard aggregates real telemetry/reviews and filters dirty 
 
   try {
     const before = fs.readFileSync(telFile, 'utf8');
-    const res = runCli(['scorecard', '--telemetry', telFile, '--repo', repo, '--days', '7', '--json']);
+    // Run from tmp dir to verify bare repo names are not resolved against /tmp and dropped.
+    const res = runCli(['scorecard', '--telemetry', telFile, '--repo', repo, '--days', '7', '--json'], { cwd: tmp });
     assert.equal(res.status, 0, res.stderr);
     const data = JSON.parse(res.stdout);
     assert.equal(data.telemetry.filteredFixtureRows, 4);
     assert.equal(data.telemetry.outOfWindowRows, 1);
-    assert.equal(data.telemetry.cleanRows, 18);
+    assert.equal(data.telemetry.cleanRows, 20);
     assert.deepEqual(data.d1, { specAmended: 1, unboundFeatureDrift: 1, liteHighRisk: 1 });
-    assert.deepEqual(data.d2.changeStart, { total: 2, lite: 1, spec: 1, fastPathInline: 1, delegatedWave: 1 });
+    assert.deepEqual(data.d2.changeStart, { total: 4, lite: 2, spec: 2, fastPathInline: 2, delegatedWave: 2 });
     assert.equal(data.d2.changeTurnAudit.delegationRate, 50);
     assert.equal(data.d2.changeTurnAudit.largeDelegationRate, 100);
     assert.deepEqual(data.d2.waveDispatch, { total: 3, directLease: 1, queuedDag: 1, parallelReader: 1 });
@@ -220,6 +224,21 @@ test('SCEN-HSP-03 proof-of-work assembles complete evidence packet for clean ver
     assert.ok(pow.diffFootprint.fileCount >= 2);
     assert.ok(fs.existsSync(outFile));
     assert.match(fs.readFileSync(outFile, 'utf8'), /SCEN-DM-01/);
+
+    // Non-closure HEAD receipt must NOT advertise readyToShip: true.
+    fs.writeFileSync(path.join(repo, '.git', 'paseo-tier2-verify.json'), JSON.stringify({
+      tip: headSha,
+      treeSha,
+      allVerifyPassed: true,
+      closureRequested: false,
+      closureOk: null,
+      verifyResults: [{ command: 'node --test', durationMs: 420, ok: true }],
+    }), 'utf8');
+    const noClosureRes = runCli(['proof-of-work', 'main', '--cwd', repo, '--json']);
+    assert.equal(noClosureRes.status, 0, noClosureRes.stderr);
+    const noClosurePow = JSON.parse(noClosureRes.stdout);
+    assert.equal(noClosurePow.readyToShip, false);
+    assert.ok(noClosurePow.warnings.some((w) => w.code === 'VERIFY_CLOSURE_MISSING'));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

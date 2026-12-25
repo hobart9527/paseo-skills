@@ -11,7 +11,7 @@ import { parseOrFail, fail } from './worktree-ops.mjs';
 const LOC_TARGET = 7000;
 const LOC_EXT_RE = /\.(?:mjs|js|ts|sh)$/i;
 const LOC_SKIP_DIRS = new Set(['test', 'tests', 'dist', 'node_modules', '.git']);
-const FIXTURE_REPO_RE = /^(?:repo|(?:paseo-test|tmp|fixture)-)/i;
+const FIXTURE_REPO_RE = /^(?:repo$|(?:paseo-test|tmp|fixture)-)/i;
 
 const pct = (num, den) => (den > 0 ? Number(((num / den) * 100).toFixed(1)) : null);
 const fmtPct = (v) => (v === null || v === undefined ? 'UNVERIFIED' : `${v.toFixed(1)}%`);
@@ -32,7 +32,12 @@ export function isFixtureTelemetryRow(row) {
   if (!row || typeof row !== 'object') return true;
   const repo = typeof row.repo === 'string' ? row.repo.trim() : '';
   const cwd = typeof row.cwd === 'string' ? row.cwd.trim() : '';
-  if (repo && (FIXTURE_REPO_RE.test(repo) || isTempOrFixturePath(repo))) return true;
+  if (repo) {
+    if (FIXTURE_REPO_RE.test(repo)) return true;
+    // Only run path-based fixture detection when repo is actually a path, not a bare repo name
+    // (otherwise running scorecard from a /tmp worktree resolves bare names into /tmp and drops real rows).
+    if ((path.isAbsolute(repo) || /[\\/]/.test(repo)) && isTempOrFixturePath(repo)) return true;
+  }
   if (cwd && isTempOrFixturePath(cwd)) return true;
   return false;
 }
