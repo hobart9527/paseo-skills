@@ -154,7 +154,19 @@ function evaluateRangeGate({ cwd, defBranch, baseSha, targetSha, candidateShas, 
   } else {
     const needsGate = binding?.mode === 'openspec' || reviewNeeded || srcCount > 5;
     if (!needsGate) return 0;
-    if (verifyOkFinal && (!reviewNeeded || signedAtTip)) return 0;
+    if (verifyOkFinal && (!reviewNeeded || signedAtTip)) {
+      if (binding?.mode === 'openspec' && binding.change) {
+        const changePath = `openspec/changes/${binding.change}`;
+        const lsTree = runGit(cwd, ['ls-tree', '--name-only', targetSha, '--', changePath]);
+        if (lsTree.status === 0 && lsTree.stdout.trim()) {
+          console.error(`[paseo-gate] ${contextLabel} of ${mergeBranch || targetSha.slice(0, 7)} into ${defBranch} blocked: bound OpenSpec change "${binding.change}" is still unarchived at ${targetSha.slice(0, 7)} (${changePath}).`);
+          console.error(`Ship:   pipeline-run.mjs tier2-ship ${defBranch}${mergeBranch ? ` --branch ${mergeBranch}` : ''} --auto-verify --closure --cleanup`);
+          console.error('Emergency override: --no-verify (or PIPELINE_ALLOW_RAW_MAIN_MERGE=1).');
+          return 1;
+        }
+      }
+      return 0;
+    }
   }
 
   const missing = [

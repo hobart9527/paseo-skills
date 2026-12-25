@@ -11,6 +11,7 @@ import {
   filterDirtyPorcelainText,
   inspectWorktreeFast,
   isAutoContinueEnabled,
+  isEphemeralScratchPath,
   isPathWithinLeaseScopes,
   isPluginBypassed,
   isReviewSatisfiedAtSha,
@@ -23,6 +24,7 @@ import {
   readVerifyReceipt,
   realOr,
   resolveHealthyFallback,
+  retainedSnapshotTtlMs,
   reviewStallMs,
   writerStallMs,
 } from "./config";
@@ -243,49 +245,133 @@ async function wakeReviewParent(store: ControlStateStore, paseo: PaseoApi, revie
 }
 
 const FINDING_LINE_RE = /^\s*(?:[-*+]\s*|\d+[.)]\s*)?\*{0,2}\[?(P[012])\]?\*{0,2}(?:\s*[:—-]\s*|\s+)(.+)$/i;
+const NAMED_FINDING_LINE_RE = /^\s*(?:[-*+]\s*|\d+[.)]\s*)?\*{0,2}Finding\s+\d+\s*(?:\[(P[012])\]|\((P[012])\)|[:—-]\s*(P[012]))\*{0,2}(?:\s*[:—-]\s*(.*))?$/i;
+const FINDING_HEADING_RE = /^\s*#{1,6}\s+(?:Finding\s+\d+\s*(?:\[(P[012])\]|\((P[012])\)|\b(P[012])\b)\s*(?:[:—-]\s*(.*))?|\[?(P[012])\]?\s*[:—-]\s+(.+))$/i;
 const HEADING_RE = /^\s*#{1,6}\s+(.+)$/;
 const BOLD_SECTION_RE = /^\s*\*{2}(P[012])\s+(?:Blockers?|Findings?|Issues?|Advisories?)\*{2}(?:\s*[:—-].*)?$/i;
+const BOLD_FINDING_RE = /^\s*\*{2}\[?(P[012])\]?\s*(?:[:—-]\s*|\s+)(.+?)\*{2}(?:\s*[:—-]\s*(.*))?$/i;
 const LIST_ITEM_RE = /^\s*(?:[-*+]|\d+[.)])\s+(.+)$/;
+const SUB_BULLET_LABEL_RE = /^\s*(?:[-*+]\s*)?\*{0,2}(?:触发|根因|错误结果|验证|实证|影响|修复|位置|Trigger|Root\s*cause|Impact|Evidence|Fix|Location)\*{0,2}\s*[:：]/i;
 const LOCATION_RE = /([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|json|ya?ml|md|sh):\d+(?:[-:]\d+)?)/;
 
 export function parseReviewFindingsText(text: string): StructuredReviewFinding[] {
   const out: StructuredReviewFinding[] = [];
   const seen = new Set<string>();
   let headingSeverity: "P0" | "P1" | "P2" | null = null;
-  for (const rawLine of stripFencedCodeBlocks(text).split(/\r?\n/)) {
-    const boldMatch = BOLD_SECTION_RE.exec(rawLine);
-    if (boldMatch) {
-      headingSeverity = boldMatch[1].toUpperCase() as "P0" | "P1" | "P2";
-      continue;
-    }
-    const headingMatch = HEADING_RE.exec(rawLine);
-    if (headingMatch) {
-      const sevMatch = /\b(P[012])\b/i.exec(headingMatch[1]);
-      headingSeverity = sevMatch ? (sevMatch[1].toUpperCase() as "P0" | "P1" | "P2") : null;
-      continue;
-    }
-    let severity: "P0" | "P1" | "P2" | null = null;
-    let body = "";
-    const inlineMatch = FINDING_LINE_RE.exec(rawLine);
-    if (inlineMatch) {
-      severity = inlineMatch[1].toUpperCase() as "P0" | "P1" | "P2";
-      body = inlineMatch[2].replace(/\*\*/g, "").trim();
-    } else if (headingSeverity) {
-      const listMatch = LIST_ITEM_RE.exec(rawLine);
-      if (listMatch) {
-        severity = headingSeverity;
-        body = listMatch[1].replace(/\*\*/g, "").trim();
-      }
-    }
-    if (!severity || !body || /^(?:blocking|advisory|non-blocking|\d+)\b/i.test(body)) continue;
+  let activeFinding: StructuredReviewFinding | null = null;
+  let activeFromHeading = false;
+
+  const pushFinding = (severity: "P0" | "P1" | "P2", rawBody: string, fromHeading = false): StructuredReviewFinding | null => {
+    const body = rawBody.replace(/\*\*/g, "").trim();
+    if (!body || /^(?:blocking|advisory|non-blocking|\d+)\b/i.test(body)) return null;
     const locMatch = LOCATION_RE.exec(body);
     const location = locMatch ? locMatch[1] : "";
     const summary = body.slice(0, 260);
     const key = `${severity}|${location}|${summary.slice(0, 60)}`;
-    if (seen.has(key)) continue;
+    if (seen.has(key)) return null;
+    if (out.length >= 16) return null;
+    const rec: StructuredReviewFinding = { severity, location, summary };
     seen.add(key);
-    out.push({ severity, location, summary });
-    if (out.length >= 16) break;
+    out.push(rec);
+    activeFinding = rec;
+    activeFromHeading = fromHeading;
+    return rec;
+  };
+
+  const absorbContinuation = (rawLine: string) => {
+    if (!activeFinding) return;
+    const cleaned = rawLine.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").replace(/\*\*/g, "").trim();
+    if (!cleaned) return;
+    if (!activeFinding.location) {
+      const locMatch = LOCATION_RE.exec(cleaned);
+      if (locMatch) activeFinding.location = locMatch[1];
+    }
+    if (/^Finding\s+\d+$/i.test(activeFinding.summary) && cleaned.length > 0) {
+      activeFinding.summary = `${activeFinding.summary}: ${cleaned}`.slice(0, 260);
+    }
+  };
+
+  for (const rawLine of stripFencedCodeBlocks(text).split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (!activeFromHeading) activeFinding = null;
+      continue;
+    }
+
+    const boldSecMatch = BOLD_SECTION_RE.exec(rawLine);
+    if (boldSecMatch) {
+      headingSeverity = boldSecMatch[1].toUpperCase() as "P0" | "P1" | "P2";
+      activeFinding = null;
+      activeFromHeading = false;
+      continue;
+    }
+
+    const findingHeadingMatch = FINDING_HEADING_RE.exec(rawLine);
+    if (findingHeadingMatch) {
+      const sev = (findingHeadingMatch[1] || findingHeadingMatch[2] || findingHeadingMatch[3] || findingHeadingMatch[4]).toUpperCase() as "P0" | "P1" | "P2";
+      const rest = (findingHeadingMatch[5] || findingHeadingMatch[6] || "").trim();
+      const title = rest || (rawLine.replace(/^\s*#{1,6}\s+/, "").replace(/\s*[\[(]P[012][\])]/i, "").trim());
+      headingSeverity = sev;
+      pushFinding(sev, title, true);
+      continue;
+    }
+
+    const headingMatch = HEADING_RE.exec(rawLine);
+    if (headingMatch) {
+      const h = headingMatch[1];
+      const sevMatch = /\b(P[012])\b(?:\s*(?:Blockers?|Findings?|Issues?|Advisories?)|$)/i.exec(h);
+      const isStageHeader = /^\s*Stage\s+\d+/i.test(h);
+      headingSeverity = !isStageHeader && sevMatch ? (sevMatch[1].toUpperCase() as "P0" | "P1" | "P2") : null;
+      activeFinding = null;
+      activeFromHeading = false;
+      continue;
+    }
+
+    const namedMatch = NAMED_FINDING_LINE_RE.exec(rawLine);
+    if (namedMatch) {
+      const sev = (namedMatch[1] || namedMatch[2] || namedMatch[3]).toUpperCase() as "P0" | "P1" | "P2";
+      const body = (namedMatch[4] || "").trim() || rawLine.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").trim();
+      pushFinding(sev, body, false);
+      continue;
+    }
+
+    const boldFindingMatch = BOLD_FINDING_RE.exec(rawLine);
+    if (boldFindingMatch && !/\b(?:Blockers?|Findings?|Issues?|Advisories?)\b/i.test(boldFindingMatch[2])) {
+      const sev = boldFindingMatch[1].toUpperCase() as "P0" | "P1" | "P2";
+      const rest = [boldFindingMatch[2], boldFindingMatch[3]].filter(Boolean).join(" — ").trim();
+      pushFinding(sev, rest, false);
+      continue;
+    }
+
+    const isSubBullet = SUB_BULLET_LABEL_RE.test(rawLine);
+    const isIndentedList = /^\s{2,}(?:[-*+]|\d+[.)])\s+/.test(rawLine);
+    if (activeFinding && (isSubBullet || isIndentedList)) {
+      absorbContinuation(rawLine);
+      continue;
+    }
+
+    const inlineMatch = FINDING_LINE_RE.exec(rawLine);
+    if (inlineMatch) {
+      const sev = inlineMatch[1].toUpperCase() as "P0" | "P1" | "P2";
+      pushFinding(sev, inlineMatch[2], false);
+      continue;
+    }
+
+    if (activeFinding && activeFromHeading) {
+      absorbContinuation(rawLine);
+      continue;
+    }
+
+    if (headingSeverity) {
+      const listMatch = LIST_ITEM_RE.exec(rawLine);
+      if (listMatch) {
+        if (isSubBullet && activeFinding) {
+          absorbContinuation(rawLine);
+        } else {
+          pushFinding(headingSeverity, listMatch[1], false);
+        }
+      }
+    }
   }
   return out;
 }
@@ -373,7 +459,6 @@ async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: T
     const retainForWarmRecheck =
       status === "completed"
       && verdict === "BLOCKED"
-      && budget?.budgetExhausted !== true
       && budget?.hardCapReached !== true;
     if (!retainForWarmRecheck) await archiveWorkspaceSafe(paseo, review.workspaceId);
     await wakeReviewParent(store, paseo, done);
@@ -485,6 +570,7 @@ export async function auditLeaseTurn(
 
   const escapedFiles: string[] = [];
   for (const rel of [...new Set(currentDirty)]) {
+    if (isEphemeralScratchPath(rel)) continue;
     if (isPathWithinLeaseScopes(rel, lease.scopes)) continue;
     if (siblingScopes.length > 0 && isPathWithinLeaseScopes(rel, siblingScopes)) continue;
     const beforeHash = lease.baselineHashes[rel];
@@ -1205,6 +1291,37 @@ export async function checkStaleWriters(store: ControlStateStore, paseo: PaseoAp
   }
 }
 
+export async function reapExpiredRetainedSnapshots(
+  store: ControlStateStore,
+  paseo: PaseoApi,
+  now = Date.now(),
+): Promise<number> {
+  const ttlMs = retainedSnapshotTtlMs();
+  let reaped = 0;
+  for (const review of store.listReviews(null, true)) {
+    if (review.status !== "completed" || review.verdict !== "BLOCKED") continue;
+    if (!review.reviewWorktree || !fs.existsSync(review.reviewWorktree)) continue;
+    if (now - review.updatedAt <= ttlMs) continue;
+    await archiveWorkspaceSafe(paseo, review.workspaceId);
+    let removed = false;
+    try {
+      await execCommand("git", ["worktree", "remove", review.reviewWorktree], { cwd: review.repoRoot, timeout: 10_000 });
+      removed = true;
+    } catch {}
+    if (removed) {
+      reaped += 1;
+      emitTelemetry({
+        event: "watchdog",
+        action: "retained_snapshot_reaped",
+        branch: review.branch,
+        sha: review.sha.slice(0, 12),
+        cwd: review.repoRoot,
+      });
+    }
+  }
+  return reaped;
+}
+
 export function startWatchdog(store: ControlStateStore, notifications: PluginNotifications, getPaseo: () => PaseoApi | null) {
   let busy = false;
   const timer = setInterval(async () => {
@@ -1215,6 +1332,7 @@ export function startWatchdog(store: ControlStateStore, notifications: PluginNot
       await checkReviewers(store, notifications, paseo);
       await checkStaleWriters(store, paseo);
       await checkOrphanSlices(store, paseo);
+      await reapExpiredRetainedSnapshots(store, paseo);
     } finally {
       busy = false;
     }

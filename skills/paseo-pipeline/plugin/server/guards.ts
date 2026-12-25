@@ -258,7 +258,9 @@ export function checkAdmission(
         if (allLeased) {
           const conflict = activeWriters.find((a) => leaseScopesOverlap(incomingScope, a.writeScope!).length > 0);
           if (!conflict) {
-            emitTelemetry({ event: "tool_guard", action: "allow", reasonCode: "same_worktree_lease_admitted", cwd, scopeCount: incomingScope.length, activeLeases: activeWriters.length });
+            if (!isManagedProvenance(intent)) {
+              emitTelemetry({ event: "tool_guard", action: "allow", reasonCode: "same_worktree_lease_admitted", cwd, scopeCount: incomingScope.length, activeLeases: activeWriters.length });
+            }
           } else {
             const hits = leaseScopesOverlap(incomingScope, conflict.writeScope!).slice(0, 4).join(", ");
             emitTelemetry({ event: "tool_guard", action: "deny", reasonCode: "worktree_concurrency_conflict", cwd });
@@ -497,11 +499,11 @@ export function evaluateAgentOpenBefore(
     if (!toAttach.length) return undefined;
 
     const toolReminder = [
-      "[pipeline-control] ADR-0019/0021 Golden Path 1-hop tools are mounted on this session: `change_start`, `wave_dispatch`, `slice_review`, `wave_status` (plus fallback `slice_dispatch`/`slice_land`).",
-      "Routing (ADR-0021): `<=3` file mechanical fixes use `fast_path_inline`; `>=4` files or cross-module work defaults to `wave_dispatch` (single task or batch `tasks: [...]` with `dependsOn` and automatic backpressure queuing), and parallel read-only recon uses `wave_dispatch` with `role: \"chanpin\"`.",
+      "[pipeline-control] ADR-0019/0021 Golden Path 1-hop tools are mounted on this session: `change_start`, `wave_dispatch`, `wave_extend_lease`, `slice_review`, `wave_status` (plus fallback `slice_dispatch`/`slice_land`).",
+      "Routing (ADR-0021): `<=3` file mechanical fixes use `fast_path_inline`; `>=4` files or cross-module work defaults to `wave_dispatch` (single task or batch `tasks: [...]` with `dependsOn` and automatic backpressure queuing), and parallel read-only recon uses `wave_dispatch` with `role: \"chanpin\"` (also allowed on `main`/`master`). Use `wave_extend_lease` to atomically widen an active child lease.",
       "If tools are deferred behind ToolSearch (e.g. Claude), load and use these tools instead of hand-rolling `git worktree add`, manual reviewer `create_agent`, or polling `get_agent_status`.",
       "After slice_review succeeds, end your turn when no independent work remains. This is automatic handoff, not a user stop. No sleep or polling. On wake, use wave_status with consumeReviewAgentId once; only act on a current result, never on a notification or old SHA.",
-      "Note: `Tier 2-Lite (--none)` only skips heavy OpenSpec — outer `tier2-verify`, live `risk-scan`, and high-risk `anchasi` review remain required before shipping to main via `tier2-ship --auto-verify --closure --cleanup`.",
+      "Note: `Tier 2-Lite (--none)` only skips heavy OpenSpec — outer `tier2-verify`, live `risk-scan`, and high-risk `anchasi` review remain required; run `proof-of-work <base>` before final delivery confirmation and use `tier2-verify --incremental` for R2/R3 fix rechecks (when an ancestor full closure receipt exists) before shipping via `tier2-ship --auto-verify --closure --cleanup`.",
     ].join("\n");
 
     return {

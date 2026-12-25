@@ -57,7 +57,7 @@ function percentileOneDecimal(sorted, p) {
 const CONTEXT_SWEET_SPOT_PCT = 40;
 const finiteNonNeg = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
 
-// Deduplicates cumulative AgentUsage snapshots per (branch, agentId) so cost/tokens are never double-counted.
+// Deduplicates cumulative AgentUsage snapshots per unique agentId so multi-branch sessions are never double-counted.
 export function summarizeUsageRows(rows) {
   const byKey = new Map();
   let durationSum = 0;
@@ -81,10 +81,10 @@ export function summarizeUsageRows(rows) {
     if (cost === null && inTok === null && cachedTok === null && outTok === null && usedTok === null && maxTok === null && ctxPct === null) continue;
     const branch = typeof r.branch === 'string' && r.branch.trim() ? r.branch.trim() : 'unknown';
     const agentId = typeof r.agentId === 'string' && r.agentId.trim() ? r.agentId.trim() : `__anon_${anonIdx++}`;
-    const key = `${branch}::${agentId}`;
+    const key = agentId;
     const ts = parseTs(r.ts) ?? -1;
     const prev = byKey.get(key) || {
-      branch,
+      branches: new Set(),
       latestTs: -1,
       totalCostUsd: null,
       inputTokens: null,
@@ -94,6 +94,7 @@ export function summarizeUsageRows(rows) {
       contextWindowMaxTokens: null,
       peakContextPct: null,
     };
+    prev.branches.add(branch);
     const pickMax = (cur, next) => (next === null ? cur : cur === null ? next : Math.max(cur, next));
     prev.totalCostUsd = pickMax(prev.totalCostUsd, cost);
     prev.inputTokens = pickMax(prev.inputTokens, inTok);
@@ -112,6 +113,8 @@ export function summarizeUsageRows(rows) {
   if (usageSamples === 0) {
     return {
       usageSamples: 0,
+      usageSamplesWithoutCost: 0,
+      tokenCostStatus: 'UNVERIFIED (no AgentUsage samples)',
       totalCostUsd: null,
       avgCostPerBranchUsd: null,
       peakContextPct: null,
@@ -123,19 +126,25 @@ export function summarizeUsageRows(rows) {
   }
   let costSum = 0;
   let hasCost = false;
+  let usageSamplesWithoutCost = 0;
   const branchesWithCost = new Set();
   const ctxValues = [];
   for (const entry of byKey.values()) {
     if (entry.totalCostUsd !== null) {
       costSum += entry.totalCostUsd;
       hasCost = true;
-      branchesWithCost.add(entry.branch);
+      for (const b of entry.branches) branchesWithCost.add(b);
+    } else {
+      usageSamplesWithoutCost += 1;
     }
     if (entry.peakContextPct !== null) ctxValues.push(entry.peakContextPct);
   }
   ctxValues.sort((a, b) => a - b);
   const totalCostUsd = hasCost ? Number(costSum.toFixed(4)) : null;
   const avgCostPerBranchUsd = hasCost && branchesWithCost.size > 0 ? Number((costSum / branchesWithCost.size).toFixed(4)) : null;
+  const tokenCostStatus = !hasCost
+    ? 'UNVERIFIED (no USD reported)'
+    : (usageSamplesWithoutCost > 0 ? 'PARTIAL (some providers omit USD)' : 'OBSERVED');
   const peakContextPct = ctxValues.length ? Number(ctxValues[ctxValues.length - 1].toFixed(1)) : null;
   const p90ContextPct = percentileOneDecimal(ctxValues, 90);
   const contextSweetSpotStatus = p90ContextPct === null
@@ -143,6 +152,8 @@ export function summarizeUsageRows(rows) {
     : (p90ContextPct <= CONTEXT_SWEET_SPOT_PCT ? 'WITHIN_SWEET_SPOT' : 'ABOVE_SWEET_SPOT');
   return {
     usageSamples,
+    usageSamplesWithoutCost,
+    tokenCostStatus,
     totalCostUsd,
     avgCostPerBranchUsd,
     peakContextPct,
@@ -275,8 +286,30 @@ export function buildScorecard({
     ? path.resolve(telemetryFile)
     : (process.env.PIPELINE_TELEMETRY_FILE || path.join(process.env.PASEO_HOME || path.join(os.homedir(), '.paseo'), 'harness-metrics.jsonl'));
 
+  const root = repoTopLevel(targetCwd);
+  const repoFilterRoot = repo ? (root || targetCwd) : null;
+  const repoFilterBase = repoFilterRoot ? path.basename(repoFilterRoot) : null;
+  const matchesRepoFilter = (row) => {
+    if (!repoFilterRoot) return true;
+    const rowRepo = typeof row?.repo === 'string' ? row.repo.trim() : '';
+    const rowCwd = typeof row?.cwd === 'string' ? row.cwd.trim() : '';
+    if (rowRepo) {
+      if (rowRepo === repoFilterBase) return true;
+      if (path.isAbsolute(rowRepo)) {
+        const resRepo = path.resolve(rowRepo);
+        if (resRepo === repoFilterRoot || resRepo.startsWith(`${repoFilterRoot}${path.sep}`)) return true;
+      }
+    }
+    if (rowCwd) {
+      const resCwd = path.resolve(rowCwd);
+      if (resCwd === repoFilterRoot || resCwd.startsWith(`${repoFilterRoot}${path.sep}`)) return true;
+    }
+    return false;
+  };
+
   let totalRows = 0;
   let filteredFixtureRows = 0;
+  let filteredOtherRepoRows = 0;
   let outOfWindowRows = 0;
   let malformedRows = 0;
   const cleanRows = [];
@@ -289,6 +322,7 @@ export function buildScorecard({
       let row;
       try { row = JSON.parse(line); } catch { malformedRows += 1; continue; }
       if (isFixtureTelemetryRow(row)) { filteredFixtureRows += 1; continue; }
+      if (!matchesRepoFilter(row)) { filteredOtherRepoRows += 1; continue; }
       const ts = parseTs(row.ts);
       if (ts !== null && ts < sinceMs) { outOfWindowRows += 1; continue; }
       cleanRows.push(row);
@@ -302,7 +336,9 @@ export function buildScorecard({
   // D2
   const changeStart = { total: 0, lite: 0, spec: 0, fastPathInline: 0, delegatedWave: 0 };
   const changeTurnAudit = { total: 0, delegated: 0, largeTotal: 0, largeDelegated: 0 };
-  const waveDispatch = { total: 0, directLease: 0, queuedDag: 0, parallelReader: 0 };
+  const branchAudit = new Map();
+  let unbranchedIdx = 0;
+  const waveDispatch = { total: 0, directLease: 0, queuedDag: 0, queuedEnqueued: 0, parallelReader: 0 };
   let leaseConflicts = 0;
   let providerCircuitBreaker = 0;
   // D3 verify
@@ -330,15 +366,20 @@ export function buildScorecard({
     } else if (ev === 'change_turn_audit') {
       changeTurnAudit.total += 1;
       const isDel = r.delegated === true;
+      const srcAhead = Number(r.sourceFilesAhead) || 0;
       if (isDel) changeTurnAudit.delegated += 1;
-      if (Number(r.sourceFilesAhead) >= 4) {
+      if (srcAhead >= 4) {
         changeTurnAudit.largeTotal += 1;
         if (isDel) changeTurnAudit.largeDelegated += 1;
       }
+      const bKey = typeof r.branch === 'string' && r.branch.trim() ? r.branch.trim() : `__unbranched_${unbranchedIdx++}`;
+      const bPrev = branchAudit.get(bKey) || { delegated: false, maxSourceFilesAhead: 0 };
+      if (isDel) bPrev.delegated = true;
+      if (srcAhead > bPrev.maxSourceFilesAhead) bPrev.maxSourceFilesAhead = srcAhead;
+      branchAudit.set(bKey, bPrev);
     } else if (ev === 'wave_dispatch') {
-      waveDispatch.total += 1;
       if (r.dispatchMode === 'direct_lease') waveDispatch.directLease += 1;
-      else if (r.dispatchMode === 'queued_dag') waveDispatch.queuedDag += 1;
+      else if (r.dispatchMode === 'queued_dag') waveDispatch.queuedEnqueued += 1;
       else if (r.dispatchMode === 'parallel_reader') waveDispatch.parallelReader += 1;
     } else if (ev === 'tool_guard') {
       if (r.action === 'deny') {
@@ -348,7 +389,6 @@ export function buildScorecard({
       else if (r.action === 'allow') {
         toolGuard.allow += 1;
         if (r.reasonCode === 'same_worktree_lease_admitted') {
-          waveDispatch.total += 1;
           if (r.dispatchMode === 'queued_dag') waveDispatch.queuedDag += 1;
           else waveDispatch.directLease += 1;
         }
@@ -369,9 +409,21 @@ export function buildScorecard({
     } else if (ev === 'step_budget_exceeded') stepBudgetExceeded += 1;
   }
 
+  waveDispatch.total = waveDispatch.directLease + waveDispatch.queuedDag + waveDispatch.parallelReader;
+  let delegatedBranches = 0;
+  let largeUniqueBranches = 0;
+  let largeDelegatedBranches = 0;
+  for (const b of branchAudit.values()) {
+    if (b.delegated) delegatedBranches += 1;
+    if (b.maxSourceFilesAhead >= 4) {
+      largeUniqueBranches += 1;
+      if (b.delegated) largeDelegatedBranches += 1;
+    }
+  }
+  const uniqueBranches = branchAudit.size;
+
   verifyDurations.sort((a, b) => a - b);
   const d5Usage = summarizeUsageRows(cleanRows);
-  const root = repoTopLevel(targetCwd);
   const gitDirs = root ? [commonGitDir(root), gitDirOf(root)] : [];
   const reviewEntries = gitDirs.length ? readReviewLedger(gitDirs) : [];
   const reviewStats = computeD3Reviews(reviewEntries, sinceMs);
@@ -379,11 +431,13 @@ export function buildScorecard({
   return {
     window: { days: parsedSince !== null ? null : safeDays, sinceIso: new Date(sinceMs).toISOString(), sinceMs },
     repoRoot: root || targetCwd,
+    repoFilter: repoFilterRoot,
     telemetry: {
       file: resolvedTelemetry,
       exists: telemetryExists,
       totalRows,
       filteredFixtureRows,
+      filteredOtherRepoRows,
       outOfWindowRows,
       malformedRows,
       cleanRows: cleanRows.length,
@@ -395,6 +449,12 @@ export function buildScorecard({
         ...changeTurnAudit,
         delegationRate: pct(changeTurnAudit.delegated, changeTurnAudit.total),
         largeDelegationRate: pct(changeTurnAudit.largeDelegated, changeTurnAudit.largeTotal),
+        uniqueBranches,
+        delegatedBranches,
+        largeUniqueBranches,
+        largeDelegatedBranches,
+        branchDelegationRate: pct(delegatedBranches, uniqueBranches),
+        largeBranchDelegationRate: pct(largeDelegatedBranches, largeUniqueBranches),
       },
       waveDispatch,
       leaseConflicts,
@@ -414,7 +474,6 @@ export function buildScorecard({
       stepBudgetExceeded,
       toolGuard,
       tokenCostPerChange: d5Usage.avgCostPerBranchUsd,
-      tokenCostStatus: d5Usage.usageSamples > 0 ? 'OBSERVED' : 'UNVERIFIED (no AgentUsage samples)',
       ...d5Usage,
     },
     d6: { humanReviewSec: null, status: 'UNVERIFIED (use proof-of-work; timing planned Wave 1)' },
@@ -438,8 +497,8 @@ export function renderScorecardMarkdown(s) {
     `|---|---|---|---|`,
     `| D1 | spec_amended / unbound_drift / lite_high_risk | ${d1.specAmended} / ${d1.unboundFeatureDrift} / ${d1.liteHighRisk} | Guides & SDD |`,
     `| D2 | change_start (lite/spec, inline/wave) | ${d2.changeStart.total} (${d2.changeStart.lite}/${d2.changeStart.spec}, ${d2.changeStart.fastPathInline}/${d2.changeStart.delegatedWave}) | Entry routing |`,
-    `| D2 | delegation rate (all / >=4 files) | ${fmtPct(d2.changeTurnAudit.delegationRate)} / ${fmtPct(d2.changeTurnAudit.largeDelegationRate)} | n=${d2.changeTurnAudit.total} / ${d2.changeTurnAudit.largeTotal} |`,
-    `| D2 | wave_dispatch (direct/queued/reader) | ${d2.waveDispatch.total} (${d2.waveDispatch.directLease}/${d2.waveDispatch.queuedDag}/${d2.waveDispatch.parallelReader}) | Lease & DAG |`,
+    `| D2 | delegation rate (all / >=4 files) | ${fmtPct(d2.changeTurnAudit.delegationRate)} / ${fmtPct(d2.changeTurnAudit.largeDelegationRate)} | turns=${d2.changeTurnAudit.total}/${d2.changeTurnAudit.largeTotal}; branches=${fmtPct(d2.changeTurnAudit.branchDelegationRate)}/${fmtPct(d2.changeTurnAudit.largeBranchDelegationRate)} (n=${d2.changeTurnAudit.uniqueBranches}/${d2.changeTurnAudit.largeUniqueBranches}) |`,
+    `| D2 | wave_dispatch (direct/queued/reader) | ${d2.waveDispatch.total} (${d2.waveDispatch.directLease}/${d2.waveDispatch.queuedDag}/${d2.waveDispatch.parallelReader}) | enqueued=${d2.waveDispatch.queuedEnqueued || 0} |`,
     `| D2 | lease conflicts / circuit breakers | ${d2.leaseConflicts} / ${d2.providerCircuitBreaker} | Contention & failover |`,
     `| D3 | review rounds / branches (watermarks) | ${r.totalRounds} / ${r.branches} (${r.incrementalWatermarks}) | Review ledger |`,
     `| D3 | R1 PASS / R2-R3 converge / HUMAN_ACCEPT | ${fmtPct(r.r1PassRate)} / ${fmtPct(r.warmConvergenceRate)} / ${fmtPct(r.humanAcceptEscapeRate)} | avg=${fmtVal(r.avgRoundsToClose)} rounds |`,

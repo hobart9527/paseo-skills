@@ -280,8 +280,8 @@ export function recordReview({
   const hardCapReached = nextState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP;
   const budgetExhausted = normVerdict === 'BLOCKED'
     && (hardCapReached || (nextState.count >= REVIEW_BUDGET_BLOCKED_MAX && !nextState.converging));
-  // Retain the detached snapshot & workspace on non-exhausted BLOCKED so R2/R3 warm reuse keeps a valid cwd.
-  const retainForWarmRecheck = pinned && normVerdict === 'BLOCKED' && !budgetExhausted && !hardCapReached;
+  // Retain the detached snapshot & workspace on BLOCKED until hardCapReached so R2/R3 extraRound warm reuse keeps a valid cwd.
+  const retainForWarmRecheck = pinned && normVerdict === 'BLOCKED' && !hardCapReached;
   const snapshotReleased = pinned && !retainForWarmRecheck
     ? releaseReviewSnapshot(snapshot, { excludeAgentId: cleanReviewer || null })
     : false;

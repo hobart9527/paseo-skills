@@ -14,6 +14,7 @@ import {
   evaluateWriteBoundary, emitTelemetry, TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
 } from '../lib/hook-core.mjs';
 import { assessBashWriteEscape, assessSliceMergeBypass, assessDirtyFeatureBranchOff, assessAiHumanAccept, assessSelfSignedReviewPass, isBusyWaitPolling } from '../lib/bash-guard.mjs';
+import { isEphemeralScratch } from '../lib/paths.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const BRANCH_OFF_EXTRAS = ['branch', 'prNumber', 'forge'];
@@ -253,6 +254,27 @@ function findRunningReviewForWorktree(wtRoot, stateFile = null) {
   return null;
 }
 
+function findRunningForeignLeasesForWorktree(wtRoot, stateFile = null) {
+  if (!wtRoot) return null;
+  const pHome = process.env.PASEO_HOME || path.join(os.homedir(), '.paseo');
+  const file = stateFile || process.env.PIPELINE_CONTROL_STATE_FILE || path.join(pHome, 'pipeline-control-state.json');
+  const state = readJsonObject(file);
+  if (!state?.leases || typeof state.leases !== 'object') return null;
+  const want = realOr(wtRoot);
+  const now = Date.now();
+  const running = [];
+  for (const l of Object.values(state.leases)) {
+    if (!l || l.status !== 'running' || !l.worktree) continue;
+    const age = now - (Number(l.updatedAt || l.createdAt) || 0);
+    if (age > 60 * 60_000) continue;
+    if (realOr(l.worktree) === want) running.push(l);
+  }
+  if (!running.length) return null;
+  const selfId = String(process.env.PASEO_AGENT_ID || '').trim();
+  if (selfId && running.some((l) => String(l.agentId || '').trim() === selfId)) return null;
+  return running;
+}
+
 async function main() {
   const payload = await readStdinJson();
   if (!payload) return;
@@ -269,6 +291,14 @@ async function main() {
     if (activeRev) {
       deny(`[tool-guard] Active slice_review (${String(activeRev.agentId || '').slice(0, 8)} @ ${String(activeRev.sha || '').slice(0, 7)}) is running on ${wt.wtRoot}. Wait for the async verdict callback (or cancel_agent first) before editing on this branch.`, 'review_in_progress_write', hookCwd);
       return;
+    }
+    if (!isEphemeralScratch(wt.rel)) {
+      const foreignLeases = findRunningForeignLeasesForWorktree(wt.wtRoot);
+      if (foreignLeases) {
+        const desc = foreignLeases.map((l) => `${String(l.slug || 'lease')}(${String(l.agentId || '').slice(0, 8)})`).join(', ');
+        deny(`[tool-guard] Active child file-lease(s) [${desc}] are running in ${wt.wtRoot}. Wait for wave completion or dispatch a disjoint \`wave_dispatch\` worker instead of editing the same worktree concurrently.`, 'active_child_lease_parent_write', hookCwd);
+        return;
+      }
     }
     if (wt.isLinked && payload.session_id) recordSessionActiveWorktree(payload.session_id, wt.wtRoot);
     return;

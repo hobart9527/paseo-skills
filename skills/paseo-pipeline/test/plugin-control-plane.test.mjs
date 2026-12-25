@@ -1208,7 +1208,7 @@ test('SCEN-HH-04/05/07: index.server resolves providerPair, forces shangshu read
   const { tools } = await open({ id: 'orch-1', cwd: worktrees.feature });
   assert.deepEqual(
     tools.map((tool) => tool.name).sort(),
-    ['change_start', 'slice_dispatch', 'slice_land', 'slice_review', 'wave_dispatch', 'wave_status'],
+    ['change_start', 'slice_dispatch', 'slice_land', 'slice_review', 'wave_dispatch', 'wave_extend_lease', 'wave_status'],
   );
 });
 

@@ -202,6 +202,7 @@ async function dispatch() {
         checkImmutableOverlap: true,
         requireExplicitFileScopes: strictTdd,
         base: defBranch,
+        emitSizeTelemetry: true,
       });
       if (!structure.ok) {
         const errOut = {
@@ -290,7 +291,7 @@ async function dispatch() {
     }
     const startedAt = Date.now();
     const baseRef = parsed.options.base || g.defaultBranchOf(rootDir) || 'main';
-    const result = os.checkContractStructure({ dir: found.dir, repoRoot: rootDir, requireFilledFacts: true, checkImmutableOverlap: true, base: baseRef });
+    const result = os.checkContractStructure({ dir: found.dir, repoRoot: rootDir, requireFilledFacts: true, checkImmutableOverlap: true, base: baseRef, emitSizeTelemetry: true });
     let closure = null;
     if (parsed.options.closure) {
       closure = os.checkSpecClosure({ cwd: targetCwd, base: baseRef, head: 'HEAD', dir: found.dir });

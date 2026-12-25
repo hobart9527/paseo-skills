@@ -232,6 +232,7 @@ export function amendChange({ cwd = process.cwd(), dir, binding = null, reason =
       requireFilledFacts: false,
       checkImmutableOverlap: true,
       requireExplicitFileScopes: existing.strictTdd === true,
+      emitSizeTelemetry: true,
     });
     if (!structure.ok) {
       return {
@@ -690,7 +691,7 @@ function validateBaselineFacts(absDir, repoRoot, baseRef = null) {
   return { code: null };
 }
 
-export function checkContractStructure({ dir, repoRoot = null, binding = null, requireFilledFacts = false, checkImmutableOverlap = false, requireExplicitFileScopes = true, base = null } = {}) {
+export function checkContractStructure({ dir, repoRoot = null, binding = null, requireFilledFacts = false, checkImmutableOverlap = false, requireExplicitFileScopes = true, base = null, emitSizeTelemetry = false } = {}) {
   const errors = [];
   const advisories = [];
   const absDir = dir ? path.resolve(dir) : '';
@@ -760,12 +761,16 @@ export function checkContractStructure({ dir, repoRoot = null, binding = null, r
     const hasReason = String(t.scopeReason || '').trim().length >= MIN_SCOPE_REASON_CHARS;
     if (src.length > 5) {
       advisories.push(`ADVISORY_TASK_WIDE${hasReason ? '_OVERRIDE' : ''}: task ${t.id} writes ${src.length} source files (>5)${hasReason ? ' with Scope-reason' : '; verify cohesion or split vertically if subsystems are independent'}`);
-      emitTelemetry({ event: 'contract_scope_override', verdict: 'task_wide', ok: true, cwd: root, change: changeName, task: t.id, count: src.length });
+      if (emitSizeTelemetry === true) {
+        emitTelemetry({ event: 'contract_scope_override', verdict: 'task_wide', ok: true, cwd: root, change: changeName, task: t.id, count: src.length });
+      }
     }
     const monoliths = src.filter((s) => countFileLines(root, s) > MONOLITH_FILE_LINES);
     if (monoliths.length >= 2) {
       advisories.push(`ADVISORY_MONOLITH_BUNDLE${hasReason ? '_OVERRIDE' : ''}: task ${t.id} bundles ${monoliths.length} monolith files (>${MONOLITH_FILE_LINES} LOC): ${monoliths.join(', ')}${hasReason ? ' with Scope-reason' : ''}`);
-      emitTelemetry({ event: 'contract_scope_override', verdict: 'monolith_bundle', ok: true, cwd: root, change: changeName, task: t.id, count: monoliths.length });
+      if (emitSizeTelemetry === true) {
+        emitTelemetry({ event: 'contract_scope_override', verdict: 'monolith_bundle', ok: true, cwd: root, change: changeName, task: t.id, count: monoliths.length });
+      }
     }
   }
   // Tier 3: change-level total size (strong advisory + telemetry)
@@ -780,7 +785,9 @@ export function checkContractStructure({ dir, repoRoot = null, binding = null, r
   }
   if (activeTasks.length > CHANGE_MAX_TASKS || allSrcFiles.size > CHANGE_MAX_SRC_FILES) {
     advisories.push(`ADVISORY_CHANGE_OVERSIZED: change ${changeName} has ${activeTasks.length} tasks (target <=${CHANGE_MAX_TASKS}) and ${allSrcFiles.size} source files (target <=${CHANGE_MAX_SRC_FILES}); consider splitting into smaller changes`);
-    emitTelemetry({ event: 'contract_change_oversized', verdict: 'advisory', ok: true, cwd: root, change: changeName, tasks: activeTasks.length, sourceFiles: allSrcFiles.size });
+    if (emitSizeTelemetry === true) {
+      emitTelemetry({ event: 'contract_change_oversized', verdict: 'advisory', ok: true, cwd: root, change: changeName, tasks: activeTasks.length, sourceFiles: allSrcFiles.size });
+    }
   }
   for (let i = 0; i < tasks.length; i += 1) {
     for (let j = i + 1; j < tasks.length; j += 1) {

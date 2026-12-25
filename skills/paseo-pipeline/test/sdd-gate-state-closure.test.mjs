@@ -338,8 +338,26 @@ test('SCEN-GSC-06: non-closure verify receipts are rejected by slice_review, nat
   assert.match(mgNo.stderr, /tier2-verify PASS receipt/);
 
   fs.writeFileSync(path.join(gd, 'paseo-tier2-verify.json'), JSON.stringify({ tip: cReceipt.tip, allVerifyPassed: true, closureOk: true, closureRequested: true, at: Date.now() }));
+  const mgUnarchived = spawnSync(process.execPath, [MERGE_GATE_HOOK, '--hook=prepare-commit-msg', cmFile, 'merge'], { cwd: repo, encoding: 'utf8', env: gateEnv });
+  assert.equal(mgUnarchived.status, 1, `unarchived OpenSpec change must be blocked on raw merge: ${mgUnarchived.stderr}`);
+  assert.match(mgUnarchived.stderr, /still unarchived/);
+
+  // Archiving the bound OpenSpec change allows the native merge gate to pass when closureRequested:true
+  const origArchSrc = path.join(wt, 'openspec', 'changes', slug);
+  const archDst = path.join(wt, 'openspec', 'changes', 'archive', `2026-12-25-${slug}`);
+  fs.mkdirSync(path.dirname(archDst), { recursive: true });
+  fs.renameSync(origArchSrc, archDst);
+  git(wt, 'add', '-A');
+  git(wt, 'commit', '-m', `chore(openspec): archive ${slug}`);
+  const archSha = git(wt, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, '.git', 'MERGE_HEAD'), `${archSha}\n`);
+  fs.writeFileSync(path.join(gd, 'paseo-tier2-verify.json'), JSON.stringify({ tip: archSha, allVerifyPassed: true, closureOk: true, closureRequested: true, at: Date.now() }));
   const mgYes = spawnSync(process.execPath, [MERGE_GATE_HOOK, '--hook=prepare-commit-msg', cmFile, 'merge'], { cwd: repo, encoding: 'utf8', env: gateEnv });
-  assert.equal(mgYes.status, 0, `closureRequested:true receipt must pass native merge gate: ${mgYes.stderr}`);
+  assert.equal(mgYes.status, 0, `archived closureRequested:true receipt must pass native merge gate: ${mgYes.stderr}`);
+
+  // Restore unarchived branch state for step 5 tier2-merge test
+  git(wt, 'reset', '--hard', cReceipt.tip);
+  fs.writeFileSync(path.join(repo, '.git', 'MERGE_HEAD'), `${cReceipt.tip}\n`);
 
   // 5. tier2-merge shaOk refuses non-closure receipt for bound OpenSpec change
   fs.writeFileSync(path.join(gd, 'paseo-tier2-verify.json'), JSON.stringify({ tip: cReceipt.tip, allVerifyPassed: true, closureOk: true, closureRequested: false, at: Date.now() }));

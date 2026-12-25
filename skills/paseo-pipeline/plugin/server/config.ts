@@ -52,6 +52,9 @@ const leasePatternMatches = (pat: string, target: string) =>
 
 export const paseoHome = (): string => process.env.PASEO_HOME || path.join(os.homedir(), ".paseo");
 export const maxConcurrentWriters = (): number => numEnv("PIPELINE_MAX_CONCURRENT_WRITERS", Number(sharedPolicy.maxConcurrentWritersDefault) || 3);
+export const retainedSnapshotTtlMs = (): number => numEnv("PIPELINE_RETAINED_SNAPSHOT_TTL_MS", 60 * 60_000, 1);
+export const isEphemeralScratchPath = (rel: string): boolean =>
+  EPHEMERAL_SCRATCH_RE.test(String(rel || "").trim().replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, ""));
 export const reviewStallMs = (): number => numEnv("PIPELINE_REVIEW_STALL_MS", 4 * 60_000, 10_000);
 export const writerStallMs = (): number => numEnv("PIPELINE_WRITER_STALL_MS", 10 * 60_000, 10_000);
 export const isAutoContinueEnabled = (): boolean => !["0", "off", "false"].includes(String(process.env.PIPELINE_AUTO_CONTINUE ?? "").trim().toLowerCase());

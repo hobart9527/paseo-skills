@@ -64,6 +64,7 @@ test('SCEN-HSP-01 scorecard aggregates real telemetry/reviews and filters dirty 
     { ts: now - 3000_000, event: 'change_turn_audit', sourceFilesAhead: 6, delegated: true, repo: 'real-app' },
     { ts: now - 2900_000, event: 'wave_dispatch', dispatchMode: 'parallel_reader', repo: 'real-app' },
     { ts: now - 2800_000, event: 'wave_dispatch', dispatchMode: 'queued_dag', repo: 'real-app' },
+    { ts: now - 2750_000, event: 'tool_guard', action: 'allow', reasonCode: 'same_worktree_lease_admitted', dispatchMode: 'queued_dag', repo: 'real-app' },
     { ts: now - 2700_000, event: 'tool_guard', action: 'allow', reasonCode: 'same_worktree_lease_admitted', dispatchMode: 'direct_lease', repo: 'real-app' },
     { ts: now - 2600_000, event: 'tool_guard', action: 'deny', reasonCode: 'worktree_concurrency_conflict', repo: 'real-app' },
     { ts: now - 2500_000, event: 'tool_guard', action: 'rewrite', reasonCode: 'sanitize_paseo', repo: 'real-app' },
@@ -96,18 +97,31 @@ test('SCEN-HSP-01 scorecard aggregates real telemetry/reviews and filters dirty 
 
   try {
     const before = fs.readFileSync(telFile, 'utf8');
-    // Run from tmp dir to verify bare repo names are not resolved against /tmp and dropped.
+    // Global mode (no --repo) run from tmp dir verifies bare repo names are not resolved against /tmp and dropped.
+    const globalRes = runCli(['scorecard', '--telemetry', telFile, '--days', '7', '--json'], { cwd: tmp });
+    assert.equal(globalRes.status, 0, globalRes.stderr);
+    const globalData = JSON.parse(globalRes.stdout);
+    assert.equal(globalData.repoFilter, null);
+    assert.equal(globalData.telemetry.filteredFixtureRows, 4);
+    assert.equal(globalData.telemetry.filteredOtherRepoRows, 0);
+    assert.equal(globalData.telemetry.outOfWindowRows, 1);
+    assert.equal(globalData.telemetry.cleanRows, 21);
+    assert.deepEqual(globalData.d2.changeStart, { total: 4, lite: 2, spec: 2, fastPathInline: 2, delegatedWave: 2 });
+
+    // Explicit --repo isolates telemetry to the target repository while keeping its review ledger stats.
     const res = runCli(['scorecard', '--telemetry', telFile, '--repo', repo, '--days', '7', '--json'], { cwd: tmp });
     assert.equal(res.status, 0, res.stderr);
     const data = JSON.parse(res.stdout);
+    assert.equal(data.repoFilter, fs.realpathSync(repo));
     assert.equal(data.telemetry.filteredFixtureRows, 4);
+    assert.equal(data.telemetry.filteredOtherRepoRows, 2);
     assert.equal(data.telemetry.outOfWindowRows, 1);
-    assert.equal(data.telemetry.cleanRows, 20);
+    assert.equal(data.telemetry.cleanRows, 19);
     assert.deepEqual(data.d1, { specAmended: 1, unboundFeatureDrift: 1, liteHighRisk: 1 });
-    assert.deepEqual(data.d2.changeStart, { total: 4, lite: 2, spec: 2, fastPathInline: 2, delegatedWave: 2 });
+    assert.deepEqual(data.d2.changeStart, { total: 2, lite: 1, spec: 1, fastPathInline: 1, delegatedWave: 1 });
     assert.equal(data.d2.changeTurnAudit.delegationRate, 50);
     assert.equal(data.d2.changeTurnAudit.largeDelegationRate, 100);
-    assert.deepEqual(data.d2.waveDispatch, { total: 3, directLease: 1, queuedDag: 1, parallelReader: 1 });
+    assert.deepEqual(data.d2.waveDispatch, { total: 3, directLease: 1, queuedDag: 1, queuedEnqueued: 1, parallelReader: 1 });
     assert.equal(data.d2.leaseConflicts, 1);
     assert.equal(data.d2.providerCircuitBreaker, 1);
     assert.equal(data.d3.reviews.totalRounds, 5);
