@@ -66,3 +66,10 @@ Lite (`mode: "none"`) worktrees whose actual diff exceeds the Lite behavioral en
 - **WHEN** a linked worktree bound `mode: "none"` has >5 behavioral source files in its diff or touches `>=2` behavioral scopes
 - **THEN** `scanRepo` includes `lite-oversize` in `reviewTriggers` and returns `reviewRequired: true`, so `tier2-verify`, `tier2-merge`, and native pre-push gate require independent review rather than warn-only scale-only passage
 - **AND** `mode: "none"` diffs within `<=5` single-scope non-hard-risk files remain `reviewRequired: false` (unless a hard-risk class or oracle trigger fires)
+
+### Requirement: Unified Change-State File with Transparent Legacy Fallback
+All CLI, hook, and plugin state readers and writers SHALL converge on `<gitDir>/paseo-change-state.json` (`{ version: 1, binding?, verify?, verifyIncremental?, risk? }`) with atomic temp-file writes, cleanup of superseded legacy files on write, and transparent fallback to legacy individual JSON files (`paseo-change-binding.json`, `paseo-tier2-verify.json`, `paseo-tier2-verify-incremental.json`, `paseo-risk-state.json`) when a key is absent from the unified file.
+
+#### Scenario: SCEN-W2A2-02 Unified change-state round-trip with legacy fallback
+- **WHEN** CLI/hooks/plugin read and write `binding`, `verify`, `verifyIncremental`, and `risk` via unified helpers
+- **THEN** all four fields round-trip inside `<gitDir>/paseo-change-state.json`, superseded legacy files are cleaned on write, and legacy individual JSON files remain transparently readable when `paseo-change-state.json` is absent.

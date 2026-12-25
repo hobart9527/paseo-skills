@@ -72,13 +72,6 @@ High-friction redundant guards and dead code SHALL be removed and documentation/
 - **WHEN** `dispatch-slice` inherits a `none` contract binding and compiles a slice brief
 - **THEN** the `none` reason is preserved accurately into child binding, the slice brief includes the pre-commit SCEN/4-baseline self-check and aligned 120-step hard cap, and `SKILL.md`, `plugin/OVERVIEW.md`, `README.md`, `docs/ARCHITECTURE.md`, and `ADR-0017` reflect the hardened golden path
 
-### Requirement: Narrow Slice Verification for Feature Landings
-`landSlice` SHALL default to `--incremental` verification when landing a `slice/*` branch onto a non-default feature branch so unimplemented sibling `immutableTests` or `AUTO_FULL_VERIFY` do not block slice landing; full suite + all `immutableTests` GREEN verification SHALL run at feature closure (`--closure` or default branch).
-
-#### Scenario: SCEN-P0-09 Narrow slice landing prevents multi-slice Red oracle deadlock
-- **WHEN** a bound `Tier 2-Spec` feature branch has landed `ceshi` Red tests for multiple tasks and `landSlice` lands an implemented `slice/*` branch with its own passing narrow verify command onto that feature branch
-- **THEN** `landSlice` passes `--incremental` to `runTier2Ship`/`runTier2Verify`, does NOT run unimplemented sibling `immutableTests` or `AUTO_FULL_VERIFY`, and lands cleanly onto the feature branch while `tier2-verify <default> --closure` still enforces full GREEN on all `immutableTests`
-
 ### Requirement: Provable Subpackage Verify Commands and Base-Worktree Context Compilation
 `lib/verify-runner.mjs` SHALL accept `--prefix`, `--filter`, `--cwd`, `-C`, and `--workspace` value-taking flags in `proveVerifyCommand` and execute generated monorepo subpackage Vitest/Jest narrow commands from the subpackage cwd. `dispatchSlice` SHALL compile context, RW-Scope dependencies, and incremental verify commands from `baseWt` when present rather than `originRoot`.
 
@@ -115,3 +108,17 @@ The control plane SHALL retire unconditional writer-versus-writer denial only wh
 #### Scenario: SCEN-HH-14 Review isolation remains symmetric
 - **WHEN** an ordinary or managed writer encounters an active reviewer in the same worktree, or an independent reviewer encounters an active writer, or a writer targets a detached review snapshot
 - **THEN** the plugin SHALL preserve hard exclusion at create, reopen and warm turn, without a soft-warning fallback. Reviewer-only snapshots, review budget, reader and orchestrator behavior MUST remain unchanged.
+
+### Requirement: Write-Mode Profile Role Classification Hygiene
+The Paseo daemon plugin SHALL NOT classify a write-mode session (`full-access`, `auto`, `bypassPermissions`, `accept-edits`) as `role: "chanpin", access: "reader"` merely because its provider/model matches `agent_profile_chanpin` when it lacks an explicit `pipeline.role=chanpin` label, `[Recon]` / `[Pipeline] chanpin` title, or strict read-only mode (`plan`/`read-only`).
+
+#### Scenario: SCEN-W2A2-04 Write-mode Gemini Helium session not misclassified as chanpin reader
+- **WHEN** `classifyCreateIntent` evaluates an `antigravity/gemini-helium` session in `full-access` mode without `pipeline.role=chanpin` or `[Recon]` title
+- **THEN** its classified `access` is `"writer"` and `role` is NOT `"chanpin"`.
+
+### Requirement: Zero-Conflict Repo Map in Common Git Dir
+Auto-generated repo maps SHALL be written to `<commonGitDir>/paseo-repo-map.md` (never tracked `openspec/repo-map.md` unless `--tracked` is explicitly passed to `repo-map --write`), and `loadRepoMap` SHALL read `<commonGitDir>/paseo-repo-map.md` first with fallback to committed `openspec/repo-map.md` or `docs/repo-map.md`.
+
+#### Scenario: SCEN-W2A2-05 Zero-conflict repo map stored inside git common dir
+- **WHEN** `prepare-author` runs on a repository worktree
+- **THEN** the generated repo map is written to `<commonGitDir>/paseo-repo-map.md` with zero tracked `openspec/repo-map.md` diff, and `loadRepoMap` reads it while still falling back to committed `openspec/repo-map.md` when absent.

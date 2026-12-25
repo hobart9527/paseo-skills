@@ -48,3 +48,10 @@ The repository SHALL document the 4-layer industry benchmark matrix, 8-dimension
 - **WHEN** `docs/architecture/harness-principles-and-north-star.md`, `docs/ARCHITECTURE.md`, `docs/adr/README.md`, and `skills/paseo-pipeline/SKILL.md` are inspected
 - **THEN** the principles doc contains the 4-layer benchmark matrix, D1–D8 definitions with sources/targets/redlines, 8 core architectural principles, and Wave 1/2/3 roadmap + non-goals; `docs/ARCHITECTURE.md` links ADR-0021 and the principles doc with updated date; `docs/adr/README.md` references the principles doc; and `SKILL.md` Tools table lists both `scorecard` and `proof-of-work`
 - **AND** no references to retired Tier 0–3 execution tracks are promoted as active rules.
+
+### Requirement: Script-First Entropy GC CLI
+The repository SHALL expose dry-run-by-default `pipeline-run.mjs entropy-gc [--repo <path>] [--apply] [--ttl-min <n>] [--json]` in `lib/entropy-gc.mjs` (`<= 160` LOC) that reports and (only with `--apply`) removes clean merged linked worktrees and expired detached `/tmp/paseo-review-*` snapshots without deleting branches, dirty/unmerged worktrees, or `openspec/changes/`.
+
+#### Scenario: SCEN-W2A2-07 Entropy GC dry-run advisory and safe apply
+- **WHEN** `pipeline-run.mjs entropy-gc` runs against a repo containing a clean merged linked worktree, a dirty or unmerged linked worktree, an expired detached review snapshot, and an unarchived `openspec/changes/*` directory
+- **THEN** dry-run reports all candidates without mutating, and `--apply` removes only the clean merged linked worktree and expired review snapshot while sparing the dirty/unmerged worktree, branches, and `openspec/changes/*`.

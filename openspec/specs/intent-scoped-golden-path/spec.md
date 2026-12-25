@@ -72,3 +72,10 @@ The orchestrator SHALL release its turn after successful asynchronous review dis
 #### Scenario: SCEN-RTY-03 Guard result consumption
 - **WHEN** the dispatching parent redeems the reviewer attempt for its current branch and SHA
 - **THEN** it receives the complete captured report including late findings and structured verdict, counts, phase and budget information; an unrelated caller, duplicate, replaced attempt or outdated checkout receives no actionable result.
+
+### Requirement: Long-Lived Session Hygiene Warning on Multi-Change Sessions
+`change_start` SHALL track `changesStartedBranches` on orchestrator agent records and emit `sessionHygieneWarning` with `sessionChangesCount` when the same orchestrator session starts a 2nd+ distinct feature branch.
+
+#### Scenario: SCEN-W2A2-06 Session hygiene warning on 2nd feature branch
+- **WHEN** the same orchestrator agent invokes `change_start` for a 2nd distinct `feat/*` branch
+- **THEN** the response text and `structuredContent` include `sessionHygieneWarning` and `sessionChangesCount: 2`.
