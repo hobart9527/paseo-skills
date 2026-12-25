@@ -5,7 +5,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
 import {
   emitTelemetry, filterDirtyPorcelainText, isProviderCoolingDown, profilePair,
-  readBoundChange, resolveHealthyFallback, resolveProfileForRole, writeAgentGuardFile,
+  readBoundChange, realOr, resolveHealthyFallback, resolveProfileForRole, writeAgentGuardFile,
   type ProfileEntry, type WorktreeInspection,
 } from "./config";
 import type { ControlStateStore, QueuedWaveTask, TrackedReviewRecord } from "./state";
@@ -132,6 +132,50 @@ export async function archiveWorkspaceSafe(paseo: PaseoApi | null | undefined, w
   return false;
 }
 
+export function pickReadyQueuedTasksForRepo(store: ControlStateStore, repoRoot: string, availableSlots: number): QueuedWaveTask[] {
+  if (availableSlots <= 0) return [];
+  const normRepo = realOr(repoRoot);
+  const allRepoTasks = store.listQueuedTasks(null, true).filter((t) => realOr(t.repoRoot) === normRepo);
+  const allRepoLeases = store.listLeases(null, true).filter((l) => realOr(l.repoRoot) === normRepo);
+  const doneByWt = new Map<string, Set<string>>();
+  const reservedByWt = new Map<string, string[][]>();
+  const ensureSet = (wt: string) => {
+    const k = realOr(wt);
+    let s = doneByWt.get(k);
+    if (!s) { s = new Set(); doneByWt.set(k, s); }
+    return s;
+  };
+  const ensureScopes = (wt: string) => {
+    const k = realOr(wt);
+    let arr = reservedByWt.get(k);
+    if (!arr) { arr = []; reservedByWt.set(k, arr); }
+    return arr;
+  };
+  for (const t of allRepoTasks) {
+    if (t.status === "completed") ensureSet(t.worktree).add(t.slug);
+    else if (t.status === "dispatched") ensureScopes(t.worktree).push(t.scopes);
+  }
+  for (const l of allRepoLeases) {
+    if (l.status === "completed") ensureSet(l.worktree).add(l.slug);
+    else if (l.status === "running") ensureScopes(l.worktree).push(l.scopes);
+  }
+  const picked: QueuedWaveTask[] = [];
+  for (const task of allRepoTasks.filter((t) => t.status === "queued").sort((a, b) => a.enqueuedAt - b.enqueuedAt)) {
+    if (picked.length >= availableSlots) break;
+    const wtKey = realOr(task.worktree);
+    const doneIds = ensureSet(wtKey);
+    if ((task.dependsOn || []).some((d) => !doneIds.has(d))) continue;
+    const reserved = ensureScopes(wtKey);
+    if (task.scopes.some((s) => reserved.some((rs) => rs.some((x) => x === s || x.startsWith(`${s}/`) || s.startsWith(`${x}/`))))) continue;
+    // Synchronously reserve before any async create call to prevent duplicate dispatch under concurrent completions.
+    const claimed = store.updateQueuedTask(task.key, { status: "dispatched", dispatchedAt: Date.now() });
+    if (!claimed) continue;
+    picked.push(claimed);
+    reserved.push(claimed.scopes);
+  }
+  return picked;
+}
+
 export function pickReadyQueuedTasks(store: ControlStateStore, wtRoot: string, availableSlots: number, activeScopes: readonly string[][]): QueuedWaveTask[] {
   if (availableSlots <= 0) return [];
   const all = store.listQueuedTasks(wtRoot, true);
@@ -145,7 +189,6 @@ export function pickReadyQueuedTasks(store: ControlStateStore, wtRoot: string, a
     if (picked.length >= availableSlots) break;
     if ((task.dependsOn || []).some((d) => !doneIds.has(d))) continue;
     if (task.scopes.some((s) => reserved.some((rs) => rs.some((x) => x === s || x.startsWith(`${s}/`) || s.startsWith(`${x}/`))))) continue;
-    // Synchronously reserve before any async create call to prevent duplicate dispatch under concurrent completions.
     const claimed = store.updateQueuedTask(task.key, { status: "dispatched", dispatchedAt: Date.now() });
     if (!claimed) continue;
     picked.push(claimed); reserved.push(claimed.scopes);
@@ -178,7 +221,13 @@ export async function dispatchLeasedWorker(opts: {
   const { store, paseo, parentAgentId, wt, bound, item, enqueuedAt, queueKey } = opts;
   const branch = wt.branch || "HEAD";
   const baseline = await captureDirtyBaseline(wt.wtRoot);
-  const selected = await selectProviderPair({ paseo, role: item.role, fallbackPair: "claude/flash" });
+  let selected;
+  try {
+    selected = await selectProviderPair({ paseo, role: item.role, fallbackPair: "claude/flash" });
+  } catch (err) {
+    if (queueKey) store.updateQueuedTask(queueKey, { status: "failed" });
+    return { ok: false, stage: "provider-unavailable", error: `Provider selection failed for \`${item.role}\`: ${err instanceof Error ? err.message : String(err)}` };
+  }
   if (!selected) {
     if (queueKey) store.updateQueuedTask(queueKey, { status: "failed" });
     return { ok: false, stage: "provider-unavailable", error: `No healthy provider available for role \`${item.role}\` (all candidates cooling down, unavailable, or quota-exhausted).` };
@@ -187,7 +236,13 @@ export async function dispatchLeasedWorker(opts: {
   const pair = selected.pair;
   const modeId = selected.modeId ?? prof?.modeId;
   const thinkingOptionId = selected.thinkingOptionId ?? prof?.thinkingOptionId;
-  const ws = await paseo.workspaces.open(wt.wtRoot);
+  let ws;
+  try {
+    ws = await paseo.workspaces.open(wt.wtRoot);
+  } catch (err) {
+    if (queueKey) store.updateQueuedTask(queueKey, { status: "failed" });
+    return { ok: false, stage: "workspace-open", error: `Failed to open workspace for \`${item.slug}\`: ${err instanceof Error ? err.message : String(err)}` };
+  }
   const prompt = [
     `# Same-Worktree File-Lease Task: ${item.slug}`, "", "## Goal", item.goal, "", "## File Lease Rules (ADR-0019/0021)",
     `- Worktree: \`${wt.wtRoot}\` (branch: \`${branch}\`)`, `- Leased Write scope (ONLY edit these files): ${item.scopes.join(", ")}`,

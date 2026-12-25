@@ -27,7 +27,7 @@ import {
   writerStallMs,
 } from "./config";
 import { notifyParentQueued, runPipelineJson, type MergeTrain } from "./merge-train";
-import { archiveWorkspaceSafe, dispatchLeasedWorker, pickReadyQueuedTasks } from "./scheduler";
+import { archiveWorkspaceSafe, dispatchLeasedWorker, pickReadyQueuedTasksForRepo } from "./scheduler";
 import type { ControlStateStore, StructuredReviewFinding, TrackedAgentRecord, TrackedLeaseRecord, TrackedReviewRecord } from "./state";
 
 async function inspectSliceCommits(worktree: string, baseBranch: string): Promise<{ clean: boolean; ahead: number }> {
@@ -290,7 +290,12 @@ async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: T
     cwd: review.repoRoot,
   });
   if (done) {
-    await archiveWorkspaceSafe(paseo, review.workspaceId);
+    const retainForWarmRecheck =
+      status === "completed"
+      && verdict === "BLOCKED"
+      && budget?.budgetExhausted !== true
+      && budget?.hardCapReached !== true;
+    if (!retainForWarmRecheck) await archiveWorkspaceSafe(paseo, review.workspaceId);
     await wakeReviewParent(store, paseo, done);
   }
 }
@@ -444,39 +449,40 @@ export async function auditLeaseTurn(
     );
   }
 
-  // Auto-drain any queued DAG tasks whose dependencies & concurrency slots just cleared.
-  const remainingBeforeDrain = store.listLeases(lease.worktree, false);
-  const inFlightQueued = store.listQueuedTasks(lease.worktree, false).filter((q) => q.status === "dispatched");
-  const activeCount = Math.max(store.countActiveWritersForRepo(lease.repoRoot).length, remainingBeforeDrain.length + inFlightQueued.filter((q) => !remainingBeforeDrain.some((l) => l.slug === q.slug)).length);
-  const availSlots = Math.max(0, maxConcurrentWriters() - activeCount);
-  const readyQueued = pickReadyQueuedTasks(
-    store,
-    lease.worktree,
-    availSlots,
-    [...remainingBeforeDrain.map((l) => l.scopes), ...inFlightQueued.map((q) => q.scopes)],
+  // Auto-drain any queued DAG tasks across ALL worktrees belonging to lease.repoRoot.
+  const normRepo = realOr(lease.repoRoot);
+  const repoRunningLeases = store.listLeases(null, false).filter((l) => realOr(l.repoRoot) === normRepo);
+  const repoDispatchedQueue = store.listQueuedTasks(null, false).filter((q) => realOr(q.repoRoot) === normRepo && q.status === "dispatched");
+  const unmaterializedDispatched = repoDispatchedQueue.filter((q) => !repoRunningLeases.some((l) => realOr(l.worktree) === realOr(q.worktree) && l.slug === q.slug));
+  const activeCount = Math.max(
+    store.countActiveWritersForRepo(lease.repoRoot).length,
+    repoRunningLeases.length + unmaterializedDispatched.length,
   );
-  if (readyQueued.length > 0) {
-    const wtInfo = inspectWorktreeFast(lease.worktree);
-    if (wtInfo) {
-      const bound = readBoundChange(wtInfo.gitDir);
-      for (const nextTask of readyQueued) {
-        await dispatchLeasedWorker({
-          store,
-          paseo: paseo as Parameters<typeof dispatchLeasedWorker>[0]["paseo"],
-          parentAgentId: nextTask.parentAgentId,
-          wt: wtInfo,
-          bound,
-          item: { slug: nextTask.slug, goal: nextTask.goal, scopes: nextTask.scopes, role: nextTask.role, verify: nextTask.verify, change: nextTask.change ?? null, task: nextTask.task ?? null, dependsOn: nextTask.dependsOn },
-          enqueuedAt: nextTask.enqueuedAt,
-          queueKey: nextTask.key,
-        });
-      }
+  const availSlots = Math.max(0, maxConcurrentWriters() - activeCount);
+  const readyQueued = pickReadyQueuedTasksForRepo(store, lease.repoRoot, availSlots);
+  for (const nextTask of readyQueued) {
+    const wtInfo = inspectWorktreeFast(nextTask.worktree);
+    if (!wtInfo) {
+      store.updateQueuedTask(nextTask.key, { status: "failed" });
+      continue;
     }
+    const bound = readBoundChange(wtInfo.gitDir);
+    await dispatchLeasedWorker({
+      store,
+      paseo: paseo as Parameters<typeof dispatchLeasedWorker>[0]["paseo"],
+      parentAgentId: nextTask.parentAgentId,
+      wt: wtInfo,
+      bound,
+      item: { slug: nextTask.slug, goal: nextTask.goal, scopes: nextTask.scopes, role: nextTask.role, verify: nextTask.verify, change: nextTask.change ?? null, task: nextTask.task ?? null, dependsOn: nextTask.dependsOn },
+      enqueuedAt: nextTask.enqueuedAt,
+      queueKey: nextTask.key,
+    });
   }
 
+  // Wave is complete ONLY when running leases, queued tasks, AND in-flight dispatched reservations are all 0.
   const remaining = store.listLeases(lease.worktree, false);
-  const remainingQueued = store.listQueuedTasks(lease.worktree, false).filter((q) => q.status === "queued");
-  if (remaining.length === 0 && remainingQueued.length === 0 && lease.parentAgentId) {
+  const remainingPending = store.listQueuedTasks(lease.worktree, false).filter((q) => q.status === "queued" || q.status === "dispatched");
+  if (remaining.length === 0 && remainingPending.length === 0 && lease.parentAgentId) {
     const waveLeases = store
       .listLeases(lease.worktree, true)
       .filter((l) => l.createdAt >= lease.createdAt - 60 * 60_000 && l.branch === lease.branch);

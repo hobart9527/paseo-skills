@@ -461,4 +461,22 @@ test('SCEN-HH-03: shouldDropProductionTelemetry blocks temp/fixture cwd and runS
   });
   assert.equal(probe.status, 0);
   assert.equal(probe.output.trim(), '0');
+
+  // Real subprocess check: running emitTelemetry via runShell with no PIPELINE_TELEMETRY_FILE writes 0 bytes to PASEO_HOME/harness-metrics.jsonl.
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-tel-iso-'));
+  try {
+    const hookCore = path.resolve(import.meta.dirname, '..', 'lib', 'hook-core.mjs');
+    const emitCmd = `node --input-type=module -e 'import { emitTelemetry } from ${JSON.stringify(hookCore)}; emitTelemetry({ event: "sub_probe", cwd: ${JSON.stringify(tmpHome)} });'`;
+    const subRes = await runShell(emitCmd, {
+      cwd: tmpHome,
+      maxRssMB: 4096,
+      extraEnv: { PASEO_HOME: tmpHome, PIPELINE_TELEMETRY_FILE: '', PIPELINE_TELEMETRY: '', NODE_TEST_CONTEXT: 'child-v8' },
+    });
+    assert.equal(subRes.status, 0);
+    const metricsFile = path.join(tmpHome, 'harness-metrics.jsonl');
+    const bytes = fs.existsSync(metricsFile) ? fs.statSync(metricsFile).size : 0;
+    assert.equal(bytes, 0, 'subprocess launched via runShell must write 0 bytes to harness-metrics.jsonl');
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

@@ -276,16 +276,21 @@ export function recordReview({
     }
   });
   if (!lockRes.acquired) throw new Error('Could not acquire review ledger lock; retry.');
-  const snapshotReleased = pinned && releaseReviewSnapshot(snapshot, { excludeAgentId: cleanReviewer || null });
   const blockedRounds = normVerdict === 'PASS' || normVerdict === 'HUMAN_ACCEPT' ? 0 : nextState.count;
+  const hardCapReached = nextState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP;
   const budgetExhausted = normVerdict === 'BLOCKED'
-    && (nextState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP || (nextState.count >= REVIEW_BUDGET_BLOCKED_MAX && !nextState.converging));
+    && (hardCapReached || (nextState.count >= REVIEW_BUDGET_BLOCKED_MAX && !nextState.converging));
+  // Retain the detached snapshot & workspace on non-exhausted BLOCKED so R2/R3 warm reuse keeps a valid cwd.
+  const retainForWarmRecheck = pinned && normVerdict === 'BLOCKED' && !budgetExhausted && !hardCapReached;
+  const snapshotReleased = pinned && !retainForWarmRecheck
+    ? releaseReviewSnapshot(snapshot, { excludeAgentId: cleanReviewer || null })
+    : false;
   emitTelemetry({ event: 'review_verdict', tier: rawMode === 'tier1' ? '1' : '2', verdict: normVerdict.toLowerCase(), blockedRounds, ...(incremental ? { incremental: true } : {}), ...(normCounts ? { counts: normCounts } : {}), cwd: root });
   return {
-    ok: true, ...(pinned ? { snapshotReleased } : {}), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
+    ok: true, ...(pinned ? { snapshotReleased, ...(retainForWarmRecheck ? { snapshotRetained: true } : {}) } : {}), mode: rawMode, verdict: normVerdict, reviewer: cleanReviewer || 'human', sha: fullSha,
     ...(branch ? { branch } : {}), ...(incremental ? { incremental: true } : {}), ...(normCounts ? { counts: normCounts } : {}), line, targets,
     blockedRounds, converging: nextState.converging, effectiveMaxRounds: nextState.effectiveMax,
-    hardCapReached: nextState.count >= REVIEW_BUDGET_CONVERGED_HARD_CAP, budgetExhausted,
+    hardCapReached, budgetExhausted,
   };
 }
 

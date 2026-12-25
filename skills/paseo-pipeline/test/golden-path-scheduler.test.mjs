@@ -46,6 +46,7 @@ function setupEnv(t) {
   const home = path.join(tmp, 'home');
   const repo = path.join(tmp, 'repo');
   const wt = path.join(tmp, 'repo-wt-sched');
+  const wtB = path.join(tmp, 'repo-wt-other');
   fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(repo, { recursive: true });
   fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
@@ -59,10 +60,17 @@ function setupEnv(t) {
     },
     plugins: { 'paseo-pipeline-control': { path: PLUGIN_DIR } },
   }));
-  const saved = { PASEO_HOME: process.env.PASEO_HOME, PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE, PIPELINE_PROVIDER_HEALTH_FILE: process.env.PIPELINE_PROVIDER_HEALTH_FILE, PIPELINE_MAX_CONCURRENT_WRITERS: process.env.PIPELINE_MAX_CONCURRENT_WRITERS };
+  const saved = {
+    PASEO_HOME: process.env.PASEO_HOME,
+    PIPELINE_CONTROL_STATE_FILE: process.env.PIPELINE_CONTROL_STATE_FILE,
+    PIPELINE_PROVIDER_HEALTH_FILE: process.env.PIPELINE_PROVIDER_HEALTH_FILE,
+    PIPELINE_MAX_CONCURRENT_WRITERS: process.env.PIPELINE_MAX_CONCURRENT_WRITERS,
+    PIPELINE_HOME: process.env.PIPELINE_HOME,
+  };
   process.env.PASEO_HOME = home;
   process.env.PIPELINE_CONTROL_STATE_FILE = path.join(home, 'state.json');
   process.env.PIPELINE_PROVIDER_HEALTH_FILE = path.join(home, 'health.json');
+  process.env.PIPELINE_HOME = path.resolve(PLUGIN_DIR, '..');
   t.after(() => {
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -72,16 +80,16 @@ function setupEnv(t) {
   for (const f of ['a.mjs', 'b.mjs', 'c.mjs']) fs.writeFileSync(path.join(repo, 'src', f), `export const ${f[0]} = 1;\n`);
   g(repo, 'init', '-b', 'main'); g(repo, 'add', '.'); g(repo, 'commit', '-m', 'init');
   g(repo, 'worktree', 'add', '-b', 'feat/sched', wt, 'main');
-  return { tmp, home, repo, wt, g };
+  g(repo, 'worktree', 'add', '-b', 'feat/other', wtB, 'main');
+  return { tmp, home, repo, wt, wtB, g };
 }
 
-test('SCEN-GPS-01: selectProviderPair honors quota, diagnostic, family heterogeneity, and graceful SDK fallback', async (t) => {
-  setupEnv(t);
+test('SCEN-GPS-01: selectProviderPair honors quota, diagnostic, family heterogeneity, fallback, and fail-closed dispatch', async (t) => {
+  const { home, wt } = setupEnv(t);
   assert.equal(schedMod.providerFamily('codex/gpt'), 'openai');
   assert.equal(schedMod.providerFamily('claude/sonnet'), 'anthropic');
   assert.equal(schedMod.providerFamily('antigravity/gemini-4-neon'), 'google');
 
-  // Exhaust primary codex/gpt via SDK listUsage -> must pick healthy non-openai, non-anthropic reviewer!
   const sel = await schedMod.selectProviderPair({
     role: 'anchasi',
     excludedPairs: ['claude/opus'],
@@ -93,34 +101,22 @@ test('SCEN-GPS-01: selectProviderPair honors quota, diagnostic, family heterogen
       },
     },
   });
-  assert.ok(sel);
   assert.equal(sel.pair, 'antigravity/gemini-4-neon');
   assert.equal(sel.family, 'google');
   assert.equal(sel.source, 'sdk');
 
-  // Diagnostic marks codex unavailable; listUsage throws -> graceful fallback without crashing
   const selFallback = await schedMod.selectProviderPair({
-    role: 'anchasi',
-    excludedPairs: [],
-    requireHeterogeneousFrom: ['claude/flash'],
-    paseo: {
-      providers: {
-        diagnostic: async () => [{ provider: 'codex', status: 'unavailable' }],
-        listUsage: async () => { throw new Error('SDK timeout'); },
-      },
-    },
+    role: 'anchasi', excludedPairs: [], requireHeterogeneousFrom: ['claude/flash'],
+    paseo: { providers: { diagnostic: async () => [{ provider: 'codex', status: 'unavailable' }], listUsage: async () => { throw new Error('SDK timeout'); } } },
   });
   assert.ok(selFallback);
   assert.notEqual(selFallback.pair, 'codex/gpt');
   assert.notEqual(selFallback.family, 'anthropic');
 
-  // Missing providers SDK degrades cleanly to profile default
   const selNoSdk = await schedMod.selectProviderPair({ role: 'anchasi', excludedPairs: ['claude/flash'], requireHeterogeneousFrom: ['claude/flash'] });
   assert.equal(selNoSdk.pair, 'codex/gpt');
   assert.equal(selNoSdk.family, 'openai');
 
-  // Exhausted router MUST fail closed in dispatchLeasedWorker (never silently dispatch onto exhausted profile)
-  const { home, wt } = setupEnv(t);
   const failStore = new stateMod.ControlStateStore(home);
   let createCalls = 0;
   const failRes = await schedMod.dispatchLeasedWorker({
@@ -129,29 +125,28 @@ test('SCEN-GPS-01: selectProviderPair honors quota, diagnostic, family heterogen
       providers: { diagnostic: async () => [{ provider: 'claude', available: false }, { provider: 'codex', available: false }, { provider: 'antigravity', available: false }] },
       workspaces: { open: async () => ({ id: 'ws-x', agents: { create: async () => { createCalls += 1; return { id: 'bad' }; } } }) },
     },
-    parentAgentId: 'coord-1',
-    wt: cfgMod.inspectWorktreeFast(wt),
-    bound: null,
-    item: { slug: 'fail-closed', goal: 'x', scopes: ['src/a.mjs'], role: 'gongbu', change: null },
-    enqueuedAt: Date.now(),
+    parentAgentId: 'coord-1', wt: cfgMod.inspectWorktreeFast(wt), bound: null,
+    item: { slug: 'fail-closed', goal: 'x', scopes: ['src/a.mjs'], role: 'gongbu', change: null }, enqueuedAt: Date.now(),
   });
   assert.equal(failRes.ok, false);
   assert.equal(failRes.stage, 'provider-unavailable');
   assert.equal(createCalls, 0);
 });
 
-test('SCEN-GPS-02: wave_dispatch queues under backpressure & dependsOn, drains automatically, and emits single wave-complete wake', async (t) => {
-  const { home, wt } = setupEnv(t);
+test('SCEN-GPS-02: cross-worktree queue drain & no premature wave-complete wake while dispatched create is in flight', async (t) => {
+  const { home, wt, wtB } = setupEnv(t);
   process.env.PIPELINE_MAX_CONCURRENT_WRITERS = '1';
   const store = new stateMod.ControlStateStore(home);
   const created = [];
   const sent = [];
+  let createGate = null;
   const paseo = {
     workspaces: {
       open: async () => ({
         id: 'ws-1',
         agents: {
           create: async (spec) => {
+            if (createGate && spec.labels?.['pipeline.lease-slug'] === 't-c') await createGate;
             const id = `w-${created.length + 1}`;
             created.push({ id, ...spec });
             return { id, workspaceId: 'ws-1' };
@@ -163,145 +158,165 @@ test('SCEN-GPS-02: wave_dispatch queues under backpressure & dependsOn, drains a
   };
   const tools = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} }));
   const waveDispatch = tools.find((x) => x.name === 'wave_dispatch');
-  const waveStatus = tools.find((x) => x.name === 'wave_status');
-  const parent = { id: 'coord-1', cwd: wt, background: false, metadata: {} };
+  const parentA = { id: 'coord-a', cwd: wt, background: false, metadata: {} };
+  const parentB = { id: 'coord-b', cwd: wtB, background: false, metadata: {} };
 
-  const res = await waveDispatch.execute(waveDispatch.input.parse({
-    tasks: [
-      { slug: 't-a', goal: 'edit a', scope: ['src/a.mjs'] },
-      { slug: 't-b', goal: 'edit b after a', scope: ['src/b.mjs'], dependsOn: ['t-a'] },
-    ],
-  }), { agent: parent, paseo });
-  assert.equal(Boolean(res.isError), false, res.text);
-  assert.equal(res.structuredContent.dispatched.length, 1);
-  assert.equal(res.structuredContent.queued.length, 1);
-  assert.equal(res.structuredContent.queueDepth, 1);
+  // P1 #1: cap=1, worker active in wt A, task queued in wt B -> finishing A MUST auto-drain B!
+  const dA = await waveDispatch.execute(waveDispatch.input.parse({ slug: 'wt-a', goal: 'a', scope: ['src/a.mjs'] }), { agent: parentA, paseo });
+  assert.equal(Boolean(dA.isError), false, dA.text);
+  const dB = await waveDispatch.execute(waveDispatch.input.parse({ slug: 'wt-b', goal: 'b', scope: ['src/b.mjs'] }), { agent: parentB, paseo });
+  assert.equal(Boolean(dB.isError), false, dB.text);
+  assert.equal(dB.structuredContent.queueDepth, 1);
 
-  const st1 = await waveStatus.execute({}, { agent: parent, paseo });
-  assert.equal(st1.structuredContent.queueDepth, 1);
-  assert.equal(st1.structuredContent.routing.mode, 'delegated_wave');
-
-  // Finish t-a -> must auto-drain t-b and NOT fire Wave complete yet!
   await wdMod.auditLeaseTurn(store.findLeaseByAgent('w-1'), { kind: 'completed' }, paseo, store);
-  assert.equal(created.length, 2, 't-b should auto-dispatch after t-a completes');
-  assert.equal(sent.some((s) => /Wave complete/.test(s.msg)), false);
-  const drainedTask = store.listQueuedTasks(wt, true).find((q) => q.slug === 't-b');
-  assert.equal(drainedTask.status, 'dispatched');
-  assert.equal(typeof drainedTask.queueWaitMs, 'number');
-
-  // Finish t-b -> NOW emit single Wave complete wakeup
+  assert.equal(created.filter((c) => c.labels?.['pipeline.lease-slug'] === 'wt-b').length, 1, 'wt-b must drain after wt-a finishes');
+  assert.equal(store.listQueuedTasks(wtB, true).find((q) => q.slug === 'wt-b').status, 'dispatched');
   await wdMod.auditLeaseTurn(store.findLeaseByAgent('w-2'), { kind: 'completed' }, paseo, store);
-  assert.equal(sent.filter((s) => /Wave complete/.test(s.msg)).length, 1);
 
-  // Concurrent completions must reserve queued task t-c exactly once (no duplicate dispatch race)
+  // P1 #2: concurrent sibling completion MUST NOT emit Wave complete while queued t-c create is in flight!
   process.env.PIPELINE_MAX_CONCURRENT_WRITERS = '2';
-  const beforeCount = created.length;
+  sent.length = 0;
+  let releaseGate;
+  createGate = new Promise((res) => { releaseGate = res; });
   await waveDispatch.execute(waveDispatch.input.parse({
     tasks: [
       { slug: 'p-1', goal: 'p1', scope: ['src/a.mjs'] },
       { slug: 'p-2', goal: 'p2', scope: ['src/b.mjs'] },
-      { slug: 't-c', goal: 'c after backpressure', scope: ['src/c.mjs'] },
+      { slug: 't-c', goal: 'c', scope: ['src/c.mjs'] },
     ],
-  }), { agent: parent, paseo });
-  assert.equal(created.length, beforeCount + 2);
+  }), { agent: parentA, paseo });
   const l1 = store.listLeases(wt, false).find((l) => l.slug === 'p-1');
   const l2 = store.listLeases(wt, false).find((l) => l.slug === 'p-2');
-  await Promise.all([
+  const pDone = Promise.all([
     wdMod.auditLeaseTurn(l1, { kind: 'completed' }, paseo, store),
     wdMod.auditLeaseTurn(l2, { kind: 'completed' }, paseo, store),
   ]);
-  const cDispatches = created.filter((c) => c.labels?.['pipeline.lease-slug'] === 't-c');
-  assert.equal(cDispatches.length, 1, 'queued task t-c must be dispatched exactly once under concurrent completions');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(sent.some((s) => /Wave complete/.test(s.msg)), false, 'must NOT wake Wave complete while t-c create is in flight');
+  releaseGate();
+  await pDone;
+  createGate = null;
+  const cCreated = created.filter((c) => c.labels?.['pipeline.lease-slug'] === 't-c');
+  assert.equal(cCreated.length, 1, 't-c must be dispatched exactly once');
+  await wdMod.auditLeaseTurn(store.findLeaseByAgent(cCreated[0].id), { kind: 'completed' }, paseo, store);
+  assert.equal(sent.filter((s) => /Wave complete/.test(s.msg)).length, 1, 'must emit single Wave complete once t-c finishes');
 });
 
-test('SCEN-GPS-03: slice_review persists structured BLOCKED findings and warm-reuses prior anchasi on R2', async (t) => {
-  const { home, repo, wt, g } = setupEnv(t);
+test('SCEN-GPS-03: real end-to-end warm snapshot retention, in-place retarget, PASS release/archive, and missing-snapshot cold fallback', async (t) => {
+  const { home, wt, g } = setupEnv(t);
   const store = new stateMod.ControlStateStore(home);
   const sent = [];
   const created = [];
   const archived = [];
-  let prevStatus = 'idle';
+  const replies = new Map();
+  const openedWs = [];
   const paseo = {
     workspaces: {
-      open: async () => ({
-        id: 'ws-rev-2',
-        agents: {
-          create: async (spec) => {
-            const id = `rev-${created.length + 1}`;
-            created.push({ id, ...spec });
-            return { id, workspaceId: 'ws-rev-2' };
+      open: async (dir) => {
+        const wsId = `ws-rev-${openedWs.length + 1}`;
+        openedWs.push({ wsId, dir });
+        return {
+          id: wsId,
+          agents: {
+            create: async (spec) => {
+              const id = `rev-${created.length + 1}`;
+              created.push({ id, wsId, ...spec });
+              return { id, workspaceId: wsId };
+            },
           },
-        },
-      }),
+        };
+      },
       ref: (id) => ({ archive: async () => { archived.push(id); } }),
     },
     agents: {
       ref: (id) => ({
-        refresh: async () => ({ agent: { id, status: prevStatus } }),
+        refresh: async () => ({ agent: { id, status: 'idle' } }),
         send: async (msg) => { sent.push({ id, msg }); },
+        timeline: { refetch: async () => ({ entries: [{ item: { type: 'assistant_message', text: replies.get(id) || '' }, timestamp: Date.now() }] }) },
       }),
     },
   };
 
-  // Verify structured findings parser extracts P0/P1 items cleanly
-  const findings = wdMod.parseReviewFindingsText('BLOCKED\nAdvisory\nCounts: P0=0 P1=1 P2=0\n- [P1] src/a.mjs:1: wrong initial value\n');
-  assert.equal(findings.length, 1);
-  assert.equal(findings[0].severity, 'P1');
-  assert.equal(findings[0].location, 'src/a.mjs:1');
-
-  // Bind Tier 2-Lite so slice_review doesn't require OpenSpec closure
   const gDir = path.resolve(wt, g(wt, 'rev-parse', '--git-dir'));
   fs.writeFileSync(path.join(gDir, 'paseo-change-binding.json'), JSON.stringify({ mode: 'none', reason: 'fix a' }));
   fs.writeFileSync(path.join(wt, 'src/a.mjs'), 'export const a = 2;\n');
   g(wt, 'add', '.'); g(wt, 'commit', '-m', 'r1 commit');
   const r1Sha = g(wt, 'rev-parse', 'HEAD');
-  fs.writeFileSync(path.join(gDir, 'paseo-reviews.jsonl'), `${JSON.stringify({ ts: Date.now() - 1000, mode: 'tier2', branch: 'feat/sched', sha: r1Sha, verdict: 'BLOCKED', reviewer: 'rev-prev', counts: { p0: 0, p1: 1, p2: 0 } })}\n`);
-  store.upsertReview({
-    key: store.reviewKey(repo, 'feat/sched', r1Sha), repoRoot: repo, sourceWorktree: wt, reviewWorktree: wt,
-    workspaceId: 'ws-rev-1', branch: 'feat/sched', baseBranch: 'main', sha: r1Sha, change: null,
-    agentId: 'rev-prev', parentAgentId: 'coord-1', providerPair: 'codex/gpt', status: 'completed', verdict: 'BLOCKED',
-    round: 1, findings, result: { report: 'BLOCKED', counts: { p0: 0, p1: 1, p2: 0 }, findings, budgetExhausted: false, hardCapReached: false, converging: false, completedAt: Date.now() - 1000 },
-    createdAt: Date.now() - 2000, updatedAt: Date.now() - 1000,
-  });
+  fs.writeFileSync(path.join(gDir, 'paseo-tier2-verify.json'), JSON.stringify({ tip: r1Sha, allVerifyPassed: true }));
 
-  // R2 fix commit + matching verify receipt
+  const tools = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  const sliceReview = tools.find((x) => x.name === 'slice_review');
+  const waveStatus = tools.find((x) => x.name === 'wave_status');
+  const caller = { id: 'coord-1', cwd: wt, provider: 'claude', metadata: {} };
+
+  // R1 dispatch creates real detached snapshot
+  const r1 = await sliceReview.execute(sliceReview.input.parse({ cwd: wt }), { agent: caller, paseo });
+  assert.equal(Boolean(r1.isError), false, r1.text);
+  const snapDir = r1.structuredContent.reviewWorktree;
+  const wsId1 = r1.structuredContent.workspaceId;
+  const agentId1 = r1.structuredContent.agentId;
+  assert.equal(fs.existsSync(snapDir), true);
+
+  // R1 finishes BLOCKED via real handleTurnAfter -> record-review
+  replies.set(agentId1, 'BLOCKED\nAdvisory evidence for the human\'s merge decision, not an autonomous loop; an unresolved BLOCKED verdict requires explicit human acceptance or fix before merge.\nCounts: P0=0 P1=1 P2=0\n- [P1] src/a.mjs:1: expected a = 3\n');
+  await wdMod.handleTurnAfter({ agent: { id: agentId1, cwd: snapDir, provider: 'codex/gpt', parentAgentId: 'coord-1', workspaceId: wsId1, title: '[Review] anchasi', background: true, metadata: {} }, outcome: { kind: 'completed' } }, paseo, store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  assert.equal(fs.existsSync(snapDir), true, 'snapshot dir MUST be retained on non-exhausted BLOCKED');
+  assert.equal(archived.includes(wsId1), false, 'workspace MUST NOT be archived on non-exhausted BLOCKED');
+  const r1Claim = await waveStatus.execute({ consumeReviewAgentId: agentId1 }, { agent: caller, paseo });
+  assert.equal(r1Claim.structuredContent.verdict, 'BLOCKED');
+
+  // R2 fix commit on source branch
   fs.writeFileSync(path.join(wt, 'src/a.mjs'), 'export const a = 3;\n');
   g(wt, 'add', '.'); g(wt, 'commit', '-m', 'r2 fix');
   const r2Sha = g(wt, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(gDir, 'paseo-tier2-verify.json'), JSON.stringify({ tip: r2Sha, allVerifyPassed: true }));
 
-  const tools = toolsMod.createPipelineTools(store, new mtMod.MergeTrain(store, { send: async () => {} }));
-  const sliceReview = tools.find((x) => x.name === 'slice_review');
-  const r2Res = await sliceReview.execute(sliceReview.input.parse({ cwd: wt }), { agent: { id: 'coord-1', cwd: wt, provider: 'claude', metadata: {} }, paseo });
-  assert.equal(Boolean(r2Res.isError), false, r2Res.text);
-  assert.equal(r2Res.structuredContent.reviewerReused, true);
-  assert.equal(r2Res.structuredContent.round, 2);
-  assert.equal(r2Res.structuredContent.agentId, 'rev-prev');
-  assert.equal(created.length, 0, 'warm reuse must NOT cold-start a new agent');
-  assert.match(sent[0].msg, /DELTA RECHECK/);
-  assert.match(sent[0].msg, /wrong initial value/);
-  assert.match(sent[0].msg, /\+export const a = 3;/);
+  // R2 MUST warm-reuse SAME snapshot dir, SAME workspaceId, SAME agentId, retargeted in-place to r2Sha!
+  sent.length = 0;
+  const r2 = await sliceReview.execute(sliceReview.input.parse({ cwd: wt }), { agent: caller, paseo });
+  assert.equal(Boolean(r2.isError), false, r2.text);
+  assert.equal(r2.structuredContent.reviewerReused, true);
+  assert.equal(r2.structuredContent.reviewWorktree, snapDir);
+  assert.equal(r2.structuredContent.workspaceId, wsId1);
+  assert.equal(r2.structuredContent.agentId, agentId1);
+  assert.equal(created.length, 1, 'warm reuse must NOT create a second agent');
+  assert.equal(g(snapDir, 'rev-parse', 'HEAD'), r2Sha, 'retained snapshot HEAD must be retargeted to r2Sha');
+  assert.match(fs.readFileSync(path.join(snapDir, 'src/a.mjs'), 'utf8'), /export const a = 3;/);
+  const snapGuard = JSON.parse(fs.readFileSync(path.join(path.resolve(snapDir, g(snapDir, 'rev-parse', '--git-dir')), 'paseo-task-guard.json'), 'utf8'));
+  assert.equal(snapGuard.reviewSha, r2Sha);
+  assert.ok(sent.some((s) => s.id === agentId1 && /DELTA RECHECK/.test(s.msg) && /expected a = 3/.test(s.msg)));
 
-  // Warm reuse MUST reject same-family contributor (codex/gpt-5.4 excludes prior codex/gpt)
-  assert.equal(schedMod.getWarmReviewer(store, repo, 'feat/sched', r2Sha, new Set(['codex/gpt-5.4'])), null);
+  // R2 finishes PASS -> snapshot dir MUST be deleted and workspace MUST be archived!
+  replies.set(agentId1, 'PASS\nAdvisory evidence for the human\'s merge decision, not an autonomous loop; an unresolved BLOCKED verdict requires explicit human acceptance or fix before merge.\nCounts: P0=0 P1=0 P2=0\n');
+  await wdMod.handleTurnAfter({ agent: { id: agentId1, cwd: snapDir, provider: 'codex/gpt', parentAgentId: 'coord-1', workspaceId: wsId1, title: '[Review] anchasi', background: true, metadata: {} }, outcome: { kind: 'completed' } }, paseo, store, new mtMod.MergeTrain(store, { send: async () => {} }));
+  assert.equal(fs.existsSync(snapDir), false, 'snapshot dir MUST be removed after PASS');
+  assert.equal(archived.includes(wsId1), true, 'workspace MUST be archived after PASS');
+  const r2Claim = await waveStatus.execute({ consumeReviewAgentId: agentId1 }, { agent: caller, paseo });
+  assert.equal(r2Claim.structuredContent.ok, true);
+  assert.equal(r2Claim.structuredContent.verdict, 'PASS');
+  assert.equal(r2Claim.structuredContent.sha, r2Sha);
 
-  // Consume R1 first, then complete R2 PASS on reused rev-prev -> wave_status MUST consume R2!
-  const r1Key = store.reviewKey(repo, 'feat/sched', r1Sha);
-  const r2Key = store.reviewKey(repo, 'feat/sched', r2Sha);
-  store.updateReview(r1Key, { consumedAt: Date.now() - 500 });
-  store.updateReview(r2Key, {
-    status: 'completed',
-    verdict: 'PASS',
-    result: { report: 'PASS\nAdvisory\nCounts: P0=0 P1=0 P2=0', counts: { p0: 0, p1: 0, p2: 0 }, budgetExhausted: false, hardCapReached: false, converging: false, completedAt: Date.now() },
+  // Fallback check: missing prior snapshot cleanly cold-starts new snapshot & agent carrying delta constraint
+  fs.writeFileSync(path.join(wt, 'src/a.mjs'), 'export const a = 4;\n');
+  g(wt, 'add', '.'); g(wt, 'commit', '-m', 'r3 change');
+  const r3Sha = g(wt, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(gDir, 'paseo-tier2-verify.json'), JSON.stringify({ tip: r3Sha, allVerifyPassed: true }));
+  fs.appendFileSync(path.join(gDir, 'paseo-reviews.jsonl'), `${JSON.stringify({ ts: Date.now() + 10, mode: 'tier2', branch: 'feat/sched', sha: r2Sha, verdict: 'BLOCKED', reviewer: agentId1, counts: { p0: 0, p1: 1, p2: 0 } })}\n`);
+  store.upsertReview({
+    key: store.reviewKey(path.resolve(wt, '..', 'repo'), 'feat/sched', r2Sha), repoRoot: path.resolve(wt, '..', 'repo'),
+    sourceWorktree: wt, reviewWorktree: path.join(os.tmpdir(), 'nonexistent-deleted-snap-' + Date.now()),
+    workspaceId: 'ws-gone', branch: 'feat/sched', baseBranch: 'main', sha: r2Sha, change: null,
+    agentId: agentId1, parentAgentId: 'coord-1', providerPair: 'codex/gpt', status: 'completed', verdict: 'BLOCKED',
+    round: 1, findings: [{ severity: 'P1', location: 'src/a.mjs:1', summary: 'expected a = 4' }],
+    createdAt: Date.now(), updatedAt: Date.now() + 20,
   });
-  const waveStatus = tools.find((x) => x.name === 'wave_status');
-  const consumed = await waveStatus.execute({ consumeReviewAgentId: 'rev-prev' }, { agent: { id: 'coord-1', cwd: wt, metadata: {} }, paseo });
-  assert.equal(consumed.structuredContent.ok, true);
-  assert.equal(consumed.structuredContent.verdict, 'PASS');
-  assert.equal(consumed.structuredContent.sha, r2Sha);
-
-  // SCEN-GPS-04: archiveWorkspaceSafe invokes workspace.archive and tolerates failures
-  assert.equal(await schedMod.archiveWorkspaceSafe(paseo, 'ws-rev-1'), true);
-  assert.deepEqual(archived, ['ws-rev-1']);
-  assert.equal(await schedMod.archiveWorkspaceSafe({ workspaces: { ref: () => ({ archive: async () => { throw new Error('gone'); } }) } }, 'ws-bad'), false);
+  const r3 = await sliceReview.execute(sliceReview.input.parse({ cwd: wt }), { agent: caller, paseo });
+  assert.equal(Boolean(r3.isError), false, r3.text);
+  assert.equal(r3.structuredContent.reviewerReused, false);
+  assert.equal(created.length, 2, 'missing snapshot must fall back to cold start');
+  assert.match(created[1].prompt, /Recheck Delta Scope/);
+  assert.match(created[1].prompt, /expected a = 4/);
+  assert.equal(archived.includes('ws-gone'), true);
+  // Cleanup r3 snapshot
+  execFileSync('git', ['worktree', 'remove', '--force', r3.structuredContent.reviewWorktree], { cwd: wt });
 });

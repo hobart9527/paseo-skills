@@ -493,10 +493,14 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
 
       for (const item of validated) {
         const activeWriters = store.countActiveWritersForRepo(wt.primaryRoot);
-        const curActiveLeases = store.listLeases(wt.wtRoot, false);
+        const normRepo = realOr(wt.primaryRoot);
+        const repoActiveLeases = store.listLeases(null, false).filter((l) => realOr(l.repoRoot) === normRepo);
+        const repoDispatched = store.listQueuedTasks(null, false).filter((q) => realOr(q.repoRoot) === normRepo && q.status === "dispatched");
+        const unmaterialized = repoDispatched.filter((q) => !repoActiveLeases.some((l) => realOr(l.worktree) === realOr(q.worktree) && l.slug === q.slug));
+        const curActiveLeases = repoActiveLeases.filter((l) => realOr(l.worktree) === realOr(wt.wtRoot));
         const depsReady = item.dependsOn.every((dep) => doneSlugs.has(dep));
         const hasOverlap = curActiveLeases.some((ex) => leaseScopesOverlap(item.scopes, ex.scopes).length > 0);
-        const slotsFree = Math.max(activeWriters.length, curActiveLeases.length) < cap;
+        const slotsFree = Math.max(activeWriters.length, repoActiveLeases.length + unmaterialized.length) < cap;
         if (!depsReady || !slotsFree || hasOverlap) {
           const qKey = store.queueKey(wt.wtRoot, item.slug);
           const qTask: QueuedWaveTask = {
@@ -1087,95 +1091,138 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         }
       }
 
-      let priorFindingsFile: string | null = null;
-      if (prevBlockedSha && priorFindingsText) {
-        try {
-          const osMod = await import("node:os");
-          priorFindingsFile = path.join(osMod.tmpdir(), `paseo-prior-findings-${Date.now()}-${process.pid}.md`);
-          fs.writeFileSync(priorFindingsFile, priorFindingsText, "utf8");
-        } catch {
-          priorFindingsFile = null;
-        }
-      }
-      const briefArgs = [
-        "brief",
-        "tier2-review",
-        "--snapshot",
-        "--sha",
-        tip,
-        "--base",
-        baseRef,
-        "--repo",
-        sourceWt.wtRoot,
-        ...(watermarkSha ? ["--since", watermarkSha] : []),
-        ...(prevBlockedSha ? ["--prev-sha", prevBlockedSha] : []),
-        ...(priorFindingsFile ? ["--findings", priorFindingsFile] : []),
-        ...(isIncremental ? ["--incremental"] : []),
-        ...(effectiveChange ? ["--change", effectiveChange] : []),
-        ...(allowExtra ? ["--extra-round"] : []),
-        "--json",
-      ];
-      let briefRes;
-      try {
-        briefRes = await runPipelineJson(briefArgs, { cwd: sourceWt.wtRoot, timeout: 60_000, signal });
-      } finally {
-        if (priorFindingsFile) try { fs.unlinkSync(priorFindingsFile); } catch {}
-      }
-      const briefData = briefRes.data || {};
-      const reviewWorktree = typeof briefData.reviewWorktree === "string" ? briefData.reviewWorktree : "";
-      const prompt = typeof briefData.prompt === "string" ? briefData.prompt : "";
-      const resolvedTip = typeof briefData.tip === "string" && briefData.tip ? briefData.tip : tip;
-      if (briefRes.status !== 0 || !reviewWorktree || !prompt) {
-        if (reviewWorktree) await releaseSnapshotWorktree(sourceWt.wtRoot, reviewWorktree);
-        return {
-          isError: true,
-          text: briefRes.stderr.trim() || "Failed to prepare tier2-review snapshot brief.",
-          structuredContent: { ok: false, stage: "snapshot-brief", code: briefRes.status },
-        };
-      }
-
-      const reviewKey = store.reviewKey(sourceWt.primaryRoot, branchName, resolvedTip);
+      const reviewKey = store.reviewKey(sourceWt.primaryRoot, branchName, tip);
+      let reviewWorktree = "";
+      let prompt = "";
+      let resolvedTip = tip;
+      let baseShaOut: string | null = baseSha || null;
       let workspaceId: string | null = null;
       let reusedAgentId: string | null = null;
       let reviewerReused = false;
-      // Attempt warm reuse of prior anchasi session on R2/R3 ONLY when healthy, SDK-available, and family-independent.
+
+      // Attempt IN-PLACE warm reuse of prior anchasi & its retained snapshot BEFORE creating a second snapshot.
       const excludedFamilies = new Set(excludedPairs.map(providerFamily).filter((f) => f && f !== "unknown"));
-      const warmCandidate =
-        prevBlockedSha && priorBlockedReview?.agentId && priorBlockedReview.providerPair
-        && !excludedSet.has(priorBlockedReview.providerPair)
-        && !excludedFamilies.has(providerFamily(priorBlockedReview.providerPair))
-        && await isProviderHealthyForReuse(paseo, priorBlockedReview.providerPair)
+      const priorSnapDir = priorBlockedReview?.reviewWorktree || "";
+      const warmEligible =
+        Boolean(prevBlockedSha && priorBlockedReview?.agentId && priorBlockedReview.providerPair && priorSnapDir)
+        && fs.existsSync(priorSnapDir)
+        && !excludedSet.has(priorBlockedReview!.providerPair!)
+        && !excludedFamilies.has(providerFamily(priorBlockedReview!.providerPair!))
+        && await isProviderHealthyForReuse(paseo, priorBlockedReview!.providerPair!)
         && typeof paseo.agents?.ref === "function";
-      if (warmCandidate && prevBlockedSha && priorBlockedReview?.agentId && priorBlockedReview.providerPair) {
+
+      if (warmEligible && prevBlockedSha && priorBlockedReview?.agentId && priorBlockedReview.providerPair) {
         try {
+          const snapStatus = (await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], { cwd: priorSnapDir, timeout: 5_000 })).stdout;
+          if (filterDirtyPorcelainText(snapStatus).realDirtyLines.length > 0) throw new Error("prior snapshot dirty");
           const prevRef = paseo.agents.ref(priorBlockedReview.agentId);
           const refreshed = await prevRef.refresh();
           const st = refreshed?.agent?.status;
-          if (st && st !== "closed" && st !== "error" && typeof prevRef.send === "function") {
-            let fixDiff = "";
-            try {
-              fixDiff = (await execCommand("git", ["diff", "--unified=3", `${prevBlockedSha}..${resolvedTip}`], { cwd: sourceWt.wtRoot, timeout: 10_000 })).stdout.slice(0, 12_000);
-            } catch {}
-            const deltaPrompt = [
-              `Read-only detached snapshot (ROUND ${reviewRound} DELTA RECHECK): ${reviewWorktree}`,
-              `HEAD: ${resolvedTip} (previous BLOCKED SHA: ${prevBlockedSha.slice(0, 7)})`,
-              `MANDATORY: Check ONLY the prior P0/P1 findings below and regressions inside \`${prevBlockedSha.slice(0, 7)}..${resolvedTip.slice(0, 7)}\`. Do NOT re-audit unrelated unchanged code. Do not switch refs or edit files.`,
-              ...(priorFindingsText ? ["", "### Prior P0/P1 Findings", priorFindingsText] : []),
-              ...(fixDiff ? ["", "### Fix Diff (prevSha..HEAD)", "```diff", fixDiff, "```"] : []),
-              "",
-              "First line: `PASS` | `BLOCKED` | `INCOMPLETE`",
-              "Second line: `Advisory evidence for the human's merge decision, not an autonomous loop; an unresolved BLOCKED verdict requires explicit human acceptance or fix before merge.`",
-              "Third line: `Counts: P0=<n> P1=<n> P2=<n>`",
-            ].join("\n");
-            await prevRef.send(deltaPrompt, { activeTurnBehavior: "queue" });
-            reusedAgentId = priorBlockedReview.agentId;
-            pair = priorBlockedReview.providerPair;
-            workspaceId = priorBlockedReview.workspaceId;
-            reviewerReused = true;
+          const archived = Boolean((refreshed?.agent as { archivedAt?: unknown } | undefined)?.archivedAt);
+          if (!st || st === "closed" || st === "error" || archived || typeof prevRef.send !== "function") {
+            throw new Error(`prior reviewer unavailable (${st || "missing"})`);
           }
+          await execCommand("git", ["checkout", "--detach", tip], { cwd: priorSnapDir, timeout: 10_000 });
+          const checkedHead = (await execCommand("git", ["rev-parse", "--verify", "HEAD^{commit}"], { cwd: priorSnapDir, timeout: 5_000 })).stdout.trim();
+          if (checkedHead !== tip) throw new Error("detached checkout HEAD mismatch");
+          const snapWtInfo = inspectWorktreeFast(priorSnapDir);
+          if (snapWtInfo?.gitDir) {
+            const guardPath = path.join(snapWtInfo.gitDir, "paseo-task-guard.json");
+            const existingGuard = fs.existsSync(guardPath) ? JSON.parse(fs.readFileSync(guardPath, "utf8")) : {};
+            const nextGuard = {
+              ...existingGuard,
+              version: 1,
+              readOnly: true,
+              role: "anchasi",
+              taskId: `review:${tip}`,
+              reviewBranch: branchName,
+              reviewSource: existingGuard.reviewSource || sourceWt.wtRoot,
+              reviewSha: tip,
+              scopes: [],
+              ...(allowExtra ? { extraRound: true } : {}),
+              updatedAt: new Date().toISOString(),
+            };
+            if (!allowExtra) delete nextGuard.extraRound;
+            fs.writeFileSync(guardPath, `${JSON.stringify(nextGuard, null, 2)}\n`, "utf8");
+          }
+          let fixDiff = "";
+          try {
+            fixDiff = (await execCommand("git", ["diff", "--unified=3", `${prevBlockedSha}..${tip}`], { cwd: sourceWt.wtRoot, timeout: 10_000 })).stdout.slice(0, 12_000);
+          } catch {}
+          const deltaPrompt = [
+            `Read-only detached snapshot (ROUND ${reviewRound} DELTA RECHECK): ${priorSnapDir}`,
+            `HEAD: ${tip} (previous BLOCKED SHA: ${prevBlockedSha.slice(0, 7)})`,
+            `MANDATORY: Check ONLY the prior P0/P1 findings below and regressions inside \`${prevBlockedSha.slice(0, 7)}..${tip.slice(0, 7)}\`. Do NOT re-audit unrelated unchanged code. Do not switch refs or edit files.`,
+            ...(priorFindingsText ? ["", "### Prior P0/P1 Findings", priorFindingsText] : []),
+            ...(fixDiff ? ["", "### Fix Diff (prevSha..HEAD)", "```diff", fixDiff, "```"] : []),
+            "",
+            "First line: `PASS` | `BLOCKED` | `INCOMPLETE`",
+            "Second line: `Advisory evidence for the human's merge decision, not an autonomous loop; an unresolved BLOCKED verdict requires explicit human acceptance or fix before merge.`",
+            "Third line: `Counts: P0=<n> P1=<n> P2=<n>`",
+          ].join("\n");
+          await prevRef.send(deltaPrompt, { activeTurnBehavior: "queue" });
+          reusedAgentId = priorBlockedReview.agentId;
+          pair = priorBlockedReview.providerPair;
+          reviewWorktree = priorSnapDir;
+          workspaceId = priorBlockedReview.workspaceId;
+          reviewerReused = true;
         } catch {
           reusedAgentId = null;
           reviewerReused = false;
+        }
+      }
+
+      if (!reusedAgentId) {
+        // Cold-start fallback: clean up any lingering prior snapshot/workspace before creating the replacement snapshot.
+        if (priorSnapDir && priorBlockedReview) {
+          await releaseSnapshotWorktree(sourceWt.wtRoot, priorSnapDir, { paseo, workspaceId: priorBlockedReview.workspaceId });
+        }
+        let priorFindingsFile: string | null = null;
+        if (prevBlockedSha && priorFindingsText) {
+          try {
+            const osMod = await import("node:os");
+            priorFindingsFile = path.join(osMod.tmpdir(), `paseo-prior-findings-${Date.now()}-${process.pid}.md`);
+            fs.writeFileSync(priorFindingsFile, priorFindingsText, "utf8");
+          } catch {
+            priorFindingsFile = null;
+          }
+        }
+        const briefArgs = [
+          "brief",
+          "tier2-review",
+          "--snapshot",
+          "--sha",
+          tip,
+          "--base",
+          baseRef,
+          "--repo",
+          sourceWt.wtRoot,
+          ...(watermarkSha ? ["--since", watermarkSha] : []),
+          ...(prevBlockedSha ? ["--prev-sha", prevBlockedSha] : []),
+          ...(priorFindingsFile ? ["--findings", priorFindingsFile] : []),
+          ...(isIncremental ? ["--incremental"] : []),
+          ...(effectiveChange ? ["--change", effectiveChange] : []),
+          ...(allowExtra ? ["--extra-round"] : []),
+          "--json",
+        ];
+        let briefRes;
+        try {
+          briefRes = await runPipelineJson(briefArgs, { cwd: sourceWt.wtRoot, timeout: 60_000, signal });
+        } finally {
+          if (priorFindingsFile) try { fs.unlinkSync(priorFindingsFile); } catch {}
+        }
+        const briefData = briefRes.data || {};
+        reviewWorktree = typeof briefData.reviewWorktree === "string" ? briefData.reviewWorktree : "";
+        prompt = typeof briefData.prompt === "string" ? briefData.prompt : "";
+        resolvedTip = typeof briefData.tip === "string" && briefData.tip ? briefData.tip : tip;
+        baseShaOut = typeof briefData.base === "string" ? briefData.base : baseShaOut;
+        if (briefRes.status !== 0 || !reviewWorktree || !prompt) {
+          if (reviewWorktree) await releaseSnapshotWorktree(sourceWt.wtRoot, reviewWorktree);
+          return {
+            isError: true,
+            text: briefRes.stderr.trim() || "Failed to prepare tier2-review snapshot brief.",
+            structuredContent: { ok: false, stage: "snapshot-brief", code: briefRes.status },
+          };
         }
       }
 
@@ -1290,7 +1337,7 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           reviewKey,
           branch: branchName,
           base: baseRef,
-          baseSha: typeof briefData.base === "string" ? briefData.base : null,
+          baseSha: baseShaOut,
           sha: resolvedTip,
           round: reviewRound,
           reviewerReused,
