@@ -489,7 +489,39 @@ const PSEUDO_CLOSURE_TITLE_RE = /\b(?:closure|tier2-verify[^\n]*--closure)\b/i;
 const NORMATIVE_LINE_RE = /^\s*(?:[-*]\s+)?(?:\*\*)?(?:WHEN|THEN)\b/i;
 const UNRESOLVED_PLACEHOLDER_RE = /(?:<(?:\s*R1\.\.R5[^>]*|SCEN-[^>]*|TODO(?:\s[^>]*)?|TBD(?:\s[^>]*)?)>|(?:^|[\s(])(?:TODO|TBD)\s*:)/i;
 const MD_LINK_RE = /(?<!!)\[[^\]]*\]\(([^)]+)\)/g;
-const PROD_TELEMETRY_WRITE_RE = /(?:(?:writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|openSync)\s*\([^;]{0,300}?(?:\.paseo[/\\]+harness-metrics\.jsonl|['"]\.paseo['"]\s*,\s*['"]harness-metrics\.jsonl['"])|(?:>>|>\s*['"]?)[^\n;]{0,200}?\.paseo[/\\]+harness-metrics\.jsonl)/;
+const PROD_TELEMETRY_SHELL_WRITE_RE = /(?:>>|>\s*['"]?)[^\n;]{0,200}?\.paseo[/\\]+harness-metrics\.jsonl/;
+const PROD_TELEMETRY_CALL_RE = /\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|openSync)\s*\(/g;
+const PROD_TELEMETRY_TARGET_RE = /(?:\.paseo[/\\]+harness-metrics\.jsonl|['"]\.paseo['"]\s*,\s*['"]harness-metrics\.jsonl['"])/;
+
+function hasDirectProdTelemetryWrite(raw) {
+  if (PROD_TELEMETRY_SHELL_WRITE_RE.test(raw)) return true;
+  PROD_TELEMETRY_CALL_RE.lastIndex = 0;
+  let m;
+  while ((m = PROD_TELEMETRY_CALL_RE.exec(raw)) !== null) {
+    const openIdx = m.index + m[0].length - 1;
+    const limit = Math.min(raw.length, openIdx + 1000);
+    let depth = 1;
+    let quote = null;
+    let endIdx = limit;
+    for (let i = openIdx + 1; i < limit; i += 1) {
+      const ch = raw[i];
+      if (quote) {
+        if (ch === '\\') { i += 1; continue; }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '\'' || ch === '"' || ch === '`') { quote = ch; continue; }
+      if (ch === '(') depth += 1;
+      else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) { endIdx = i; break; }
+      }
+    }
+    const args = raw.slice(openIdx + 1, endIdx);
+    if (PROD_TELEMETRY_TARGET_RE.test(args)) return true;
+  }
+  return false;
+}
 const TEST_SPAWN_OR_TELEMETRY_REF_RE = /harness-metrics\.jsonl|\b(?:pipeline-run\.mjs|tier2-verify|tool-guard-hook|tool-output-hook)\b/;
 const TEST_TELEMETRY_ISOLATION_ENV_RE = /\b(?:PIPELINE_TELEMETRY|PIPELINE_TELEMETRY_FILE|PASEO_HOME)\b/;
 
@@ -575,7 +607,7 @@ function lintMechanicalContract({ absDir, root, tasks, errors, advisories }) {
     let raw = '';
     try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
     const relFile = path.relative(root, file).replace(/\\/g, '/');
-    if (PROD_TELEMETRY_WRITE_RE.test(raw)) {
+    if (hasDirectProdTelemetryWrite(raw)) {
       errors.push({
         code: 'ERR_TEST_PROD_TELEMETRY_WRITE',
         scenarios: [],

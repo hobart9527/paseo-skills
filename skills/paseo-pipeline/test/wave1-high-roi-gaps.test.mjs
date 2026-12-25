@@ -215,6 +215,9 @@ test('SCEN-W1-03: test telemetry isolation check catches prod writes and warns o
   writeFile(repo, 'test/direct-write.test.mjs', `import fs from 'node:fs';\nfs.appendFileSync('${badProdPath}', '{}');\n`);
   writeFile(repo, 'test/multiline-write.test.mjs', `import fs from 'node:fs';\nfs.appendFileSync(\n  '${badProdPath}',\n  '{}'\n);\n`);
   writeFile(repo, 'test/separate-read.test.mjs', `import fs from 'node:fs';\n// PASEO_HOME\nfs.writeFileSync('a.txt', 'x');\nfs.readFileSync('${badProdPath}', 'utf8');\n`);
+  writeFile(repo, 'test/separate-read-no-semi.test.mjs', `import fs from 'node:fs'\nprocess.env.PIPELINE_TELEMETRY = 'off'\nfs.writeFileSync('a.txt', 'x')\nfs.readFileSync('${badProdPath}', 'utf8')\n`);
+  const badJoinArgs = ['os.homedir()', "'.paseo'", "'harness-metrics.jsonl'"].join(', ');
+  writeFile(repo, 'test/multiline-join-write.test.mjs', `import fs from 'node:fs';\nimport os from 'node:os';\nimport path from 'node:path';\nfs.appendFileSync(\n  path.join(${badJoinArgs}),\n  '{}'\n);\n`);
   writeFile(repo, 'test/unisolated.test.mjs', "import { spawnSync } from 'node:child_process';\nspawnSync('node', ['skills/paseo-pipeline/pipeline-run.mjs', 'scorecard']);\n");
   writeFile(repo, 'test/isolated.test.mjs', "import { spawnSync } from 'node:child_process';\nspawnSync('node', ['skills/paseo-pipeline/pipeline-run.mjs', 'scorecard'], { env: { ...process.env, PIPELINE_TELEMETRY_FILE: '/tmp/m.jsonl' } });\n");
   const changeDir = path.join(repo, 'openspec', 'changes', 'tel-lint');
@@ -222,14 +225,16 @@ test('SCEN-W1-03: test telemetry isolation check catches prod writes and warns o
   writeFile(repo, 'openspec/changes/tel-lint/tasks.md', [
     '# Tasks',
     '- [ ] 1.1 T-01 Audit tests',
-    '  - Write scope: test/direct-write.test.mjs, test/multiline-write.test.mjs, test/separate-read.test.mjs, test/unisolated.test.mjs, test/isolated.test.mjs',
+    '  - Write scope: test/direct-write.test.mjs, test/multiline-write.test.mjs, test/separate-read.test.mjs, test/separate-read-no-semi.test.mjs, test/multiline-join-write.test.mjs, test/unisolated.test.mjs, test/isolated.test.mjs',
     '  - Scenarios: SCEN-TL-01',
   ].join('\n'));
 
   const res = checkContractStructure({ dir: changeDir, repoRoot: repo });
   assert.equal(res.errors.some((e) => e.code === 'ERR_TEST_PROD_TELEMETRY_WRITE' && e.message.includes('direct-write.test.mjs')), true);
   assert.equal(res.errors.some((e) => e.code === 'ERR_TEST_PROD_TELEMETRY_WRITE' && e.message.includes('multiline-write.test.mjs')), true);
+  assert.equal(res.errors.some((e) => e.code === 'ERR_TEST_PROD_TELEMETRY_WRITE' && e.message.includes('multiline-join-write.test.mjs')), true);
   assert.equal(res.errors.some((e) => e.message.includes('separate-read.test.mjs')), false);
+  assert.equal(res.errors.some((e) => e.message.includes('separate-read-no-semi.test.mjs')), false);
   assert.equal(res.advisories.some((a) => a.startsWith('ADVISORY_TEST_TELEMETRY_UNISOLATED:') && a.includes('unisolated.test.mjs')), true);
   assert.equal(res.advisories.some((a) => /\bisolated\.test\.mjs\b/.test(a)), false);
   assert.equal(res.errors.some((e) => /\bisolated\.test\.mjs\b/.test(e.message)), false);
