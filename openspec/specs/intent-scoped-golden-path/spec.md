@@ -7,7 +7,7 @@ Harden the ADR-0019 Direct-Worktree Golden Path into an intent-scoped Phase deli
 ## Requirements
 
 ### Requirement: Ordered Outer Gate (`tasks.md` closure -> `tier2-verify` -> `slice_review`)
-On a bound change, final `slice_review` SHALL require checked `tasks.md`, passing HEAD static `contract-check --closure`, and a HEAD verify PASS receipt before snapshot creation. R1 requires a full closure receipt; R2/R3 (`blockedRounds > 0`) MAY accept a HEAD incremental receipt when an ancestor full closure PASS receipt exists. `tier2-ship` into `main` always requires full `--closure`, and explicit `--incremental` runs MUST NOT overwrite `paseo-tier2-verify.json`.
+Final `slice_review` SHALL require checked `tasks.md`, static `contract-check --closure`, and a HEAD verify receipt (R1 full; R2/R3 may use `--incremental` over an ancestor full closure receipt). `tier2-ship` requires full `--closure`; `--incremental` MUST NOT overwrite `paseo-tier2-verify.json`. `wave_status` SHALL attach `proofOfWorkCommand` on final `PASS` and `incrementalVerifyHint` on non-exhausted `BLOCKED`. Raw `git merge` into `<default>` SHALL block unarchived OpenSpec changes.
 
 #### Scenario: SCEN-ISGP-01 Pre-review closure and verify ordering gate
 - **WHEN** `slice_review` is invoked without `incremental: true` on a bound change whose `tasks.md` has unchecked tasks or whose `paseo-tier2-verify.json` receipt is missing/stale for HEAD
@@ -21,6 +21,14 @@ On a bound change, final `slice_review` SHALL require checked `tasks.md`, passin
 - **WHEN** `slice_review` is invoked at R1 (`blockedRounds === 0`) with only `paseo-tier2-verify-incremental.json`, OR at R2 (`blockedRounds > 0`) with an ancestor full closure PASS receipt plus a HEAD-matching `paseo-tier2-verify-incremental.json`
 - **THEN** R1 rejects the incremental-only receipt with stage `pre-review-verify`, whereas R2 accepts the HEAD incremental receipt after HEAD static `contract-check --closure` passes; when R2 lacks a HEAD receipt but has an ancestor full closure receipt, the error message hints `--incremental` acceleration
 - **AND** explicit `--incremental` verification without `--closure` MUST NOT overwrite `paseo-tier2-verify.json`, and `tier2-ship` into `main` MUST continue requiring full `--closure` verification
+
+#### Scenario: SCEN-W2A1-03 Block unarchived OpenSpec raw git merge into default branch
+- **WHEN** `pre-merge-commit-gate.mjs` evaluates a non-push raw `git merge` into `<default>` where `binding.mode === "openspec"` and `openspec/changes/<change>` still exists in `targetSha`
+- **THEN** the merge is blocked with a message pointing to `pipeline-run.mjs tier2-ship <default> --auto-verify --closure --cleanup` (preserving `--no-verify` / `PIPELINE_ALLOW_RAW_MAIN_MERGE=1` override), and allowed once the change is archived
+
+#### Scenario: SCEN-W2A1-04 Proof-of-work and incremental hints plus contract telemetry suppression
+- **WHEN** `wave_status({ consumeReviewAgentId })` consumes a final `PASS` verdict or a non-exhausted `BLOCKED` verdict, OR `checkContractStructure` runs with default vs `emitSizeTelemetry: true`
+- **THEN** final `PASS` returns `nextAction: "ready_for_delivery_confirmation"` and `proofOfWorkCommand`; non-exhausted `BLOCKED` returns `incrementalVerifyHint`; and `contract_scope_override` / `contract_change_oversized` telemetry is emitted only when `emitSizeTelemetry === true` while returned `advisories` remain unchanged
 
 ### Requirement: Watermarked Incremental Phase Review Isolation
 The review ledger and `tier2-review` brief compiler SHALL support recording mid-intent incremental reviews (`incremental: true`) as PASS watermarks (`--since <sha>`) for subsequent reviews without allowing an incremental PASS to satisfy the final `feat/* -> main` outer gate.

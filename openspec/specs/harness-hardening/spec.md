@@ -31,7 +31,7 @@ Scope dependency analysis, JIT symbol context, CLI provider health checks, and t
 - **THEN** `isProviderCoolingDown("prov-a/model-x")` returns true in both CLI and plugin, `PROVIDER_FAULT_RE` trips the circuit breaker with cooldown, and the scheduler selects the next healthy fallback pair
 
 ### Requirement: Control-Plane Liveness, Role Hygiene & Session-Handoff Continuity
-The Paseo daemon plugin SHALL prevent permanent concurrency-slot deadlocks, misclassified orchestrator roles, cross-session landing lockouts, stale dispatched queue entries after restart, un-drained queue slots on abnormal close/archive, immediate-reservation collisions in queue picking, and overly broad sibling lease exclusions in post-turn diff audits.
+The Paseo daemon plugin SHALL prevent permanent concurrency-slot deadlocks, misclassified orchestrator roles, cross-session landing lockouts, stale dispatched queue entries after restart, un-drained queue slots on abnormal close/archive, immediate-reservation collisions in queue picking, duplicate `same_worktree_lease_admitted` telemetry for `wave_dispatch`-managed agents, and overly broad sibling lease exclusions in post-turn diff audits.
 
 #### Scenario: SCEN-HH-05 Watchdog reconciles stale inTurn writers and shangshu is non-writer
 - **WHEN** a tracked writer agent remains `inTurn: true` past its staleness threshold while Paseo reports it `idle`, `closed`, `error`, or missing
@@ -45,6 +45,10 @@ The Paseo daemon plugin SHALL prevent permanent concurrency-slot deadlocks, misc
 - **WHEN** the plugin boots with a `dispatched` queue entry, OR a running leased worker agent closes/archives abnormally, OR `pickReadyQueuedTasksForRepo` runs while an immediate reservation holds overlapping scopes, OR `auditLeaseTurn` checks sibling leases after an earlier completed lease finished before the current lease started
 - **THEN** `reconcileOnBoot()` resets stale `dispatched` queue records to `"failed"`, `releaseAgent` delegates running leases to `auditLeaseTurn` (canceling the queue row, draining ready queued tasks, and waking the parent when done; or canceling the queue row directly when `paseo` is unavailable), `pickReadyQueuedTasksForRepo` excludes queued tasks overlapping `listImmediateReservations`, and `auditLeaseTurn` only excludes sibling leases that overlap temporally (`other.status === "running" || other.updatedAt >= lease.createdAt`)
 - **AND** historical completed leases that ended before the current lease started MUST NOT suppress out-of-scope violation detection
+
+#### Scenario: SCEN-W2A1-06 Single canonical same_worktree_lease_admitted telemetry for managed agents
+- **WHEN** `checkAdmission` admits a managed `wave_dispatch` writer with disjoint `writeScope` alongside an active leased sibling
+- **THEN** `guards.ts` does not emit a duplicate `same_worktree_lease_admitted` telemetry event
 
 ### Requirement: 1-Hop Async Review Tool & Automatic Merged-Slice Cleanup
 The plugin control plane SHALL support 1-hop asynchronous independent review with warm delta rechecks and archive temporary review snapshot workspaces on release.
