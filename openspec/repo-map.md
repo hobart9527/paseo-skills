@@ -4,12 +4,12 @@
 - Sampled files: 250
 
 ## Recent Churn Hotspots
-- `skills/paseo-pipeline/lib/merge-ops.mjs` (8 recent touches)
-- `skills/paseo-pipeline/plugin/server/tools.ts` (8 recent touches)
-- `skills/paseo-pipeline/lib/review-record.mjs` (7 recent touches)
-- `skills/paseo-pipeline/plugin/server/watchdog.ts` (7 recent touches)
-- `skills/paseo-pipeline/test/merge-ergonomics.test.mjs` (7 recent touches)
-- `skills/paseo-pipeline/hooks/pre-merge-commit-gate.mjs` (6 recent touches)
+- `skills/paseo-pipeline/plugin/server/tools.ts` (11 recent touches)
+- `skills/paseo-pipeline/plugin/server/watchdog.ts` (10 recent touches)
+- `skills/paseo-pipeline/test/golden-path-scheduler.test.mjs` (8 recent touches)
+- `skills/paseo-pipeline/lib/merge-ops.mjs` (6 recent touches)
+- `skills/paseo-pipeline/SKILL.md` (6 recent touches)
+- `skills/paseo-pipeline/test/intent-scoped-golden-path.test.mjs` (6 recent touches)
 
 ## Core Module Signatures
 ### skills/paseo-pipeline/lib/hook-core.mjs
@@ -44,14 +44,6 @@ export function scopeKey(rel)
 export function isTestPath(file)
 export function isDocPath(file)
 ```
-### skills/paseo-pipeline/lib/review-record.mjs
-```
-export const REVIEW_MODES = ['tier2', 'tier1'];
-export const REVIEW_VERDICTS = ['PASS', 'BLOCKED', 'INCOMPLETE', 'HUMAN_ACCEPT'];
-export const REVIEW_BUDGET_BLOCKED_MAX = Number(SHARED_POLICY.reviewBudgetBlockedMax) || 2;
-export const REVIEW_BUDGET_CONVERGED_HARD_CAP = Math.max(REVIEW_BUDGET_BLOCKED_MAX, Number(SHARED_POLICY.reviewBudgetConvergedHardCap) ||...
-export function normalizeReviewCounts(raw)
-```
 ### skills/paseo-pipeline/lib/risk-scan.mjs
 ```
 export const RISK_CLASSES = ['auth', 'concurrency', 'persistence', 'money', 'external-write'];
@@ -59,6 +51,22 @@ export const isTestFile = isTestPath;
 export function parseUnifiedDiff(diffText)
 export function scanChanges({ entries = [], diffText = '', untrackedContents = new Map(), harnessConfig = null } = {})
 export function scanRepo({ cwd = process.cwd(), base, head = null, workingTree = false, files = null, trackedOnly = false, binding } = {})
+```
+### skills/paseo-pipeline/plugin/server/config.ts
+```
+export const SHARED_POLICY = sharedPolicy;
+export const AGENT_GUARDS_DIR = sharedPolicy.agentGuardsDir || "paseo-task-guards";
+export const REVIEW_BUDGET_BLOCKED_MAX = Number(sharedPolicy.reviewBudgetBlockedMax) || 2;
+export const REVIEW_BUDGET_CONVERGED_HARD_CAP = Math.max(
+export class PolicyError extends Error
+```
+### skills/paseo-pipeline/lib/review-record.mjs
+```
+export const REVIEW_MODES = ['tier2', 'tier1'];
+export const REVIEW_VERDICTS = ['PASS', 'BLOCKED', 'INCOMPLETE', 'HUMAN_ACCEPT'];
+export const REVIEW_BUDGET_BLOCKED_MAX = Number(SHARED_POLICY.reviewBudgetBlockedMax) || 2;
+export const REVIEW_BUDGET_CONVERGED_HARD_CAP = Math.max(REVIEW_BUDGET_BLOCKED_MAX, Number(SHARED_POLICY.reviewBudgetConvergedHardCap) ||...
+export function normalizeReviewCounts(raw)
 ```
 ### skills/paseo-pipeline/lib/bash-guard.mjs
 ```
@@ -68,13 +76,13 @@ export function extractRedirTargets(rawCommand)
 export function assessBashWriteEscape(rawCommand, hookCwd)
 export function assessSliceMergeBypass(command, hookCwd = null)
 ```
-### skills/paseo-pipeline/plugin/server/config.ts
+### skills/paseo-pipeline/plugin/server/state.ts
 ```
-export const SHARED_POLICY = sharedPolicy;
-export const AGENT_GUARDS_DIR = sharedPolicy.agentGuardsDir || "paseo-task-guards";
-export const REVIEW_BUDGET_BLOCKED_MAX = Number(sharedPolicy.reviewBudgetBlockedMax) || 2;
-export const REVIEW_BUDGET_CONVERGED_HARD_CAP = Math.max(
-export class PolicyError extends Error
+export type AgentAccess = "writer" | "reviewer" | "reader";
+export type SliceStatus = "prepared" | "running" | "ready_to_land" | "landing" | "landed" | "failed" | "canceled";
+export type ReviewStatus = "running" | "completed" | "failed" | "canceled";
+export type LeaseStatus = "running" | "completed" | "violation" | "failed" | "canceled";
+export interface TrackedLeaseRecord
 ```
 ### skills/paseo-pipeline/lib/verify-runner.mjs
 ```
@@ -92,18 +100,8 @@ export function parseOptions(args, schema)
 export const isMain = (metaUrl) => Boolean(process.argv[1]) && realPath(fileURLToPath(metaUrl)) === realPath(process.argv[1]);
 export const emitOut = (json, payload, renderText) => (json ? console.log(JSON.stringify(payload, null, 2)) : renderText());
 ```
-### skills/paseo-pipeline/plugin/server/state.ts
+### skills/paseo-pipeline/lib/slice-dispatch.mjs
 ```
-export type AgentAccess = "writer" | "reviewer" | "reader";
-export type SliceStatus = "prepared" | "running" | "ready_to_land" | "landing" | "landed" | "failed" | "canceled";
-export type ReviewStatus = "running" | "completed" | "failed" | "canceled";
-export type LeaseStatus = "running" | "completed" | "violation" | "failed" | "canceled";
-export interface TrackedLeaseRecord
-```
-### skills/paseo-pipeline/lib/harness-config.mjs
-```
-export const harnessConfigPath = (repoRoot) => (repoRoot ? path.join(repoRoot, '.paseo', 'harness.json') : null);
-export function loadHarnessConfig(repoRoot)
-export function matchHarnessDomains(config, changedFiles)
-export function matchHarnessRiskPaths(config, relPath)
+export function dispatchSlice(
+export async function landSlice({ branch, base = null, verify = [], autoVerify = true, autoReview = false, cleanup = false, cleanupSlice ...
 ```

@@ -48,6 +48,8 @@ user-invocable: true
 | `risk-scan <base> [<head>]` | High-risk domain (`auth`/`concurrency`/`persistence`/`money`/`external-write`) + weakened test-oracle scan |
 | `record-review --mode tier2\|tier1 --verdict ... --reviewer ... [--extra-round] [--incremental]` | Append signed verdict to `paseo-reviews.jsonl` (non-vague `--reason` >=10 chars for `HUMAN_ACCEPT`; `--incremental` records Phase watermark without satisfying final outer-gate signoff; non-reviewer self-signed `PASS` blocked by `tool-guard-hook`) |
 | `radar` / `repo-map` / `hydrate` / `prepare-author` / `role-spec` | Overlap radar, repo map, lockfile hydration, lean `paseo-tier2` scaffold, profile lookup |
+| `scorecard [--days <n>\|--since <iso>\|--repo <path>\|--telemetry <file>]` | Read-only 8-dimension north-star metrics (filters fixture rows, marks missing signals `UNVERIFIED`, reports D7 LOC vs `7000`) |
+| `proof-of-work [<base>] [--write <file>]` | Read-only <60s human final-review evidence packet (identity, `tasks.md`/`SCEN-*`, verify receipt, `risk-scan`/review signoff, diff footprint, gaps/warnings) |
 
 ## Control Plane & Local Edge Hooks
 

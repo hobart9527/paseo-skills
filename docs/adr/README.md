@@ -4,6 +4,8 @@
 
 ## North-Star Architecture
 
+See [`docs/architecture/harness-principles-and-north-star.md`](../architecture/harness-principles-and-north-star.md) for the 4-layer industry benchmark synthesis, 8-dimension north-star scorecard (D1–D8), 8 enduring architectural principles, and Wave 1–3 burn-in roadmap.
+
 **Enabling Harness Formula:**
 `Single Source of Truth` + `Shared Execution Core` + `Lean Single Contract (paseo-tier2)` + `Warm Worktree & JIT Context` + `Self-Healing ACI & Lean Telemetry`.
 

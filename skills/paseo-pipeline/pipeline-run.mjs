@@ -22,6 +22,8 @@ const USAGE = {
   'repo-map': 'repo-map [--cwd <dir>] [--write] [--json]',
   hydrate: 'hydrate [<dir>] [--json]',
   'prepare-author': 'prepare-author <change-dir> [--repo <path>] [--schema paseo-tier2] [--scaffold] [--capability <cap>] [--hydrate] [--base main] [--json]',
+  scorecard: 'scorecard [--days <n>] [--since <iso-or-ms>] [--repo <path>] [--telemetry <file>] [--cwd <dir>] [--json]',
+  'proof-of-work': 'proof-of-work [<base>] [--cwd <dir>] [--write <file>] [--json]',
   'role-spec': 'role-spec <role> [--cwd <dir>] [--config <file>] [--json]',
 };
 
@@ -44,6 +46,8 @@ const DIRECT = {
   'tier2-ship': ['./lib/merge-ops.mjs', 'runTier2Ship'],
   'escalate-tier2': ['./lib/merge-ops.mjs', 'runEscalateTier2'],
   'quick-fix': ['./lib/merge-ops.mjs', 'runQuickFix'],
+  scorecard: ['./lib/scorecard.mjs', 'runScorecard'],
+  'proof-of-work': ['./lib/proof-of-work.mjs', 'runProofOfWork'],
 };
 
 async function dispatch() {
