@@ -213,6 +213,8 @@ test('SCEN-W1-03: test telemetry isolation check catches prod writes and warns o
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   const badProdPath = ['/Users/x', '.paseo', 'harness-metrics.jsonl'].join('/');
   writeFile(repo, 'test/direct-write.test.mjs', `import fs from 'node:fs';\nfs.appendFileSync('${badProdPath}', '{}');\n`);
+  writeFile(repo, 'test/multiline-write.test.mjs', `import fs from 'node:fs';\nfs.appendFileSync(\n  '${badProdPath}',\n  '{}'\n);\n`);
+  writeFile(repo, 'test/separate-read.test.mjs', `import fs from 'node:fs';\n// PASEO_HOME\nfs.writeFileSync('a.txt', 'x');\nfs.readFileSync('${badProdPath}', 'utf8');\n`);
   writeFile(repo, 'test/unisolated.test.mjs', "import { spawnSync } from 'node:child_process';\nspawnSync('node', ['skills/paseo-pipeline/pipeline-run.mjs', 'scorecard']);\n");
   writeFile(repo, 'test/isolated.test.mjs', "import { spawnSync } from 'node:child_process';\nspawnSync('node', ['skills/paseo-pipeline/pipeline-run.mjs', 'scorecard'], { env: { ...process.env, PIPELINE_TELEMETRY_FILE: '/tmp/m.jsonl' } });\n");
   const changeDir = path.join(repo, 'openspec', 'changes', 'tel-lint');
@@ -220,12 +222,14 @@ test('SCEN-W1-03: test telemetry isolation check catches prod writes and warns o
   writeFile(repo, 'openspec/changes/tel-lint/tasks.md', [
     '# Tasks',
     '- [ ] 1.1 T-01 Audit tests',
-    '  - Write scope: test/direct-write.test.mjs, test/unisolated.test.mjs, test/isolated.test.mjs',
+    '  - Write scope: test/direct-write.test.mjs, test/multiline-write.test.mjs, test/separate-read.test.mjs, test/unisolated.test.mjs, test/isolated.test.mjs',
     '  - Scenarios: SCEN-TL-01',
   ].join('\n'));
 
   const res = checkContractStructure({ dir: changeDir, repoRoot: repo });
   assert.equal(res.errors.some((e) => e.code === 'ERR_TEST_PROD_TELEMETRY_WRITE' && e.message.includes('direct-write.test.mjs')), true);
+  assert.equal(res.errors.some((e) => e.code === 'ERR_TEST_PROD_TELEMETRY_WRITE' && e.message.includes('multiline-write.test.mjs')), true);
+  assert.equal(res.errors.some((e) => e.message.includes('separate-read.test.mjs')), false);
   assert.equal(res.advisories.some((a) => a.startsWith('ADVISORY_TEST_TELEMETRY_UNISOLATED:') && a.includes('unisolated.test.mjs')), true);
   assert.equal(res.advisories.some((a) => /\bisolated\.test\.mjs\b/.test(a)), false);
   assert.equal(res.errors.some((e) => /\bisolated\.test\.mjs\b/.test(e.message)), false);
@@ -357,9 +361,59 @@ test('SCEN-W1-04: readAgentUsageSnapshot handles real SDK AgentUsage shapes and 
   });
   await wdMod.auditLeaseTurn(store.getLease(store.leaseKey(wt, 'lease-ag')), { kind: 'completed' }, mockPaseo, store, now - 2500);
 
+  // Also exercise finishReview via handleTurnAfter so review_completed telemetry has a regression oracle
+  const headSha = git(wt, ['rev-parse', 'HEAD']);
+  store.upsertAgent({
+    agentId: 'rev-ag',
+    parentAgentId: 'main-ag',
+    workspaceId: 'ws-rev',
+    cwd: wt,
+    repoRoot: repo,
+    wtRoot: wt,
+    branch: 'feat/d5-emit',
+    role: 'anchasi',
+    access: 'reviewer',
+    isOrchestrator: false,
+    providerPair: 'openai/test',
+    title: 'review',
+    sliceKey: null,
+    startedAt: now - 3500,
+    lastActivityAt: now - 3500,
+    inTurn: true,
+    stallHandled: false,
+  });
+  store.upsertReview({
+    key: store.reviewKey(repo, 'feat/d5-emit', headSha),
+    repoRoot: repo,
+    sourceWorktree: wt,
+    reviewWorktree: wt,
+    workspaceId: null,
+    branch: 'feat/d5-emit',
+    baseBranch: 'main',
+    sha: headSha,
+    change: null,
+    agentId: 'rev-ag',
+    parentAgentId: 'main-ag',
+    providerPair: 'openai/test',
+    status: 'running',
+    round: 1,
+    createdAt: now - 3500,
+    updatedAt: now - 3500,
+  });
+  await wdMod.handleTurnAfter(
+    {
+      agent: { id: 'rev-ag', cwd: wt, provider: 'openai', parentAgentId: 'main-ag', workspaceId: 'ws-rev', title: 'review', background: true, metadata: {} },
+      outcome: { kind: 'failed', error: { message: 'reviewer terminated for test' } },
+    },
+    mockPaseo,
+    store,
+    {},
+  );
+
   const emitted = fs.readFileSync(telFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const auditRow = emitted.find((r) => r.event === 'change_turn_audit');
   const leaseRow = emitted.find((r) => r.event === 'lease_turn_completed');
+  const reviewRow = emitted.find((r) => r.event === 'review_completed');
   assert.ok(auditRow);
   assert.equal(auditRow.agentId, 'main-ag');
   assert.equal(typeof auditRow.turnDurationMs, 'number');
@@ -369,6 +423,11 @@ test('SCEN-W1-04: readAgentUsageSnapshot handles real SDK AgentUsage shapes and 
   assert.equal(leaseRow.agentId, 'lease-ag');
   assert.equal(typeof leaseRow.turnDurationMs, 'number');
   assert.equal(leaseRow.usage.contextPct, 25);
+  assert.ok(reviewRow);
+  assert.equal(reviewRow.agentId, 'rev-ag');
+  assert.equal(typeof reviewRow.turnDurationMs, 'number');
+  assert.equal(reviewRow.usage.contextPct, 25);
+  assert.equal(reviewRow.usage.totalCostUsd, 0.08);
 });
 
 test('SCEN-W1-05: scorecard deduplicates cumulative AgentUsage per (branch, agentId) and returns null when empty', (t) => {
@@ -405,17 +464,17 @@ test('SCEN-W1-05: scorecard deduplicates cumulative AgentUsage per (branch, agen
   assert.equal(card.d5.contextSweetSpotStatus, 'WITHIN_SWEET_SPOT');
   assert.equal(card.d5.avgTurnDurationMs, 2500);
 
-  // Empty telemetry -> honest null / UNVERIFIED
-  const emptyTel = path.join(tmp, 'empty.jsonl');
-  fs.writeFileSync(emptyTel, '', 'utf8');
-  const emptyCard = buildScorecard({ days: 7, repo, telemetryFile: emptyTel, now });
-  assert.equal(emptyCard.d5.usageSamples, 0);
-  assert.equal(emptyCard.d5.totalCostUsd, null);
-  assert.equal(emptyCard.d5.avgCostPerBranchUsd, null);
-  assert.equal(emptyCard.d5.peakContextPct, null);
-  assert.equal(emptyCard.d5.p90ContextPct, null);
-  assert.equal(emptyCard.d5.contextSweetSpotStatus, 'UNVERIFIED');
-  assert.equal(emptyCard.d5.avgTurnDurationMs, null);
+  // Duration-only telemetry (zero usage samples) -> honest null / UNVERIFIED for all D5 usage metrics including avgTurnDurationMs
+  const durOnlyTel = path.join(tmp, 'dur-only.jsonl');
+  fs.writeFileSync(durOnlyTel, `${JSON.stringify({ ts: now - 1000, event: 'change_turn_audit', repo: 'real-app', branch: 'feat/c', agentId: 'ag-9', turnDurationMs: 1500 })}\n`, 'utf8');
+  const durOnlyCard = buildScorecard({ days: 7, repo, telemetryFile: durOnlyTel, now });
+  assert.equal(durOnlyCard.d5.usageSamples, 0);
+  assert.equal(durOnlyCard.d5.totalCostUsd, null);
+  assert.equal(durOnlyCard.d5.avgCostPerBranchUsd, null);
+  assert.equal(durOnlyCard.d5.peakContextPct, null);
+  assert.equal(durOnlyCard.d5.p90ContextPct, null);
+  assert.equal(durOnlyCard.d5.contextSweetSpotStatus, 'UNVERIFIED');
+  assert.equal(durOnlyCard.d5.avgTurnDurationMs, null);
 });
 
 test('SCEN-W1-06: proof-of-work renders D5 telemetry fields and principles doc keeps D6/D8 PLANNED', (t) => {

@@ -489,7 +489,7 @@ const PSEUDO_CLOSURE_TITLE_RE = /\b(?:closure|tier2-verify[^\n]*--closure)\b/i;
 const NORMATIVE_LINE_RE = /^\s*(?:[-*]\s+)?(?:\*\*)?(?:WHEN|THEN)\b/i;
 const UNRESOLVED_PLACEHOLDER_RE = /(?:<(?:\s*R1\.\.R5[^>]*|SCEN-[^>]*|TODO(?:\s[^>]*)?|TBD(?:\s[^>]*)?)>|(?:^|[\s(])(?:TODO|TBD)\s*:)/i;
 const MD_LINK_RE = /(?<!!)\[[^\]]*\]\(([^)]+)\)/g;
-const PROD_TELEMETRY_WRITE_RE = /(?:writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|openSync|>>|>\s*['"]?)[^\n]*(?:\.paseo[/\\]+harness-metrics\.jsonl|['"]\.paseo['"]\s*,\s*['"]harness-metrics\.jsonl['"])/;
+const PROD_TELEMETRY_WRITE_RE = /(?:(?:writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|openSync)\s*\([^;]{0,300}?(?:\.paseo[/\\]+harness-metrics\.jsonl|['"]\.paseo['"]\s*,\s*['"]harness-metrics\.jsonl['"])|(?:>>|>\s*['"]?)[^\n;]{0,200}?\.paseo[/\\]+harness-metrics\.jsonl)/;
 const TEST_SPAWN_OR_TELEMETRY_REF_RE = /harness-metrics\.jsonl|\b(?:pipeline-run\.mjs|tier2-verify|tool-guard-hook|tool-output-hook)\b/;
 const TEST_TELEMETRY_ISOLATION_ENV_RE = /\b(?:PIPELINE_TELEMETRY|PIPELINE_TELEMETRY_FILE|PASEO_HOME)\b/;
 

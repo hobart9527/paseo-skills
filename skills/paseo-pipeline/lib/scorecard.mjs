@@ -118,7 +118,7 @@ export function summarizeUsageRows(rows) {
       p90ContextPct: null,
       contextSweetSpotPct: CONTEXT_SWEET_SPOT_PCT,
       contextSweetSpotStatus: 'UNVERIFIED',
-      avgTurnDurationMs,
+      avgTurnDurationMs: null,
     };
   }
   let costSum = 0;
