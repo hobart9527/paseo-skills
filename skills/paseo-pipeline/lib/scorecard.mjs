@@ -287,22 +287,29 @@ export function buildScorecard({
     : (process.env.PIPELINE_TELEMETRY_FILE || path.join(process.env.PASEO_HOME || path.join(os.homedir(), '.paseo'), 'harness-metrics.jsonl'));
 
   const root = repoTopLevel(targetCwd);
-  const repoFilterRoot = repo ? (root || targetCwd) : null;
-  const repoFilterBase = repoFilterRoot ? path.basename(repoFilterRoot) : null;
+  const cDir = root ? commonGitDir(root) : null;
+  const primaryFromCommon = cDir && path.basename(cDir) === '.git' ? path.dirname(cDir) : null;
+  const repoFilterRoot = repo ? (primaryFromCommon || root || targetCwd) : null;
+  const repoFilterBases = new Set([
+    ...(repoFilterRoot ? [path.basename(repoFilterRoot)] : []),
+    ...(repo && root ? [path.basename(root)] : []),
+  ]);
   const matchesRepoFilter = (row) => {
     if (!repoFilterRoot) return true;
     const rowRepo = typeof row?.repo === 'string' ? row.repo.trim() : '';
     const rowCwd = typeof row?.cwd === 'string' ? row.cwd.trim() : '';
     if (rowRepo) {
-      if (rowRepo === repoFilterBase) return true;
+      if (repoFilterBases.has(rowRepo)) return true;
       if (path.isAbsolute(rowRepo)) {
         const resRepo = path.resolve(rowRepo);
         if (resRepo === repoFilterRoot || resRepo.startsWith(`${repoFilterRoot}${path.sep}`)) return true;
+        if (root && (resRepo === root || resRepo.startsWith(`${root}${path.sep}`))) return true;
       }
     }
     if (rowCwd) {
       const resCwd = path.resolve(rowCwd);
       if (resCwd === repoFilterRoot || resCwd.startsWith(`${repoFilterRoot}${path.sep}`)) return true;
+      if (root && (resCwd === root || resCwd.startsWith(`${root}${path.sep}`))) return true;
     }
     return false;
   };

@@ -246,12 +246,12 @@ async function wakeReviewParent(store: ControlStateStore, paseo: PaseoApi, revie
 
 const FINDING_LINE_RE = /^\s*(?:[-*+]\s*|\d+[.)]\s*)?\*{0,2}\[?(P[012])\]?\*{0,2}(?:\s*[:—-]\s*|\s+)(.+)$/i;
 const NAMED_FINDING_LINE_RE = /^\s*(?:[-*+]\s*|\d+[.)]\s*)?\*{0,2}Finding\s+\d+\s*(?:\[(P[012])\]|\((P[012])\)|[:—-]\s*(P[012]))\*{0,2}(?:\s*[:—-]\s*(.*))?$/i;
-const FINDING_HEADING_RE = /^\s*#{1,6}\s+(?:Finding\s+\d+\s*(?:\[(P[012])\]|\((P[012])\)|\b(P[012])\b)\s*(?:[:—-]\s*(.*))?|\[?(P[012])\]?\s*[:—-]\s+(.+))$/i;
+const FINDING_HEADING_RE = /^\s*#{1,6}\s+(?:Finding\s+\d+\s*(?:\[(?<sev1>P[012])\]|\((?<sev2>P[012])\)|\b(?<sev3>P[012])\b)\s*(?:[:—-]\s*(?<title1>.*))?|\[?(?<sev4>P[012])\]?\s*[:—-]\s+(?<title2>.+))$/i;
 const HEADING_RE = /^\s*#{1,6}\s+(.+)$/;
 const BOLD_SECTION_RE = /^\s*\*{2}(P[012])\s+(?:Blockers?|Findings?|Issues?|Advisories?)\*{2}(?:\s*[:—-].*)?$/i;
 const BOLD_FINDING_RE = /^\s*\*{2}\[?(P[012])\]?\s*(?:[:—-]\s*|\s+)(.+?)\*{2}(?:\s*[:—-]\s*(.*))?$/i;
 const LIST_ITEM_RE = /^\s*(?:[-*+]|\d+[.)])\s+(.+)$/;
-const SUB_BULLET_LABEL_RE = /^\s*(?:[-*+]\s*)?\*{0,2}(?:触发|根因|错误结果|验证|实证|影响|修复|位置|Trigger|Root\s*cause|Impact|Evidence|Fix|Location)\*{0,2}\s*[:：]/i;
+const SUB_BULLET_LABEL_RE = /^\s*(?:[-*+]\s*)?\*{0,2}(?:触发|根因|错误结果|验证|实证|影响|修复|位置|Trigger|Root\s*cause|Wrong\s*outcome|Verification|Impact|Evidence|Fix|Location)\*{0,2}\s*[:：]/i;
 const LOCATION_RE = /([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|json|ya?ml|md|sh):\d+(?:[-:]\d+)?)/;
 
 export function parseReviewFindingsText(text: string): StructuredReviewFinding[] {
@@ -307,13 +307,17 @@ export function parseReviewFindingsText(text: string): StructuredReviewFinding[]
     }
 
     const findingHeadingMatch = FINDING_HEADING_RE.exec(rawLine);
-    if (findingHeadingMatch) {
-      const sev = (findingHeadingMatch[1] || findingHeadingMatch[2] || findingHeadingMatch[3] || findingHeadingMatch[4]).toUpperCase() as "P0" | "P1" | "P2";
-      const rest = (findingHeadingMatch[5] || findingHeadingMatch[6] || "").trim();
-      const title = rest || (rawLine.replace(/^\s*#{1,6}\s+/, "").replace(/\s*[\[(]P[012][\])]/i, "").trim());
-      headingSeverity = sev;
-      pushFinding(sev, title, true);
-      continue;
+    if (findingHeadingMatch?.groups) {
+      const g = findingHeadingMatch.groups;
+      const rawSev = g.sev1 || g.sev2 || g.sev3 || g.sev4;
+      if (rawSev) {
+        const sev = rawSev.toUpperCase() as "P0" | "P1" | "P2";
+        const rest = (g.title1 || g.title2 || "").trim();
+        const title = rest || (rawLine.replace(/^\s*#{1,6}\s+/, "").replace(/\s*[\[(]P[012][\])]/i, "").trim());
+        headingSeverity = sev;
+        pushFinding(sev, title, true);
+        continue;
+      }
     }
 
     const headingMatch = HEADING_RE.exec(rawLine);
@@ -1297,12 +1301,27 @@ export async function reapExpiredRetainedSnapshots(
   now = Date.now(),
 ): Promise<number> {
   const ttlMs = retainedSnapshotTtlMs();
+  const allReviews = store.listReviews(null, true);
+  const protectedWorktrees = new Set<string>();
+  const protectedWorkspaces = new Set<string>();
+  for (const r of allReviews) {
+    const isFreshOrActive =
+      r.status === "running"
+      || (r.status === "completed" && r.verdict === "BLOCKED" && now - r.updatedAt <= ttlMs);
+    if (!isFreshOrActive) continue;
+    if (r.reviewWorktree) protectedWorktrees.add(realOr(r.reviewWorktree));
+    if (r.workspaceId) protectedWorkspaces.add(r.workspaceId);
+  }
   let reaped = 0;
-  for (const review of store.listReviews(null, true)) {
+  for (const review of allReviews) {
     if (review.status !== "completed" || review.verdict !== "BLOCKED") continue;
     if (!review.reviewWorktree || !fs.existsSync(review.reviewWorktree)) continue;
     if (now - review.updatedAt <= ttlMs) continue;
-    await archiveWorkspaceSafe(paseo, review.workspaceId);
+    const normWt = realOr(review.reviewWorktree);
+    if (protectedWorktrees.has(normWt)) continue;
+    if (!review.workspaceId || !protectedWorkspaces.has(review.workspaceId)) {
+      await archiveWorkspaceSafe(paseo, review.workspaceId);
+    }
     let removed = false;
     try {
       await execCommand("git", ["worktree", "remove", review.reviewWorktree], { cwd: review.repoRoot, timeout: 10_000 });

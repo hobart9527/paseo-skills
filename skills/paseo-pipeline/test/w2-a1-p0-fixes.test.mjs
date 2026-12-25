@@ -521,6 +521,16 @@ test('SCEN-W2A1-05 (SCEN-HSP-01, SCEN-HSP-02): scorecard repo filter, agentId co
   assert.equal(sc.d2.changeTurnAudit.branchDelegationRate, 33.3);
   assert.equal(sc.d2.changeTurnAudit.largeBranchDelegationRate, 50);
   assert.match(renderScorecardMarkdown(sc), /branches=33\.3%\/50\.0%/);
+
+  // Linked worktree passed as --repo must resolve primary repo basename so plugin telemetry (without cwd) is NOT dropped
+  const linkedWt = path.join(tmp, 'app-main-wt-scorecard');
+  git(repo, 'worktree', 'add', '-q', '-b', 'feat/sc-wt', linkedWt, 'main');
+  const scFromWt = buildScorecard({ repo: linkedWt, telemetryFile: telFile, days: 7, now });
+  assert.equal(scFromWt.repoFilter, repo);
+  assert.equal(scFromWt.telemetry.filteredOtherRepoRows, 1);
+  assert.equal(scFromWt.telemetry.cleanRows, 9);
+  assert.equal(scFromWt.d2.changeTurnAudit.largeBranchDelegationRate, 50);
+  assert.equal(scFromWt.d5.totalCostUsd, 2);
 });
 
 test('SCEN-W2A1-06 (SCEN-HH-05, SCEN-HH-06, SCEN-HH-15): guards.ts skips duplicate same_worktree_lease_admitted telemetry for managed wave_dispatch agents', (t) => {
@@ -587,22 +597,30 @@ test('SCEN-W2A1-07 (SCEN-W1-01): parseReviewFindingsText handles Two-Stage Revie
     '- **Finding 2 [P1]**: Missing guard on parent edit in `skills/paseo-pipeline/hooks/tool-guard-hook.mjs:268`',
     '  - Trigger: parent calls Edit during child lease',
     '  - Impact: concurrent worktree corruption',
+    '#### P1: Ordinary severity heading in `skills/paseo-pipeline/plugin/server/watchdog.ts:311`',
+    'Location: `skills/paseo-pipeline/plugin/server/watchdog.ts:311`',
+    '- Trigger: reviewer returns `#### P1: ...`',
+    '- Root cause: regex group mismatch',
+    '- Wrong outcome: crashes `finishReview`',
+    '- Verification: reproduced TypeError',
     '**P2 — Minor wording nit in `skills/paseo-pipeline/SKILL.md:50`**',
     '1. [P2] Clarify hint text at `skills/paseo-pipeline/plugin/server/guards.ts:500`',
   ].join('\n');
 
   const findings = wdMod.parseReviewFindingsText(twoStageReport);
-  assert.equal(findings.length, 4, `unexpected findings: ${JSON.stringify(findings)}`);
+  assert.equal(findings.length, 5, `unexpected findings: ${JSON.stringify(findings)}`);
   assert.equal(findings[0].severity, 'P1');
   assert.equal(findings[0].location, 'skills/paseo-pipeline/plugin/server/tools.ts:429');
   assert.equal(findings[1].severity, 'P1');
   assert.equal(findings[1].location, 'skills/paseo-pipeline/hooks/tool-guard-hook.mjs:268');
-  assert.equal(findings[2].severity, 'P2');
-  assert.equal(findings[2].location, 'skills/paseo-pipeline/SKILL.md:50');
+  assert.equal(findings[2].severity, 'P1');
+  assert.equal(findings[2].location, 'skills/paseo-pipeline/plugin/server/watchdog.ts:311');
   assert.equal(findings[3].severity, 'P2');
-  assert.equal(findings[3].location, 'skills/paseo-pipeline/plugin/server/guards.ts:500');
+  assert.equal(findings[3].location, 'skills/paseo-pipeline/SKILL.md:50');
+  assert.equal(findings[4].severity, 'P2');
+  assert.equal(findings[4].location, 'skills/paseo-pipeline/plugin/server/guards.ts:500');
   // Sub-bullets must NOT be split into standalone empty-location findings
-  assert.equal(findings.some((f) => /^(?:触发|根因|错误结果|验证|Trigger|Impact)/.test(f.summary)), false);
+  assert.equal(findings.some((f) => /^(?:触发|根因|错误结果|验证|Trigger|Root cause|Wrong outcome|Verification|Impact)/.test(f.summary)), false);
 });
 
 test('SCEN-W2A1-08: R2 budgetExhausted retains snapshot for R3 extraRound, R3 hardCapReached releases, TTL reaper cleans stale snapshots, and warmFallbackReason logs', async (t) => {
@@ -640,18 +658,33 @@ test('SCEN-W2A1-08: R2 budgetExhausted retains snapshot for R3 extraRound, R3 ha
   assert.equal(r3.snapshotReleased, true);
   assert.equal(fs.existsSync(snap3), false);
 
-  // Clean up retained snap1 via TTL reaper test
+  // TTL reaper MUST NOT archive/remove a snapshot shared by a newer running warm-reused review,
+  // and MUST reap it once no active/fresh review references that worktree/workspace.
   const store = new stateMod.ControlStateStore(home);
   const oldRevKey = store.reviewKey(repo, 'feat/w2', s1);
+  const activeRevKey = store.reviewKey(repo, 'feat/w2', s2);
   store.upsertReview({
     key: oldRevKey, repoRoot: repo, sourceWorktree: wt, reviewWorktree: snap1, workspaceId: 'ws-stale',
     branch: 'feat/w2', baseBranch: 'main', sha: s1, change: null, agentId: 'codex-1', parentAgentId: 'parent-1',
     providerPair: 'codex/gpt', status: 'completed', verdict: 'BLOCKED',
     createdAt: Date.now() - 10_000, updatedAt: Date.now() - 10_000,
   });
+  store.upsertReview({
+    key: activeRevKey, repoRoot: repo, sourceWorktree: wt, reviewWorktree: snap1, workspaceId: 'ws-stale',
+    branch: 'feat/w2', baseBranch: 'main', sha: s2, change: null, agentId: 'codex-1', parentAgentId: 'parent-1',
+    providerPair: 'codex/gpt', status: 'running',
+    createdAt: Date.now(), updatedAt: Date.now(),
+  });
   process.env.PIPELINE_RETAINED_SNAPSHOT_TTL_MS = '50';
   const paseo = makeFakePaseo();
-  const reaped = await wdMod.reapExpiredRetainedSnapshots(store, paseo, Date.now());
+  const skippedReap = await wdMod.reapExpiredRetainedSnapshots(store, paseo, Date.now());
+  assert.equal(skippedReap, 0);
+  assert.equal(fs.existsSync(snap1), true);
+  assert.equal(paseo._archived.includes('ws-stale'), false);
+
+  // Once the newer review finishes and also expires past TTL, the shared snapshot is safely reaped.
+  store.updateReview(activeRevKey, { status: 'completed', verdict: 'PASS' });
+  const reaped = await wdMod.reapExpiredRetainedSnapshots(store, paseo, Date.now() + 1_000);
   assert.equal(reaped, 1);
   assert.equal(fs.existsSync(snap1), false);
   assert.ok(paseo._archived.includes('ws-stale'));
