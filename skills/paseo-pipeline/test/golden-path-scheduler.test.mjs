@@ -319,4 +319,11 @@ test('SCEN-GPS-03: real end-to-end warm snapshot retention, in-place retarget, P
   assert.equal(archived.includes('ws-gone'), true);
   // Cleanup r3 snapshot
   execFileSync('git', ['worktree', 'remove', '--force', r3.structuredContent.reviewWorktree], { cwd: wt });
+
+  // SCEN-GPS-04: archiveWorkspaceSafe tolerates archive errors and change_start/wave_status expose routing metadata
+  assert.equal(await schedMod.archiveWorkspaceSafe({ workspaces: { ref: () => ({ archive: async () => { throw new Error('gone'); } }) } }, 'ws-bad'), false);
+  const st = await waveStatus.execute({}, { agent: caller, paseo });
+  assert.ok(st.structuredContent.routing);
+  assert.equal(typeof st.structuredContent.queueDepth, 'number');
+  assert.ok(Array.isArray(st.structuredContent.reviewerPool));
 });

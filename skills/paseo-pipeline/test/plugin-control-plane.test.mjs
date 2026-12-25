@@ -1092,7 +1092,9 @@ test('SCEN-HH-07: state store review CRUD/pruning and handleTurnAfter async revi
   );
   assert.equal(store.getReview(rKey1).status, 'completed');
   assert.equal(store.getReview(rKey1).verdict, 'BLOCKED');
-  assert.equal(fs.existsSync(snap1), false);
+  // ADR-0021: non-exhausted BLOCKED retains snapshot for warm R2 delta recheck.
+  assert.equal(fs.existsSync(snap1), true);
+  t.after(() => { if (fs.existsSync(snap1)) releaseReviewSnapshot(snap1); });
   assert.equal(countActiveBlockedReviews({ cwd: worktrees.feature, branch: 'feature' }), 1);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].opts.activeTurnBehavior, 'queue');
@@ -1596,7 +1598,8 @@ test('R1 Blocker 1: parseReviewVerdictText honors first-line BLOCKED over fenced
     assert.equal(store.getReview(rKey).verdict, 'BLOCKED');
     assert.equal(countActiveBlockedReviews({ cwd: worktrees.feature, branch: 'feature' }), 1);
     assert.match(sent.at(-1), /Async review BLOCKED/);
-    assert.equal(fs.existsSync(snap), false);
+    // ADR-0021: non-exhausted BLOCKED retains snapshot for warm R2 delta recheck (cleaned up in finally below).
+    assert.equal(fs.existsSync(snap), true);
   } finally {
     if (fs.existsSync(snap)) releaseReviewSnapshot(snap);
   }
