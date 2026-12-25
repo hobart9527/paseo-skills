@@ -93,3 +93,40 @@ test('brief: repair compiles cited file:line windows and symbol index on current
   assert.match(prompt, /src\/calc\.mjs:2/);
   assert.match(prompt, /return a - b/);
 });
+
+test('SCEN-GPS-03: brief tier2-review fills Tier 2-Lite fields without placeholders and injects delta recheck scope', (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'brief-lite-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  write(cwd, 'src/widget.mjs', 'export const v = 1;\n');
+  git(cwd, ['init', '-b', 'main']);
+  git(cwd, ['add', '.']);
+  git(cwd, ['commit', '-m', 'init']);
+  const baseSha = String(git(cwd, ['rev-parse', 'HEAD']) || '').trim();
+  git(cwd, ['checkout', '-b', 'feat/lite-check']);
+  const gDir = String(git(cwd, ['rev-parse', '--git-dir']) || '').trim();
+  fs.writeFileSync(path.resolve(cwd, gDir, 'paseo-change-binding.json'), JSON.stringify({ mode: 'none', reason: 'Fix widget default export' }));
+  write(cwd, 'src/widget.mjs', 'export const v = 2;\n');
+  git(cwd, ['add', '.']);
+  git(cwd, ['commit', '-m', 'fix widget v2']);
+  const r1Sha = String(git(cwd, ['rev-parse', 'HEAD']) || '').trim();
+
+  const liteRes = run(['tier2-review', '--repo', cwd, '--base', baseSha, '--json'], cwd);
+  assert.equal(liteRes.status, 0, liteRes.stderr);
+  const litePrompt = JSON.parse(liteRes.stdout).prompt;
+  assert.doesNotMatch(litePrompt, /<R1\.\.R5/);
+  assert.doesNotMatch(litePrompt, /<evidence per R;/);
+  assert.doesNotMatch(litePrompt, /<files \/ functions>/);
+  assert.match(litePrompt, /Fix widget default export/);
+  assert.match(litePrompt, /src\/widget\.mjs/);
+
+  write(cwd, 'src/widget.mjs', 'export const v = 3;\n');
+  write(cwd, 'findings.md', '- [P1] src/widget.mjs:1: expected v = 3\n');
+  git(cwd, ['add', 'src/widget.mjs']);
+  git(cwd, ['commit', '-m', 'fix widget v3']);
+  const deltaRes = run(['tier2-review', '--repo', cwd, '--base', baseSha, '--prev-sha', r1Sha, '--findings', path.join(cwd, 'findings.md'), '--json'], cwd);
+  assert.equal(deltaRes.status, 0, deltaRes.stderr);
+  const deltaPrompt = JSON.parse(deltaRes.stdout).prompt;
+  assert.match(deltaPrompt, /Recheck Delta Scope/);
+  assert.match(deltaPrompt, /expected v = 3/);
+  assert.match(deltaPrompt, /\+export const v = 3;/);
+});

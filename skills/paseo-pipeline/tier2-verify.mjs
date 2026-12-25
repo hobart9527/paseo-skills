@@ -337,7 +337,9 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
   const contractDigest = computeSpecHash(changeDir, { includeTasks: activeBinding?.specHashScope === 'specs+tasks' || activeBinding?.strictTdd === true }) || '';
   const treeRes = runGit(cwd, ['rev-parse', '--verify', 'HEAD^{tree}']);
   const treeSha = treeRes.status === 0 ? treeRes.stdout.trim() : null;
-  const rFile = (workingTreeMode || verifyLayer === 'incremental' || !gDir) ? null : path.join(gDir, 'paseo-tier2-verify.json');
+  const rFile = (workingTreeMode || !gDir)
+    ? null
+    : path.join(gDir, verifyLayer === 'incremental' ? 'paseo-tier2-verify-incremental.json' : 'paseo-tier2-verify.json');
 
   if (prechecksOk) {
     let cachedHit = null;
@@ -348,7 +350,23 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         if (tipMatches && saved.contractDigest === contractDigest && JSON.stringify(saved.commands) === JSON.stringify(ordered) && saved.allVerifyPassed === true && (!closureRequested || (saved.closureRequested === true && saved.closureOk === true)) && (!saved.baselineWaived || Boolean(allowBaselineFailReason)) && saved.verifyResults?.length === ordered.length) cachedHit = saved;
       } catch {}
     }
-    if (cachedHit) {
+    // An outer-gate full PASS receipt on the same treeSha also satisfies incremental verification without re-running.
+    if (!cachedHit && verifyLayer === 'incremental' && !workingTreeMode && !parsed.options['no-cache'] && gDir) {
+      const fullFile = path.join(gDir, 'paseo-tier2-verify.json');
+      if (fs.existsSync(fullFile)) {
+        try {
+          const savedFull = JSON.parse(fs.readFileSync(fullFile, 'utf8'));
+          const tipMatches = savedFull && (savedFull.tip === tip || (Boolean(treeSha) && savedFull.treeSha === treeSha) || isSignoffOnlyDescendant(ctx.root, savedFull.tip, tip, currentChangeName));
+          if (tipMatches && savedFull.contractDigest === contractDigest && savedFull.allVerifyPassed === true && (!savedFull.baselineWaived || Boolean(allowBaselineFailReason)) && ordered.every((c) => Array.isArray(savedFull.commands) && savedFull.commands.includes(c))) {
+            cachedHit = {
+              ...savedFull,
+              verifyResults: ordered.map((c) => savedFull.verifyResults.find((r) => r.command === c)).filter(Boolean),
+            };
+          }
+        } catch {}
+      }
+    }
+    if (cachedHit && cachedHit.verifyResults?.length === ordered.length) {
       verifyResults = cachedHit.verifyResults.map((r) => ({ ...r, cached: true }));
       allVerifyPassed = verifyCached = true;
     } else {

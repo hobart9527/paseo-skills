@@ -294,18 +294,40 @@ export function readJsonObject<T = Record<string, unknown>>(file: string): T | n
 
 const TELEMETRY_MAX_BYTES = Number(sharedPolicy.telemetryMaxBytes) || (5 * 1024 * 1024);
 
+export function isTempOrFixturePath(target: string): boolean {
+  if (!target.trim()) return false;
+  const resolved = path.resolve(target).replace(/\\/g, "/");
+  const tmpRoot = path.resolve(os.tmpdir()).replace(/\\/g, "/").replace(/\/+$/, "");
+  if (resolved === tmpRoot || resolved.startsWith(`${tmpRoot}/`)) return true;
+  if (/^\/(?:tmp|var\/folders|private\/var\/folders)(?:\/|$)/.test(resolved)) return true;
+  if (/(?:^|\/)(?:fixtures?|__fixtures__|test-fixtures?)(?:\/|$)/i.test(resolved)) return true;
+  return false;
+}
+
+export function shouldDropProductionTelemetry(opts: { explicitFile?: string; targetFile?: string; cwd?: string; repo?: string }): boolean {
+  if (String(opts.explicitFile || "").trim()) return false;
+  if (process.env.NODE_TEST_CONTEXT) return true;
+  const prodFile = path.resolve(path.join(os.homedir(), ".paseo", "harness-metrics.jsonl"));
+  const resolvedTarget = opts.targetFile ? path.resolve(opts.targetFile) : prodFile;
+  if (resolvedTarget !== prodFile) return false;
+  if (opts.cwd && isTempOrFixturePath(opts.cwd)) return true;
+  if (opts.repo && (isTempOrFixturePath(opts.repo) || opts.repo === "repo" || /^(?:paseo-test|tmp|fixture)-/i.test(opts.repo))) return true;
+  return false;
+}
+
 export function emitTelemetry(record: Record<string, unknown>): void {
   try {
     const flag = String(process.env.PIPELINE_TELEMETRY ?? "").trim().toLowerCase();
     if (flag === "0" || flag === "off" || flag === "false") return;
-    if (!process.env.PIPELINE_TELEMETRY_FILE && process.env.NODE_TEST_CONTEXT) return;
-    const file = process.env.PIPELINE_TELEMETRY_FILE || path.join(paseoHome(), "harness-metrics.jsonl");
+    const explicitFile = String(process.env.PIPELINE_TELEMETRY_FILE || "").trim();
     const { cwd, ...rest } = record;
     let repo = typeof rest.repo === "string" ? rest.repo : "";
     if (!repo && typeof cwd === "string" && cwd) {
       const wt = inspectWorktreeFast(cwd);
       repo = path.basename(wt ? wt.primaryRoot : cwd);
     }
+    const file = explicitFile || path.join(paseoHome(), "harness-metrics.jsonl");
+    if (shouldDropProductionTelemetry({ explicitFile, targetFile: file, cwd: typeof cwd === "string" ? cwd : "", repo })) return;
     const payload = { ts: Date.now(), source: "paseo-plugin", ...rest, ...(repo ? { repo } : {}) };
     fs.mkdirSync(path.dirname(file), { recursive: true });
     try { if (fs.statSync(file).size >= TELEMETRY_MAX_BYTES) fs.renameSync(file, `${file}.1`); } catch {}

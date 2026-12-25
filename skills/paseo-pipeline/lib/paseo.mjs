@@ -5,12 +5,12 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { realOrResolved } from './paths.mjs';
 import { ROLES, profileIdOf, roleFallbackChain } from './roles.mjs';
-import { findActiveWorktreeAgents } from './hook-core.mjs';
+import { findActiveWorktreeAgents, SHARED_POLICY } from './hook-core.mjs';
 
 const GENERIC_ROLE_PREFIXES = /^(?:兼容入口|测试|开发|审查|调研|架构|协调|攻坚|界面)$/;
 const profileCache = new Map();
-const PROVIDER_FAULT_RE = /(?:unexpected status\s+(?:429|50[234])|503\s+Service\s+Unavailable|429\s+Too\s+Many\s+Requests|Individual\s+quota\s+reached|quota\s+(?:reached|exceeded)|rate[_\s-]?limit(?:ed)?|overloaded_error|ECONNRESET|service\s+unavailable)/i;
-const QUOTA_FAULT_RE = /(?:Individual\s+quota\s+reached|quota\s+(?:reached|exceeded))/i;
+const PROVIDER_FAULT_RE = new RegExp(SHARED_POLICY.providerFaultPattern, 'i');
+const QUOTA_FAULT_RE = new RegExp(SHARED_POLICY.quotaFaultPattern, 'i');
 
 export const paseoHome = () => process.env.PASEO_HOME || path.join(os.homedir(), '.paseo');
 

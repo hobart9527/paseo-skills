@@ -1,7 +1,7 @@
 {
   "taskBranchPattern": "^(?:task|slice)/[^/]+",
   "ephemeralScratchFiles": ["handoff-progress.md", ".DS_Store"],
-  "providerFaultPattern": "(?:unexpected status\\s+(?:429|50[234])|503\\s+Service\\s+Unavailable|429\\s+Too\\s+Many\\s+Requests|Individual\\s+quota\\s+reached|quota\\s+(?:reached|exceeded)|rate[_\\s-]?limit(?:ed)?|overloaded_error|ECONNRESET|service\\s+unavailable)",
+  "providerFaultPattern": "(?:unexpected status\\s+(?:429|50[234])|503\\s+Service\\s+Unavailable|429\\s+Too\\s+Many\\s+Requests|Individual\\s+quota\\s+reached|quota\\s+(?:reached|exceeded)|rate[_\\s-]?limit(?:ed)?|overloaded_error|ECONNRESET|service\\s+unavailable|selected model.*?(?:may not exist|not have access)|unrecognized_model|unauthorized|authentication[_\\s-]?failed|invalid[_\\s-]?api[_\\s-]?key|token\\s+expired|silent_empty_exit)",
   "quotaFaultPattern": "(?:Individual\\s+quota\\s+reached|quota\\s+(?:reached|exceeded))",
   "maxConcurrentWritersDefault": 3,
   "reviewBudgetBlockedMax": 2,

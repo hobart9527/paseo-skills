@@ -71,7 +71,16 @@ async function rollbackPreparedSlice(
   return { clearedGuard, removedWorktree, deletedBranch };
 }
 
-async function releaseSnapshotWorktree(sourceRoot: string, reviewWorktree: string): Promise<boolean> {
+async function releaseSnapshotWorktree(
+  sourceRoot: string,
+  reviewWorktree: string,
+  opts?: { paseo?: { workspaces?: { ref?: (id: string) => { archive?: () => Promise<unknown> } } }; workspaceId?: string | null },
+): Promise<boolean> {
+  if (opts?.workspaceId && opts?.paseo?.workspaces?.ref) {
+    try {
+      await opts.paseo.workspaces.ref(opts.workspaceId).archive?.();
+    } catch {}
+  }
   try {
     await execCommand("git", ["worktree", "remove", reviewWorktree], { cwd: sourceRoot, timeout: 10_000 });
     return true;
@@ -1011,8 +1020,20 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
 
       const blockedState = getActiveBlockedReviewState({ ...sourceWt, branch: branchName }, "tier2");
       const blockedRounds = blockedState.count;
+      const reviewRound = blockedRounds + 1;
       const roundCheck = canAllowNextReviewRound(blockedState, { sha: tip, extraRound: input.extraRound === true });
       const allowExtra = roundCheck.mode === "extra";
+      // Look up most recent completed BLOCKED review for this branch to enable warm delta recheck.
+      const priorBlockedReview = blockedRounds > 0
+        ? store
+            .listReviews(sourceWt.primaryRoot, true)
+            .find((r) => r.branch === branchName && r.status === "completed" && r.verdict === "BLOCKED" && r.sha && r.sha !== tip) || null
+        : null;
+      const priorFindings = (priorBlockedReview?.findings ?? []).filter((f) => f.severity === "P0" || f.severity === "P1");
+      const priorFindingsText = priorFindings.length > 0
+        ? priorFindings.map((f) => `- [${f.severity}]${f.location ? ` ${f.location}` : ""}: ${f.summary}`).join("\n")
+        : priorBlockedReview?.result?.report?.slice(0, 2000) || "";
+      const prevBlockedSha = priorBlockedReview?.sha ?? null;
       if (!roundCheck.allowed) {
         return {
           isError: true,
@@ -1136,6 +1157,16 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         }
       }
 
+      let priorFindingsFile: string | null = null;
+      if (prevBlockedSha && priorFindingsText) {
+        try {
+          const osMod = await import("node:os");
+          priorFindingsFile = path.join(osMod.tmpdir(), `paseo-prior-findings-${Date.now()}-${process.pid}.md`);
+          fs.writeFileSync(priorFindingsFile, priorFindingsText, "utf8");
+        } catch {
+          priorFindingsFile = null;
+        }
+      }
       const briefArgs = [
         "brief",
         "tier2-review",
@@ -1147,12 +1178,19 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         "--repo",
         sourceWt.wtRoot,
         ...(watermarkSha ? ["--since", watermarkSha] : []),
+        ...(prevBlockedSha ? ["--prev-sha", prevBlockedSha] : []),
+        ...(priorFindingsFile ? ["--findings", priorFindingsFile] : []),
         ...(isIncremental ? ["--incremental"] : []),
         ...(effectiveChange ? ["--change", effectiveChange] : []),
         ...(allowExtra ? ["--extra-round"] : []),
         "--json",
       ];
-      const briefRes = await runPipelineJson(briefArgs, { cwd: sourceWt.wtRoot, timeout: 60_000, signal });
+      let briefRes;
+      try {
+        briefRes = await runPipelineJson(briefArgs, { cwd: sourceWt.wtRoot, timeout: 60_000, signal });
+      } finally {
+        if (priorFindingsFile) try { fs.unlinkSync(priorFindingsFile); } catch {}
+      }
       const briefData = briefRes.data || {};
       const reviewWorktree = typeof briefData.reviewWorktree === "string" ? briefData.reviewWorktree : "";
       const prompt = typeof briefData.prompt === "string" ? briefData.prompt : "";
@@ -1166,59 +1204,110 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         };
       }
 
+      const reviewKey = store.reviewKey(sourceWt.primaryRoot, branchName, resolvedTip);
       let workspaceId: string | null = null;
-      let ws;
-      try {
-        ws = await paseo.workspaces.open(reviewWorktree);
-        workspaceId = ws.id;
-      } catch (err) {
-        const releasedSnapshot = await releaseSnapshotWorktree(sourceWt.wtRoot, reviewWorktree);
-        return {
-          isError: true,
-          text: `Failed to open Paseo workspace for review snapshot ${reviewWorktree}: ${err instanceof Error ? err.message : String(err)}`,
-          structuredContent: { ok: false, stage: "workspace-open", releasedSnapshot },
-        };
+      let reusedAgentId: string | null = null;
+      let reviewerReused = false;
+      // Attempt warm reuse of prior anchasi session on R2/R3 when healthy and heterogeneous.
+      if (
+        prevBlockedSha
+        && priorBlockedReview?.agentId
+        && priorBlockedReview.providerPair
+        && !isProviderCoolingDown(priorBlockedReview.providerPair)
+        && !excludedSet.has(priorBlockedReview.providerPair)
+        && typeof paseo.agents?.ref === "function"
+      ) {
+        try {
+          const prevRef = paseo.agents.ref(priorBlockedReview.agentId);
+          const refreshed = await prevRef.refresh();
+          const st = refreshed?.agent?.status;
+          if (st && st !== "closed" && st !== "error" && typeof prevRef.send === "function") {
+            let fixDiff = "";
+            try {
+              fixDiff = (await execCommand("git", ["diff", "--unified=3", `${prevBlockedSha}..${resolvedTip}`], { cwd: sourceWt.wtRoot, timeout: 10_000 })).stdout.slice(0, 12_000);
+            } catch {}
+            const deltaPrompt = [
+              `Read-only detached snapshot (ROUND ${reviewRound} DELTA RECHECK): ${reviewWorktree}`,
+              `HEAD: ${resolvedTip} (previous BLOCKED SHA: ${prevBlockedSha.slice(0, 7)})`,
+              `MANDATORY: Check ONLY the prior P0/P1 findings below and regressions inside \`${prevBlockedSha.slice(0, 7)}..${resolvedTip.slice(0, 7)}\`. Do NOT re-audit unrelated unchanged code. Do not switch refs or edit files.`,
+              ...(priorFindingsText ? ["", "### Prior P0/P1 Findings", priorFindingsText] : []),
+              ...(fixDiff ? ["", "### Fix Diff (prevSha..HEAD)", "```diff", fixDiff, "```"] : []),
+              "",
+              "First line: `PASS` | `BLOCKED` | `INCOMPLETE`",
+              "Second line: `Advisory evidence for the human's merge decision, not an autonomous loop; an unresolved BLOCKED verdict requires explicit human acceptance or fix before merge.`",
+              "Third line: `Counts: P0=<n> P1=<n> P2=<n>`",
+            ].join("\n");
+            await prevRef.send(deltaPrompt, { activeTurnBehavior: "queue" });
+            reusedAgentId = priorBlockedReview.agentId;
+            pair = priorBlockedReview.providerPair;
+            workspaceId = priorBlockedReview.workspaceId;
+            reviewerReused = true;
+          }
+        } catch {
+          reusedAgentId = null;
+          reviewerReused = false;
+        }
       }
 
-      const reviewKey = store.reviewKey(sourceWt.primaryRoot, branchName, resolvedTip);
-      let created;
-      try {
-        created = await ws.agents.create({
-          config: {
-            provider: pair,
-            ...(modeId ? { modeId } : {}),
-            ...(thinkingOptionId ? { thinkingOptionId } : {}),
-          },
-          parent: agent.id,
-          title: `[Review] anchasi ${branchName} @ ${resolvedTip.slice(0, 7)}`.slice(0, 60),
-          prompt,
-          labels: {
-            "pipeline.role": "anchasi",
-            "pipeline.review": resolvedTip.slice(0, 7),
-            ...(effectiveChange ? { "openspec.change": effectiveChange } : {}),
-          },
-          metadata: {
-            "pipeline.control": {
-              via: "slice_review",
-              role: "anchasi",
-              access: "reviewer",
-              isOrchestrator: false,
-              providerPair: pair,
-              repoRoot: sourceWt.primaryRoot,
-              wtRoot: reviewWorktree,
-              branch: branchName,
-              reviewKey,
-              sha: resolvedTip,
+      let createdId: string;
+      if (reusedAgentId) {
+        createdId = reusedAgentId;
+        store.touchAgent(reusedAgentId, { inTurn: true, stallHandled: false, wtRoot: reviewWorktree, cwd: reviewWorktree });
+      } else {
+        let ws;
+        try {
+          ws = await paseo.workspaces.open(reviewWorktree);
+          workspaceId = ws.id;
+        } catch (err) {
+          const releasedSnapshot = await releaseSnapshotWorktree(sourceWt.wtRoot, reviewWorktree);
+          return {
+            isError: true,
+            text: `Failed to open Paseo workspace for review snapshot ${reviewWorktree}: ${err instanceof Error ? err.message : String(err)}`,
+            structuredContent: { ok: false, stage: "workspace-open", releasedSnapshot },
+          };
+        }
+
+        let created;
+        try {
+          created = await ws.agents.create({
+            config: {
+              provider: pair,
+              ...(modeId ? { modeId } : {}),
+              ...(thinkingOptionId ? { thinkingOptionId } : {}),
             },
-          },
-        });
-      } catch (err) {
-        const releasedSnapshot = await releaseSnapshotWorktree(sourceWt.wtRoot, reviewWorktree);
-        return {
-          isError: true,
-          text: `Failed to dispatch anchasi reviewer for \`${branchName}\` @ \`${resolvedTip.slice(0, 7)}\`: ${err instanceof Error ? err.message : String(err)}`,
-          structuredContent: { ok: false, stage: "agent-create", releasedSnapshot },
-        };
+            parent: agent.id,
+            title: `[Review] anchasi ${branchName} @ ${resolvedTip.slice(0, 7)}`.slice(0, 60),
+            prompt,
+            labels: {
+              "pipeline.role": "anchasi",
+              "pipeline.review": resolvedTip.slice(0, 7),
+              ...(effectiveChange ? { "openspec.change": effectiveChange } : {}),
+            },
+            metadata: {
+              "pipeline.control": {
+                via: "slice_review",
+                role: "anchasi",
+                access: "reviewer",
+                isOrchestrator: false,
+                providerPair: pair,
+                repoRoot: sourceWt.primaryRoot,
+                wtRoot: reviewWorktree,
+                branch: branchName,
+                reviewKey,
+                sha: resolvedTip,
+              },
+            },
+          });
+        } catch (err) {
+          const releasedSnapshot = await releaseSnapshotWorktree(sourceWt.wtRoot, reviewWorktree, { paseo, workspaceId });
+          return {
+            isError: true,
+            text: `Failed to dispatch anchasi reviewer for \`${branchName}\` @ \`${resolvedTip.slice(0, 7)}\`: ${err instanceof Error ? err.message : String(err)}`,
+            structuredContent: { ok: false, stage: "agent-create", releasedSnapshot },
+          };
+        }
+        createdId = created.id;
+        workspaceId = workspaceId || created.workspaceId;
       }
 
       const now = Date.now();
@@ -1227,15 +1316,19 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         repoRoot: sourceWt.primaryRoot,
         sourceWorktree: sourceWt.wtRoot,
         reviewWorktree,
-        workspaceId: workspaceId || created.workspaceId,
+        workspaceId,
         branch: branchName,
         baseBranch: baseRef,
         sha: resolvedTip,
         change: effectiveChange,
-        agentId: created.id,
+        agentId: createdId,
         parentAgentId: agent.id,
         providerPair: pair,
         status: "running",
+        round: reviewRound,
+        reviewerReused,
+        ...(reusedAgentId ? { reusedFromAgentId: reusedAgentId } : {}),
+        ...(prevBlockedSha ? { prevSha: prevBlockedSha } : {}),
         ...(allowExtra ? { extraRound: true } : {}),
         ...(isIncremental ? { incremental: true } : {}),
         ...(watermarkSha ? { sinceSha: watermarkSha } : {}),
@@ -1243,11 +1336,21 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
         updatedAt: now,
       });
 
-      emitTelemetry({ event: "slice_review", verdict: isIncremental ? "plugin_1hop_incremental_dispatched" : "plugin_1hop_dispatched", tier: "2", ok: true, cwd: sourceWt.primaryRoot });
+      emitTelemetry({
+        event: "slice_review",
+        verdict: isIncremental ? "plugin_1hop_incremental_dispatched" : "plugin_1hop_dispatched",
+        tier: "2",
+        ok: true,
+        reviewRound,
+        reviewerReused,
+        dispatchMode: reviewerReused ? "warm_recheck" : (prevBlockedSha ? "cold_delta_recheck" : "cold_initial"),
+        delegated: true,
+        cwd: sourceWt.primaryRoot,
+      });
 
       const guidance = "When no independent work remains, end your turn without sleeping or polling. Automatic wake resumes the task; no user input required. On wake, call wave_status with consumeReviewAgentId once.";
       return {
-        text: `Dispatched async ${isIncremental ? "Phase incremental " : ""}review for \`${branchName}\` @ \`${resolvedTip.slice(0, 7)}\` (base \`${baseRef}\`${watermarkSha ? `, watermark \`${watermarkSha.slice(0, 7)}\`` : ""}) to anchasi (${pair}), agentId=${created.id}. ${guidance}`,
+        text: `Dispatched async ${isIncremental ? "Phase incremental " : ""}${reviewerReused ? `R${reviewRound} warm delta recheck ` : ""}review for \`${branchName}\` @ \`${resolvedTip.slice(0, 7)}\` (base \`${baseRef}\`${watermarkSha ? `, watermark \`${watermarkSha.slice(0, 7)}\`` : ""}${prevBlockedSha ? `, prev \`${prevBlockedSha.slice(0, 7)}\`` : ""}) to anchasi (${pair}), agentId=${createdId}. ${guidance}`,
         structuredContent: {
           ok: true,
           nextAction: "yield_turn",
@@ -1259,13 +1362,16 @@ export function createPipelineTools(store: ControlStateStore, mergeTrain: MergeT
           base: baseRef,
           baseSha: typeof briefData.base === "string" ? briefData.base : null,
           sha: resolvedTip,
+          round: reviewRound,
+          reviewerReused,
+          ...(prevBlockedSha ? { prevSha: prevBlockedSha } : {}),
           ...(isIncremental ? { incremental: true } : {}),
           ...(watermarkSha ? { sinceSha: watermarkSha } : {}),
           change: effectiveChange,
           sourceWorktree: sourceWt.wtRoot,
           reviewWorktree,
-          workspaceId: workspaceId || created.workspaceId,
-          agentId: created.id,
+          workspaceId,
+          agentId: createdId,
           provider: pair,
         },
       };

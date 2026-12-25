@@ -26,7 +26,7 @@ import {
   writerStallMs,
 } from "./config";
 import { notifyParentQueued, runPipelineJson, type MergeTrain } from "./merge-train";
-import type { ControlStateStore, TrackedAgentRecord, TrackedLeaseRecord, TrackedReviewRecord } from "./state";
+import type { ControlStateStore, StructuredReviewFinding, TrackedAgentRecord, TrackedLeaseRecord, TrackedReviewRecord } from "./state";
 
 async function inspectSliceCommits(worktree: string, baseBranch: string): Promise<{ clean: boolean; ahead: number }> {
   try {
@@ -240,15 +240,52 @@ async function wakeReviewParent(store: ControlStateStore, paseo: PaseoApi, revie
   }
 }
 
+const FINDING_LINE_RE = /^\s*(?:[-*]\s*|\d+\.\s*)?\*{0,2}\[?(P[012])\]?\*{0,2}\s*[:—-]\s*(.+)$/i;
+const LOCATION_RE = /([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|json|ya?ml|md|sh):\d+(?:[-:]\d+)?)/;
+
+export function parseReviewFindingsText(text: string): StructuredReviewFinding[] {
+  const out: StructuredReviewFinding[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of stripFencedCodeBlocks(text).split(/\r?\n/)) {
+    const m = FINDING_LINE_RE.exec(rawLine);
+    if (!m) continue;
+    const severity = m[1].toUpperCase() as "P0" | "P1" | "P2";
+    const body = m[2].replace(/\*\*/g, "").trim();
+    if (!body || /^(?:blocking|advisory|non-blocking|\d+)\b/i.test(body)) continue;
+    const locMatch = LOCATION_RE.exec(body);
+    const location = locMatch ? locMatch[1] : "";
+    const summary = body.slice(0, 260);
+    const key = `${severity}|${location}|${summary.slice(0, 60)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ severity, location, summary });
+    if (out.length >= 16) break;
+  }
+  return out;
+}
+
 async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: TrackedReviewRecord,
   status: "completed" | "failed" | "canceled", report: string, verdict = "INCOMPLETE",
   counts?: NonNullable<TrackedReviewRecord["result"]>["counts"], budget?: Record<string, unknown> | null) {
   const live = store.getReview(review.key);
   if (!live || live.agentId !== review.agentId || live.status !== "running") return;
+  const findings = verdict === "BLOCKED" ? parseReviewFindingsText(report) : [];
   const done = store.updateReview(review.key, {
     status, verdict, parentAgentId: review.parentAgentId, consumedAt: undefined, enqueuedAt: undefined,
-    result: { report, counts, completedAt: Date.now(), budgetExhausted: budget?.budgetExhausted === true,
+    ...(findings.length ? { findings } : {}),
+    result: { report, counts, ...(findings.length ? { findings } : {}), completedAt: Date.now(), budgetExhausted: budget?.budgetExhausted === true,
       hardCapReached: budget?.hardCapReached === true, converging: budget?.converging === true },
+  });
+  emitTelemetry({
+    event: "review_completed",
+    verdict,
+    status,
+    branch: review.branch,
+    sha: review.sha.slice(0, 12),
+    reviewRound: review.round ?? 1,
+    reviewerReused: Boolean(review.reviewerReused),
+    findingsCount: findings.length,
+    cwd: review.repoRoot,
   });
   if (done) await wakeReviewParent(store, paseo, done);
 }

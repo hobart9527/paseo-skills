@@ -65,7 +65,11 @@ export function sampleProcessGroupRssMB(pgid) {
 export function runShell(command, { cwd = process.cwd(), timeout = 120_000, capture = true, streamToStdout = false, maxBytes = 1024 * 1024, extraEnv = null, maxRssMB = DEFAULT_MAX_RSS_MB, rssPollMs = DEFAULT_RSS_POLL_MS } = {}) {
   return new Promise((resolve) => {
     const childEnv = { ...process.env, ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}) };
-    delete childEnv.NODE_TEST_CONTEXT;
+    if (childEnv.NODE_TEST_CONTEXT) {
+      // Preserve telemetry isolation across nested node --test runners (which require NODE_TEST_CONTEXT stripped for accurate exit codes).
+      if (!childEnv.PIPELINE_TELEMETRY_FILE && !childEnv.PIPELINE_TELEMETRY) childEnv.PIPELINE_TELEMETRY = '0';
+      delete childEnv.NODE_TEST_CONTEXT;
+    }
     const child = spawn('/bin/bash', ['-c', `set -o pipefail; ${command}`], { cwd, env: childEnv, detached: true, stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
     const [outChunks, errChunks] = [[], []];
     let [totalBytes, timedOut, overflow, memoryExceeded, maxRssSeenMB, error] = [0, false, false, false, 0, null];

@@ -11,7 +11,7 @@ import { findOpenSpecChange, parseTier2Tasks, readOpenSpecContract, readProjectC
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
 const ROLES = ['tier2', 'tier2-review', 'repair'];
-const USAGE = `Usage: brief.mjs <${ROLES.join('|')}> --repo <path> [--change <name>] [--base <sha>] [--since <sha>] [--incremental] [--goal <text>] [--inherit-facts <file>] [--findings <file>] [--json]`;
+const USAGE = `Usage: brief.mjs <${ROLES.join('|')}> --repo <path> [--change <name>] [--base <sha>] [--since <sha>] [--prev-sha <sha>] [--incremental] [--goal <text>] [--inherit-facts <file>] [--findings <file>] [--json]`;
 const MODEL_ID_RE = /(?<![/.\w-])(?:claude|gpt|codex|anthropic|openai|gemini|opus|sonnet|haiku)[-/](?![\w.-]*\.(?:md|mjs|cjs|js|ts|tsx|jsx|json|ya?ml|sh|txt)\b)[\w.-]+/i;
 
 function loadTemplate(role) {
@@ -25,8 +25,8 @@ function loadTemplate(role) {
 export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd(), quiet = false } = {}) {
   const fail = (msg, code = 2) => { if (!quiet) console.error(msg); return { status: code, data: null, stderr: msg }; };
   const json = args.includes('--json');
-  const role = positionalArgs(args, ['change', 'repo', 'base', 'since', 'sha', 'goal', 'inherit-facts', 'findings'])[0];
-  const [change, repoArg, baseArg, sinceArg, goalArg, inheritFactsArg, findingsArg] = ['change', 'repo', 'base', 'since', 'goal', 'inherit-facts', 'findings'].map((k) => argValue(args, k));
+  const role = positionalArgs(args, ['change', 'repo', 'base', 'since', 'prev-sha', 'sha', 'goal', 'inherit-facts', 'findings'])[0];
+  const [change, repoArg, baseArg, sinceArg, prevShaArg, goalArg, inheritFactsArg, findingsArg] = ['change', 'repo', 'base', 'since', 'prev-sha', 'goal', 'inherit-facts', 'findings'].map((k) => argValue(args, k));
   const incremental = args.includes('--incremental');
   if (!role || !repoArg) return fail(USAGE);
   if (!ROLES.includes(role)) return fail(`[brief] unknown role "${role}"; expected one of ${ROLES.join(', ')}`);
@@ -38,6 +38,7 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
     const tip = resolveCommit(repo, argValue(args, 'sha') || 'HEAD');
     const base = baseArg && resolveCommit(repo, baseArg);
     const since = sinceArg ? resolveCommit(repo, sinceArg) : null;
+    const prevSha = prevShaArg ? resolveCommit(repo, prevShaArg) : null;
     if (!tip || !base) return fail('Snapshot requires resolvable --base and tip');
     if (sinceArg && !since) return fail(`Snapshot requires resolvable --since ref (got "${sinceArg}")`);
     let reviewWorktree;
@@ -46,6 +47,8 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
       const effectiveSince = since && since !== base && since !== tip ? since : null;
       const result = await runBrief(['tier2-review', '--repo', reviewWorktree, '--base', base,
         ...(effectiveSince ? ['--since', effectiveSince] : []),
+        ...(prevSha && prevSha !== tip ? ['--prev-sha', prevSha] : []),
+        ...(findingsArg ? ['--findings', findingsArg] : []),
         ...(incremental ? ['--incremental'] : []),
         ...(change ? ['--change', change] : [])], { quiet: true });
       if (result.status !== 0) throw new Error(result.stderr);
@@ -53,15 +56,17 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
         const before = str.slice(Math.max(0, offset - 20), offset);
         return /sha|head|tip/i.test(before) ? tip : m;
       });
-      const scopeLine = incremental
-        ? effectiveSince
-          ? `Phase incremental review (watermark ${effectiveSince.slice(0, 7)}): focus on ${effectiveSince}...${tip} (branch base ${base.slice(0, 7)}). Do not flag unfinished later Phases.`
-          : `Phase incremental review: focus on ${base}...${tip}. Do not flag unfinished later Phases.`
-        : effectiveSince
-          ? `Final integration review (prior PASS watermark ${effectiveSince.slice(0, 7)}): audit new delta ${effectiveSince}...${tip} in full plus cross-phase integration against ${base}...${tip}; avoid re-auditing unchanged code already PASSed at ${effectiveSince.slice(0, 7)}.`
-          : `Review only ${base}...${tip}.`;
+      const scopeLine = prevSha && prevSha !== tip
+        ? `DELTA RECHECK ONLY (${prevSha.slice(0, 7)}..${tip.slice(0, 7)}): verify ONLY prior P0/P1 findings and regressions introduced by this fix diff. Do NOT re-audit unrelated unchanged code.`
+        : incremental
+          ? effectiveSince
+            ? `Phase incremental review (watermark ${effectiveSince.slice(0, 7)}): focus on ${effectiveSince}...${tip} (branch base ${base.slice(0, 7)}). Do not flag unfinished later Phases.`
+            : `Phase incremental review: focus on ${base}...${tip}. Do not flag unfinished later Phases.`
+          : effectiveSince
+            ? `Final integration review (prior PASS watermark ${effectiveSince.slice(0, 7)}): audit new delta ${effectiveSince}...${tip} in full plus cross-phase integration against ${base}...${tip}; avoid re-auditing unchanged code already PASSed at ${effectiveSince.slice(0, 7)}.`
+            : `Review only ${base}...${tip}.`;
       const prompt = `Read-only detached snapshot: ${reviewWorktree}\n${scopeLine} Confirm HEAD and report full SHA. Do not switch refs or edit files.\n\n${patchedPrompt}`;
-      const data = { ...result.data, prompt, reviewWorktree, tip, base, ...(effectiveSince ? { since: effectiveSince } : {}), ...(incremental ? { incremental: true } : {}) };
+      const data = { ...result.data, prompt, reviewWorktree, tip, base, ...(effectiveSince ? { since: effectiveSince } : {}), ...(prevSha && prevSha !== tip ? { prevSha } : {}), ...(incremental ? { incremental: true } : {}) };
       if (!quiet) console.log(json ? JSON.stringify(data, null, 2) : prompt);
       return { status: 0, data, stderr: '' };
     } catch (err) {
@@ -81,12 +86,41 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
   const currentBranch = isGit ? git(['branch', '--show-current']) : null;
   const base = isGit ? (baseArg ? git(['rev-parse', '--verify', '--quiet', `${baseArg}^{commit}`]) : git(['rev-parse', '--verify', '--quiet', 'HEAD'])) : null;
 
+  const headSha = isGit ? git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']) : null;
+  const gDir = isGit ? gitDirOf(repo) : null;
+  const binding = gDir ? readChangeBinding(gDir) : null;
   const values = {
-    change: effectiveChange, id: effectiveChange, base: base || '', sha: base || '',
+    change: effectiveChange, id: effectiveChange, base: base || '', sha: headSha || base || '',
     'change-dir': path.relative(repo, changeDir), workspace: repo, 'absolute path': repo,
-    branch: currentBranch || 'HEAD', 'full commit SHA': base || '',
+    branch: currentBranch || 'HEAD', 'full commit SHA': headSha || base || '',
     command: 'narrow reproducing test + repo Verify',
   };
+
+  if (role === 'tier2-review' && isGit && base) {
+    const commitSubjects = (git(['log', '--format=%s', `${base}...HEAD`]) || '')
+      .split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 5);
+    const statFiles = (git(['diff', '--name-only', `${base}...HEAD`]) || '')
+      .split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 12);
+    const bindingReason = binding?.mode === 'none' && binding.reason ? String(binding.reason).trim() : '';
+    const reqs = [];
+    if (bindingReason) reqs.push(`R1: ${bindingReason}`);
+    for (const s of commitSubjects) {
+      if (reqs.length >= 5) break;
+      if (!reqs.some((r) => r.includes(s))) reqs.push(`R${reqs.length + 1}: ${s}`);
+    }
+    const targetDesc = `${base.slice(0, 7)}...${(headSha || base).slice(0, 7)} (${statFiles.length} changed file(s))`;
+    const entryDesc = statFiles.length ? statFiles.slice(0, 8).join(', ') : '(see diff stat below)';
+    const evidenceDesc = binding?.mode === 'none'
+      ? `Tier 2-Lite (mode=none${bindingReason ? `: ${bindingReason}` : ''}); see diff stat & deterministic risk-scan below.`
+      : 'See spec contract, diff stat & deterministic risk-scan below.';
+    values["R1..R5, user's own words; at most 5"] = reqs.length ? reqs.join('; ') : `Verify committed changes on ${currentBranch || 'HEAD'} against ${base.slice(0, 7)}`;
+    values['base + tip SHA, or plain diff + untracked list'] = targetDesc;
+    values['evidence per R; risk-scan output; test command/output; known gaps'] = evidenceDesc;
+    values['files / functions'] = entryDesc;
+    values['Risk: class + path:line, or risk-scan hits / test-oracle mutation'] = 'See deterministic risk-scan summary below';
+    values['actual target contributors + reviewer profile ids / declared families'] = 'External heterogeneous anchasi reviewer (no self-review)';
+    values['owner tests | independent Red packet'] = binding?.strictTdd ? 'independent Red packet (strict-tdd)' : 'owner tests';
+  }
 
   let prompt = template.replace(/<([^<>\n]+)>/g, (m, k) => (values[k] ? values[k] : m));
   const appendSection = (lines) => {
@@ -115,7 +149,6 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
     const mapText = loadRepoMap(repo, 3200) || (primaryRoot ? loadRepoMap(primaryRoot, 3200) : '');
     if (mapText) appendSection(['## Living Repo Map (openspec/repo-map.md)', mapText]);
 
-    const gDir = isGit ? gitDirOf(repo) : null;
     const progress = [path.join(repo, 'handoff-progress.md'), gDir ? path.join(gDir, 'handoff-progress.md') : null].filter(Boolean)
       .map((p) => { try { const st = fs.statSync(p); return st.isFile() && st.size > 0 ? { p, m: st.mtimeMs } : null; } catch { return null; } }).filter(Boolean)
       .sort((a, b) => b.m - a.m).map(({ p }) => { try { const t = fs.readFileSync(p, 'utf8').trim(); return t ? (Buffer.byteLength(t, 'utf8') > 4096 ? `${t.slice(0, 3800).trimEnd()}\n... [truncated at 4KB]` : t) : null; } catch { return null; } }).find(Boolean);
@@ -123,6 +156,21 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
   }
 
   if (role === 'tier2-review' && isGit && base) {
+    const prevSha = prevShaArg ? git(['rev-parse', '--verify', '--quiet', `${prevShaArg}^{commit}`]) : null;
+    if (prevSha && headSha && prevSha !== headSha) {
+      const fixDiffRaw = git(['diff', '--unified=3', `${prevSha}..${headSha}`]) || '';
+      const fixStat = git(['diff', '--stat', `${prevSha}..${headSha}`]) || '';
+      const findingsText = findingsArg && fs.existsSync(path.resolve(cwd, findingsArg))
+        ? fs.readFileSync(path.resolve(cwd, findingsArg), 'utf8').trim()
+        : (goalArg || '').trim();
+      appendSection([
+        `## Recheck Delta Scope (${prevSha.slice(0, 7)}..${headSha.slice(0, 7)})`,
+        '- **MANDATORY:** Verify ONLY prior P0/P1 blockers and regressions introduced by this fix diff. Do NOT re-audit unrelated unchanged code.',
+        ...(findingsText ? ['', '### Prior P0/P1 Findings', findingsText.slice(0, 4000)] : []),
+        ...(fixStat ? ['', '### Fix Diff Stat', fixStat.split(/\r?\n/).slice(0, 30).join('\n')] : []),
+        ...(fixDiffRaw ? ['', '### Fix Diff (prevSha..HEAD)', '```diff', fixDiffRaw.slice(0, 12000), '```'] : []),
+      ]);
+    }
     const since = sinceArg ? git(['rev-parse', '--verify', '--quiet', `${sinceArg}^{commit}`]) : null;
     const effectiveSince = since && since !== base ? since : null;
     if (effectiveSince) {
@@ -159,7 +207,6 @@ export async function runBrief(args = process.argv.slice(2), { cwd = process.cwd
       if (found?.dir && found.mode !== 'none') {
         const contract = readOpenSpecContract({ dir: found.dir, maxBytes: Infinity });
         const amendments = readProposalAmendments(found.dir, 2400);
-        const binding = readChangeBinding(gitDirOf(repo));
         let tasks = [];
         try { tasks = parseTier2Tasks(fs.readFileSync(path.join(found.dir, 'tasks.md'), 'utf8')); } catch {}
         const allScenarios = contract.allScenarios?.length ? contract.allScenarios : contract.scenarios || [];

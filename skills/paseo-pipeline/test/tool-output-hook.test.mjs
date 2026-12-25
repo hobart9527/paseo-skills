@@ -433,4 +433,29 @@ test('SCEN-HH-04: isProviderCoolingDown matches exact pair and bare provider pre
   assert.equal(isProviderCoolingDown('codex/gpt', { home: fakeHome, now: now + 120_001 }), false);
   assert.equal(isProviderCoolingDown('', { home: fakeHome, now }), false);
   assert.equal(isProviderCoolingDown(null, { home: fakeHome, now }), false);
+
+  const { isProviderFaultText } = await import('../lib/paseo.mjs');
+  assert.equal(isProviderFaultText("There's an issue with the selected model (claude-haiku-5-5). It may not exist or you may not have access to it."), true);
+  assert.equal(isProviderFaultText('[claude-code:unrecognized_model] {"model":"meta"}'), true);
+  assert.equal(isProviderFaultText('authentication failed: token expired'), true);
+  assert.equal(isProviderFaultText('silent_empty_exit'), true);
+});
+
+test('SCEN-HH-03: shouldDropProductionTelemetry blocks temp/fixture cwd and runShell isolates subprocess telemetry', async () => {
+  const { shouldDropProductionTelemetry } = await import('../lib/hook-core.mjs');
+  const { runShell } = await import('../lib/verify-runner.mjs');
+  const savedCtx = process.env.NODE_TEST_CONTEXT;
+  delete process.env.NODE_TEST_CONTEXT;
+  try {
+    assert.equal(shouldDropProductionTelemetry({ cwd: '/tmp/some-test-dir' }), true);
+    assert.equal(shouldDropProductionTelemetry({ cwd: '/private/var/folders/ab/cd/T/foo' }), true);
+    assert.equal(shouldDropProductionTelemetry({ cwd: '/Users/dev/project', repo: 'repo' }), true);
+    assert.equal(shouldDropProductionTelemetry({ cwd: '/Users/dev/project', targetFile: '/tmp/custom/metrics.jsonl' }), false);
+    assert.equal(shouldDropProductionTelemetry({ cwd: '/tmp/foo', explicitFile: '/tmp/explicit.jsonl' }), false);
+  } finally {
+    if (savedCtx !== undefined) process.env.NODE_TEST_CONTEXT = savedCtx;
+  }
+  const probe = await runShell('node -e "console.log(process.env.PIPELINE_TELEMETRY || \"UNSET\")"', { maxRssMB: 4096 });
+  assert.equal(probe.status, 0);
+  assert.equal(probe.output.trim(), '0');
 });

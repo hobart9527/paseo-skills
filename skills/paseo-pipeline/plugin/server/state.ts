@@ -76,6 +76,12 @@ export interface TrackedSliceRecord {
   nudgeSentAt?: number | null;
 }
 
+export interface StructuredReviewFinding {
+  severity: "P0" | "P1" | "P2";
+  location: string;
+  summary: string;
+}
+
 export interface TrackedReviewRecord {
   key: string;
   repoRoot: string;
@@ -91,10 +97,16 @@ export interface TrackedReviewRecord {
   providerPair: string | null;
   status: ReviewStatus;
   verdict?: string | null;
+  round?: number;
+  reviewerReused?: boolean;
+  reusedFromAgentId?: string | null;
+  prevSha?: string | null;
+  findings?: StructuredReviewFinding[];
   // Optional: legacy completed reviews never generate a new wake on upgrade.
   result?: {
     report: string;
     counts?: { p0: number; p1: number; p2: number } | null;
+    findings?: StructuredReviewFinding[];
     budgetExhausted: boolean;
     hardCapReached: boolean;
     converging: boolean;

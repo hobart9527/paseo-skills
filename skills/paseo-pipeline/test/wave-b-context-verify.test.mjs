@@ -287,3 +287,32 @@ test('8. verify-runner kills detached child process group when parent receives S
     try { fs.rmSync(pidFile, { force: true }); } catch {}
   }
 });
+
+test('SCEN-ISGP-06: tier2-verify --incremental caches receipt by treeSha without writing outer-gate receipt', async (t) => {
+  const { execFileSync } = await import('node:child_process');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'inc-cache-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const g = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@e', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@e' } }).trim();
+  fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'src/a.mjs'), 'export const a = 1;\n');
+  fs.writeFileSync(path.join(root, 'src/a.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { a } from "./a.mjs"; test("a", () => assert.ok(a >= 1));\n');
+  g('init', '-b', 'main'); g('add', '.'); g('commit', '-m', 'init');
+  const wt = path.join(root, '.wt-inc');
+  g('worktree', 'add', '-b', 'feat/inc-cache', wt, 'main');
+  t.after(() => { try { g('worktree', 'remove', '--force', wt); } catch {} });
+  fs.writeFileSync(path.join(wt, 'src/a.mjs'), 'export const a = 2;\n');
+  execFileSync('git', ['add', '.'], { cwd: wt });
+  execFileSync('git', ['commit', '-m', 'bump a'], { cwd: wt, env: { ...process.env, GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@e', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@e' } });
+
+  const cli = path.join(PIPELINE_DIR, 'pipeline-run.mjs');
+  const r1 = JSON.parse(execFileSync(process.execPath, [cli, 'tier2-verify', 'main', '--incremental', '--verify', 'node --test src/a.test.mjs', '--cwd', wt, '--json'], { encoding: 'utf8' }));
+  assert.equal(r1.verdict, 'PASS');
+  assert.equal(r1.verifyCached, false);
+  const r2 = JSON.parse(execFileSync(process.execPath, [cli, 'tier2-verify', 'main', '--incremental', '--verify', 'node --test src/a.test.mjs', '--cwd', wt, '--json'], { encoding: 'utf8' }));
+  assert.equal(r2.verdict, 'PASS');
+  assert.equal(r2.verifyCached, true);
+  const gDir = execFileSync('git', ['rev-parse', '--git-dir'], { cwd: wt, encoding: 'utf8' }).trim();
+  const absGDir = path.resolve(wt, gDir);
+  assert.equal(fs.existsSync(path.join(absGDir, 'paseo-tier2-verify-incremental.json')), true);
+  assert.equal(fs.existsSync(path.join(absGDir, 'paseo-tier2-verify.json')), false);
+});

@@ -51,4 +51,4 @@ Verdict rule: `PASS` = **0 P0 and 0 P1** (even if `P2 > 0`; list P2 items under 
 Spec questions: undefined behavior for human (informational only). Limitations (only if target unreadable/unverified).
 **Out of scope:** Do not emit `Followups`, `ENHANCEMENT` lists, style nits, or speculative edge-case hunting outside Requirements, Oracle fidelity, and the 4 baseline rows.
 
-Recheck checks earlier P0/P1 blockers and fix-diff regressions only. If still `BLOCKED` after round 2 with `P0 > 0` or non-converging `P1` (or after round 3 hard cap), stop immediately and return the matrix verbatim for human decision.
+Recheck checks earlier P0/P1 blockers and fix-diff regressions only (`prevSha..HEAD`); when a warm delta recheck packet is supplied, never re-audit unrelated unchanged code. If still `BLOCKED` after round 2 with `P0 > 0` or non-converging `P1` (or after round 3 hard cap), stop immediately and return the matrix verbatim for human decision.
