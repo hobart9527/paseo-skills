@@ -7,6 +7,16 @@ import roleRegistry from "./roles.json";
 import sharedPolicy from "./policy.json";
 
 export const SHARED_POLICY = sharedPolicy;
+const STRICT_READ_ONLY_MODES = new Set(["plan", "read-only"]);
+export function resolveReadOnlyModeForProvider(providerOrPair: string | null | undefined, preferredMode?: string | null): string {
+  const raw = String(providerOrPair ?? "").trim().toLowerCase();
+  const provider = raw.includes("/") ? raw.split("/")[0].trim() : raw;
+  const modeMap = (SHARED_POLICY as { readOnlyModeByProvider?: Record<string, string> }).readOnlyModeByProvider;
+  const mapped = modeMap?.[provider];
+  if (typeof mapped === "string" && mapped.trim()) return mapped.trim();
+  const pref = String(preferredMode ?? "").trim().toLowerCase();
+  return STRICT_READ_ONLY_MODES.has(pref) ? pref : "plan";
+}
 export const AGENT_GUARDS_DIR = sharedPolicy.agentGuardsDir || "paseo-task-guards";
 export const REVIEW_BUDGET_BLOCKED_MAX = Number(sharedPolicy.reviewBudgetBlockedMax) || 2;
 export const REVIEW_BUDGET_CONVERGED_HARD_CAP = Math.max(REVIEW_BUDGET_BLOCKED_MAX, Number((sharedPolicy as { reviewBudgetConvergedHardCap?: number }).reviewBudgetConvergedHardCap) || 3);

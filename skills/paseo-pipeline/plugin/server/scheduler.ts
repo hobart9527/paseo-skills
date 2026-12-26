@@ -5,7 +5,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
 import {
   emitTelemetry, filterDirtyPorcelainText, isProviderCoolingDown, leaseScopesOverlap, profilePair,
-  readBoundChange, realOr, resolveHealthyFallback, resolveProfileForRole, writeAgentGuardFile,
+  readBoundChange, realOr, resolveHealthyFallback, resolveProfileForRole, resolveReadOnlyModeForProvider, writeAgentGuardFile,
   type ProfileEntry, type WorktreeInspection,
 } from "./config";
 import type { ControlStateStore, QueuedWaveTask, TrackedReviewRecord } from "./state";
@@ -398,8 +398,7 @@ export async function dispatchReadOnlyWorker(opts: {
   }
   const prof = resolveProfileForRole("chanpin");
   const pair = selected.pair;
-  const candidateMode = (selected.modeId ?? prof?.modeId ?? "").trim().toLowerCase();
-  const modeId = candidateMode === "plan" || candidateMode === "read-only" ? (selected.modeId ?? prof?.modeId) : "read-only";
+  const modeId = resolveReadOnlyModeForProvider(pair, selected.modeId ?? prof?.modeId);
   const thinkingOptionId = selected.thinkingOptionId ?? prof?.thinkingOptionId;
   let ws;
   try {

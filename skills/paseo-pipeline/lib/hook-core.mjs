@@ -19,12 +19,28 @@ let POLICY = {
   reviewLightRiskSourceMin: 4,
   telemetryMaxBytes: 5 * 1024 * 1024,
   agentGuardsDir: 'paseo-task-guards',
+  readOnlyModeByProvider: {
+    antigravity: 'plan',
+    claude: 'plan',
+    codex: 'auto',
+  },
 };
 try {
   const loaded = JSON.parse(fs.readFileSync(new URL('../plugin/server/policy.json', import.meta.url), 'utf8'));
   if (loaded && typeof loaded === 'object') POLICY = { ...POLICY, ...loaded };
 } catch {}
 export const SHARED_POLICY = POLICY;
+
+const STRICT_READ_ONLY_MODES = new Set(['plan', 'read-only']);
+
+export function resolveReadOnlyModeForProvider(providerOrPair, preferredMode = '') {
+  const raw = String(providerOrPair || '').trim().toLowerCase();
+  const provider = raw.includes('/') ? raw.split('/')[0].trim() : raw;
+  const mapped = POLICY.readOnlyModeByProvider?.[provider];
+  if (typeof mapped === 'string' && mapped.trim()) return mapped.trim();
+  const pref = String(preferredMode || '').trim().toLowerCase();
+  return STRICT_READ_ONLY_MODES.has(pref) ? pref : 'plan';
+}
 
 export const TASK_BRANCH_RE = new RegExp(POLICY.taskBranchPattern, 'i');
 export const AGENT_GUARDS_DIR = POLICY.agentGuardsDir || 'paseo-task-guards';

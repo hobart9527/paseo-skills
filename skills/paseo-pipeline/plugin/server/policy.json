@@ -12,5 +12,10 @@
   "reviewCrossScopeMin": 2,
   "reviewLightRiskSourceMin": 4,
   "telemetryMaxBytes": 5242880,
-  "agentGuardsDir": "paseo-task-guards"
+  "agentGuardsDir": "paseo-task-guards",
+  "readOnlyModeByProvider": {
+    "antigravity": "plan",
+    "claude": "plan",
+    "codex": "auto"
+  }
 }

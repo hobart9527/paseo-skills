@@ -505,8 +505,11 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
     recordCmd: `node "$PIPELINE_HOME/pipeline-run.mjs" record-review --mode tier2 --cwd "<reviewWorktree>" --verdict <actual-verdict> --reviewer <id> --sha ${tip}`,
   }] : [];
 
+  const proofOfWorkCommand = (verdict === 'PASS' && !workingTreeMode && closureRequested)
+    ? `node "$PIPELINE_HOME/pipeline-run.mjs" proof-of-work ${base}`
+    : null;
   const report = {
-    verdict, ...(reasonCode ? { reasonCode } : {}), ...(nextAction ? { nextAction } : {}), ...(scopedReviewHint ? { scopedReviewHint } : {}),
+    verdict, ...(reasonCode ? { reasonCode } : {}), ...(nextAction ? { nextAction } : {}), ...(proofOfWorkCommand ? { proofOfWorkCommand } : {}), ...(scopedReviewHint ? { scopedReviewHint } : {}),
     verifyLayer, mode: workingTreeMode ? 'working_tree' : 'committed', repo: ctx.root, branch: ctx.branch, isolatedWorktree, clean: !dirty, base: risk.base, tip,
     contractChecked: Boolean(changeDir), openSpecChange: currentChangeName, openSpecChangeSource, openSpecBoundNone: boundNone, openSpecBoundNoneReason: boundNoneReason,
     amendmentCount, adoptedMidflight,
@@ -535,6 +538,8 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
         else console.log(`REVIEW_REQUIRED: classes=[${risk.classes.join(', ')}] testMutations=${risk.testMutations.length}\nNEXT: 1) ${a.briefCmd}\nNEXT: 2) ${a.recordCmd}`);
       } else if (nextAction && reasonCode !== 'REVIEW_REQUIRED') {
         console.error(`REASON: ${reasonCode}\nNEXT: ${nextAction}`);
+      } else if (proofOfWorkCommand) {
+        console.log(`NEXT: ${proofOfWorkCommand}`);
       }
       console.log(`RESULT tier2-verify: ${verdict}`);
     });

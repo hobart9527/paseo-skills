@@ -6,6 +6,7 @@
 // Runs live risk-scan so skipping risk-scan.mjs never bypasses the outer gate.
 import fs from 'node:fs';
 import path from 'node:path';
+import { isMain } from '../lib/cli.mjs';
 import { runGit, gitDirOf, commonGitDir, defaultBranchOf, listWorktreesMaybe, diffNamesZ } from '../lib/git.mjs';
 import { readChangeStateField } from '../lib/change-state.mjs';
 import { isDocPath, isTestPath } from '../lib/paths.mjs';
@@ -212,10 +213,67 @@ function handlePrepareCommitMsg(cwd, defBranch, positional) {
   });
 }
 
+export function buildCandidateShasForCommit(cwd, defBranch, commitSha) {
+  const parents = runGit(cwd, ['rev-list', '--parents', '-n', '1', commitSha]).stdout.trim().split(/\s+/).slice(1);
+  let candidateShas = [commitSha];
+  let mergeBranch = inferBranchName(cwd, defBranch, commitSha);
+  if (parents.length === 2) {
+    candidateShas = [commitSha, parents[1]];
+    const msg = runGit(cwd, ['log', '-1', '--format=%s', commitSha]).stdout.trim();
+    mergeBranch = inferBranchName(cwd, defBranch, parents[1], msg) || mergeBranch;
+  } else if (parents.length === 1 && isArchiveOnlyDescendant(cwd, parents[0], commitSha)) {
+    const prevParents = runGit(cwd, ['rev-list', '--parents', '-n', '1', parents[0]]).stdout.trim().split(/\s+/).slice(1);
+    if (prevParents.length === 2) {
+      candidateShas = [commitSha, parents[0], prevParents[1]];
+      const msg = runGit(cwd, ['log', '-1', '--format=%s', parents[0]]).stdout.trim();
+      mergeBranch = inferBranchName(cwd, defBranch, prevParents[1], msg) || mergeBranch;
+    } else {
+      candidateShas = [commitSha, parents[0]];
+    }
+  }
+  return { parents, candidateShas, mergeBranch };
+}
+
+export function partitionPushSegments(cwd, defBranch, remoteSha, localSha, signedShas = new Set()) {
+  const raw = runGit(cwd, ['rev-list', '--first-parent', '--reverse', `${remoteSha}..${localSha}`]).stdout.trim();
+  const commits = raw ? raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+  if (commits.length <= 1) {
+    const info = buildCandidateShasForCommit(cwd, defBranch, localSha);
+    return [{ baseSha: remoteSha, targetSha: localSha, candidateShas: info.candidateShas, mergeBranch: info.mergeBranch }];
+  }
+  const metas = commits.map((sha, i) => {
+    const prev = i === 0 ? remoteSha : commits[i - 1];
+    const info = buildCandidateShasForCommit(cwd, defBranch, sha);
+    const isMerge = info.parents.length >= 2;
+    const isArchive = info.parents.length === 1 && isArchiveOnlyDescendant(cwd, prev, sha);
+    const isSigned = [...signedShas].some((s) =>
+      matchesShaOrArchive(cwd, s, info.candidateShas)
+      || info.candidateShas.some((cand) => isNonBehavioralReviewDescendant(cwd, s, cand) || cleanDriftMergeCarry(cwd, s, cand, { baseRef: defBranch }))
+    );
+    return { sha, prev, ...info, isMerge, isArchive, isSigned };
+  });
+  const segments = [];
+  let segBase = remoteSha;
+  for (let i = 0; i < metas.length; i += 1) {
+    const cur = metas[i];
+    const isLast = i === metas.length - 1;
+    const next = !isLast ? metas[i + 1] : null;
+    const nextIsArchive = Boolean(next?.isArchive);
+    const nextIsMerge = Boolean(next?.isMerge);
+    if (isLast || cur.isArchive || ((cur.isSigned || cur.isMerge) && !nextIsArchive) || nextIsMerge) {
+      segments.push({ baseSha: segBase, targetSha: cur.sha, candidateShas: cur.candidateShas, mergeBranch: cur.mergeBranch });
+      segBase = cur.sha;
+    }
+  }
+  return segments;
+}
+
 function handlePrePush(cwd, defBranch) {
   let stdinText = '';
   try { stdinText = fs.readFileSync(0, 'utf8'); } catch { return 0; }
   const targetRef = `refs/heads/${defBranch}`;
+  const gDir = gitDirOf(cwd);
+  const allSignedShas = gDir ? readReviewSummary(commonGitDir(cwd) || gDir, gDir, null).signedShas : new Set();
   for (const line of stdinText.split(/\r?\n/)) {
     const parts = line.trim().split(/\s+/);
     if (parts.length < 4) continue;
@@ -225,37 +283,20 @@ function handlePrePush(cwd, defBranch) {
     if (!remoteSha || ZERO_SHA_RE.test(remoteSha)) continue;
     if (localSha === remoteSha) continue;
 
-    // Always scan the complete pushed update (remoteSha..localSha) so first-parent and merge-resolution changes never escape.
-    // Only enrich candidateShas (for receipt/signoff matching) with merge ^2 or archive-parent SHAs.
-    const parents = runGit(cwd, ['rev-list', '--parents', '-n', '1', localSha]).stdout.trim().split(/\s+/).slice(1);
-    const baseSha = remoteSha;
-    const targetSha = localSha;
-    let candidateShas = [localSha];
-    let mergeBranch = inferBranchName(cwd, defBranch, localSha);
-    if (parents.length === 2) {
-      candidateShas = [localSha, parents[1]];
-      const msg = runGit(cwd, ['log', '-1', '--format=%s', localSha]).stdout.trim();
-      mergeBranch = inferBranchName(cwd, defBranch, parents[1], msg) || mergeBranch;
-    } else if (parents.length === 1 && isArchiveOnlyDescendant(cwd, parents[0], localSha)) {
-      const prevParents = runGit(cwd, ['rev-list', '--parents', '-n', '1', parents[0]]).stdout.trim().split(/\s+/).slice(1);
-      if (prevParents.length === 2) {
-        candidateShas = [localSha, parents[0], prevParents[1]];
-        const msg = runGit(cwd, ['log', '-1', '--format=%s', parents[0]]).stdout.trim();
-        mergeBranch = inferBranchName(cwd, defBranch, prevParents[1], msg) || mergeBranch;
-      } else {
-        candidateShas = [localSha, parents[0]];
-      }
+    // Partition multi-Change pushes into contiguous zero-gap segments and evaluate every segment independently.
+    const segments = partitionPushSegments(cwd, defBranch, remoteSha, localSha, allSignedShas);
+    for (const seg of segments) {
+      const rc = evaluateRangeGate({
+        cwd,
+        defBranch,
+        baseSha: seg.baseSha,
+        targetSha: seg.targetSha,
+        candidateShas: seg.candidateShas,
+        mergeBranch: seg.mergeBranch,
+        contextLabel: 'Push',
+      });
+      if (rc !== 0) return rc;
     }
-    const rc = evaluateRangeGate({
-      cwd,
-      defBranch,
-      baseSha,
-      targetSha,
-      candidateShas,
-      mergeBranch,
-      contextLabel: 'Push',
-    });
-    if (rc !== 0) return rc;
   }
   return 0;
 }
@@ -275,4 +316,4 @@ function main() {
   return handlePrepareCommitMsg(cwd, defBranch, positional);
 }
 
-process.exit(main());
+if (isMain(import.meta.url)) process.exit(main());

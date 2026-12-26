@@ -29,6 +29,7 @@ import {
   readTaskGuard,
   resolveHealthyFallback,
   resolveProviderPair,
+  resolveReadOnlyModeForProvider,
   roleForProfile,
   writeAgentGuardFile,
 } from "./config";
@@ -365,16 +366,10 @@ export function evaluateAgentCreateBefore(
           intent.access !== "writer" ||
           (intent.role != null && roleMeta?.isWriter === false) ||
           STRICT_READ_ONLY_MODES.has(originalMode);
-        const readOnlyMode = STRICT_READ_ONLY_MODES.has(originalMode) ? originalModeId : "read-only";
         const fbModeId = typeof fb.profile?.modeId === "string" ? fb.profile.modeId.trim() : "";
-        const fbMode = fbModeId.toLowerCase();
         const failoverModeId = readOnlyRole
-          ? STRICT_READ_ONLY_MODES.has(fbMode)
-            ? fbModeId
-            : !fbMode || WRITE_MODES.has(fbMode)
-              ? readOnlyMode
-              : fbModeId
-          : fbModeId || undefined;
+          ? resolveReadOnlyModeForProvider(fb.provider, originalModeId || fbModeId)
+          : (fbModeId || undefined);
         nextConfig = {
           ...request.config,
           provider: fb.provider,

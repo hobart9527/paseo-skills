@@ -95,7 +95,7 @@ test('SCEN-P0-04 chanpin and anchasi failover preserve read-only mode in hook an
   const health = path.join(home, 'health.json');
   const configureHealth = (entries) => fs.writeFileSync(health, JSON.stringify(Object.fromEntries(entries.map((pair) => [pair, { cooldownUntil: Date.now() + 60000 }]))));
   configureHealth(['claude/cp-old', 'claude/ac-old']);
-  for (const [role, pair, modeId] of [['chanpin', 'codex/new', 'read-only'], ['anchasi', 'antigravity/gemini-4-hydrogen', 'plan']]) {
+  for (const [role, pair, modeId] of [['chanpin', 'codex/new', 'auto'], ['anchasi', 'antigravity/gemini-4-hydrogen', 'plan']]) {
     const r = spawnSync(process.execPath, [hook], { input: JSON.stringify({ tool_name: 'mcp__paseo__create_agent', tool_input: { provider: role, title: role, initialPrompt: 'review' } }), encoding: 'utf8', env: { ...process.env, PASEO_HOME: home, PIPELINE_PROVIDER_HEALTH_FILE: health } });
     assert.equal(r.status, 0, r.stderr); const result = JSON.parse(r.stdout).hookSpecificOutput;
     assert.equal(result.updatedInput?.settings?.modeId, modeId);
@@ -110,8 +110,8 @@ test('SCEN-P0-04 chanpin and anchasi failover preserve read-only mode in hook an
   const { evaluateAgentCreateBefore } = transpilePluginGuards(t);
   process.env.PASEO_HOME = home; process.env.PIPELINE_PROVIDER_HEALTH_FILE = health; process.env.PIPELINE_PLUGIN_BYPASS = '0';
   const store = { findActiveInWorktree: () => [], countActiveWritersForRepo: () => [] };
-  for (const [role, model, expectedMode] of [['chanpin', 'cp-old', 'read-only'], ['anchasi', 'ac-old', 'plan']]) {
-    const result = evaluateAgentCreateBefore({ config: { provider: 'claude', model, modeId: expectedMode, title: `[Pipeline] ${role}`, cwd: home }, metadata: {} }, store, home);
+  for (const [role, model, inputMode, expectedMode] of [['chanpin', 'cp-old', 'read-only', 'auto'], ['anchasi', 'ac-old', 'plan', 'plan']]) {
+    const result = evaluateAgentCreateBefore({ config: { provider: 'claude', model, modeId: inputMode, title: `[Pipeline] ${role}`, cwd: home }, metadata: {} }, store, home);
     assert.equal(result.config.provider, role === 'chanpin' ? 'codex' : 'openai');
     assert.equal(result.config.model, role === 'chanpin' ? 'new' : 'writer');
     assert.equal(result.config.modeId, expectedMode);

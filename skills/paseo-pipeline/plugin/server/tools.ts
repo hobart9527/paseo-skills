@@ -520,7 +520,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
         const d = dispatched[0];
         if (d.role === "chanpin") {
           return {
-            text: `Dispatched read-only chanpin recon \`${String(d.slug)}\` on \`${wt.branch || "HEAD"}\` (${String(d.provider)}, mode=${String(d.modeId || "read-only")}), agentId=${String(d.agentId)}. No writer slot or file lease used; coordinator will be woken on completion. ${waveHandoffGuidance}`,
+            text: `Dispatched read-only chanpin recon \`${String(d.slug)}\` on \`${wt.branch || "HEAD"}\` (${String(d.provider)}, mode=${String(d.modeId || "plan")}), agentId=${String(d.agentId)}. No writer slot or file lease used; coordinator will be woken on completion. ${waveHandoffGuidance}`,
             structuredContent: { ...d, ...waveHandoff },
           };
         }
@@ -532,6 +532,13 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       const totalQueue = store.listQueuedTasks(wt.wtRoot, false).filter((t) => t.status === "queued").length;
       const displayBranch = wt.branch || "HEAD";
       const hasScheduledWork = dispatched.length > 0 || queued.some((q) => q.status === "queued");
+      if (isBatch && !hasScheduledWork && queued.some((q) => q.status === "failed")) {
+        const failedCount = queued.filter((q) => q.status === "failed").length;
+        return failTool(
+          `Batch wave dispatch failed on \`${displayBranch}\`: 0 dispatched, 0 queued, ${failedCount} failed.`,
+          { ok: false, stage: "batch-dispatch-failed", branch: displayBranch, worktree: wt.wtRoot, dispatched, queued, queueDepth: totalQueue, failedCount },
+        );
+      }
       return {
         text: `Wave scheduled on \`${displayBranch}\`: dispatched=${dispatched.length}, queued=${queued.length} (queueDepth=${totalQueue}, cap=${cap}). Ready queued tasks drain automatically on slot release.${hasScheduledWork ? ` ${waveHandoffGuidance}` : ""}`,
         structuredContent: { ok: true, branch: displayBranch, worktree: wt.wtRoot, dispatched, queued, queueDepth: totalQueue, dispatchMode: queued.length > 0 ? "queued_dag" : "direct_lease", ...(hasScheduledWork ? waveHandoff : {}) },

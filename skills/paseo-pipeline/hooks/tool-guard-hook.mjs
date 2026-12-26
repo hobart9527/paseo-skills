@@ -11,7 +11,7 @@ import {
   realOr, readStdinJson, readTranscriptTail, readJsonObject, inspectWorktreeAt, readWorktreeBranch,
   primaryRootFromGitDir, findPaseoAgentMeta, isSpawnedWorkerMeta, findActiveWorktreeAgents, readTaskGuard, readEffectiveTaskGuard,
   parseLeaseScope, pathsOverlap, recordSessionActiveWorktree,
-  evaluateWriteBoundary, emitTelemetry, TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
+  evaluateWriteBoundary, emitTelemetry, resolveReadOnlyModeForProvider, TASK_BRANCH_RE, REVIEW_TITLE_RE, READ_ONLY_AGENT_TITLE_RE, WRITE_AGENT_TITLE_RE,
 } from '../lib/hook-core.mjs';
 import { assessBashWriteEscape, assessSliceMergeBypass, assessDirtyFeatureBranchOff, assessAiHumanAccept, assessSelfSignedReviewPass, isBusyWaitPolling } from '../lib/bash-guard.mjs';
 import { isEphemeralScratch } from '../lib/paths.mjs';
@@ -216,7 +216,7 @@ function applyProviderCircuitBreaker(updated, targetProf, deps) {
   const originalMode = String(nextSettings.modeId ?? next.modeId ?? '').trim().toLowerCase();
   const readOnlyFailover = !ROLES?.[roleName]?.isWriter || STRICT_READ_ONLY_MODES.has(originalMode);
   if (readOnlyFailover) {
-    if (!STRICT_READ_ONLY_MODES.has(originalMode)) nextSettings.modeId = 'read-only';
+    nextSettings.modeId = resolveReadOnlyModeForProvider(healthy.pair, originalMode);
   } else if (typeof healthy.profile.modeId === 'string' && healthy.profile.modeId) {
     nextSettings.modeId = healthy.profile.modeId;
   }
