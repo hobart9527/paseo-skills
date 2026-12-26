@@ -4,7 +4,7 @@ import path from "node:path";
 import {execCommand, type PluginHookAgent, type PluginNotifications, type PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import {PROVIDER_FAULT_RE, autoContinueMax, clearAgentGuardFile, emitTelemetry, filterDirtyPorcelainText, inspectWorktreeFast, isAutoContinueEnabled, isEphemeralScratchPath, isPathWithinLeaseScopes, isPluginBypassed, isReviewSatisfiedAtSha, markProviderUnhealthy, maxConcurrentWriters, notifyParentQueued, readBoundChange, readRiskState, readSharedAgentActiveWorktree, readTasksSummary, readVerifyReceipt, realOr, resolveHealthyFallback, retainedSnapshotTtlMs, reviewStallMs, runPipelineJson, writerStallMs, } from "./config";
-import {archiveWorkspaceSafe, cascadeBlockDependents, dispatchLeasedWorker, listImmediateReservations, pickReadyQueuedTasksForRepo } from "./scheduler";
+import {archiveWorkspaceSafe, cascadeBlockDependents, dispatchLeasedWorker, listImmediateReservations, pickReadyQueuedTasksForRepo, removeReconSnapshot } from "./scheduler";
 export { cascadeBlockDependents };
 import type { ControlStateStore, StructuredReviewFinding, TrackedAgentRecord, TrackedLeaseRecord, TrackedReviewRecord } from "./state";
 function timelineItemOf(entry: unknown): Record<string, unknown> | null {
@@ -187,115 +187,66 @@ export function parseReviewFindingsText(text: string): StructuredReviewFinding[]
   const pushFinding = (severity: "P0" | "P1" | "P2", rawBody: string, fromHeading = false): StructuredReviewFinding | null => {
     const body = rawBody.replace(/\*\*/g, "").trim();
     if (!body || /^(?:blocking|advisory|non-blocking|\d+)\b/i.test(body)) return null;
-    const locMatch = LOCATION_RE.exec(body);
-    const location = locMatch ? locMatch[1] : "";
-    const summary = body.slice(0, 260);
+    const locMatch = LOCATION_RE.exec(body); const location = locMatch ? locMatch[1] : ""; const summary = body.slice(0, 260);
     const key = `${severity}|${location}|${summary.slice(0, 60)}`;
-    if (seen.has(key)) return null;
-    if (out.length >= 16) return null;
+    if (seen.has(key) || out.length >= 16) return null;
     const rec: StructuredReviewFinding = { severity, location, summary };
-    seen.add(key);
-    out.push(rec);
-    activeFinding = rec;
-    activeFromHeading = fromHeading;
+    seen.add(key); out.push(rec); activeFinding = rec; activeFromHeading = fromHeading;
     return rec;
   };
   const absorbContinuation = (rawLine: string) => {
     if (!activeFinding) return;
     const cleaned = rawLine.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").replace(/\*\*/g, "").trim();
     if (!cleaned) return;
-    if (!activeFinding.location) {
-      const locMatch = LOCATION_RE.exec(cleaned);
-      if (locMatch) activeFinding.location = locMatch[1];
-    }
+    if (!activeFinding.location) { const locMatch = LOCATION_RE.exec(cleaned); if (locMatch) activeFinding.location = locMatch[1]; }
     if (/^Finding\s+\d+$/i.test(activeFinding.summary) && cleaned.length > 0) activeFinding.summary = `${activeFinding.summary}: ${cleaned}`.slice(0, 260);
   };
   for (const rawLine of stripFencedCodeBlocks(text).split(/\r?\n/)) {
     const trimmed = rawLine.trim();
-    if (!trimmed) {
-      if (!activeFromHeading) activeFinding = null;
-      continue;
-    }
+    if (!trimmed) { if (!activeFromHeading) activeFinding = null; continue; }
     const boldSecMatch = BOLD_SECTION_RE.exec(rawLine);
-    if (boldSecMatch) {
-      headingSeverity = boldSecMatch[1].toUpperCase() as "P0" | "P1" | "P2";
-      activeFinding = null;
-      activeFromHeading = false;
-      continue;
-    }
+    if (boldSecMatch) { headingSeverity = boldSecMatch[1].toUpperCase() as "P0" | "P1" | "P2"; activeFinding = null; activeFromHeading = false; continue; }
     const findingHeadingMatch = FINDING_HEADING_RE.exec(rawLine);
     if (findingHeadingMatch?.groups) {
-      const g = findingHeadingMatch.groups;
-      const rawSev = g.sev1 || g.sev2 || g.sev3 || g.sev4;
+      const g = findingHeadingMatch.groups, rawSev = g.sev1 || g.sev2 || g.sev3 || g.sev4;
       if (rawSev) {
         const sev = rawSev.toUpperCase() as "P0" | "P1" | "P2";
-        const rest = (g.title1 || g.title2 || "").trim();
-        const title = rest || (rawLine.replace(/^\s*#{1,6}\s+/, "").replace(/\s*[\[(]P[012][\])]/i, "").trim());
-        headingSeverity = sev;
-        pushFinding(sev, title, true);
-        continue;
+        const title = (g.title1 || g.title2 || "").trim() || (rawLine.replace(/^\s*#{1,6}\s+/, "").replace(/\s*[\[(]P[012][\])]/i, "").trim());
+        headingSeverity = sev; pushFinding(sev, title, true); continue;
       }
     }
     const headingMatch = HEADING_RE.exec(rawLine);
     if (headingMatch) {
       const h = headingMatch[1];
       const sevMatch = /\b(P[012])\b(?:\s*(?:Blockers?|Findings?|Issues?|Advisories?)|$)/i.exec(h);
-      const isStageHeader = /^\s*Stage\s+\d+/i.test(h);
-      headingSeverity = !isStageHeader && sevMatch ? (sevMatch[1].toUpperCase() as "P0" | "P1" | "P2") : null;
-      activeFinding = null;
-      activeFromHeading = false;
-      continue;
+      headingSeverity = !/^\s*Stage\s+\d+/i.test(h) && sevMatch ? (sevMatch[1].toUpperCase() as "P0" | "P1" | "P2") : null;
+      activeFinding = null; activeFromHeading = false; continue;
     }
     const namedMatch = NAMED_FINDING_LINE_RE.exec(rawLine);
     if (namedMatch) {
       const sev = (namedMatch[1] || namedMatch[2] || namedMatch[3]).toUpperCase() as "P0" | "P1" | "P2";
       const body = (namedMatch[4] || "").trim() || rawLine.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").trim();
-      pushFinding(sev, body, false);
-      continue;
+      pushFinding(sev, body, false); continue;
     }
     const boldFindingMatch = BOLD_FINDING_RE.exec(rawLine);
     if (boldFindingMatch && !/\b(?:Blockers?|Findings?|Issues?|Advisories?)\b/i.test(boldFindingMatch[2])) {
       const sev = boldFindingMatch[1].toUpperCase() as "P0" | "P1" | "P2";
-      const rest = [boldFindingMatch[2], boldFindingMatch[3]].filter(Boolean).join(" — ").trim();
-      pushFinding(sev, rest, false);
-      continue;
+      pushFinding(sev, [boldFindingMatch[2], boldFindingMatch[3]].filter(Boolean).join(" — ").trim(), false); continue;
     }
     const isSubBullet = SUB_BULLET_LABEL_RE.test(rawLine);
     const isIndentedList = /^\s{2,}(?:[-*+]|\d+[.)])\s+/.test(rawLine);
-    if (activeFinding && (isSubBullet || isIndentedList)) {
-      absorbContinuation(rawLine);
-      continue;
-    }
+    if (activeFinding && (isSubBullet || isIndentedList)) { absorbContinuation(rawLine); continue; }
     const inlineMatch = FINDING_LINE_RE.exec(rawLine);
-    if (inlineMatch) {
-      const sev = inlineMatch[1].toUpperCase() as "P0" | "P1" | "P2";
-      pushFinding(sev, inlineMatch[2], false);
-      continue;
-    }
-    if (activeFinding && activeFromHeading) {
-      absorbContinuation(rawLine);
-      continue;
-    }
+    if (inlineMatch) { pushFinding(inlineMatch[1].toUpperCase() as "P0" | "P1" | "P2", inlineMatch[2], false); continue; }
+    if (activeFinding && activeFromHeading) { absorbContinuation(rawLine); continue; }
     if (headingSeverity) {
       const listMatch = LIST_ITEM_RE.exec(rawLine);
-      if (listMatch) {
-        if (isSubBullet && activeFinding) {
-          absorbContinuation(rawLine);
-        } else pushFinding(headingSeverity, listMatch[1], false);
-      }
+      if (listMatch) { if (isSubBullet && activeFinding) absorbContinuation(rawLine); else pushFinding(headingSeverity, listMatch[1], false); }
     }
   }
   return out;
 }
-export interface NormalizedAgentUsage {
-  inputTokens?: number;
-  cachedInputTokens?: number;
-  outputTokens?: number;
-  totalCostUsd?: number;
-  contextWindowUsedTokens?: number;
-  contextWindowMaxTokens?: number;
-  contextPct?: number;
-}
+export interface NormalizedAgentUsage { inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; totalCostUsd?: number; contextWindowUsedTokens?: number; contextWindowMaxTokens?: number; contextPct?: number; }
 const finiteNonNeg = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
 const turnDurationFrom = (startedAt: number | null | undefined, now = Date.now()): number | undefined =>
@@ -381,56 +332,44 @@ function fileSha256(absPath: string): string | null {
     return crypto.createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
   } catch { return null; }
 }
-export async function auditLeaseTurn(
-  lease: TrackedLeaseRecord,
-  outcome: PluginTurnOutcome,
-  paseo: PaseoApi,
-  store: ControlStateStore,
-  turnStartedAt: number | null = null,
-): Promise<void> {
-  const liveLease = store.getLease(lease.key);
-  if (!liveLease || liveLease.status !== "running") return;
-  const leaseAgent = store.getAgent(lease.agentId);
-  if (leaseAgent?.inTurn) store.touchAgent(lease.agentId, { inTurn: false });
-  clearAgentGuardFile(lease.gitDir, lease.agentId);
+async function porcelainChangedFiles(worktree: string): Promise<string[]> {
   const currentDirty: string[] = [];
   try {
-    const status = await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], {
-      cwd: lease.worktree,
-      timeout: 5_000,
-    });
-    const filtered = filterDirtyPorcelainText(status.stdout);
-    for (const line of filtered.realDirtyLines) {
+    const status = await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], { cwd: worktree, timeout: 5_000 });
+    for (const line of filterDirtyPorcelainText(status.stdout).realDirtyLines) {
       let rel = line.slice(3).trim();
       if (rel.includes(" -> ")) rel = rel.split(" -> ").at(-1)!.trim();
       if (rel.startsWith('"') && rel.endsWith('"') && rel.length >= 2) rel = rel.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
       if (rel) currentDirty.push(rel.replace(/\\/g, "/"));
     }
   } catch {}
+  return [...new Set(currentDirty)].sort();
+}
+export async function collectChangedFilesAgainstBaseline(worktree: string, baselineDirty: readonly string[], baselineHashes: Record<string, string | null>, opts?: { ownScopes?: readonly string[]; siblingScopes?: readonly string[] }): Promise<string[]> {
+  const changed: string[] = [];
+  for (const rel of await porcelainChangedFiles(worktree)) {
+    if (isEphemeralScratchPath(rel)) continue;
+    if (opts?.ownScopes?.length && isPathWithinLeaseScopes(rel, opts.ownScopes)) continue;
+    if (opts?.siblingScopes?.length && isPathWithinLeaseScopes(rel, opts.siblingScopes)) continue;
+    const beforeHash = baselineHashes[rel];
+    if (baselineDirty.includes(rel) && beforeHash !== undefined && beforeHash === fileSha256(path.join(worktree, rel))) continue;
+    changed.push(rel);
+  }
+  return changed.sort();
+}
+export async function auditLeaseTurn(lease: TrackedLeaseRecord, outcome: PluginTurnOutcome, paseo: PaseoApi, store: ControlStateStore, turnStartedAt: number | null = null): Promise<void> {
+  const liveLease = store.getLease(lease.key);
+  if (!liveLease || liveLease.status !== "running") return;
+  const leaseAgent = store.getAgent(lease.agentId);
+  if (leaseAgent?.inTurn) store.touchAgent(lease.agentId, { inTurn: false });
+  clearAgentGuardFile(lease.gitDir, lease.agentId);
   // Exclude scopes owned by sibling leases that overlap temporally with this lease so concurrent in-scope edits are never misattributed without hiding regressions against earlier completed leases.
   const siblingScopes = store
     .listLeases(lease.worktree, true)
     .filter((other) => other.key !== lease.key && other.status !== "canceled" && (other.status === "running" || other.updatedAt >= lease.createdAt))
     .flatMap((other) => other.scopes);
-  const escapedFiles: string[] = [];
-  for (const rel of [...new Set(currentDirty)]) {
-    if (isEphemeralScratchPath(rel)) continue;
-    if (isPathWithinLeaseScopes(rel, lease.scopes)) continue;
-    if (siblingScopes.length > 0 && isPathWithinLeaseScopes(rel, siblingScopes)) continue;
-    const beforeHash = lease.baselineHashes[rel];
-    const nowHash = fileSha256(path.join(lease.worktree, rel));
-    if (lease.baselineDirty.includes(rel) && beforeHash !== undefined && beforeHash === nowHash) continue;
-    escapedFiles.push(rel);
-  }
-  escapedFiles.sort();
-  const nextStatus =
-    escapedFiles.length > 0
-      ? "violation"
-      : outcome.kind === "failed"
-        ? "failed"
-        : outcome.kind === "canceled"
-          ? "canceled"
-          : "completed";
+  const escapedFiles = await collectChangedFilesAgainstBaseline(lease.worktree, lease.baselineDirty, lease.baselineHashes, { ownScopes: lease.scopes, siblingScopes });
+  const nextStatus = escapedFiles.length > 0 ? "violation" : outcome.kind === "failed" ? "failed" : outcome.kind === "canceled" ? "canceled" : "completed";
   store.updateLease(lease.key, { status: nextStatus, escapedFiles });
   const qTask = store.listQueuedTasks(lease.worktree, true).find((t) => t.slug === lease.slug && (t.agentId === lease.agentId || t.status === "dispatched"));
   if (qTask) store.updateQueuedTask(qTask.key, { status: nextStatus === "violation" ? "failed" : nextStatus });
@@ -658,26 +597,46 @@ export async function auditMainSessionTurn(
   await notifyParentQueued(paseo, agent.id, directive);
   return { audited: true, continued: true, reason: "queued" };
 }
-export async function maybeWakeReaderBatchComplete(
-  reader: TrackedAgentRecord,
-  outcome: PluginTurnOutcome,
-  paseo: PaseoApi,
-  store: ControlStateStore,
-): Promise<boolean> {
+const cleaningReaderBatches = new Set<string>();
+const reportedReaderViolations = new Set<string>();
+export async function auditReaderTurn(reader: TrackedAgentRecord, outcome: PluginTurnOutcome, paseo: PaseoApi, store: ControlStateStore): Promise<string[]> {
+  if (reader.readerSnapshotWorktree || !reader.readerBaselineHashes) return [];
+  const worktree = reader.readerSourceWorktree || reader.wtRoot || reader.cwd;
+  if (!worktree) return [];
+  const siblingScopes = store.listLeases(worktree, false).flatMap((l) => l.scopes);
+  const mutated = await collectChangedFilesAgainstBaseline(worktree, reader.readerBaselineDirty || [], reader.readerBaselineHashes, { siblingScopes });
+  if (mutated.length > 0) {
+    const key = `${reader.agentId}:${mutated.join("|")}`;
+    if (!reportedReaderViolations.has(key)) {
+      reportedReaderViolations.add(key);
+      emitTelemetry({ event: "reader_dirty_violation", verdict: "violation", agentId: reader.agentId, batchId: reader.readerBatchId ?? null, files: mutated, cwd: worktree });
+      await notifyParentQueued(paseo, reader.parentAgentId, `[pipeline-control] Read-only chanpin reader ${reader.agentId.slice(0, 8)} mutated file(s) in \`${path.basename(worktree)}\`: ${mutated.join(", ")}. Review or revert.`);
+    }
+  }
+  return mutated;
+}
+export async function maybeWakeReaderBatchComplete(reader: TrackedAgentRecord, outcome: PluginTurnOutcome, paseo: PaseoApi, store: ControlStateStore): Promise<boolean> {
   if (!reader.readerBatchId || !reader.parentAgentId) return false;
-  const remaining = store
-    .listActiveAgents(reader.repoRoot)
-    .filter((a) => a.agentId !== reader.agentId && a.inTurn && a.access === "reader" && a.role === "chanpin" && a.readerBatchId === reader.readerBatchId && a.parentAgentId === reader.parentAgentId);
+  const remaining = store.listActiveAgents(reader.repoRoot).filter((a) => a.agentId !== reader.agentId && a.inTurn && a.access === "reader" && a.role === "chanpin" && a.readerBatchId === reader.readerBatchId && a.parentAgentId === reader.parentAgentId);
   if (remaining.length > 0) return false;
-  const batchPeers = store
-    .listActiveAgents(reader.repoRoot)
-    .filter((a) => a.access === "reader" && a.role === "chanpin" && a.readerBatchId === reader.readerBatchId && a.parentAgentId === reader.parentAgentId);
+  const batchKey = reader.readerBatchId, snapDir = reader.readerSnapshotWorktree || null;
+  let snapshotWarning = "";
+  if (snapDir) {
+    if (cleaningReaderBatches.has(batchKey)) return false;
+    cleaningReaderBatches.add(batchKey);
+    try {
+      const dirty: string[] = [];
+      try { const st = await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], { cwd: snapDir, timeout: 5_000 }); dirty.push(...filterDirtyPorcelainText(st.stdout).realDirtyLines); } catch {}
+      if (dirty.length > 0) {
+        emitTelemetry({ event: "reader_dirty_violation", verdict: "violation", agentId: reader.agentId, batchId: batchKey, files: dirty, cwd: snapDir });
+        snapshotWarning = ` WARNING: recon snapshot was mutated: ${dirty.join(", ")}.`;
+      }
+      await removeReconSnapshot(reader.repoRoot || reader.readerSourceWorktree || snapDir, snapDir, { paseo, workspaceId: reader.readerSnapshotWorkspaceId });
+    } catch { cleaningReaderBatches.delete(batchKey); return false; }
+  } else if (reader.readerBaselineHashes) await auditReaderTurn(reader, outcome, paseo, store);
+  const batchPeers = store.listActiveAgents(reader.repoRoot).filter((a) => a.access === "reader" && a.role === "chanpin" && a.readerBatchId === reader.readerBatchId && a.parentAgentId === reader.parentAgentId);
   const slugs = [...new Set([...batchPeers.map((a) => a.readerSlug || a.agentId.slice(0, 8)), reader.readerSlug || reader.agentId.slice(0, 8)])];
-  await notifyParentQueued(
-    paseo,
-    reader.parentAgentId,
-    `[pipeline-control] Read-only chanpin recon batch \`${reader.readerBatchId}\` complete (${slugs.length} task(s): ${slugs.join(", ")}; last outcome: ${outcome.kind}). Review findings and continue.`,
-  );
+  await notifyParentQueued(paseo, reader.parentAgentId, `[pipeline-control] Read-only chanpin recon batch \`${reader.readerBatchId}\` complete (${slugs.length} task(s): ${slugs.join(", ")}; last outcome: ${outcome.kind}).${snapshotWarning} Review findings and continue.`);
   return true;
 }
 export async function handleTurnAfter(
@@ -724,7 +683,7 @@ export async function handleTurnAfter(
       await finishReview(store, paseo, review, "failed", errMsg.slice(0, 160));
       return;
     }
-    if (isChanpinReader && existing) await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
+    if (isChanpinReader && existing) { await auditReaderTurn(existing, outcome, paseo, store); await maybeWakeReaderBatchComplete(existing, outcome, paseo, store); }
     return;
   }
   if (outcome.kind === "canceled") {
@@ -732,17 +691,14 @@ export async function handleTurnAfter(
       await finishReview(store, paseo, review, "canceled", outcome.reason || "Review canceled");
       return;
     }
-    if (isChanpinReader && existing) await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
+    if (isChanpinReader && existing) { await auditReaderTurn(existing, outcome, paseo, store); await maybeWakeReaderBatchComplete(existing, outcome, paseo, store); }
     return;
   }
   if (review && review.status === "running") {
     await handleReviewTurnCompleted(review, agent, tracked, turnStartedAt, paseo, store);
     return;
   }
-  if (isChanpinReader && existing) {
-    await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
-    return;
-  }
+  if (isChanpinReader && existing) { await auditReaderTurn(existing, outcome, paseo, store); await maybeWakeReaderBatchComplete(existing, outcome, paseo, store); return; }
   await auditMainSessionTurn(agent, tracked, turnStartedAt, paseo, store);
 }
 export async function stopAndConfirm(rec: TrackedAgentRecord, store: ControlStateStore, paseo: PaseoApi): Promise<boolean> {
@@ -897,7 +853,7 @@ export async function reapExpiredRetainedSnapshots(store: ControlStateStore, pas
   }
   return reaped;
 }
-const ORPHAN_WORKSPACE_RE = /(?:-wt-[A-Za-z0-9._-]+|\/paseo-(?:review|baseline)-[^/]+)$/;
+const ORPHAN_WORKSPACE_RE = /(?:-wt-[A-Za-z0-9._-]+|\/paseo-(?:review|baseline|recon)-[^/]+)$/;
 export async function reapOrphanManagedWorkspaces(store: ControlStateStore, paseo: PaseoApi): Promise<number> {
   type Entry = { id?: string; workspaceDirectory?: string | null; projectRootPath?: string | null; status?: string | null; archivingAt?: unknown; archivedAt?: unknown };
   const list = (paseo as unknown as { workspaces?: { list?: (o?: { includeBackground?: boolean }) => Promise<{ entries?: Entry[] }> } })?.workspaces?.list;
@@ -912,7 +868,7 @@ export async function reapOrphanManagedWorkspaces(store: ControlStateStore, pase
     if (!id || !dir || entry.archivingAt || entry.archivedAt || entry.status === "archived" || entry.status === "running") continue;
     if (!ORPHAN_WORKSPACE_RE.test(dir) || fs.existsSync(dir)) continue;
     const realDir = realOr(dir);
-    if (activeAgents.some((a) => a.workspaceId === id || (a.activeWorktree && realOr(a.activeWorktree) === realDir) || (a.wtRoot && realOr(a.wtRoot) === realDir) || (a.cwd && realOr(a.cwd) === realDir))) continue;
+    if (activeAgents.some((a) => a.workspaceId === id || a.readerSnapshotWorkspaceId === id || (a.activeWorktree && realOr(a.activeWorktree) === realDir) || (a.wtRoot && realOr(a.wtRoot) === realDir) || (a.cwd && realOr(a.cwd) === realDir) || (a.readerSnapshotWorktree && realOr(a.readerSnapshotWorktree) === realDir))) continue;
     if (runningReviews.some((r) => r.workspaceId === id || (r.reviewWorktree && realOr(r.reviewWorktree) === realDir))) continue;
     if (await archiveWorkspaceSafe(paseo, id)) { reaped += 1; emitTelemetry({ event: "watchdog", action: "orphan_workspace_reaped", workspaceId: id, cwd: entry.projectRootPath || dir }); }
   }

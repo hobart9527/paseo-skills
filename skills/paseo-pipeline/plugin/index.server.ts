@@ -5,7 +5,7 @@ import {TASK_BRANCH_RE, clearAgentGuardFile, emitTelemetry, inspectWorktreeFast,
 import {checkAdmission, evaluateAgentCreateBefore, evaluateAgentOpenBefore, evaluatePermissionBefore, extractLeaseScope, hasWorkerControlLabels, isManagedProvenance, managedFromControlMeta, recoverSessionIntent, type PermissionResponse, type RecoveredSessionIntent, } from "./server/guards";
 import {ControlStateStore } from "./server/state";
 import {createPipelineTools } from "./server/tools";
-import {auditLeaseTurn, handleTurnAfter, isReviewReconciling, maybeWakeReaderBatchComplete, reconcileReviewCompletion, startWatchdog, stopAndConfirm } from "./server/watchdog";
+import {auditLeaseTurn, auditReaderTurn, handleTurnAfter, isReviewReconciling, maybeWakeReaderBatchComplete, reconcileReviewCompletion, startWatchdog, stopAndConfirm } from "./server/watchdog";
 function recordTrackedAgent(
   agent: PluginHookAgent,
   store: ControlStateStore,
@@ -72,6 +72,7 @@ function recordTrackedAgent(
     ...(prev?.changesStartedBranches?.length ? { changesStartedBranches: prev.changesStartedBranches } : {}),
     ...(readerBatchId ? { readerBatchId } : {}),
     ...(readerSlug ? { readerSlug } : {}),
+    ...(prev ? { readerSnapshotWorktree: prev.readerSnapshotWorktree, readerSnapshotWorkspaceId: prev.readerSnapshotWorkspaceId, readerSourceWorktree: prev.readerSourceWorktree, readerBaselineHashes: prev.readerBaselineHashes, readerBaselineDirty: prev.readerBaselineDirty } : {}),
     startedAt: now,
     lastActivityAt: now,
     inTurn: true,
@@ -249,7 +250,7 @@ export default function contribute(server: PluginServerContext) {
     }
     const wasActiveReader = tracked && tracked.inTurn && tracked.access === "reader" && tracked.role === "chanpin" && tracked.readerBatchId && tracked.parentAgentId;
     store.removeAgent(agentId);
-    if (wasActiveReader && paseo) await maybeWakeReaderBatchComplete(tracked, { kind: "canceled", reason: `agent ${trigger}` }, paseo, store);
+    if (wasActiveReader && paseo) { if (!tracked.readerSnapshotWorktree && tracked.readerBaselineHashes) await auditReaderTurn(tracked, { kind: "canceled", reason: `agent ${trigger}` }, paseo, store); await maybeWakeReaderBatchComplete(tracked, { kind: "canceled", reason: `agent ${trigger}` }, paseo, store); }
   };
   unsubs.push(
     server.addHook("agent.close.after", async ({ agent }, ctx) => {

@@ -1,106 +1,34 @@
-import type {
-  AgentToolDefinition,
-  PluginHookEvents,
-  PluginHookRequests,
-  PluginHookResult,
-  PluginSessionOpenRequest,
-} from "@getpaseo/plugin/server";
+import type { AgentToolDefinition, PluginHookEvents, PluginHookRequests, PluginHookResult, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {ORCHESTRATOR_TITLE_RE, PolicyError, READ_ONLY_TITLE_RE, REVIEW_BUDGET_CONVERGED_HARD_CAP, REVIEW_TITLE_RE, ROLE_META, TASK_BRANCH_RE, WRITE_TITLE_RE, canAllowNextReviewRound, getActiveBlockedReviewState, emitTelemetry, inspectWorktreeFast, isPluginBypassed, isProviderCoolingDown, leaseScopesOverlap, loadProfiles, maxConcurrentWriters, normalizeLeaseScope, paseoHome, profilePair, readBoundChange, readTaskGuard, resolveHealthyFallback, resolveProviderPair, resolveReadOnlyModeForProvider, roleForProfile, writeAgentGuardFile, } from "./config";
 import type { AgentAccess, ControlStateStore } from "./state";
 import type { WorktreeInspection } from "./config";
 const STRICT_READ_ONLY_MODES = new Set(["plan", "read-only"]);
 const WRITE_MODES = new Set(["auto", "accept-edits", "acceptedits", "bypasspermissions", "full-access"]);
-export interface ClassifiedAgentIntent {
-  role: string | null;
-  access: AgentAccess;
-  isOrchestrator: boolean;
-  managed: boolean;
-  providerPair: string | null;
-  writeScope: string[];
-  parentAgentId?: string | null;
-  via?: string | null;
-}
-export interface AdmissionIntent {
-  access: AgentAccess;
-  isOrchestrator: boolean;
-  managed?: boolean;
-  role?: string | null;
-  parentAgentId?: string | null;
-  title?: string | null;
-  via?: string | null;
-  writeScope?: string[];
-}
-export interface AdmissionWarning {
-  worktree: string;
-  peers: Array<{ agentId: string; title: string | null }>;
-  message: string;
-}
+export interface ClassifiedAgentIntent { role: string | null; access: AgentAccess; isOrchestrator: boolean; managed: boolean; providerPair: string | null; writeScope: string[]; parentAgentId?: string | null; via?: string | null; }
+export interface AdmissionIntent { access: AgentAccess; isOrchestrator: boolean; managed?: boolean; role?: string | null; parentAgentId?: string | null; title?: string | null; via?: string | null; writeScope?: string[]; }
+export interface AdmissionWarning { worktree: string; peers: Array<{ agentId: string; title: string | null }>; message: string; }
 export interface AdmissionOptions { warnOnOrdinaryOverlap?: boolean; }
 const PIPELINE_TITLE_ROLE_RE = /^\[(?:Pipeline|Slice)\]\s+([a-z]+)\b/i;
 const EXPLICIT_REVIEW_PREFIX_RE = /^\[(?:review|tier2-review|r0|anchasi|审查|评审|复审|复核|按察司?)(?:[\s\]:-]|$)/i;
 function nonEmptyString(value: unknown): string | null { return typeof value === "string" && value.trim() ? value.trim() : null; }
-function cleanRole(value: unknown): string | null {
-  const role = nonEmptyString(value);
-  return role ? role.toLowerCase() : null;
-}
+function cleanRole(value: unknown): string | null { const role = nonEmptyString(value); return role ? role.toLowerCase() : null; }
 function roleFromPipelineTitle(title: string): string | null { return title.match(PIPELINE_TITLE_ROLE_RE)?.[1]?.toLowerCase() ?? null; }
 export function hasWorkerControlLabels(labels: Readonly<Record<string, string>> | null | undefined): boolean { return Boolean(labels?.["pipeline.slice"] || labels?.["pipeline.role"] || labels?.["pipeline.lease"]); }
-export function extractLeaseScope(
-  metaControl: Record<string, unknown> | null | undefined,
-  labels?: Readonly<Record<string, string>> | null,
-): string[] {
+export function extractLeaseScope(metaControl: Record<string, unknown> | null | undefined, labels?: Readonly<Record<string, string>> | null): string[] {
   const fromMeta = normalizeLeaseScope(metaControl?.writeScope);
-  if (fromMeta.length) return fromMeta;
-  return normalizeLeaseScope(labels?.["pipeline.lease"]);
+  return fromMeta.length ? fromMeta : normalizeLeaseScope(labels?.["pipeline.lease"]);
 }
-export interface RecoveredSessionIntent {
-  role: string | null;
-  access: AgentAccess;
-  isOrchestrator: boolean;
-}
-export function recoverSessionIntent(signals: {
-  title?: string | null;
-  role?: unknown;
-  access?: unknown;
-  isOrchestrator?: unknown;
-  labels?: Readonly<Record<string, string>> | null;
-  modeId?: string | null;
-}): RecoveredSessionIntent {
+export interface RecoveredSessionIntent { role: string | null; access: AgentAccess; isOrchestrator: boolean; }
+export function recoverSessionIntent(signals: { title?: string | null; role?: unknown; access?: unknown; isOrchestrator?: unknown; labels?: Readonly<Record<string, string>> | null; modeId?: string | null; }): RecoveredSessionIntent {
   const title = typeof signals.title === "string" ? signals.title.trim() : "";
   const role = cleanRole(signals.role) || cleanRole(signals.labels?.["pipeline.role"]) || roleFromPipelineTitle(title);
-  const isOrchestrator =
-    signals.isOrchestrator === true || role === "shangshu" || ORCHESTRATOR_TITLE_RE.test(title);
-  const metaAccess =
-    signals.access === "reviewer" || signals.access === "reader" || signals.access === "writer"
-      ? signals.access
-      : null;
+  const isOrchestrator = signals.isOrchestrator === true || role === "shangshu" || ORCHESTRATOR_TITLE_RE.test(title);
+  const metaAccess = signals.access === "reviewer" || signals.access === "reader" || signals.access === "writer" ? signals.access : null;
   const modeId = String(signals.modeId ?? "").trim().toLowerCase();
-  let access: AgentAccess;
-  if (isOrchestrator || role === "chanpin") {
-    access = "reader";
-  } else if (role === "anchasi") {
-    access = "reviewer";
-  } else if (role && ROLE_META[role]?.isWriter) {
-    access = "writer";
-  } else if (metaAccess) {
-    access = metaAccess;
-  } else if (STRICT_READ_ONLY_MODES.has(modeId)) {
-    access = "reader";
-  } else if (EXPLICIT_REVIEW_PREFIX_RE.test(title)) {
-    access = "reviewer";
-  } else if (WRITE_MODES.has(modeId)) {
-    access = "writer";
-  } else if (REVIEW_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title)) {
-    access = "reviewer";
-  } else if (READ_ONLY_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title)) {
-    access = "reader";
-  } else access = "writer";
+  const access: AgentAccess = isOrchestrator || role === "chanpin" ? "reader" : role === "anchasi" ? "reviewer" : role && ROLE_META[role]?.isWriter ? "writer" : metaAccess ? metaAccess : STRICT_READ_ONLY_MODES.has(modeId) ? "reader" : EXPLICIT_REVIEW_PREFIX_RE.test(title) ? "reviewer" : WRITE_MODES.has(modeId) ? "writer" : REVIEW_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title) ? "reviewer" : READ_ONLY_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title) ? "reader" : "writer";
   return { role, access, isOrchestrator };
 }
-export function managedFromControlMeta(
-  meta: Record<string, unknown> | null | undefined,
-  title?: string | null,
-): boolean {
+export function managedFromControlMeta(meta: Record<string, unknown> | null | undefined, title?: string | null): boolean {
   const titleManaged = Boolean(title && PIPELINE_TITLE_ROLE_RE.test(title));
   if (!meta) return titleManaged;
   if (typeof meta.managed === "boolean") return meta.managed || titleManaged;
@@ -108,48 +36,28 @@ export function managedFromControlMeta(
   return Boolean(nonEmptyString(meta.via) || nonEmptyString(meta.parentAgentId) || titleManaged);
 }
 // Explicit provenance wins; legacy records without it fall back to assignment signals.
-export function isManagedProvenance(
-  rec: Pick<AdmissionIntent, "managed" | "role" | "parentAgentId" | "title" | "via">,
-): boolean {
+export function isManagedProvenance(rec: Pick<AdmissionIntent, "managed" | "role" | "parentAgentId" | "title" | "via">): boolean {
   if (typeof rec.managed === "boolean") return rec.managed;
-  const titleManaged = Boolean(rec.title && PIPELINE_TITLE_ROLE_RE.test(rec.title));
-  return Boolean(nonEmptyString(rec.parentAgentId) || nonEmptyString(rec.via) || titleManaged);
+  return Boolean(nonEmptyString(rec.parentAgentId) || nonEmptyString(rec.via) || (rec.title && PIPELINE_TITLE_ROLE_RE.test(rec.title)));
 }
 function isManagedTargetWorktree(wt: WorktreeInspection | null, guard: unknown): boolean { return Boolean(guard) || Boolean(wt && wt.isLinked && TASK_BRANCH_RE.test(wt.branch || "")); }
-export function classifyCreateIntent(
-  request: PluginHookRequests["agent.create.before"],
-  home = paseoHome(),
-): ClassifiedAgentIntent {
+export function classifyCreateIntent(request: PluginHookRequests["agent.create.before"], home = paseoHome()): ClassifiedAgentIntent {
   const cfg = request.config;
-  const metaControl =
-    request.metadata && typeof request.metadata["pipeline.control"] === "object" && request.metadata["pipeline.control"]
-      ? (request.metadata["pipeline.control"] as Record<string, unknown>)
-      : null;
+  const metaControl = request.metadata && typeof request.metadata["pipeline.control"] === "object" && request.metadata["pipeline.control"] ? (request.metadata["pipeline.control"] as Record<string, unknown>) : null;
   const pair = cfg.provider ? (cfg.model ? `${cfg.provider}/${cfg.model}` : cfg.provider) : null;
-  const profiles = loadProfiles(home);
-  const matchedProf = pair ? profiles.find((p) => profilePair(p) === pair) : null;
-  const reqLabels = (request.config as { labels?: Readonly<Record<string, string>> }).labels
-    ?? (request as { labels?: Readonly<Record<string, string>> }).labels;
+  const matchedProf = pair ? loadProfiles(home).find((p) => profilePair(p) === pair) : null;
+  const reqLabels = (request.config as { labels?: Readonly<Record<string, string>> }).labels ?? (request as { labels?: Readonly<Record<string, string>> }).labels;
   const metaRole = cleanRole(metaControl?.role) || cleanRole(reqLabels?.["pipeline.role"]);
   const title = typeof cfg.title === "string" ? cfg.title.trim() : "";
   const titleRole = roleFromPipelineTitle(title);
   const modeId = String(cfg.modeId ?? "").trim().toLowerCase();
   const profileRole = roleForProfile(matchedProf);
-  const allowProfileRole = profileRole === "chanpin"
-    ? STRICT_READ_ONLY_MODES.has(modeId) || READ_ONLY_TITLE_RE.test(title)
-    : Boolean(profileRole);
+  const allowProfileRole = profileRole === "chanpin" ? STRICT_READ_ONLY_MODES.has(modeId) || READ_ONLY_TITLE_RE.test(title) : Boolean(profileRole);
   const role = metaRole || titleRole || (allowProfileRole ? profileRole : null) || null;
   const managed = managedFromControlMeta(metaControl, title);
   const resolvedPair = resolveProviderPair(cfg.provider, cfg.model, role, home);
-  const { access, isOrchestrator } = recoverSessionIntent({
-    title,
-    role,
-    isOrchestrator: metaControl?.isOrchestrator === true,
-    modeId: cfg.modeId,
-    labels: reqLabels,
-  });
-  const parentAgentId = nonEmptyString(metaControl?.parentAgentId);
-  const via = nonEmptyString(metaControl?.via);
+  const { access, isOrchestrator } = recoverSessionIntent({ title, role, isOrchestrator: metaControl?.isOrchestrator === true, modeId: cfg.modeId, labels: reqLabels });
+  const parentAgentId = nonEmptyString(metaControl?.parentAgentId), via = nonEmptyString(metaControl?.via);
   const writeScope = extractLeaseScope(metaControl, reqLabels);
   return { role, access, isOrchestrator, managed: managed || writeScope.length > 0, providerPair: resolvedPair, writeScope, ...(parentAgentId ? { parentAgentId } : {}), ...(via ? { via } : {}) };
 }
@@ -167,6 +75,9 @@ export function checkAdmission(
     if (intent.access !== "reviewer" || wt.branch || !guard.reviewBranch) throw new PolicyError("worktree_concurrency_conflict", "Detached review snapshot is reviewer-only");
     // Budget belongs to the source branch, never to detached HEAD.
     wt.branch = guard.reviewBranch;
+  }
+  if (wt && guard?.readOnly && guard.taskId?.startsWith("recon:") && (intent.access !== "reader" || wt.branch)) {
+    throw new PolicyError("worktree_concurrency_conflict", "Detached recon snapshot is reader-only");
   }
   if (wt && (!intent.isOrchestrator || guard?.reviewBranch)) {
     const activeInWt = store.findActiveInWorktree(wt.wtRoot).filter(a => a.agentId !== self);
@@ -443,9 +354,15 @@ export function evaluateAgentOpenBefore(
 }
 export type PermissionRequest = PluginHookEvents["agent.permission.before"]["request"];
 export type PermissionResponse = PluginHookEvents["agent.permission.after"]["resolution"];
-const READONLY_SHELL_TOOLS = new Set("rg grep egrep fgrep find ls stat wc head tail cat pwd which sort uniq cut tr sed jq diff shasum sha256sum md5 basename dirname realpath readlink file nl column true false echo printf cd git".split(" "));
-const READONLY_GIT_SUBS = new Set("status diff log show grep rev-parse ls-files ls-tree cat-file blame shortlog describe name-rev merge-base".split(" "));
+const READONLY_SHELL_TOOLS = new Set("rg grep egrep fgrep find ls stat wc head tail cat pwd which sort uniq cut tr sed jq diff shasum sha256sum md5 basename dirname realpath readlink file nl column true false echo printf cd git test [ command type tree fd ag ack date uname du df node npm python3".split(" "));
+const READONLY_GIT_SUBS = new Set("status diff log show grep rev-parse ls-files ls-tree cat-file blame shortlog describe name-rev merge-base check-ignore show-ref for-each-ref".split(" "));
 const READONLY_ROLES = new Set(["chanpin", "anchasi"]);
+const SAFE_FOR_WORD_RE = /^[A-Za-z0-9_.@:+/][A-Za-z0-9_.*?:@+/%=-]*$/;
+const SAFE_BIN_PREFIX_RE = /^(?:\/usr\/bin|\/bin|\/opt\/homebrew\/bin)\/([A-Za-z0-9._-]+)$/;
+const SED_RANGE_RE = /^(?:[0-9]+|\$|\/(?:[^\/\\]|\\.)+\/)(?:,(?:[0-9]+|\$|\/(?:[^\/\\]|\\.)+\/))?p$/;
+const SAFE_DATE_ARG_RE = /^(?:-u|-R|--utc|--iso-8601(?:=[a-z]+)?|-I[a-z]*|\+.*)$/;
+const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const VERSION_ONLY_TOOLS = new Set(["node", "npm", "python3"]);
 const SAFE_ENV_RE = /^(?:LANG|LC_ALL|LC_CTYPE|LC_COLLATE|NO_COLOR|FORCE_COLOR|TERM|TZ)=/;
 const GIT_DANGER_ARG_RE = /^(?:--output(?:=|$)|--ext-diff(?:=|$)|--textconv(?:=|$)|--exec-path(?:=|$)|--git-dir(?:=|$)|--work-tree(?:=|$)|--config-env(?:=|$))/;
 const SAFE_GIT_GLOBALS = new Set(["--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"]);
@@ -458,7 +375,7 @@ function permissionActionId(req: unknown, behavior: "allow" | "deny"): string | 
   return hit?.id;
 }
 function isStrictReadOnlySed(args: string[]): boolean {
-  return args[0] === "-n" && typeof args[1] === "string" && /^(?:[0-9]+|\$|\/(?:[^\/\\]|\\.)+\/)(?:,(?:[0-9]+|\$|\/(?:[^\/\\]|\\.)+\/))?p$/.test(args[1]) && args.slice(2).every((a) => a === "--" || !a.startsWith("-"));
+  return args[0] === "-n" && typeof args[1] === "string" && args[1].length > 0 && args[1].split(";").every((p) => SED_RANGE_RE.test(p.trim())) && args.slice(2).every((a) => a === "--" || !a.startsWith("-"));
 }
 function gitListArgsOk(rest: string[], extra: string[], allowVerify: boolean): boolean {
   let listMode = false, verify = false;
@@ -475,17 +392,21 @@ function gitListArgsOk(rest: string[], extra: string[], allowVerify: boolean): b
   }
   return true;
 }
-function isSafeGitArgs(args: string[]): boolean {
+function safeGitSubIdx(args: string[]): number {
   let i = 0;
-  while (i < args.length && args[i].startsWith("-")) { if (args[i] === "--") { i += 1; break; } if (!SAFE_GIT_GLOBALS.has(args[i])) return false; i += 1; }
+  while (i < args.length && args[i].startsWith("-")) {
+    if (args[i] === "--") return i + 1;
+    if (args[i] === "-C") { if (i + 1 >= args.length || !args[i + 1] || args[i + 1].startsWith("-")) return -1; i += 2; continue; }
+    if (!SAFE_GIT_GLOBALS.has(args[i])) return -1;
+    i += 1;
+  }
+  return i;
+}
+function isSafeGitArgs(args: string[]): boolean {
+  const i = safeGitSubIdx(args); if (i < 0) return false;
   const sub = args[i], rest = args.slice(i + 1);
   if (!sub || rest.some((a) => GIT_DANGER_ARG_RE.test(a))) return false;
-  if (sub === "grep") {
-    for (const a of rest) {
-      if (a === "--") break;
-      if (a === "--open-files-in-pager" || a.startsWith("--open-files-in-pager=") || (/^-[A-Za-z0-9]*O/.test(a) && !a.startsWith("--"))) return false;
-    }
-  }
+  if (sub === "grep") { for (const a of rest) { if (a === "--") break; if (a === "--open-files-in-pager" || a.startsWith("--open-files-in-pager=") || (/^-[A-Za-z0-9]*O/.test(a) && !a.startsWith("--"))) return false; } }
   if (READONLY_GIT_SUBS.has(sub)) return true;
   if (sub === "worktree") return rest[0] === "list" && rest.slice(1).every((a) => ["-v", "--porcelain", "--porcelain=v1", "--porcelain=v2", "-n"].includes(a));
   if (sub === "stash") return rest[0] === "list" || rest[0] === "show";
@@ -499,73 +420,104 @@ function isSafeGitArgs(args: string[]): boolean {
   for (let j = 0; j < rest.length; j += 1) { const a = rest[j]; if (a.startsWith("-")) { const eq = a.includes("=") ? a.slice(0, a.indexOf("=")) : a; if (!ok.has(eq)) return false; if (eq === "--get" || eq === "--get-all" || eq === "--get-regexp" || eq === "--list" || eq === "-l") read = true; if (valued.has(eq) && !a.includes("=") && j + 1 < rest.length) j += 1; continue; } pos += 1; }
   return read && (rest.some((a) => a === "--list" || a === "-l") ? pos === 0 : pos >= 1 && pos <= 2);
 }
+type ShellTok = { text: string; vars: string[] };
 export function isSafeReadOnlyShellCommand(command: unknown): boolean {
   if (typeof command !== "string") return false;
-  if (!command.trim() || command.length > 16384 || /[\x00-\x08\x0b-\x1f\x7f\r\n]/.test(command) || command.includes("`") || command.includes("$(") || command.includes("<(")) return false;
-  const segments: string[][] = [];
-  let cur: string[] = [], tok = "", inTok = false, quote: "'" | '"' | null = null;
-  const flushTok = () => { if (inTok) { cur.push(tok); tok = ""; inTok = false; } };
-  const flushSeg = () => { flushTok(); if (!cur.length) return false; segments.push(cur); cur = []; return true; };
-  const isVarExpansion = (idx: number, inDoubleQuote: boolean) => {
+  if (!command.trim() || command.length > 16384 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(command) || command.includes("`") || command.includes("$(") || command.includes("<(")) return false;
+  const segments: Array<{ toks: ShellTok[]; sep: string }> = [];
+  let cur: ShellTok[] = [], tok = "", tokVars: string[] = [], inTok = false, quote: "'" | '"' | null = null;
+  const flushTok = () => { if (inTok) { cur.push({ text: tok, vars: tokVars }); tok = ""; tokVars = []; inTok = false; } };
+  const flushSeg = (sep: string, allowEmpty = false) => { flushTok(); if (!cur.length) return allowEmpty; segments.push({ toks: cur, sep }); cur = []; return true; };
+  const matchVar = (idx: number, dq: boolean): { len: number; name: string } | null => {
+    const rest = command.slice(idx + 1), m = /^(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/.exec(rest);
+    if (m) return { len: 1 + m[0].length, name: m[1] || m[2] };
     const nx = command[idx + 1] ?? "";
-    return inDoubleQuote ? /[A-Za-z_0-9@*#?$!{('\-]/.test(nx) : /[A-Za-z_0-9@*#?$!{('"\\\-]/.test(nx);
+    return (dq ? /[A-Za-z_0-9@*#?$!{('\-]/ : /[A-Za-z_0-9@*#?$!{('"\\\-]/).test(nx) ? { len: 0, name: "" } : null;
   };
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
-    if (quote === "'") { if (ch === "'") quote = null; else tok += ch; inTok = true; continue; }
+    if (quote === "'") { if (ch === "\n" || ch === "\r") return false; if (ch === "'") quote = null; else tok += ch; inTok = true; continue; }
     if (quote === '"') {
+      if (ch === "\n" || ch === "\r") return false;
       if (ch === '"') { quote = null; continue; }
       if (ch === "\\") { const nx = command[i + 1]; if (nx === undefined) return false; if (nx === '"' || nx === "\\" || nx === "$") { tok += nx; i += 1; } else tok += ch; inTok = true; continue; }
-      if (ch === "$" && isVarExpansion(i, true)) return false;
+      if (ch === "$") { const v = matchVar(i, true); if (v) { if (!v.len) return false; tokVars.push(v.name); tok += command.slice(i, i + v.len); i += v.len - 1; inTok = true; continue; } }
       tok += ch; inTok = true; continue;
     }
-    if (ch === "\\") { const nx = command[i + 1]; if (nx === undefined) return false; tok += nx; inTok = true; i += 1; continue; }
+    if (ch === "\n" || ch === "\r") { if (ch === "\r" && command[i + 1] === "\n") i += 1; flushSeg("\n", true); continue; }
+    if (ch === "\\") { const nx = command[i + 1]; if (nx === undefined || nx === "\n" || nx === "\r") return false; tok += nx; inTok = true; i += 1; continue; }
     if (ch === "'" || ch === '"') { quote = ch; inTok = true; continue; }
     if (ch === " " || ch === "\t") { flushTok(); continue; }
-    if (ch === "$" && isVarExpansion(i, false)) return false;
+    if (ch === "$") { const v = matchVar(i, false); if (v) { if (!v.len) return false; tokVars.push(v.name); tok += command.slice(i, i + v.len); i += v.len - 1; inTok = true; continue; } }
     if (ch === ">" || ch === "<") {
       if (ch === ">") {
         const boundaryAt = (idx: number) => idx >= command.length || /[\s|;&]/.test(command[idx]);
-        if (tok === "2" && command.startsWith(">/dev/null", i) && boundaryAt(i + 10)) { tok = ""; inTok = false; i += 9; continue; }
-        if (tok === "2" && command.startsWith(">&1", i) && boundaryAt(i + 3)) { tok = ""; inTok = false; i += 2; continue; }
-        if (tok === "1" && command.startsWith(">&2", i) && boundaryAt(i + 3)) { tok = ""; inTok = false; i += 2; continue; }
+        if (tok === "2" && command.startsWith(">/dev/null", i) && boundaryAt(i + 10)) { tok = ""; tokVars = []; inTok = false; i += 9; continue; }
+        if (tok === "2" && command.startsWith(">&1", i) && boundaryAt(i + 3)) { tok = ""; tokVars = []; inTok = false; i += 2; continue; }
+        if (tok === "1" && command.startsWith(">&2", i) && boundaryAt(i + 3)) { tok = ""; tokVars = []; inTok = false; i += 2; continue; }
       }
       return false;
     }
-    if (ch === "&") { if (command[i + 1] === "&") { if (!flushSeg()) return false; i += 1; continue; } return false; }
-    if (ch === "|") { if (command[i + 1] === "&") return false; if (!flushSeg()) return false; if (command[i + 1] === "|") i += 1; continue; }
-    if (ch === ";") { if (command[i + 1] === ";") return false; if (!flushSeg()) return false; continue; }
+    if (ch === "&") { if (command[i + 1] === "&") { if (!flushSeg("&&")) return false; i += 1; continue; } return false; }
+    if (ch === "|") { if (command[i + 1] === "&") return false; const sep = command[i + 1] === "|" ? "||" : "|"; if (!flushSeg(sep)) return false; if (sep === "||") i += 1; continue; }
+    if (ch === ";") { if (command[i + 1] === ";") return false; if (!flushSeg(";")) return false; continue; }
     if (ch === "(" || ch === ")" || ch === "{" || ch === "}" || ch === "#") return false;
     tok += ch; inTok = true;
   }
-  if (quote || !flushSeg()) return false;
-  for (const seg of segments) {
+  if (quote) return false;
+  flushTok();
+  if (cur.length) segments.push({ toks: cur, sep: "" });
+  else if (segments.length && ["&&", "||", "|"].includes(segments[segments.length - 1].sep)) return false;
+  if (!segments.length) return false;
+  const loopStack: Array<{ name: string; needDo: boolean; bodyCount: number }> = [];
+  for (const segObj of segments) {
+    let toks = segObj.toks;
+    const top = loopStack[loopStack.length - 1];
+    if (toks[0].text === "done" && !toks[0].vars.length) { if (toks.length !== 1 || !top || top.needDo || top.bodyCount < 1) return false; loopStack.pop(); continue; }
+    if (top?.needDo) { if (toks[0].text !== "do" || toks[0].vars.length) return false; top.needDo = false; toks = toks.slice(1); if (!toks.length) continue; }
+    else if (toks[0].text === "do" && !toks[0].vars.length) return false;
+    if (toks[0].text === "for" && !toks[0].vars.length) {
+      if ((segObj.sep !== ";" && segObj.sep !== "\n") || toks.length < 4 || toks[2].text !== "in" || toks[2].vars.length || !SAFE_IDENT_RE.test(toks[1].text) || toks[1].vars.length) return false;
+      const words = toks.slice(3);
+      if (words.some((w) => w.vars.length > 0 || !SAFE_FOR_WORD_RE.test(w.text) || w.text.startsWith("*") || w.text.startsWith("?"))) return false;
+      if (top) top.bodyCount += 1;
+      loopStack.push({ name: toks[1].text, needDo: true, bodyCount: 0 });
+      continue;
+    }
+    if (top) top.bodyCount += 1;
+    const activeVars = new Set(loopStack.map((l) => l.name));
     let idx = 0;
-    while (idx < seg.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(seg[idx])) { if (!SAFE_ENV_RE.test(seg[idx]) || !/^[A-Za-z0-9_./:@%+,=-]*$/.test(seg[idx].slice(seg[idx].indexOf("=") + 1))) return false; idx += 1; }
-    const cmd = seg[idx], args = seg.slice(idx + 1);
+    while (idx < toks.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[idx].text)) { if (toks[idx].vars.length || !SAFE_ENV_RE.test(toks[idx].text) || !/^[A-Za-z0-9_./:@%+,=-]*$/.test(toks[idx].text.slice(toks[idx].text.indexOf("=") + 1))) return false; idx += 1; }
+    const cmdTok = toks[idx], argToks = toks.slice(idx + 1);
+    if (!cmdTok || cmdTok.vars.length) return false;
+    const rawCmd = cmdTok.text, cmd = rawCmd.match(SAFE_BIN_PREFIX_RE)?.[1] ?? rawCmd;
     if (!cmd || cmd.includes("/") || !READONLY_SHELL_TOOLS.has(cmd)) return false;
-    if (cmd === "git" && !isSafeGitArgs(args)) return false;
+    if (argToks.some((t) => t.vars.some((v) => !activeVars.has(v)) || (t.vars.length > 0 && t.text.startsWith("-")))) return false;
+    const args = argToks.map((t) => t.text);
+    if (cmd === "git") { const si = safeGitSubIdx(args); if (si < 0 || !args[si] || argToks[si].vars.length || !isSafeGitArgs(args)) return false; }
     else if (cmd === "rg" && args.some((a) => /^--(?:pre|pre-glob|hostname-bin)(?:=|$)/.test(a))) return false;
     else if (cmd === "find" && args.some((a) => a === "-exec" || a === "-execdir" || a === "-ok" || a === "-okdir" || a === "-delete" || a.startsWith("-fprint") || a.startsWith("-fls"))) return false;
     else if (cmd === "sort" && args.some((a) => (/^-[A-Za-z0-9]*o/.test(a) && !a.startsWith("--")) || /^--(?:output|compress-program)(?:=|$)/.test(a))) return false;
-    else if (cmd === "sed" && !isStrictReadOnlySed(args)) return false;
+    else if (cmd === "sed" && (!argToks[1] || argToks[1].vars.length > 0 || !isStrictReadOnlySed(args))) return false;
     else if (cmd === "file" && args.some((a) => a === "--compile" || (/^-[A-Za-z0-9]*C/.test(a) && !a.startsWith("--")))) return false;
+    else if (cmd === "tree" && args.some((a) => a === "--output" || a.startsWith("--output=") || (/^-[A-Za-z0-9]*o/.test(a) && !a.startsWith("--")))) return false;
+    else if (cmd === "fd" && args.some((a) => a === "--exec" || a.startsWith("--exec=") || a === "--exec-batch" || a.startsWith("--exec-batch=") || (/^-[A-Za-z0-9]*[xX]/.test(a) && !a.startsWith("--")))) return false;
+    else if ((cmd === "ag" || cmd === "ack") && args.some((a) => a === "--pager" || a.startsWith("--pager="))) return false;
+    else if (cmd === "date" && args.some((a) => !SAFE_DATE_ARG_RE.test(a))) return false;
+    else if (cmd === "[") { if (args[args.length - 1] !== "]") return false; }
+    else if (cmd === "command") { let j = 0; while (j < args.length && (args[j] === "-v" || args[j] === "-V")) j += 1; if (j === 0 || j >= args.length || args.slice(j).some((a) => a.startsWith("-"))) return false; }
+    else if (VERSION_ONLY_TOOLS.has(cmd)) { if (args.length !== 1 || !["--version", "-v", "-V"].includes(args[0])) return false; }
     else if (cmd === "uniq") {
       let pos = 0, endFlags = false;
       for (let j = 0; j < args.length; j += 1) {
         const a = args[j];
         if (!endFlags && a === "--") { endFlags = true; continue; }
-        if (!endFlags && a.startsWith("-") && a !== "-") {
-          if (["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"].includes(a)) j += 1;
-          continue;
-        }
-        pos += 1;
-        endFlags = true;
-        if (pos > 1) return false;
+        if (!endFlags && a.startsWith("-") && a !== "-") { if (["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"].includes(a)) j += 1; continue; }
+        pos += 1; endFlags = true; if (pos > 1) return false;
       }
     }
   }
-  return true;
+  return loopStack.length === 0;
 }
 export function extractPermissionShellCommand(req: unknown): string | null {
   if (!req || typeof req !== "object") return null;

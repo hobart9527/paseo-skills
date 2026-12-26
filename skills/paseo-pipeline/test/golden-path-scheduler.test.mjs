@@ -676,7 +676,8 @@ test('SCEN-GPS-06: wave_dispatch allows constrained module globs, rejects overbr
   const cpAgents = created.filter((c) => c.labels?.['pipeline.role'] === 'chanpin');
   assert.equal(cpAgents.length, 2);
   assert.ok(cpAgents.every((c) => c.metadata['pipeline.control'].access === 'reader'));
-  assert.ok(cpAgents.every((c) => ['read-only', 'plan'].includes(String(c.config.modeId || '').toLowerCase())));
+  const expectedModes = chanpinRes.structuredContent.snapshotMode === 'isolated' ? ['bypasspermissions', 'full-access'] : ['read-only', 'plan'];
+  assert.ok(cpAgents.every((c) => expectedModes.includes(String(c.config.modeId || '').toLowerCase())));
   assert.equal(store.listLeases(wt, false).length, 1, 'chanpin must not register writer leases');
   assert.equal(store.countActiveWritersForRepo(path.resolve(wt, '..', 'repo')).length, 0, 'chanpin must not consume writer slots');
 

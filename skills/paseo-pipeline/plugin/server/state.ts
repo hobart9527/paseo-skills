@@ -17,6 +17,8 @@ export interface TrackedAgentRecord {
   managed?: boolean; providerPair: string | null; title: string | null; writeScope?: string[];
   activeWorktree?: string | null; activeWorktreeUpdatedAt?: number; lastTurnHead?: string | null; hasLocalEdits?: boolean;
   changesStartedBranches?: string[]; readerBatchId?: string | null; readerSlug?: string | null;
+  readerSnapshotWorktree?: string | null; readerSnapshotWorkspaceId?: string | null; readerSourceWorktree?: string | null;
+  readerBaselineHashes?: Record<string, string | null>; readerBaselineDirty?: string[];
   startedAt: number; lastActivityAt: number; inTurn: boolean; stallHandled: boolean;
 }
 export interface StructuredReviewFinding { severity: "P0" | "P1" | "P2"; location: string; summary: string; }

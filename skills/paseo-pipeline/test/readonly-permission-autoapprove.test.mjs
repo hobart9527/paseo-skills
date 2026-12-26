@@ -64,7 +64,7 @@ const UNSAFE_COMMANDS = [
   'echo $(id)',
   'cat <(ls)',
   'echo ${HOME}',
-  'ls\nls',
+  'ls\nrm -rf x',
   'cat <<EOF\nhello\nEOF',
   'echo hi > out.txt',
   'echo hi >> out.txt',
@@ -154,6 +154,7 @@ test('SCEN-RPA-01: strict read-only shell allowlist, fail-closed rejections, rea
 
   for (const command of [
     'ls -la',
+    'ls\nls',
     'cat file.txt | sort | uniq -c',
     'rg foo . && git status -sb || true',
     'git diff --stat; git log -1 --oneline',

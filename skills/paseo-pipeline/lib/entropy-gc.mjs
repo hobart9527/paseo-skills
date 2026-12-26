@@ -23,7 +23,7 @@ function loadControlState() {
 function isTmpReviewSnapshot(wtPath) {
   const norm = realOrResolved(wtPath).replace(/\\/g, '/');
   const tmpNorm = realOrResolved(os.tmpdir()).replace(/\\/g, '/').replace(/\/+$/, '');
-  return (norm.startsWith(`${tmpNorm}/`) || /^\/(?:private\/)?tmp\//.test(norm)) && /\/paseo-(?:review|baseline)-/.test(norm);
+  return (norm.startsWith(`${tmpNorm}/`) || /^\/(?:private\/)?tmp\//.test(norm)) && /\/paseo-(?:review|baseline|recon)-/.test(norm);
 }
 
 const mtimeMsOf = (target) => { try { return fs.statSync(target).mtimeMs; } catch { return 0; } };
@@ -41,13 +41,13 @@ export function runEntropyGcData({ repo = process.cwd(), apply = false, ttlMin =
   const ttlMs = safeTtlMin * 60_000;
   const controlState = loadControlState();
 
-  const activeAgentPaths = new Set();
+  const activeAgentPaths = new Set(), activeReviewPaths = new Set();
   for (const a of Object.values(controlState.raw.agents || {})) {
     if (!a) continue;
     if (a.activeWorktree) activeAgentPaths.add(realOrResolved(a.activeWorktree));
     if (a.inTurn) for (const p of [a.wtRoot, a.cwd]) if (p) activeAgentPaths.add(realOrResolved(p));
+    if (a.inTurn && a.readerSnapshotWorktree) activeReviewPaths.add(realOrResolved(a.readerSnapshotWorktree));
   }
-  const activeReviewPaths = new Set();
   for (const r of Object.values(controlState.raw.reviews || {})) {
     if (r?.status !== 'running') continue;
     if (r.reviewWorktree) activeReviewPaths.add(realOrResolved(r.reviewWorktree));

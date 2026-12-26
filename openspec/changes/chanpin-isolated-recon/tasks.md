@@ -10,7 +10,7 @@
 
 ## 1. Wave 0 — Core Guards & Isolated Recon Control Plane (parallel)
 
-- [ ] 1.1 T-01 Upgrade fail-closed `isSafeReadOnlyShellCommand`, block non-readers from `recon:` snapshots, add literal `cd` tracking in `bash-guard.mjs`, and extend `entropy-gc.mjs` for `paseo-recon-*`
+- [x] 1.1 T-01 Upgrade fail-closed `isSafeReadOnlyShellCommand`, block non-readers from `recon:` snapshots, add literal `cd` tracking in `bash-guard.mjs`, and extend `entropy-gc.mjs` for `paseo-recon-*`
   - Wave: 0 (parallel with T-02)
   - Depends on: none
   - Role: gongbu
@@ -19,7 +19,7 @@
   - Verify with: npm --prefix skills/paseo-pipeline/plugin run typecheck && node --test skills/paseo-pipeline/test/entropy-gc.test.mjs
   - Scenarios: SCEN-CIR-03, SCEN-CIR-04, SCEN-CIR-05
 
-- [ ] 1.2 T-02 Implement clean-worktree detached `paseo-recon-*` snapshot isolation, dirty-worktree zero-dirty audit, idempotent batch cleanup, orphan workspace reaper protection, and shared `collectChangedFilesAgainstBaseline` helper
+- [x] 1.2 T-02 Implement clean-worktree detached `paseo-recon-*` snapshot isolation, dirty-worktree zero-dirty audit, idempotent batch cleanup, orphan workspace reaper protection, and shared `collectChangedFilesAgainstBaseline` helper
   - Wave: 0 (parallel with T-01)
   - Depends on: none
   - Role: gongbu
@@ -30,7 +30,7 @@
 
 ## 2. Wave 1 — Verification Tests & Doc Alignment
 
-- [ ] 2.1 T-03 Add `chanpin-isolated-recon.test.mjs` covering `SCEN-CIR-01..06` (including all 8 real `68ee2024` commands), update `SCEN-RPA-01` multiline expectation, and align `SKILL.md`, `OVERVIEW.md`, and `harness-principles-and-north-star.md` within D7 `productionLoc <= 13312`
+- [x] 2.1 T-03 Add `chanpin-isolated-recon.test.mjs` covering `SCEN-CIR-01..06` (including all 8 real `68ee2024` commands), update `SCEN-RPA-01` multiline expectation, and align `SKILL.md`, `OVERVIEW.md`, and `harness-principles-and-north-star.md` within D7 `productionLoc <= 13312`
   - Wave: 1 (after Wave 0)
   - Depends on: T-01, T-02
   - Role: gongbu

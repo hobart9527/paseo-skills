@@ -13,9 +13,9 @@ import {
 } from "./config";
 import {
   archiveWorkspaceSafe, assessWaveOverload, captureDirtyBaseline, cascadeBlockDependents, classifyOrchestrationRoute,
-  dispatchLeasedWorker, dispatchReadOnlyWorker, getWarmReviewer, isConstrainedModuleGlob, isProviderHealthyForReuse,
+  createReconSnapshot, dispatchLeasedWorker, dispatchReadOnlyWorker, getWarmReviewer, isConstrainedModuleGlob, isProviderHealthyForReuse,
   isWaveConcurrentReady, listImmediateReservations, openOrCreateWorktreeWorkspace, pickReadyQueuedTasksForRepo, providerFamily, releaseImmediateLease,
-  reserveImmediateLease, selectProviderPair, validateWaveDag, type DagMetric, type ProviderSelection,
+  removeReconSnapshot, reserveImmediateLease, selectProviderPair, validateWaveDag, type DagMetric, type ProviderSelection,
 } from "./scheduler";
 import type { ControlStateStore } from "./state";
 
@@ -31,18 +31,9 @@ const isAncestor = async (cwd: string, anc: string, desc: string): Promise<boole
 const activeReviewError = (branch: string, r: { agentId: string | null; sha: string; reviewWorktree: string }) =>
   failTool(`A review is already running for \`${branch}\` @ \`${r.sha.slice(0, 7)}\` (agentId=${r.agentId ?? "unknown"}). Wait for it to finish or cancel it before retrying slice_review.`, { ok: false, stage: "review-in-progress", agentId: r.agentId, sha: r.sha, reviewWorktree: r.reviewWorktree });
 
-async function releaseSnapshotWorktree(
-  sourceRoot: string,
-  reviewWorktree: string,
-  opts?: { paseo?: Parameters<typeof archiveWorkspaceSafe>[0]; workspaceId?: string | null },
-): Promise<boolean> {
+async function releaseSnapshotWorktree(sourceRoot: string, reviewWorktree: string, opts?: { paseo?: Parameters<typeof archiveWorkspaceSafe>[0]; workspaceId?: string | null }): Promise<boolean> {
   await archiveWorkspaceSafe(opts?.paseo, opts?.workspaceId);
-  try {
-    await execCommand("git", ["worktree", "remove", reviewWorktree], { cwd: sourceRoot, timeout: 10_000 });
-    return true;
-  } catch {
-    return false;
-  }
+  try { await execCommand("git", ["worktree", "remove", reviewWorktree], { cwd: sourceRoot, timeout: 10_000 }); return true; } catch { return false; }
 }
 
 async function findWorktreeForBranch(repoRoot: string, branch: string): Promise<string | null> {
@@ -384,23 +375,43 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
 
       const dispatched: Array<Record<string, unknown>> = [];
       const queued: Array<Record<string, unknown>> = [];
+      let readerMeta: { snapshotMode: string; worktree: string } | null = null;
 
       // Dispatch parallel read-only chanpin recon tasks immediately (no writer slots, no leases, no write guards).
       if (readerTasks.length > 0) {
         const batchId = `recon-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const readerResults = await Promise.all(
-          readerTasks.map((item) => dispatchReadOnlyWorker({ store, paseo, parentAgentId: agent.id, wt, item, batchId })),
-        );
+        let clean = false;
+        try { const st = await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], { cwd: wt.wtRoot, timeout: 5_000 }); clean = filterDirtyPorcelainText(st.stdout).realDirtyLines.length === 0; } catch {}
+        let snapshot: Awaited<ReturnType<typeof createReconSnapshot>> = null;
+        let snapshotWsId: string | null = null;
+        if (clean) {
+          snapshot = await createReconSnapshot(wt, batchId);
+          if (snapshot) {
+            try { snapshotWsId = (await openOrCreateWorktreeWorkspace(paseo, { wtRoot: snapshot.snapDir, primaryRoot: wt.primaryRoot, title: `[Recon] ${wt.branch || "HEAD"}`, background: true }))?.id || null; } catch {}
+            if (!snapshotWsId) { await removeReconSnapshot(wt.primaryRoot, snapshot.snapDir); snapshot = null; }
+          }
+        }
+        const isolatedMode = Boolean(snapshot && snapshotWsId);
+        const baseline = isolatedMode ? undefined : await captureDirtyBaseline(wt.wtRoot);
+        const readerResults = await Promise.all(readerTasks.map((item) => dispatchReadOnlyWorker({
+          store, paseo, parentAgentId: agent.id, wt, item, batchId,
+          ...(isolatedMode && snapshot ? { snapshotDir: snapshot.snapDir, snapshotWorkspaceId: snapshotWsId, isolatedMode: true } : {}),
+          ...(baseline ? { baseline } : {}),
+        })));
+        let readerOk = 0;
         for (let i = 0; i < readerResults.length; i += 1) {
           const res = readerResults[i];
-          if (res.ok) dispatched.push(res);
+          if (res.ok) { readerOk += 1; dispatched.push(res); }
           else {
             if (!isBatch && validated.length === 0 && readerTasks.length === 1) {
+              if (isolatedMode && snapshot) await removeReconSnapshot(wt.primaryRoot, snapshot.snapDir, { paseo, workspaceId: snapshotWsId });
               return { isError: true, text: res.error || "Failed to dispatch read-only chanpin agent.", structuredContent: res };
             }
             queued.push({ slug: readerTasks[i].slug, status: "failed", error: res.error });
           }
         }
+        if (isolatedMode && snapshot && readerOk === 0) await removeReconSnapshot(wt.primaryRoot, snapshot.snapDir, { paseo, workspaceId: snapshotWsId });
+        readerMeta = isolatedMode && snapshot ? { snapshotMode: "isolated", worktree: snapshot.snapDir } : { snapshotMode: "shared", worktree: wt.wtRoot };
       }
 
       const cap = maxConcurrentWriters();
@@ -554,7 +565,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
         const errDetail = failedItems.map((q) => `${String(q.slug)}: ${String(q.error || "failed")}`).join("; ").slice(0, 300);
         return failTool(`Batch wave dispatch failed on \`${displayBranch}\`: 0 dispatched, ${totalQueue} queued, ${failedItems.length} failed (${errDetail}).`, { ok: false, stage: "batch-dispatch-failed", branch: displayBranch, worktree: wt.wtRoot, dispatched, queued, queueDepth: totalQueue, failedCount: failedItems.length });
       }
-      return { text: `Wave scheduled on \`${displayBranch}\`: dispatched=${dispatched.length}, queued=${queued.length} (queueDepth=${totalQueue}, cap=${cap}). Ready queued tasks drain automatically on slot release.${hasScheduledWork ? ` ${waveHandoffGuidance}` : ""}`, structuredContent: { ok: true, branch: displayBranch, worktree: wt.wtRoot, dispatched, queued, queueDepth: totalQueue, dispatchMode: queued.length > 0 ? "queued_dag" : "direct_lease", ...(hasScheduledWork ? waveHandoff : {}) } };
+      return { text: `Wave scheduled on \`${displayBranch}\`: dispatched=${dispatched.length}, queued=${queued.length} (queueDepth=${totalQueue}, cap=${cap}). Ready queued tasks drain automatically on slot release.${hasScheduledWork ? ` ${waveHandoffGuidance}` : ""}`, structuredContent: { ok: true, branch: displayBranch, worktree: readerMeta?.worktree || wt.wtRoot, ...(readerMeta || {}), dispatched, queued, queueDepth: totalQueue, dispatchMode: queued.length > 0 ? "queued_dag" : "direct_lease", ...(hasScheduledWork ? waveHandoff : {}) } };
     },
   });
 

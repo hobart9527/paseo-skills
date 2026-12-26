@@ -1,11 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
 import {
   emitTelemetry, filterDirtyPorcelainText, inspectWorktreeFast, isProviderCoolingDown, leaseScopesOverlap, profilePair,
-  readBoundChange, realOr, resolveHealthyFallback, resolveProfileForRole, resolveReadOnlyModeForProvider, writeAgentGuardFile,
+  readBoundChange, realOr, resolveHealthyFallback, resolveIsolatedReconMode, resolveProfileForRole, resolveReadOnlyModeForProvider, writeAgentGuardFile,
   type ProfileEntry, type WorktreeInspection,
 } from "./config";
 import type { ControlStateStore, QueuedWaveTask, TrackedReviewRecord } from "./state";
@@ -28,15 +29,12 @@ export function providerFamily(pair: string | null | undefined): string {
 
 export function classifyOrchestrationRoute(fileCount: number): { mode: "fast_path_inline" | "delegated_wave"; maxFilesInline: number; reason: string } {
   const n = Math.max(0, Math.floor(Number(fileCount) || 0));
-  return n <= 3
-    ? { mode: "fast_path_inline", maxFilesInline: 3, reason: `${n} file(s) <= 3: inline mechanical fix fast path` }
-    : { mode: "delegated_wave", maxFilesInline: 3, reason: `${n} file(s) >= 4: default delegated single-writer or disjoint wave` };
+  return n <= 3 ? { mode: "fast_path_inline", maxFilesInline: 3, reason: `${n} file(s) <= 3: inline mechanical fix fast path` } : { mode: "delegated_wave", maxFilesInline: 3, reason: `${n} file(s) >= 4: default delegated single-writer or disjoint wave` };
 }
 
 export function assessSingleWriterOverload(scopes: readonly string[], role: string): { overloaded: boolean; reasons: string[]; fileCount: number; buckets: string[] } {
   if (role === "ceshi") return { overloaded: false, reasons: [], fileCount: scopes.length, buckets: [] };
-  const fileCount = scopes.length;
-  const bucketSet = new Set<string>();
+  const fileCount = scopes.length, bucketSet = new Set<string>();
   for (const raw of scopes) {
     const s = String(raw || "").trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
     if (!s || /^(?:docs?|openspec)\//i.test(s) || /\.(?:md|mdx)$/i.test(s)) continue;
@@ -45,8 +43,7 @@ export function assessSingleWriterOverload(scopes: readonly string[], role: stri
     const layer = s.match(/^(server|backend|api|web|client|frontend|ui)\//);
     if (layer) bucketSet.add(layer[1]);
   }
-  const buckets = [...bucketSet].sort();
-  const reasons: string[] = [];
+  const buckets = [...bucketSet].sort(), reasons: string[] = [];
   if (fileCount >= 8) reasons.push(`fileCount ${fileCount} >= 8`);
   if (buckets.length >= 2) reasons.push(`cross-layer buckets: ${buckets.join(" + ")}`);
   return { overloaded: reasons.length > 0, reasons, fileCount, buckets };
@@ -246,8 +243,7 @@ function minWindowRemainingPct(windows: unknown): number | null {
 }
 
 async function readSdkSignals(paseo: PaseoApi | null | undefined, candidateProviders: readonly string[] = []) {
-  const usage = new Map<string, { remainingPct: number | null; exhausted: boolean }>();
-  const unavailable = new Set<string>();
+  const usage = new Map<string, { remainingPct: number | null; exhausted: boolean }>(), unavailable = new Set<string>();
   const providers = (paseo as {
     providers?: {
       listAvailable?: () => Promise<{ providers?: Array<{ provider?: string; available?: boolean; error?: string | null }> }>;
@@ -256,25 +252,18 @@ async function readSdkSignals(paseo: PaseoApi | null | undefined, candidateProvi
     };
   } | null)?.providers;
   if (!providers) return { usage, unavailable };
-
   if (typeof providers.listAvailable === "function") try {
     const res = await providers.listAvailable();
-    for (const item of Array.isArray(res?.providers) ? res.providers : []) {
-      const id = String(item?.provider || "").trim().toLowerCase();
-      if (id && item?.available === false) unavailable.add(id);
-    }
+    for (const item of Array.isArray(res?.providers) ? res.providers : []) { const id = String(item?.provider || "").trim().toLowerCase(); if (id && item?.available === false) unavailable.add(id); }
   } catch {}
   else if (typeof providers.diagnostic === "function" && candidateProviders.length > 0) {
     for (const prov of [...new Set(candidateProviders.map((p) => p.trim().toLowerCase()).filter(Boolean))]) {
       try {
         const res = await providers.diagnostic(prov);
-        if (typeof res?.diagnostic === "string" && /(?:not available|unavailable|not installed|missing binary|error:)/i.test(res.diagnostic)) {
-          unavailable.add(prov);
-        }
+        if (typeof res?.diagnostic === "string" && /(?:not available|unavailable|not installed|missing binary|error:)/i.test(res.diagnostic)) unavailable.add(prov);
       } catch {}
     }
   }
-
   if (typeof providers.listUsage === "function") try {
     const res = await providers.listUsage();
     for (const item of Array.isArray(res?.providers) ? res.providers : []) {
@@ -298,11 +287,8 @@ export async function selectProviderPair(opts: { paseo?: PaseoApi | null; role: 
   const push = (pair: string | null, profile: ProfileEntry | null, source: "primary" | "fallback") => { if (pair && !seen.has(pair)) { seen.add(pair); candidates.push({ pair, profile, source }); } };
   push(profilePair(primaryProf) || opts.fallbackPair || null, primaryProf, "primary");
   const tried: string[] = [];
-  for (let i = 0, fb = resolveHealthyFallback(opts.role, []); i < 6 && fb; i += 1, fb = resolveHealthyFallback(opts.role, tried)) {
-    push(fb.pair, fb.profile, "fallback"); tried.push(fb.pair);
-  }
+  for (let i = 0, fb = resolveHealthyFallback(opts.role, []); i < 6 && fb; i += 1, fb = resolveHealthyFallback(opts.role, tried)) { push(fb.pair, fb.profile, "fallback"); tried.push(fb.pair); }
   const signals = await readSdkSignals(opts.paseo, candidates.map((c) => c.pair.split("/")[0] || ""));
-
   const eligible: ProviderSelection[] = [];
   for (const cand of candidates) {
     if (excluded.has(cand.pair) || isProviderCoolingDown(cand.pair)) continue;
@@ -453,6 +439,32 @@ export function pickReadyQueuedTasksForRepo(store: ControlStateStore, repoRoot: 
   return picked;
 }
 
+export async function removeReconSnapshot(sourceRoot: string, snapDir: string, opts?: { paseo?: PaseoApi; workspaceId?: string | null }): Promise<boolean> {
+  const target = realOr(snapDir);
+  const tmpRoots = [...new Set([os.tmpdir(), "/tmp", "/private/tmp"].map((p) => realOr(p).replace(/\/+$/, "")))];
+  if (!tmpRoots.some((t) => target === t || target.startsWith(`${t}/`)) || !path.basename(target).startsWith("paseo-recon-")) return false;
+  await archiveWorkspaceSafe(opts?.paseo, opts?.workspaceId);
+  try {
+    const branch = inspectWorktreeFast(target)?.branch;
+    await execCommand("git", ["worktree", "remove", ...(branch ? [] : ["--force"]), target], { cwd: sourceRoot, timeout: 10_000 });
+    return true;
+  } catch { try { fs.rmSync(target, { recursive: true, force: true }); await execCommand("git", ["worktree", "prune"], { cwd: sourceRoot, timeout: 5_000 }); return true; } catch { return false; } }
+}
+
+export async function createReconSnapshot(wt: WorktreeInspection, batchId: string): Promise<{ snapDir: string; snapGitDir: string; reconSha: string; reconBranch: string } | null> {
+  const reconSha = await execCommand("git", ["rev-parse", "--verify", "HEAD^{commit}"], { cwd: wt.wtRoot, timeout: 5_000 }).then((r) => r.stdout.trim()).catch(() => "");
+  if (!reconSha) return null;
+  const snapDir = path.join(os.tmpdir(), `paseo-recon-${crypto.randomBytes(3).toString("hex")}`);
+  try {
+    await execCommand("git", ["worktree", "add", "--detach", snapDir, "HEAD"], { cwd: wt.wtRoot, timeout: 20_000 });
+    const snap = inspectWorktreeFast(snapDir);
+    if (!snap?.gitDir) { await removeReconSnapshot(wt.wtRoot, snapDir); return null; }
+    const reconBranch = wt.branch || "HEAD";
+    fs.writeFileSync(path.join(snap.gitDir, "paseo-task-guard.json"), `${JSON.stringify({ version: 1, taskId: `recon:${batchId}`, role: "chanpin", readOnly: true, reconBranch, reconSha, createdAt: new Date().toISOString() }, null, 2)}\n`, "utf8");
+    return { snapDir: realOr(snapDir), snapGitDir: snap.gitDir, reconSha, reconBranch };
+  } catch { await removeReconSnapshot(wt.wtRoot, snapDir); return null; }
+}
+
 export async function captureDirtyBaseline(wtRoot: string): Promise<{ dirty: string[]; hashes: Record<string, string | null> }> {
   const dirty: string[] = []; const hashes: Record<string, string | null> = {};
   try {
@@ -469,7 +481,7 @@ export async function captureDirtyBaseline(wtRoot: string): Promise<{ dirty: str
   return { dirty: [...new Set(dirty)].sort(), hashes };
 }
 
-async function prepareWorkerSession(opts: { paseo: PaseoApi; role: string; slug: string; wtRoot: string; primaryRoot?: string; readOnly?: boolean; preferDifferentFrom?: readonly string[]; preselectedProvider?: ProviderSelection | null }): Promise<{ ok: true; pair: string; modeId?: string; thinkingOptionId?: string; ws: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>> } | { ok: false; stage: string; error: string }> {
+async function prepareWorkerSession(opts: { paseo: PaseoApi; role: string; slug: string; wtRoot: string; primaryRoot?: string; readOnly?: boolean; isolatedMode?: boolean; ws?: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>> | null; preferDifferentFrom?: readonly string[]; preselectedProvider?: ProviderSelection | null }): Promise<{ ok: true; pair: string; modeId?: string; thinkingOptionId?: string; ws: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>> } | { ok: false; stage: string; error: string }> {
   let selected = opts.preselectedProvider;
   if (selected === undefined) {
     try { selected = await selectProviderPair({ paseo: opts.paseo, role: opts.role, fallbackPair: "claude/flash", preferDifferentFrom: opts.preferDifferentFrom }); }
@@ -477,8 +489,9 @@ async function prepareWorkerSession(opts: { paseo: PaseoApi; role: string; slug:
   }
   if (!selected) return { ok: false, stage: "provider-unavailable", error: `No healthy provider available for role \`${opts.role}\` (all candidates cooling down, unavailable, or quota-exhausted).` };
   const prof = resolveProfileForRole(opts.role);
-  const modeId = opts.readOnly ? resolveReadOnlyModeForProvider(selected.pair, selected.modeId ?? prof?.modeId) : (selected.modeId ?? prof?.modeId);
-  try { return { ok: true, pair: selected.pair, modeId, thinkingOptionId: selected.thinkingOptionId ?? prof?.thinkingOptionId, ws: await openOrCreateWorktreeWorkspace(opts.paseo, { wtRoot: opts.wtRoot, primaryRoot: opts.primaryRoot || inspectWorktreeFast(opts.wtRoot)?.primaryRoot || opts.wtRoot }) }; }
+  const modeBase = selected.modeId ?? prof?.modeId;
+  const modeId = opts.isolatedMode ? resolveIsolatedReconMode(selected.pair, modeBase) : opts.readOnly ? resolveReadOnlyModeForProvider(selected.pair, modeBase) : modeBase;
+  try { return { ok: true, pair: selected.pair, modeId, thinkingOptionId: selected.thinkingOptionId ?? prof?.thinkingOptionId, ws: opts.ws ?? await openOrCreateWorktreeWorkspace(opts.paseo, { wtRoot: opts.wtRoot, primaryRoot: opts.primaryRoot || inspectWorktreeFast(opts.wtRoot)?.primaryRoot || opts.wtRoot }) }; }
   catch (err) { return { ok: false, stage: "workspace-open", error: `Failed to open workspace for \`${opts.slug}\`: ${err instanceof Error ? err.message : String(err)}` }; }
 }
 
@@ -525,15 +538,30 @@ export async function dispatchLeasedWorker(opts: {
 export async function dispatchReadOnlyWorker(opts: {
   store: ControlStateStore; paseo: PaseoApi; parentAgentId: string; wt: WorktreeInspection;
   item: { slug: string; goal: string; verify?: string[]; change: string | null; task?: string | null }; batchId: string;
+  snapshotDir?: string; snapshotWorkspaceId?: string | null; isolatedMode?: boolean;
+  baseline?: { dirty: string[]; hashes: Record<string, string | null> };
 }): Promise<Record<string, unknown> & { ok: boolean; error?: string }> {
   const { store, paseo, parentAgentId, wt, item, batchId } = opts;
   const branch = wt.branch || "HEAD";
-  const prep = await prepareWorkerSession({ paseo, role: "chanpin", slug: item.slug, wtRoot: wt.wtRoot, primaryRoot: wt.primaryRoot, readOnly: true });
+  const isolated = Boolean(opts.isolatedMode && opts.snapshotDir);
+  const runRoot = isolated ? opts.snapshotDir! : wt.wtRoot;
+  let snapWs: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>> | null = null;
+  if (isolated) {
+    if (opts.snapshotWorkspaceId) try {
+      const ref = (paseo?.workspaces as { ref?: (id: string) => unknown })?.ref;
+      const handle = typeof ref === "function" ? await ref.call(paseo.workspaces, opts.snapshotWorkspaceId) : null;
+      if (handle && (handle as { agents?: { create?: unknown } }).agents?.create) snapWs = handle as Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>;
+    } catch {}
+    if (!snapWs) try { snapWs = await openOrCreateWorktreeWorkspace(paseo, { wtRoot: runRoot, primaryRoot: wt.primaryRoot, title: `[Recon] ${branch}`, background: true }); } catch {}
+    if (!snapWs) return { ok: false, stage: "workspace-open", error: `Failed to open recon snapshot workspace for \`${runRoot}\`.` };
+  }
+  const prep = await prepareWorkerSession({ paseo, role: "chanpin", slug: item.slug, wtRoot: runRoot, primaryRoot: wt.primaryRoot, readOnly: true, isolatedMode: isolated, ws: snapWs });
   if (!prep.ok) return prep;
   const { pair, modeId, thinkingOptionId, ws } = prep;
   const prompt = [
     `# Read-Only Recon Task: ${item.slug}`, "", "## Goal", item.goal, "", "## Read-Only Rules",
-    `- Worktree: \`${wt.wtRoot}\` (branch: \`${branch}\`)`, "- Strictly read-only: do NOT edit, create, delete, or commit files.",
+    `- Worktree: \`${runRoot}\` (branch: \`${branch}\`)`, "- Strictly read-only: do NOT edit, create, delete, or commit files.",
+    "- Prefer native read/search tools (read_file/Read/Grep/Glob) over multi-line cat or shell loops.",
     "- Return concise findings with exact `path:line` evidence for the parent coordinator.",
     ...(item.change ? [`- OpenSpec change: \`${item.change}\`${item.task ? ` (task \`${item.task}\`)` : ""}`] : []),
   ].join("\n");
@@ -543,13 +571,19 @@ export async function dispatchReadOnlyWorker(opts: {
       config: { provider: pair, ...(modeId ? { modeId } : {}), ...(thinkingOptionId ? { thinkingOptionId } : {}) },
       parent: parentAgentId, title: `[Recon] chanpin ${item.slug}`.slice(0, 60), prompt,
       labels: { "pipeline.role": "chanpin", "pipeline.reader-slug": item.slug, "pipeline.reader-batch": batchId, ...(item.change ? { "openspec.change": item.change } : {}), ...(item.task ? { "openspec.task": item.task } : {}) },
-      metadata: { "pipeline.control": { via: "wave_dispatch", managed: true, readerSlug: item.slug, readerBatchId: batchId, role: "chanpin", access: "reader", isOrchestrator: false, parentAgentId, providerPair: pair, repoRoot: wt.primaryRoot, wtRoot: wt.wtRoot, branch, writeScope: [] } },
+      metadata: { "pipeline.control": { via: "wave_dispatch", managed: true, readerSlug: item.slug, readerBatchId: batchId, role: "chanpin", access: "reader", isOrchestrator: false, parentAgentId, providerPair: pair, repoRoot: wt.primaryRoot, wtRoot: runRoot, branch, writeScope: [] } },
     });
   } catch (err) {
     return { ok: false, stage: "agent-create", error: `Failed to create read-only chanpin agent for \`${item.slug}\`: ${err instanceof Error ? err.message : String(err)}` };
   }
   const now = Date.now();
-  store.upsertAgent({ agentId: created.id, parentAgentId, workspaceId: created.workspaceId ?? ws.id ?? null, cwd: wt.wtRoot, repoRoot: wt.primaryRoot, wtRoot: wt.wtRoot, branch, role: "chanpin", access: "reader", isOrchestrator: false, managed: true, providerPair: pair, title: `[Recon] chanpin ${item.slug}`.slice(0, 60), writeScope: [], readerBatchId: batchId, readerSlug: item.slug, startedAt: now, lastActivityAt: now, inTurn: true, stallHandled: false });
+  const snapWsId = opts.snapshotWorkspaceId ?? ws.id ?? null;
+  store.upsertAgent({
+    agentId: created.id, parentAgentId, workspaceId: created.workspaceId ?? snapWsId, cwd: runRoot, repoRoot: wt.primaryRoot, wtRoot: runRoot, branch, role: "chanpin", access: "reader", isOrchestrator: false, managed: true, providerPair: pair,
+    title: `[Recon] chanpin ${item.slug}`.slice(0, 60), writeScope: [], readerBatchId: batchId, readerSlug: item.slug, startedAt: now, lastActivityAt: now, inTurn: true, stallHandled: false,
+    ...(isolated ? { readerSnapshotWorktree: runRoot, readerSnapshotWorkspaceId: snapWsId, readerSourceWorktree: wt.wtRoot } : {}),
+    ...(opts.baseline ? { readerBaselineHashes: opts.baseline.hashes, readerBaselineDirty: opts.baseline.dirty } : {}),
+  });
   emitTelemetry({ event: "wave_dispatch", action: "allow", reasonCode: "readonly_reader_admitted", dispatchMode: "parallel_reader", delegated: true, cwd: wt.wtRoot, role: "chanpin", slug: item.slug });
-  return { ok: true, slug: item.slug, role: "chanpin", access: "reader", batchId, branch, worktree: wt.wtRoot, agentId: created.id, provider: pair, modeId, scopes: [] };
+  return { ok: true, slug: item.slug, role: "chanpin", access: "reader", batchId, branch, worktree: runRoot, agentId: created.id, provider: pair, modeId, scopes: [], snapshotMode: isolated ? "isolated" : "shared", ...(isolated ? { snapshotDir: runRoot, snapshotWorkspaceId: snapWsId } : {}) };
 }

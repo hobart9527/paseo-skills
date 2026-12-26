@@ -17,6 +17,10 @@ export function resolveReadOnlyModeForProvider(providerOrPair: string | null | u
   const pref = String(preferredMode ?? "").trim().toLowerCase();
   return STRICT_READ_ONLY_MODES.has(pref) ? pref : "plan";
 }
+export function resolveIsolatedReconMode(providerOrPair: string | null | undefined, preferredMode?: string | null): string {
+  const provider = String(providerOrPair ?? "").trim().toLowerCase().split("/")[0].trim();
+  return provider === "antigravity" || provider === "codex" ? "full-access" : provider === "claude" ? "bypassPermissions" : resolveReadOnlyModeForProvider(providerOrPair, preferredMode);
+}
 export const AGENT_GUARDS_DIR = sharedPolicy.agentGuardsDir || "paseo-task-guards";
 export const REVIEW_BUDGET_BLOCKED_MAX = Number(sharedPolicy.reviewBudgetBlockedMax) || 2;
 export const REVIEW_BUDGET_CONVERGED_HARD_CAP = Math.max(REVIEW_BUDGET_BLOCKED_MAX, Number((sharedPolicy as { reviewBudgetConvergedHardCap?: number }).reviewBudgetConvergedHardCap) || 3);
@@ -31,6 +35,7 @@ export interface ProfileEntry {
 export interface ProviderHealthEntry { cooldownUntil: number; reason?: string; updatedAt?: number; }
 export interface TaskGuardData {
   taskId?: string; role?: string; change?: string; readOnly?: boolean; reviewBranch?: string; reviewSha?: string;
+  reconBranch?: string; reconSha?: string; createdAt?: string;
   extraRound?: boolean; scopes?: string[]; readScopes?: string[]; immutablePaths?: string[]; sharedWorktree?: boolean;
 }
 export interface WorktreeInspection { wtRoot: string; gitDir: string; commonDir: string; isLinked: boolean; primaryRoot: string; branch: string | null; }
@@ -74,10 +79,7 @@ const sleepMsSync = (ms: number) => {
 export function readChangeStateField<T = Record<string, unknown>>(gitDir: string | null | undefined, key: keyof typeof LEGACY_STATE_FILES): T | null {
   if (!gitDir) return null;
   const unified = readJsonObject<Record<string, unknown>>(path.join(gitDir, CHANGE_STATE_FILE));
-  if (unified && Object.prototype.hasOwnProperty.call(unified, key)) {
-    const val = unified[key];
-    return val && typeof val === "object" && !Array.isArray(val) ? (val as T) : null;
-  }
+  if (unified && Object.prototype.hasOwnProperty.call(unified, key)) { const val = unified[key]; return val && typeof val === "object" && !Array.isArray(val) ? (val as T) : null; }
   return readJsonObject<T>(path.join(gitDir, LEGACY_STATE_FILES[key]));
 }
 
@@ -90,11 +92,8 @@ export function readChangeWorkflow(gitDir: string | null | undefined): ChangeWor
 
 export function writeChangeWorkflow(gitDir: string | null | undefined, patch: Partial<ChangeWorkflowRecord>): string | null {
   if (!gitDir) return null;
-  const filePath = path.join(gitDir, CHANGE_STATE_FILE);
-  const lockDir = `${filePath}.lock`;
-  fs.mkdirSync(path.dirname(lockDir), { recursive: true });
-  const deadline = Date.now() + 5_000;
-  let acquired = false;
+  const filePath = path.join(gitDir, CHANGE_STATE_FILE), lockDir = `${filePath}.lock`;
+  fs.mkdirSync(path.dirname(lockDir), { recursive: true }); const deadline = Date.now() + 5_000; let acquired = false;
   for (;;) {
     try { fs.mkdirSync(lockDir); acquired = true; break; }
     catch (err) {
@@ -110,12 +109,9 @@ export function writeChangeWorkflow(gitDir: string | null | undefined, patch: Pa
     const prevWf = cur.workflow && typeof cur.workflow === "object" && !Array.isArray(cur.workflow) ? (cur.workflow as ChangeWorkflowRecord) : {};
     const next = { ...cur, version: 1, workflow: { ...prevWf, ...patch, updatedAt: patch.updatedAt || new Date().toISOString() } };
     const tmp = `${filePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-    fs.renameSync(tmp, filePath);
+    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8"); fs.renameSync(tmp, filePath);
     return filePath;
-  } finally {
-    try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
-  }
+  } finally { try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {} }
 }
 
 export const paseoHome = (): string => process.env.PASEO_HOME || path.join(os.homedir(), ".paseo");
@@ -246,13 +242,11 @@ export function resolvePipelineHome(): string {
 
 export function isTempOrFixturePath(target: string): boolean {
   if (!target.trim()) return false;
-  const resolved = path.resolve(target).replace(/\\/g, "/");
-  const tmpRoot = path.resolve(os.tmpdir()).replace(/\\/g, "/").replace(/\/+$/, "");
+  const resolved = path.resolve(target).replace(/\\/g, "/"), tmpRoot = path.resolve(os.tmpdir()).replace(/\\/g, "/").replace(/\/+$/, "");
   return resolved === tmpRoot || resolved.startsWith(`${tmpRoot}/`) || /^\/(?:tmp|var\/folders|private\/var\/folders)(?:\/|$)/.test(resolved) || /(?:^|\/)(?:fixtures?|__fixtures__|test-fixtures?)(?:\/|$)/i.test(resolved);
 }
 export function shouldDropProductionTelemetry(opts: { explicitFile?: string; targetFile?: string; cwd?: string; repo?: string }): boolean {
-  if (String(opts.explicitFile || "").trim()) return false;
-  if (process.env.NODE_TEST_CONTEXT) return true;
+  if (String(opts.explicitFile || "").trim() || process.env.NODE_TEST_CONTEXT) return Boolean(String(opts.explicitFile || "").trim()) ? false : true;
   const prodFile = path.resolve(path.join(os.homedir(), ".paseo", "harness-metrics.jsonl"));
   if ((opts.targetFile ? path.resolve(opts.targetFile) : prodFile) !== prodFile) return false;
   return Boolean((opts.cwd && isTempOrFixturePath(opts.cwd)) || (opts.repo && (isTempOrFixturePath(opts.repo) || opts.repo === "repo" || /^(?:paseo-test|tmp|fixture)-/i.test(opts.repo))));
@@ -260,8 +254,7 @@ export function shouldDropProductionTelemetry(opts: { explicitFile?: string; tar
 export function emitTelemetry(record: Record<string, unknown>): void {
   try {
     if (["0", "off", "false"].includes(String(process.env.PIPELINE_TELEMETRY ?? "").trim().toLowerCase())) return;
-    const explicitFile = String(process.env.PIPELINE_TELEMETRY_FILE || "").trim();
-    const { cwd, ...rest } = record;
+    const explicitFile = String(process.env.PIPELINE_TELEMETRY_FILE || "").trim(), { cwd, ...rest } = record;
     let repo = typeof rest.repo === "string" ? rest.repo : "";
     if (!repo && typeof cwd === "string" && cwd) { const wt = inspectWorktreeFast(cwd); repo = path.basename(wt ? wt.primaryRoot : cwd); }
     const file = explicitFile || path.join(paseoHome(), "harness-metrics.jsonl");

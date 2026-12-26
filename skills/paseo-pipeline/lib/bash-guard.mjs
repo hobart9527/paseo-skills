@@ -264,29 +264,39 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     return { reasonCode: 'shared_worktree_git_mutation', reason: `[tool-guard] Shared-worktree file-lease worker (${guard?.taskId || 'lease'}) cannot run git commit/reset/rebase/checkout/clean/restore; edit leased files only and let the parent coordinator commit.` };
   }
 
-  const writeTargets = [...extractRedirTargets(command).map((raw) => ({ raw, op: 'redir' }))];
-  for (const seg of splitSegments(command, { splitAll: true })) {
-    const unqSeg = stripQuotedArgs(seg);
+  // Targets carry their segment cwd: a standalone literal `cd <dir>` is tracked, while any other unquoted `cd` (variable dir, subshell/brace group, extra args) leaves it unknown.
+  const segs = []; let curDir = hookCwd || wtRoot;
+  for (const seg of splitSegments(command, { splitAll: false })) {
+    const start = curDir, toks = tokenize(stripQuotedArgs(seg)), k = toks.indexOf('cd'), dir = toks[k + 1];
+    if (k > -1) curDir = curDir && toks.length === k + 2 && dir !== '-' && /^[A-Za-z0-9_.@%+=:,\-/]+$/.test(dir) && !/["'\\$`]/.test(seg) && toks.slice(0, k).every((t) => /^(?:[A-Za-z_][A-Za-z0-9_]*=|do|then|else)$/.test(t)) ? (path.isAbsolute(dir) ? dir : path.resolve(curDir, dir)) : null;
+    segs.push({ seg, start, dir: curDir });
+  }
+  const writeTargets = segs.flatMap(({ seg, start }) => extractRedirTargets(seg).map((raw) => ({ raw, op: 'redir', dir: start })));
+  for (const { seg, dir } of segs) for (const fine of splitSegments(seg, { splitAll: true })) {
+    const unqSeg = stripQuotedArgs(fine);
     const isPureRmSeg = /(?:^|\s)rm\b/.test(unqSeg) && !/(?:^|\s)(?:sed\s+-[^\s]*i|perl\s+-[^\s]*i|tee|mv|cp|truncate|patch)\b/.test(unqSeg);
-    const { hasOp, targets } = collectCommandTargets(seg, unqSeg);
+    const { hasOp, targets } = collectCommandTargets(fine, unqSeg);
     if (hasOp && !targets.length) {
       if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: '[tool-guard] Author role (hanlin) may only modify files under openspec/.' };
       if (isPendingSpec) return { reasonCode: 'pending_spec_contract', reason: '[tool-guard] Contract-before-code lock: pending OpenSpec contract blocks unparsed mutating shell commands until bind-change completes.' };
       if (isBoundSpecOrchestrator) return { reasonCode: 'orchestrator_direct_code_edit', reason: '[tool-guard] Orchestrator cannot run unparsed mutating shell commands on a bound Tier 2-Spec feature worktree. Dispatch a leased worker via `wave_dispatch`.' };
       if (guard?.scopes?.length) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Unparsed mutating shell command blocked under ${guard.taskId || 'task'} Write scope guard.` };
     }
-    for (const raw of targets) writeTargets.push({ raw, op: isPureRmSeg ? 'rm' : 'write' });
+    for (const raw of targets) writeTargets.push({ raw, op: isPureRmSeg ? 'rm' : 'write', dir });
   }
   if (!wtRoot) return null;
 
-  for (const { raw, op } of writeTargets) {
+  for (const { raw, op, dir } of writeTargets) {
     if (isEphemeralPath(raw, wtRoot)) continue;
     if (/(?:\$(?:\{?[A-Za-z_]\w*|\(|[0-9@*#?$!-])?|`)/.test(raw)) {
       if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: `[tool-guard] Author role (hanlin) may only modify files under openspec/; blocked unexpanded shell target: ${raw}` };
       if (isPendingSpec) return { reasonCode: 'pending_spec_contract', reason: `[tool-guard] Contract-before-code lock: pending OpenSpec contract blocks unexpanded shell write target (${raw}) until bind-change completes.` };
       if (guard?.scopes?.length || guard?.readOnly) return { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Shell write to unexpanded variable/substitution target (${raw}) blocked under ${guard.taskId || 'task'} guard.` };
     }
-    const abs = path.isAbsolute(raw) ? realOr(raw) : realOr(path.resolve(hookCwd || wtRoot, raw));
+    // A relative target after an unresolvable `cd` cannot be proven in scope: fail closed.
+    const abs = path.isAbsolute(raw) ? realOr(raw) : dir ? realOr(path.resolve(dir, raw)) : null;
+    if (!abs) return agentRole === 'hanlin' ? { reasonCode: 'hanlin_outside_openspec', reason: `[tool-guard] Author role (hanlin) may only modify files under openspec/; blocked write after unresolvable cd: ${raw}` } : isPendingSpec ? { reasonCode: 'pending_spec_contract', reason: '[tool-guard] Contract-before-code lock: pending OpenSpec contract blocks shell writes after an unresolvable cd until bind-change completes.' } : isBoundSpecOrchestrator ? { reasonCode: 'orchestrator_direct_code_edit', reason: '[tool-guard] Orchestrator cannot run shell writes after an unresolvable cd on a bound Tier 2-Spec feature worktree. Dispatch a leased worker via wave_dispatch.' } : { reasonCode: 'task_bash_scope_escape', reason: `[tool-guard] Shell write to relative target ${raw} after an unresolvable \`cd\` cannot be confined to the ${guard?.taskId || 'lease'} worktree/Write scope.` };
+    if (isEphemeralPath(abs, wtRoot)) continue;
     const rel = path.relative(wtRoot, abs).split(path.sep).join('/');
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
       if (agentRole === 'hanlin') return { reasonCode: 'hanlin_outside_openspec', reason: `[tool-guard] Author role (hanlin) may only modify files under openspec/; blocked: ${raw}` };
