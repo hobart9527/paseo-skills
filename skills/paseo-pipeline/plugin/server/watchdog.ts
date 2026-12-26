@@ -4,31 +4,10 @@ import path from "node:path";
 import { execCommand, type PluginHookAgent, type PluginNotifications, type PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import {
-  PROVIDER_FAULT_RE,
-  autoContinueMax,
-  clearAgentGuardFile,
-  emitTelemetry,
-  filterDirtyPorcelainText,
-  inspectWorktreeFast,
-  isAutoContinueEnabled,
-  isEphemeralScratchPath,
-  isPathWithinLeaseScopes,
-  isPluginBypassed,
-  isReviewSatisfiedAtSha,
-  markProviderUnhealthy,
-  maxConcurrentWriters,
-  notifyParentQueued,
-  readBoundChange,
-  readRiskState,
-  readSharedAgentActiveWorktree,
-  readTasksSummary,
-  readVerifyReceipt,
-  realOr,
-  resolveHealthyFallback,
-  retainedSnapshotTtlMs,
-  reviewStallMs,
-  runPipelineJson,
-  writerStallMs,
+  PROVIDER_FAULT_RE, autoContinueMax, clearAgentGuardFile, emitTelemetry, filterDirtyPorcelainText, inspectWorktreeFast,
+  isAutoContinueEnabled, isEphemeralScratchPath, isPathWithinLeaseScopes, isPluginBypassed, isReviewSatisfiedAtSha,
+  markProviderUnhealthy, maxConcurrentWriters, notifyParentQueued, readBoundChange, readRiskState, readSharedAgentActiveWorktree,
+  readTasksSummary, readVerifyReceipt, realOr, resolveHealthyFallback, retainedSnapshotTtlMs, reviewStallMs, runPipelineJson, writerStallMs,
 } from "./config";
 import { archiveWorkspaceSafe, cascadeBlockDependents, dispatchLeasedWorker, listImmediateReservations, pickReadyQueuedTasksForRepo } from "./scheduler";
 export { cascadeBlockDependents };
@@ -58,12 +37,7 @@ function isTurnBoundaryItem(item: Record<string, unknown>): boolean {
   return false;
 }
 
-async function collectTurnEntries(
-  paseo: PaseoApi,
-  agentId: string,
-  turnStartedAt: number | null = null,
-  limit = 20,
-): Promise<unknown[] | null> {
+async function collectTurnEntries(paseo: PaseoApi, agentId: string, turnStartedAt: number | null = null, limit = 20): Promise<unknown[] | null> {
   try {
     const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit });
     if (page?.error) return null;
@@ -652,7 +626,7 @@ export async function auditMainSessionTurn(
     store.listLeases(wt.wtRoot, false).length > 0 ||
     store.listReviews(wt.primaryRoot, false).some((r) => r.branch === wt.branch) ||
     store.findActiveInWorktree(wt.wtRoot).some((a) => a.agentId !== agent.id) ||
-    store.listActiveAgents(wt.primaryRoot).some((a) => a.agentId !== agent.id && a.inTurn && ((a.activeWorktree && realOr(a.activeWorktree) === wtReal) || (a.access === "reader" && a.role === "chanpin" && a.parentAgentId === agent.id)))
+    store.listActiveAgents(wt.primaryRoot).some((a) => a.agentId !== agent.id && a.inTurn && ((a.activeWorktree && realOr(a.activeWorktree) === wtReal) || (a.wtRoot && realOr(a.wtRoot) === wtReal) || (a.cwd && realOr(a.cwd) === wtReal) || (a.access === "reader" && a.role === "chanpin" && a.parentAgentId === agent.id)))
   ) {
     return { audited: false, continued: false };
   }
@@ -1012,11 +986,7 @@ export async function checkStaleWriters(store: ControlStateStore, paseo: PaseoAp
   }
 }
 
-export async function reapExpiredRetainedSnapshots(
-  store: ControlStateStore,
-  paseo: PaseoApi,
-  now = Date.now(),
-): Promise<number> {
+export async function reapExpiredRetainedSnapshots(store: ControlStateStore, paseo: PaseoApi, now = Date.now()): Promise<number> {
   const ttlMs = retainedSnapshotTtlMs();
   const allReviews = store.listReviews(null, true);
   const protectedWorktrees = new Set<string>();
@@ -1052,6 +1022,28 @@ export async function reapExpiredRetainedSnapshots(
   return reaped;
 }
 
+const ORPHAN_WORKSPACE_RE = /(?:-wt-[A-Za-z0-9._-]+|\/paseo-(?:review|baseline)-[^/]+)$/;
+export async function reapOrphanManagedWorkspaces(store: ControlStateStore, paseo: PaseoApi): Promise<number> {
+  type Entry = { id?: string; workspaceDirectory?: string | null; projectRootPath?: string | null; status?: string | null; archivingAt?: unknown; archivedAt?: unknown };
+  const list = (paseo as unknown as { workspaces?: { list?: () => Promise<{ entries?: Entry[] }> } })?.workspaces?.list;
+  if (typeof list !== "function") return 0;
+  let entries: Entry[];
+  try { entries = (await list.call(paseo.workspaces))?.entries ?? []; } catch { return 0; }
+  const activeAgents = store.listActiveAgents().filter((a) => a.inTurn);
+  const runningReviews = store.listReviews(null, true).filter((r) => r.status === "running");
+  let reaped = 0;
+  for (const entry of entries) {
+    const id = entry?.id || "", dir = String(entry?.workspaceDirectory || entry?.projectRootPath || "");
+    if (!id || !dir || entry.archivingAt || entry.archivedAt || entry.status === "archived" || entry.status === "running") continue;
+    if (!ORPHAN_WORKSPACE_RE.test(dir) || fs.existsSync(dir)) continue;
+    const realDir = realOr(dir);
+    if (activeAgents.some((a) => a.workspaceId === id || (a.wtRoot && realOr(a.wtRoot) === realDir) || (a.cwd && realOr(a.cwd) === realDir))) continue;
+    if (runningReviews.some((r) => r.workspaceId === id || (r.reviewWorktree && realOr(r.reviewWorktree) === realDir))) continue;
+    if (await archiveWorkspaceSafe(paseo, id)) { reaped += 1; emitTelemetry({ event: "watchdog", action: "orphan_workspace_reaped", workspaceId: id, cwd: entry.projectRootPath || dir }); }
+  }
+  return reaped;
+}
+
 export function startWatchdog(store: ControlStateStore, notifications: PluginNotifications, getPaseo: () => PaseoApi | null) {
   let busy = false;
   const timer = setInterval(async () => {
@@ -1062,6 +1054,7 @@ export function startWatchdog(store: ControlStateStore, notifications: PluginNot
       await checkReviewers(store, notifications, paseo);
       await checkStaleWriters(store, paseo);
       await reapExpiredRetainedSnapshots(store, paseo);
+      await reapOrphanManagedWorkspaces(store, paseo);
     } finally {
       busy = false;
     }

@@ -14,7 +14,7 @@ import {
 import {
   archiveWorkspaceSafe, assessWaveOverload, captureDirtyBaseline, cascadeBlockDependents, classifyOrchestrationRoute,
   dispatchLeasedWorker, dispatchReadOnlyWorker, getWarmReviewer, isConstrainedModuleGlob, isProviderHealthyForReuse,
-  isWaveConcurrentReady, listImmediateReservations, pickReadyQueuedTasksForRepo, providerFamily, releaseImmediateLease,
+  isWaveConcurrentReady, listImmediateReservations, openOrCreateWorktreeWorkspace, pickReadyQueuedTasksForRepo, providerFamily, releaseImmediateLease,
   reserveImmediateLease, selectProviderPair, validateWaveDag, type DagMetric, type ProviderSelection,
 } from "./scheduler";
 import type { ControlStateStore } from "./state";
@@ -255,7 +255,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
         writeChangeWorkflow(realWtInfo.gitDir, { continuous: input.continuous });
       }
       let workspaceId: string | null = null;
-      try { workspaceId = (await paseo.workspaces.open(realWt)).id; } catch {}
+      try { workspaceId = (await openOrCreateWorktreeWorkspace(paseo, { wtRoot: realWt, primaryRoot, title: branch, background: false })).id; } catch {}
 
       const startedSet = new Set(store.getAgent(agent.id)?.changesStartedBranches ?? []);
       startedSet.add(branch);
@@ -881,7 +881,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
         store.touchAgent(reusedAgentId, { inTurn: true, stallHandled: false, wtRoot: reviewWorktree, cwd: reviewWorktree });
       } else {
         let ws;
-        try { ws = await paseo.workspaces.open(reviewWorktree); workspaceId = ws.id; }
+        try { ws = await openOrCreateWorktreeWorkspace(paseo, { wtRoot: reviewWorktree, primaryRoot: sourceWt.primaryRoot, title: "review:" + branchName, background: true }); workspaceId = ws.id; }
         catch (err) {
           const releasedSnapshot = await releaseSnapshotWorktree(sourceWt.wtRoot, reviewWorktree);
           return failTool(`Failed to open Paseo workspace for review snapshot ${reviewWorktree}: ${err instanceof Error ? err.message : String(err)}`, { ok: false, stage: "workspace-open", releasedSnapshot });

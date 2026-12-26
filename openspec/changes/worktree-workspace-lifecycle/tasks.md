@@ -7,7 +7,7 @@
 
 ## 1. Wave 1 — Disjoint Control Plane & CLI Exit Lifecycle
 
-- [ ] 1.1 T-01 Add zero-zombie `openOrCreateWorktreeWorkspace` and `reapOrphanManagedWorkspaces` in plugin server
+- [x] 1.1 T-01 Add zero-zombie `openOrCreateWorktreeWorkspace` and `reapOrphanManagedWorkspaces` in plugin server
   - Wave: 1
   - Depends on: none
   - Role: gongbu
@@ -15,7 +15,7 @@
   - Verify with: npm --prefix skills/paseo-pipeline/plugin run typecheck
   - Scenarios: SCEN-WWL-01, SCEN-WWL-02
 
-- [ ] 1.2 T-02 Complete `tier2-ship --cleanup`, `entropy-gc` baseline/scratch cleanup, and scorecard repo folding
+- [x] 1.2 T-02 Complete `tier2-ship --cleanup`, `entropy-gc` baseline/scratch cleanup, and scorecard repo folding
   - Wave: 1
   - Depends on: none
   - Role: gongbu
@@ -25,7 +25,7 @@
 
 ## 2. Wave 2 — Lifecycle Verification Tests & Documentation Alignment
 
-- [ ] 2.1 T-03 Add `SCEN-WWL-01..06` tests and align lifecycle docs within D7 LOC budget
+- [x] 2.1 T-03 Add `SCEN-WWL-01..06` tests and align lifecycle docs within D7 LOC budget
   - Wave: 2
   - Depends on: T-01, T-02
   - Role: gongbu

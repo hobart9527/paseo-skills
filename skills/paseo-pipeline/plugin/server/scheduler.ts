@@ -4,7 +4,7 @@ import path from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
 import {
-  emitTelemetry, filterDirtyPorcelainText, isProviderCoolingDown, leaseScopesOverlap, profilePair,
+  emitTelemetry, filterDirtyPorcelainText, inspectWorktreeFast, isProviderCoolingDown, leaseScopesOverlap, profilePair,
   readBoundChange, realOr, resolveHealthyFallback, resolveProfileForRole, resolveReadOnlyModeForProvider, writeAgentGuardFile,
   type ProfileEntry, type WorktreeInspection,
 } from "./config";
@@ -33,10 +33,7 @@ export function classifyOrchestrationRoute(fileCount: number): { mode: "fast_pat
     : { mode: "delegated_wave", maxFilesInline: 3, reason: `${n} file(s) >= 4: default delegated single-writer or disjoint wave` };
 }
 
-export function assessSingleWriterOverload(
-  scopes: readonly string[],
-  role: string,
-): { overloaded: boolean; reasons: string[]; fileCount: number; buckets: string[] } {
+export function assessSingleWriterOverload(scopes: readonly string[], role: string): { overloaded: boolean; reasons: string[]; fileCount: number; buckets: string[] } {
   if (role === "ceshi") return { overloaded: false, reasons: [], fileCount: scopes.length, buckets: [] };
   const fileCount = scopes.length;
   const bucketSet = new Set<string>();
@@ -64,10 +61,7 @@ export type DagValidationResult =
 const scopesConflict = (a?: readonly string[], b?: readonly string[]): boolean =>
   Boolean(a?.length && b?.length && leaseScopesOverlap(a, b).length > 0);
 
-function computeDagMetrics(
-  tasks: ReadonlyArray<{ slug: string; dependsOn?: readonly string[] }>,
-  normalizedDeps?: Record<string, string[]>,
-): { metrics: Record<string, DagMetric>; hasCycle: boolean; cycleNodes: string[] } {
+function computeDagMetrics(tasks: ReadonlyArray<{ slug: string; dependsOn?: readonly string[] }>, normalizedDeps?: Record<string, string[]>): { metrics: Record<string, DagMetric>; hasCycle: boolean; cycleNodes: string[] } {
   const byLower = new Map<string, string>();
   const children = new Map<string, string[]>();
   const inDeg = new Map<string, number>();
@@ -172,9 +166,7 @@ export function isWaveConcurrentReady(
   return false;
 }
 
-export function assessWaveOverload(
-  tasks: ReadonlyArray<{ slug?: string; scopes: readonly string[]; role: string; dependsOn?: readonly string[] }>,
-): { overloaded: boolean; reasons: string[]; fileCount: number; buckets: string[]; serialChain?: boolean; taskSlug?: string } {
+export function assessWaveOverload(tasks: ReadonlyArray<{ slug?: string; scopes: readonly string[]; role: string; dependsOn?: readonly string[] }>): { overloaded: boolean; reasons: string[]; fileCount: number; buckets: string[]; serialChain?: boolean; taskSlug?: string } {
   if (tasks.length === 1) return assessSingleWriterOverload(tasks[0].scopes, tasks[0].role);
   if (tasks.length >= 2 && !isWaveConcurrentReady(tasks)) {
     let worst: { slug?: string; fileCount: number; buckets: string[]; reasons: string[] } | null = null;
@@ -296,10 +288,7 @@ async function readSdkSignals(paseo: PaseoApi | null | undefined, candidateProvi
   return { usage, unavailable };
 }
 
-export async function selectProviderPair(opts: {
-  paseo?: PaseoApi | null; role: string; excludedPairs?: readonly string[];
-  requireHeterogeneousFrom?: readonly string[]; preferDifferentFrom?: readonly string[]; fallbackPair?: string;
-}): Promise<ProviderSelection | null> {
+export async function selectProviderPair(opts: { paseo?: PaseoApi | null; role: string; excludedPairs?: readonly string[]; requireHeterogeneousFrom?: readonly string[]; preferDifferentFrom?: readonly string[]; fallbackPair?: string }): Promise<ProviderSelection | null> {
   const excluded = new Set((opts.excludedPairs || []).map((p) => p.trim()).filter(Boolean));
   const forbiddenFamilies = new Set((opts.requireHeterogeneousFrom || []).map(providerFamily).filter((f) => f && f !== "unknown"));
   const preferredAvoid = new Set((opts.preferDifferentFrom || []).map((p) => p.trim()).filter(Boolean));
@@ -362,6 +351,26 @@ export async function archiveWorkspaceSafe(paseo: PaseoApi | null | undefined, w
     if (workspaceId && typeof refFn === "function") { await refFn.call(paseo!.workspaces, workspaceId).archive?.(); return true; }
   } catch {}
   return false;
+}
+
+export async function openOrCreateWorktreeWorkspace(paseo: PaseoApi, opts: { wtRoot: string; primaryRoot: string; title?: string; background?: boolean }): Promise<Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>> {
+  type Entry = { id?: string; workspaceDirectory?: string | null; projectRootPath?: string | null; status?: string | null; archivingAt?: unknown; archivedAt?: unknown };
+  const ws = paseo?.workspaces as unknown as { list?: () => Promise<{ entries?: Entry[] }>; ref?: (id: string) => Promise<Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>> | Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>; create?: (o: Record<string, unknown>) => Promise<Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>>; open?: (input: string) => Promise<Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>> } | undefined;
+  const target = realOr(opts.wtRoot), list = ws?.list, ref = ws?.ref, create = ws?.create;
+  if (typeof list === "function" && typeof ref === "function") try {
+    const hit = ((await list.call(ws))?.entries ?? []).find((e) => e && !e.archivingAt && !e.archivedAt && e.status !== "archived" && Boolean(e.workspaceDirectory || e.projectRootPath) && realOr(String(e.workspaceDirectory || e.projectRootPath)) === target);
+    if (hit?.id) return await ref.call(ws, hit.id);
+  } catch {}
+  let projectId: string | undefined; try {
+    const projects = await (paseo as unknown as { projects?: { list?: () => Promise<{ projects?: Array<{ projectId?: string; projectRootPath?: string | null }> }> } })?.projects?.list?.();
+    projectId = (projects?.projects ?? []).find((p) => p && p.projectRootPath && realOr(p.projectRootPath) === realOr(opts.primaryRoot))?.projectId;
+  } catch {}
+  if (projectId && typeof create === "function") {
+    const base = { source: { kind: "directory", path: opts.wtRoot, projectId }, ...(opts.title ? { title: opts.title } : {}) };
+    try { return await create.call(ws, { ...base, ...(opts.background ? { background: true } : {}) }); }
+    catch { if (opts.background) try { return await create.call(ws, base); } catch {} }
+  }
+  return typeof ws?.open === "function" ? ws.open(opts.wtRoot) : paseo.workspaces.open(opts.wtRoot);
 }
 
 export function cascadeBlockDependents(store: ControlStateStore, wtRoot: string, failedSlug: string): string[] {
@@ -460,9 +469,7 @@ export async function captureDirtyBaseline(wtRoot: string): Promise<{ dirty: str
   return { dirty: [...new Set(dirty)].sort(), hashes };
 }
 
-async function prepareWorkerSession(opts: {
-  paseo: PaseoApi; role: string; slug: string; wtRoot: string; readOnly?: boolean; preferDifferentFrom?: readonly string[]; preselectedProvider?: ProviderSelection | null;
-}): Promise<{ ok: true; pair: string; modeId?: string; thinkingOptionId?: string; ws: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>> } | { ok: false; stage: string; error: string }> {
+async function prepareWorkerSession(opts: { paseo: PaseoApi; role: string; slug: string; wtRoot: string; primaryRoot?: string; readOnly?: boolean; preferDifferentFrom?: readonly string[]; preselectedProvider?: ProviderSelection | null }): Promise<{ ok: true; pair: string; modeId?: string; thinkingOptionId?: string; ws: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>> } | { ok: false; stage: string; error: string }> {
   let selected = opts.preselectedProvider;
   if (selected === undefined) {
     try { selected = await selectProviderPair({ paseo: opts.paseo, role: opts.role, fallbackPair: "claude/flash", preferDifferentFrom: opts.preferDifferentFrom }); }
@@ -471,20 +478,19 @@ async function prepareWorkerSession(opts: {
   if (!selected) return { ok: false, stage: "provider-unavailable", error: `No healthy provider available for role \`${opts.role}\` (all candidates cooling down, unavailable, or quota-exhausted).` };
   const prof = resolveProfileForRole(opts.role);
   const modeId = opts.readOnly ? resolveReadOnlyModeForProvider(selected.pair, selected.modeId ?? prof?.modeId) : (selected.modeId ?? prof?.modeId);
-  try { return { ok: true, pair: selected.pair, modeId, thinkingOptionId: selected.thinkingOptionId ?? prof?.thinkingOptionId, ws: await opts.paseo.workspaces.open(opts.wtRoot) }; }
+  try { return { ok: true, pair: selected.pair, modeId, thinkingOptionId: selected.thinkingOptionId ?? prof?.thinkingOptionId, ws: await openOrCreateWorktreeWorkspace(opts.paseo, { wtRoot: opts.wtRoot, primaryRoot: opts.primaryRoot || inspectWorktreeFast(opts.wtRoot)?.primaryRoot || opts.wtRoot }) }; }
   catch (err) { return { ok: false, stage: "workspace-open", error: `Failed to open workspace for \`${opts.slug}\`: ${err instanceof Error ? err.message : String(err)}` }; }
 }
 
 export async function dispatchLeasedWorker(opts: {
-  store: ControlStateStore; paseo: PaseoApi; parentAgentId: string; wt: WorktreeInspection;
-  bound: ReturnType<typeof readBoundChange>;
+  store: ControlStateStore; paseo: PaseoApi; parentAgentId: string; wt: WorktreeInspection; bound: ReturnType<typeof readBoundChange>;
   item: { slug: string; goal: string; scopes: string[]; role: "gongbu" | "gaogong" | "jiangzuo" | "ceshi"; verify?: string[]; change: string | null; task?: string | null; dependsOn?: string[] };
   enqueuedAt: number; queueKey?: string; precomputedBaseline?: { dirty: string[]; hashes: Record<string, string | null> }; preferDifferentFrom?: readonly string[]; preselectedProvider?: ProviderSelection | null;
 }): Promise<Record<string, unknown> & { ok: boolean; error?: string }> {
   const { store, paseo, parentAgentId, wt, bound, item, enqueuedAt, queueKey } = opts;
   const branch = wt.branch || "HEAD";
   const baseline = opts.precomputedBaseline ?? await captureDirtyBaseline(wt.wtRoot);
-  const prep = await prepareWorkerSession({ paseo, role: item.role, slug: item.slug, wtRoot: wt.wtRoot, preferDifferentFrom: opts.preferDifferentFrom, preselectedProvider: opts.preselectedProvider });
+  const prep = await prepareWorkerSession({ paseo, role: item.role, slug: item.slug, wtRoot: wt.wtRoot, primaryRoot: wt.primaryRoot, preferDifferentFrom: opts.preferDifferentFrom, preselectedProvider: opts.preselectedProvider });
   if (!prep.ok) { if (queueKey) store.updateQueuedTask(queueKey, { status: "failed" }); return prep; }
   const { pair, modeId, thinkingOptionId, ws } = prep;
   const prompt = [
@@ -518,12 +524,11 @@ export async function dispatchLeasedWorker(opts: {
 
 export async function dispatchReadOnlyWorker(opts: {
   store: ControlStateStore; paseo: PaseoApi; parentAgentId: string; wt: WorktreeInspection;
-  item: { slug: string; goal: string; verify?: string[]; change: string | null; task?: string | null };
-  batchId: string;
+  item: { slug: string; goal: string; verify?: string[]; change: string | null; task?: string | null }; batchId: string;
 }): Promise<Record<string, unknown> & { ok: boolean; error?: string }> {
   const { store, paseo, parentAgentId, wt, item, batchId } = opts;
   const branch = wt.branch || "HEAD";
-  const prep = await prepareWorkerSession({ paseo, role: "chanpin", slug: item.slug, wtRoot: wt.wtRoot, readOnly: true });
+  const prep = await prepareWorkerSession({ paseo, role: "chanpin", slug: item.slug, wtRoot: wt.wtRoot, primaryRoot: wt.primaryRoot, readOnly: true });
   if (!prep.ok) return prep;
   const { pair, modeId, thinkingOptionId, ws } = prep;
   const prompt = [

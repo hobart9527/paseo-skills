@@ -172,15 +172,7 @@ function computeD3Reviews(ledgerEntries, sinceMs) {
   return { totalRounds, branches: byBranch.size, incrementalWatermarks, r1Total, r1Pass, r1PassRate: pct(r1Pass, r1Total), recheckCycles, recheckConvergedPass, warmConvergenceRate: pct(recheckConvergedPass, recheckCycles), resolvedCycles, humanAcceptCount, humanAcceptEscapeRate: pct(humanAcceptCount, resolvedCycles), avgRoundsToClose: resolvedCycles > 0 ? Number((resolvedRoundsSum / resolvedCycles).toFixed(2)) : null };
 }
 
-export function buildScorecard({
-  days = 7,
-  since = null,
-  cwd = process.cwd(),
-  repo = null,
-  allRepos = false,
-  telemetryFile = null,
-  now = Date.now(),
-} = {}) {
+export function buildScorecard({ days = 7, since = null, cwd = process.cwd(), repo = null, allRepos = false, telemetryFile = null, now = Date.now() } = {}) {
   const targetCwd = path.resolve(repo || cwd || process.cwd());
   const parsedSince = since !== null && since !== undefined ? parseTs(since) : null;
   if (since !== null && since !== undefined && parsedSince === null) {
@@ -205,7 +197,7 @@ export function buildScorecard({
     const rowRepo = typeof row?.repo === 'string' ? row.repo.trim() : '';
     const rowCwd = typeof row?.cwd === 'string' ? row.cwd.trim() : '';
     if (rowRepo) {
-      if (repoFilterBases.has(rowRepo)) return true;
+      if (repoFilterBases.has(rowRepo) || [...repoFilterBases].some((base) => rowRepo.startsWith(`${base}-wt-`) || rowRepo.startsWith(`${base}-fix-`))) return true;
       if (path.isAbsolute(rowRepo)) {
         const resRepo = path.resolve(rowRepo);
         if (resRepo === repoFilterRoot || resRepo.startsWith(`${repoFilterRoot}${path.sep}`)) return true;

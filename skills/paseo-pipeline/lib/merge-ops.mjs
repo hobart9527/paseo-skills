@@ -77,9 +77,7 @@ function indexRestorePreview(target, mergeTip, stashSha) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-index-preview-'));
   try {
     const env = { ...process.env, GIT_INDEX_FILE: path.join(scratch, 'index') };
-    if (runGit(target, ['read-tree', mergeTip], { env }).status !== 0) {
-      return { ok: false, conflicts: [], reason: 'index-preview-failed' };
-    }
+    if (runGit(target, ['read-tree', mergeTip], { env }).status !== 0) return { ok: false, conflicts: [], reason: 'index-preview-failed' };
     const check = runGit(target, ['apply', '--cached', '--check', '-'], { input: patch.stdout, env });
     if (check.status === 0) return { ok: true, conflicts: [] };
     const conflicts = [...new Set((check.stderr || '').split(/\r?\n/).map((l) => /^error: patch failed: (\S+):\d+/.exec(l)?.[1]).filter(Boolean))];
@@ -154,10 +152,7 @@ function landOnBase(target, mergeTip, { baseBranch, branch, autostashFiles }) {
 function checkBaseWorktreeForMerge({ root, baseBranch, branch, branchTip, mergeTip = null, wtCwd, changeDir = null, skipArchive = false, commandName = 'tier2-merge', requireCheckout = true }) {
   const raw = worktreeForBranch(root, baseBranch) || (runGit(root, ['symbolic-ref', '--short', 'HEAD']).stdout.trim() === baseBranch ? root : null);
   const target = raw ? realOrResolved(raw) : null;
-  if (!target) {
-    if (requireCheckout) fail(`checkout ${baseBranch} in a clean worktree before ${commandName}`, 3);
-    return { ok: true, target: null, untouchedDirtyFiles: [], overlaps: [], autostashFiles: [] };
-  }
+  if (!target) { if (requireCheckout) fail(`checkout ${baseBranch} in a clean worktree before ${commandName}`, 3); return { ok: true, target: null, untouchedDirtyFiles: [], overlaps: [], autostashFiles: [] }; }
   const effectiveChange = changeDir
     ? { name: path.basename(path.resolve(wtCwd, changeDir)) }
     : findOpenSpecChange({ cwd: wtCwd, root, base: baseBranch });
@@ -263,6 +258,22 @@ function tryArchiveOpenSpecChange(targetBaseWt, changeName, { skipArchive = fals
   if (add.status !== 0) return { attempted: true, ok: false, change: changeName, error: `git add openspec failed: ${add.stderr.trim()}` };
   const cm = runGit(targetBaseWt, ['commit', '-m', `chore(openspec): archive ${changeName}`]);
   return cm.status !== 0 ? { attempted: true, ok: false, change: changeName, error: `git commit archive failed: ${cm.stderr.trim()}` } : { attempted: true, ok: true, change: changeName, committed: true, archiveSha: shaOf(targetBaseWt, 'HEAD') };
+}
+
+// Best-effort and never fatal: archive Paseo workspaces opened on `dirs` (worktrees just removed). Reads both the CLI shape (`workspaceId`, `cwd`) and the protocol shape (`id`, `workspaceDirectory`); PIPELINE_SKIP_PASEO_ARCHIVE=1 opts out.
+export function archivePaseoWorkspaces(dirs) {
+  const archived = [];
+  if (!dirs?.length || process.env.PIPELINE_SKIP_PASEO_ARCHIVE === '1') return archived;
+  try {
+    const ls = spawnSync('paseo', ['workspace', 'ls', '--json', '--background'], { encoding: 'utf8', timeout: 5000 });
+    const listed = ls.error || ls.status !== 0 ? null : JSON.parse(ls.stdout);
+    const targets = new Set(dirs.filter(Boolean).map((d) => realOrResolved(d)));
+    for (const e of Array.isArray(listed) ? listed : listed?.entries || listed?.workspaces || []) {
+      const dir = e?.workspaceDirectory || e?.cwd || e?.projectRootPath, id = e?.id || e?.workspaceId;
+      if (typeof dir === 'string' && id && !e.archivedAt && !e.archivingAt && !/^archiv/i.test(e.status) && targets.has(realOrResolved(dir)) && spawnSync('paseo', ['workspace', 'archive', id], { encoding: 'utf8', timeout: 5000 }).status === 0) archived.push(id);
+    }
+  } catch {}
+  return archived;
 }
 
 export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), quiet = false, precomputedRisk = null, precomputedVerify = null } = {}) {
@@ -392,9 +403,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
   const archiveTarget = activeChange?.name || changeName || (() => { const names = new Set(); for (const rel of diffNamesZ(targetBaseWt, [`${baseShaBefore}..${mergedSha}`])) { const m = rel.replace(/\\/g, '/').match(/^openspec\/changes\/([^/]+)\//); if (m && m[1] !== 'archive') names.add(m[1]); } return names.size === 1 ? [...names][0] : null; })();
   const skipArchive = Boolean(parsed.options['no-archive']) || isSliceOntoFeature;
   const archive = tryArchiveOpenSpecChange(targetBaseWt, archiveTarget, { skipArchive, skipReason: isSliceOntoFeature ? 'slice-to-feature' : 'opt-out' });
-  if (archive.attempted && archive.ok) {
-    for (const dir of [targetBaseWt, checkCwd, branchWt].filter(Boolean)) clearChangeBinding(gitDirOf(dir), { allowInternal: true });
-  }
+  if (archive.attempted && archive.ok) for (const dir of [targetBaseWt, checkCwd, branchWt].filter(Boolean)) clearChangeBinding(gitDirOf(dir), { allowInternal: true });
   const baseDirtyNote = landing.autostash
     ? landing.autostash.reapplied === true
       ? `, autostashed ${landing.autostash.files} overlapping dirty file(s) in the ${baseBranch} worktree and re-applied them cleanly`
@@ -412,7 +421,7 @@ export async function runTier2Merge(argv, { cwd: defaultCwd = process.cwd(), qui
 }
 
 export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quiet = false } = {}) {
-  const parsed = parseOrFail({ base: 'value', branch: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'no-fail-fast': 'boolean', 'auto-review': 'boolean', 'no-archive': 'boolean', cleanup: 'boolean', 'defer-review': 'boolean', 'contract-none': 'value', 'allow-preexisting-baseline-fail': 'value', closure: 'boolean', fast: 'boolean', incremental: 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', 'no-cache': 'boolean', json: 'boolean' }, argv);
+  const parsed = parseOrFail({ base: 'value', branch: 'value', 'change-dir': 'value', verify: 'repeat', 'auto-verify': 'boolean', 'no-fail-fast': 'boolean', 'auto-review': 'boolean', 'no-archive': 'boolean', cleanup: 'boolean', 'keep-branch': 'boolean', 'defer-review': 'boolean', 'contract-none': 'value', 'allow-preexisting-baseline-fail': 'value', closure: 'boolean', fast: 'boolean', incremental: 'boolean', cwd: 'value', timeout: 'value', 'skip-drift-verify': 'boolean', 'no-cache': 'boolean', json: 'boolean' }, argv);
   if (parsed.positional.length > 1) fail('Usage: pipeline-run.mjs tier2-ship [<base>] [options]');
   const root = repoTopLevel(path.resolve(defaultCwd, parsed.options.cwd || '.'));
   if (!root) fail(`not a git repository: ${parsed.options.cwd || defaultCwd}`, 3);
@@ -424,7 +433,15 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
 
   const nonDefaultBase = ![defBranch, 'main', 'master'].includes(baseBranch);
   const isSliceOntoFeature = branch.startsWith('slice/') && nonDefaultBase;
-  const emitShip = (ok, stage, extra = {}) => emitTelemetry({ event: 'tier2_ship', ok, stage, branch, base: baseBranch, cwd: wtCwd, ...extra });
+  // Resolved while the branch worktree still exists: --cleanup may remove it before the last event, and the telemetry row's `repo` must stay the primary repository name.
+  const originRoot = realOrResolved(primaryWorktree(wtCwd) || root);
+  const emitShip = (ok, stage, extra = {}) => emitTelemetry({ event: 'tier2_ship', ok, stage, branch, base: baseBranch, cwd: originRoot, ...extra });
+  const shipMergeFailed = (status, error) => {
+    const out = { ok: false, stage: 'tier2-merge', branch, base: baseBranch, verify: null, merge: null, error };
+    if (!quiet) emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] tier2-merge failed: ${out.error}`));
+    emitShip(false, 'tier2-merge');
+    return { status, data: out };
+  };
 
   // Fail-fast: reuse the single base worktree overlap guard before spending time on verify. A conflicting overlap stops
   // here with nothing modified; a reconcilable one rides along via autostash at landing time.
@@ -437,11 +454,7 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
     commandName: 'tier2-ship', requireCheckout: false,
   });
   if (!preCheck.ok) {
-    const out = {
-      ok: false, stage: 'precheck', reasonCode: preCheck.reasonCode, nextAction: preCheck.nextAction,
-      branch, base: baseBranch, overlappingFiles: preCheck.overlaps, verify: null, merge: null,
-      error: `[pipeline-run] ${preCheck.error}`,
-    };
+    const out = { ok: false, stage: 'precheck', reasonCode: preCheck.reasonCode, nextAction: preCheck.nextAction, branch, base: baseBranch, overlappingFiles: preCheck.overlaps, verify: null, merge: null, error: `[pipeline-run] ${preCheck.error}` };
     if (!quiet) emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] stopped at precheck: reasonCode=${preCheck.reasonCode}\n${out.error}\nNEXT: ${preCheck.nextAction}`));
     emitShip(false, 'precheck', { reasonCode: preCheck.reasonCode });
     return { status: 3, data: out };
@@ -473,19 +486,9 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
           // sync, where the recorded acceptance survives any clean sync. PASS is re-evaluated on the synced tip by
           // tier2-verify: carried while the branch patch is identical, scoped review otherwise.
           if (!['BLOCKED', 'HUMAN_ACCEPT'].includes(tipSignoff?.verdict)) {
-            if (shaOf(wtCwd, 'HEAD') !== branchTip) {
-              const out = { ok: false, stage: 'tier2-merge', branch, base: baseBranch, verify: null, merge: null, error: '[pipeline-run] Source changed before drift sync; verify again' };
-              if (!quiet) emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] tier2-merge failed: ${out.error}`));
-              emitShip(false, 'tier2-merge');
-              return { status: 3, data: out };
-            }
+            if (shaOf(wtCwd, 'HEAD') !== branchTip) return shipMergeFailed(3, '[pipeline-run] Source changed before drift sync; verify again');
             const sync = syncDriftMerge(wtCwd, branchTip, baseShaBefore, { baseBranch, branch });
-            if (!sync.ok) {
-              const out = { ok: false, stage: 'tier2-merge', branch, base: baseBranch, verify: null, merge: null, error: `[pipeline-run] ${sync.error}` };
-              if (!quiet) emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] tier2-merge failed: ${out.error}`));
-              emitShip(false, 'tier2-merge');
-              return { status: sync.code, data: out };
-            }
+            if (!sync.ok) return shipMergeFailed(sync.code, `[pipeline-run] ${sync.error}`);
             preSyncedDrift = true;
           }
         }
@@ -525,10 +528,9 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
     const mergeRes = await runTier2Merge([branch, '--base', baseBranch, ...shared, ...(parsed.options['skip-drift-verify'] ? ['--skip-drift-verify'] : []), ...(parsed.options['no-archive'] ? ['--no-archive'] : []), ...(parsed.options['defer-review'] ? ['--defer-review'] : []), '--cwd', wtCwd, '--json'], { cwd: wtCwd, quiet: true, precomputedRisk: verifyData.risk || null, precomputedVerify: verifyData });
     let cleanupInfo = null;
     if (parsed.options.cleanup) {
-      const originRoot = primaryWorktree(wtCwd) || root;
-      const realOrigin = realOrResolved(originRoot);
+      const realOrigin = originRoot;
       const realWt = realOrResolved(wtCwd);
-      let removedSnapshots = 0;
+      const removedSnapshotPaths = [];
       if (!nonDefaultBase) {
         for (const wt of listWorktreesMaybe(realOrigin)) {
           if (wt.branch || !wt.path || realOrResolved(wt.path) === realOrigin) continue;
@@ -538,29 +540,31 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
           try { g = JSON.parse(fs.readFileSync(path.join(snapGitDir, 'paseo-task-guard.json'), 'utf8')); } catch {}
           if (g?.readOnly === true && g?.taskId?.startsWith('review:') && g?.reviewBranch === branch) {
             if (wt.prunable || filterDirtyPorcelain(porcelainRaw(wt.path)).realDirtyLines.length === 0) {
-              const rmSnap = runGit(realOrigin, ['worktree', 'remove', wt.path]);
-              if (rmSnap.status === 0) removedSnapshots += 1;
+              if (runGit(realOrigin, ['worktree', 'remove', wt.path]).status === 0) removedSnapshotPaths.push(wt.path);
             }
           }
         }
       }
       if (realWt !== realOrigin && runGit(realOrigin, ['merge-base', '--is-ancestor', branch, baseBranch]).status === 0) {
         const rmWt = runGit(realOrigin, ['worktree', 'remove', realWt]);
-        cleanupInfo = { removedWorktree: rmWt.status === 0, ...(removedSnapshots ? { removedSnapshots } : {}), ...(rmWt.status !== 0 ? { error: rmWt.stderr.trim() } : {}) };
+        // `git branch -d` only (never `-D`): ancestry is re-checked after the removal, and Git itself still refuses anything unmerged.
+        const deletable = rmWt.status === 0 && !parsed.options['keep-branch'] && ![baseBranch, defBranch, 'main', 'master'].includes(branch);
+        const del = deletable && runGit(realOrigin, ['merge-base', '--is-ancestor', branch, baseBranch]).status === 0 ? runGit(realOrigin, ['branch', '-d', branch]) : { status: 1, stderr: deletable ? 'not-ancestor' : '' };
+        cleanupInfo = { removedWorktree: rmWt.status === 0, deletedBranch: del.status === 0, ...(rmWt.status !== 0 ? { error: rmWt.stderr.trim() } : {}), ...(del.stderr.trim() ? { branchError: (del.stderr.trim() || del.stdout.trim()).slice(0, 240) } : {}), ...(removedSnapshotPaths.length ? { removedSnapshots: removedSnapshotPaths.length, removedSnapshotPaths } : {}) };
       } else {
-        cleanupInfo = { removedWorktree: false, ...(removedSnapshots ? { removedSnapshots } : {}), skippedReason: realWt === realOrigin ? 'primary-worktree' : 'not-ancestor' };
+        cleanupInfo = { removedWorktree: false, ...(removedSnapshotPaths.length ? { removedSnapshots: removedSnapshotPaths.length, removedSnapshotPaths } : {}), skippedReason: realWt === realOrigin ? 'primary-worktree' : 'not-ancestor' };
       }
+      if (cleanupInfo.removedWorktree || removedSnapshotPaths.length) cleanupInfo.prunedMetadata = runGit(realOrigin, ['worktree', 'prune']).status === 0;
+      cleanupInfo.archivedWorkspaces = archivePaseoWorkspaces([...(cleanupInfo.removedWorktree ? [realWt] : []), ...removedSnapshotPaths]);
     }
     const resetHint = !nonDefaultBase ? 'Change closed on base branch. Continue next intent on a new feat/* worktree; start a fresh session via handoff-progress.md only when context approaches compaction.' : null;
     const out = { ok: true, stage: 'shipped', branch, base: baseBranch, ...(preSyncedDrift ? { preSyncedDrift: true } : {}), ...(cleanupInfo ? { cleanup: cleanupInfo } : {}), ...(resetHint ? { resetHint } : {}), verify: verifyData, merge: mergeRes.data };
     if (!quiet) emitOut(parsed.options.json, out, () => {
-      console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict}${preSyncedDrift ? ', drift synced before verify' : ''}${mergeRes.data.baseAutostash ? `, base autostash reapplied=${mergeRes.data.baseAutostash.reapplied}` : ''}${cleanupInfo?.removedWorktree ? ', worktree removed' : ''}${cleanupInfo?.removedSnapshots ? `, snapshots removed=${cleanupInfo.removedSnapshots}` : ''})`);
-      if (mergeRes.data.baseAutostash && mergeRes.data.baseAutostash.reapplied !== true) {
-        const kept = mergeRes.data.baseAutostash.stashSha.slice(0, 7);
-        console.error(mergeRes.data.baseAutostash.reapplied === 'unstaged'
-          ? `WARN: uncommitted changes in the ${baseBranch} worktree were re-applied without their staged state; that state is kept in stash ${kept}.`
-          : `WARN: uncommitted changes in the ${baseBranch} worktree were set aside for the fast-forward and could not be re-applied automatically; they are kept in stash ${kept} — resolve there with \`git stash pop\`.`);
-      }
+      console.log(`tier2-ship ok: ${branch} -> ${baseBranch} @ ${mergeRes.data.mergedSha?.slice(0, 7) || 'HEAD'} (verify=${verifyData.verdict}${preSyncedDrift ? ', drift synced before verify' : ''}${mergeRes.data.baseAutostash ? `, base autostash reapplied=${mergeRes.data.baseAutostash.reapplied}` : ''}${cleanupInfo?.removedWorktree ? ', worktree removed' : ''}${cleanupInfo?.removedSnapshots ? `, snapshots removed=${cleanupInfo.removedSnapshots}` : ''}${cleanupInfo?.deletedBranch ? ', branch deleted' : cleanupInfo?.branchError ? `, branch kept: ${cleanupInfo.branchError.split(/\r?\n/)[0]}` : ''}${cleanupInfo?.archivedWorkspaces?.length ? `, paseo workspaces archived=${cleanupInfo.archivedWorkspaces.length}` : ''})`);
+      const stash = mergeRes.data.baseAutostash;
+      if (stash && stash.reapplied !== true) console.error(stash.reapplied === 'unstaged'
+        ? `WARN: uncommitted changes in the ${baseBranch} worktree were re-applied without their staged state; that state is kept in stash ${stash.stashSha.slice(0, 7)}.`
+        : `WARN: uncommitted changes in the ${baseBranch} worktree were set aside for the fast-forward and could not be re-applied automatically; they are kept in stash ${stash.stashSha.slice(0, 7)} — resolve there with \`git stash pop\`.`);
       if (resetHint) console.log(resetHint);
     });
     emitShip(true, 'shipped');
@@ -649,9 +653,7 @@ export async function runEscalateTier2(argv, { quiet = false } = {}) {
 export async function runQuickFix(argv, { quiet = false } = {}) {
   const parsed = parseOrFail({ 'into-branch': 'value', path: 'value', cwd: 'value', hydrate: 'boolean', json: 'boolean' }, argv);
   const [slug] = parsed.positional;
-  if (!slug || parsed.positional.length > 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug)) {
-    fail('Usage: pipeline-run.mjs quick-fix <slug> [--into-branch <feat>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]');
-  }
+  if (!slug || parsed.positional.length > 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug)) fail('Usage: pipeline-run.mjs quick-fix <slug> [--into-branch <feat>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]');
   const cwd = path.resolve(parsed.options.cwd || process.cwd());
   const ctx = repoContext(cwd);
   if (!ctx) fail(`not a git repository: ${cwd}`, 3);
