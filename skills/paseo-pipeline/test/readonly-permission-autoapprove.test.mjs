@@ -92,6 +92,17 @@ const UNSAFE_COMMANDS = [
   'git log --output=out',
   'git log --ext-diff',
   'git log --textconv',
+  "git grep -nO'printf READONLY_GUARD_EXECUTED' READONLY_SHELL_TOOLS -- skills/paseo-pipeline/plugin/server/guards.ts",
+  'git grep -O/usr/bin/true foo',
+  'git grep --open-files-in-pager=sh foo',
+  'git grep $GREP_OPTS READONLY_SHELL_TOOLS -- skills/paseo-pipeline/plugin/server/guards.ts',
+  'git grep "$GREP_OPTS" foo',
+  'git diff $DIFF_OPTS',
+  'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=/usr/bin/true git diff HEAD^ HEAD',
+  'GIT_CONFIG_GLOBAL=/tmp/evil git status',
+  'GREP_OPTIONS=-Osh git grep foo',
+  'RIPGREP_CONFIG_PATH=/tmp/evil rg foo',
+  'file -mC magic.mgc',
   'git commit -m x',
   'git push',
   'git checkout -- .',
@@ -163,6 +174,9 @@ test('SCEN-RPA-01: strict read-only shell allowlist, fail-closed rejections, rea
     'echo hi 2>/dev/null',
     'printf "%s\\n" hi 2>&1',
     'ls 1>&2',
+    'rg -n "foo$" src/',
+    'LANG=C sort file.txt',
+    'git grep foo -- -Ofile',
   ]) {
     assert.equal(guardsMod.isSafeReadOnlyShellCommand(command), true, `expected safe: ${command}`);
     assert.deepEqual(guardsMod.evaluatePermissionBefore(allowReq(command), 'chanpin'), { behavior: 'allow', selectedActionId: 'allow-action' }, command);

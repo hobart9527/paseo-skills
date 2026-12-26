@@ -446,7 +446,7 @@ export type PermissionResponse = PluginHookEvents["agent.permission.after"]["res
 const READONLY_SHELL_TOOLS = new Set("rg grep egrep fgrep find ls stat wc head tail cat pwd which sort uniq cut tr sed jq diff shasum sha256sum md5 basename dirname realpath readlink file nl column true false echo printf cd git".split(" "));
 const READONLY_GIT_SUBS = new Set("status diff log show grep rev-parse ls-files ls-tree cat-file blame shortlog describe name-rev merge-base".split(" "));
 const READONLY_ROLES = new Set(["chanpin", "anchasi"]);
-const UNSAFE_ENV_RE = /^(?:LD_PRELOAD|LD_LIBRARY_PATH|DYLD_[A-Z0-9_]+|PATH|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SSH_COMMAND|PAGER|BASH_ENV|ENV|SHELL|IFS|CDPATH|EDITOR|VISUAL|LESSOPEN|LESSCLOSE)=/;
+const SAFE_ENV_RE = /^(?:LANG|LC_ALL|LC_CTYPE|LC_COLLATE|NO_COLOR|FORCE_COLOR|TERM|TZ)=/;
 const GIT_DANGER_ARG_RE = /^(?:--output(?:=|$)|--ext-diff(?:=|$)|--textconv(?:=|$)|--exec-path(?:=|$)|--git-dir(?:=|$)|--work-tree(?:=|$)|--config-env(?:=|$))/;
 const SAFE_GIT_GLOBALS = new Set(["--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"]);
 const GIT_LIST_FLAGS = new Set(["--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--sort", "--column", "--no-column", "--color", "--no-color", "-i", "--ignore-case"]);
@@ -480,7 +480,12 @@ function isSafeGitArgs(args: string[]): boolean {
   while (i < args.length && args[i].startsWith("-")) { if (args[i] === "--") { i += 1; break; } if (!SAFE_GIT_GLOBALS.has(args[i])) return false; i += 1; }
   const sub = args[i], rest = args.slice(i + 1);
   if (!sub || rest.some((a) => GIT_DANGER_ARG_RE.test(a))) return false;
-  if (sub === "grep" && rest.some((a) => a === "--open-files-in-pager" || a.startsWith("--open-files-in-pager=") || (a.startsWith("-O") && !a.startsWith("--")))) return false;
+  if (sub === "grep") {
+    for (const a of rest) {
+      if (a === "--") break;
+      if (a === "--open-files-in-pager" || a.startsWith("--open-files-in-pager=") || (/^-[A-Za-z]*O/.test(a) && !a.startsWith("--"))) return false;
+    }
+  }
   if (READONLY_GIT_SUBS.has(sub)) return true;
   if (sub === "worktree") return rest[0] === "list" && rest.slice(1).every((a) => ["-v", "--porcelain", "--porcelain=v1", "--porcelain=v2", "-n"].includes(a));
   if (sub === "stash") return rest[0] === "list" || rest[0] === "show";
@@ -501,22 +506,26 @@ export function isSafeReadOnlyShellCommand(command: unknown): boolean {
   let cur: string[] = [], tok = "", inTok = false, quote: "'" | '"' | null = null;
   const flushTok = () => { if (inTok) { cur.push(tok); tok = ""; inTok = false; } };
   const flushSeg = () => { flushTok(); if (!cur.length) return false; segments.push(cur); cur = []; return true; };
-  const boundaryAt = (idx: number) => idx >= command.length || /[\s|;&]/.test(command[idx]);
+  const isVarExpansion = (idx: number, inDoubleQuote: boolean) => {
+    const nx = command[idx + 1] ?? "";
+    return inDoubleQuote ? /[A-Za-z_0-9@*#?$!{('\-]/.test(nx) : /[A-Za-z_0-9@*#?$!{('"\\\-]/.test(nx);
+  };
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
     if (quote === "'") { if (ch === "'") quote = null; else tok += ch; inTok = true; continue; }
     if (quote === '"') {
       if (ch === '"') { quote = null; continue; }
       if (ch === "\\") { const nx = command[i + 1]; if (nx === undefined) return false; if (nx === '"' || nx === "\\" || nx === "$") { tok += nx; i += 1; } else tok += ch; inTok = true; continue; }
-      if (ch === "$" && command[i + 1] === "{") return false;
+      if (ch === "$" && isVarExpansion(i, true)) return false;
       tok += ch; inTok = true; continue;
     }
     if (ch === "\\") { const nx = command[i + 1]; if (nx === undefined) return false; tok += nx; inTok = true; i += 1; continue; }
     if (ch === "'" || ch === '"') { quote = ch; inTok = true; continue; }
     if (ch === " " || ch === "\t") { flushTok(); continue; }
-    if (ch === "$" && command[i + 1] === "{") return false;
+    if (ch === "$" && isVarExpansion(i, false)) return false;
     if (ch === ">" || ch === "<") {
       if (ch === ">") {
+        const boundaryAt = (idx: number) => idx >= command.length || /[\s|;&]/.test(command[idx]);
         if (tok === "2" && command.startsWith(">/dev/null", i) && boundaryAt(i + 10)) { tok = ""; inTok = false; i += 9; continue; }
         if (tok === "2" && command.startsWith(">&1", i) && boundaryAt(i + 3)) { tok = ""; inTok = false; i += 2; continue; }
         if (tok === "1" && command.startsWith(">&2", i) && boundaryAt(i + 3)) { tok = ""; inTok = false; i += 2; continue; }
@@ -532,7 +541,7 @@ export function isSafeReadOnlyShellCommand(command: unknown): boolean {
   if (quote || !flushSeg()) return false;
   for (const seg of segments) {
     let idx = 0;
-    while (idx < seg.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(seg[idx])) { if (UNSAFE_ENV_RE.test(seg[idx]) || !/^[A-Za-z0-9_./:@%+,=-]*$/.test(seg[idx].slice(seg[idx].indexOf("=") + 1))) return false; idx += 1; }
+    while (idx < seg.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(seg[idx])) { if (!SAFE_ENV_RE.test(seg[idx]) || !/^[A-Za-z0-9_./:@%+,=-]*$/.test(seg[idx].slice(seg[idx].indexOf("=") + 1))) return false; idx += 1; }
     const cmd = seg[idx], args = seg.slice(idx + 1);
     if (!cmd || cmd.includes("/") || !READONLY_SHELL_TOOLS.has(cmd)) return false;
     if (cmd === "git" && !isSafeGitArgs(args)) return false;
@@ -540,7 +549,7 @@ export function isSafeReadOnlyShellCommand(command: unknown): boolean {
     else if (cmd === "find" && args.some((a) => a === "-exec" || a === "-execdir" || a === "-ok" || a === "-okdir" || a === "-delete" || a.startsWith("-fprint") || a.startsWith("-fls"))) return false;
     else if (cmd === "sort" && args.some((a) => (/^-[A-Za-z]*o/.test(a) && !a.startsWith("--")) || /^--(?:output|compress-program)(?:=|$)/.test(a))) return false;
     else if (cmd === "sed" && !isStrictReadOnlySed(args)) return false;
-    else if (cmd === "file" && args.some((a) => a === "-C" || a === "--compile")) return false;
+    else if (cmd === "file" && args.some((a) => a === "--compile" || (/^-[A-Za-z]*C/.test(a) && !a.startsWith("--")))) return false;
     else if (cmd === "uniq") { const pos = args.filter((a) => !a.startsWith("-")); const val = args.filter((a) => ["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"].includes(a)).length; if (pos.length - val > 1) return false; }
   }
   return true;
