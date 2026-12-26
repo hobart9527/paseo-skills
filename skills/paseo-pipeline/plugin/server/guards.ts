@@ -483,7 +483,7 @@ function isSafeGitArgs(args: string[]): boolean {
   if (sub === "grep") {
     for (const a of rest) {
       if (a === "--") break;
-      if (a === "--open-files-in-pager" || a.startsWith("--open-files-in-pager=") || (/^-[A-Za-z]*O/.test(a) && !a.startsWith("--"))) return false;
+      if (a === "--open-files-in-pager" || a.startsWith("--open-files-in-pager=") || (/^-[A-Za-z0-9]*O/.test(a) && !a.startsWith("--"))) return false;
     }
   }
   if (READONLY_GIT_SUBS.has(sub)) return true;
@@ -547,10 +547,22 @@ export function isSafeReadOnlyShellCommand(command: unknown): boolean {
     if (cmd === "git" && !isSafeGitArgs(args)) return false;
     else if (cmd === "rg" && args.some((a) => /^--(?:pre|pre-glob|hostname-bin)(?:=|$)/.test(a))) return false;
     else if (cmd === "find" && args.some((a) => a === "-exec" || a === "-execdir" || a === "-ok" || a === "-okdir" || a === "-delete" || a.startsWith("-fprint") || a.startsWith("-fls"))) return false;
-    else if (cmd === "sort" && args.some((a) => (/^-[A-Za-z]*o/.test(a) && !a.startsWith("--")) || /^--(?:output|compress-program)(?:=|$)/.test(a))) return false;
+    else if (cmd === "sort" && args.some((a) => (/^-[A-Za-z0-9]*o/.test(a) && !a.startsWith("--")) || /^--(?:output|compress-program)(?:=|$)/.test(a))) return false;
     else if (cmd === "sed" && !isStrictReadOnlySed(args)) return false;
-    else if (cmd === "file" && args.some((a) => a === "--compile" || (/^-[A-Za-z]*C/.test(a) && !a.startsWith("--")))) return false;
-    else if (cmd === "uniq") { const pos = args.filter((a) => !a.startsWith("-")); const val = args.filter((a) => ["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"].includes(a)).length; if (pos.length - val > 1) return false; }
+    else if (cmd === "file" && args.some((a) => a === "--compile" || (/^-[A-Za-z0-9]*C/.test(a) && !a.startsWith("--")))) return false;
+    else if (cmd === "uniq") {
+      let pos = 0, endFlags = false;
+      for (let j = 0; j < args.length; j += 1) {
+        const a = args[j];
+        if (!endFlags && a === "--") { endFlags = true; continue; }
+        if (!endFlags && a.startsWith("-") && a !== "-") {
+          if (["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"].includes(a)) j += 1;
+          continue;
+        }
+        pos += 1;
+        if (pos > 1) return false;
+      }
+    }
   }
   return true;
 }

@@ -377,7 +377,7 @@ function extractReasonArg(seg) {
 // substitution or an exec-capable flag (rg --pre/--pre-glob/--hostname-bin, ag/ack --pager, git grep -O, git --ext-diff/--textconv).
 const REVIEW_SEARCH_CMDS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack', 'echo', 'printf']);
 const REVIEW_SEARCH_GIT = new Set(['grep', 'log', 'show', 'diff']);
-const REVIEW_SEARCH_EXEC_FLAG_RE = /(?:^|\s)--(?:pre(?:-glob)?|hostname-bin|pager|open-files-in-pager|ext-diff|textconv)\b|(?:^|\s)-[A-Za-z]*O/;
+const REVIEW_SEARCH_EXEC_FLAG_RE = /(?:^|\s)--(?:pre(?:-glob)?|hostname-bin|pager|open-files-in-pager|ext-diff|textconv)\b|(?:^|\s)-[A-Za-z0-9]*O/;
 function isReviewSearchSegment(seg) {
   if (/`|[$<>]\(/.test(seg)) return false;
   const t = tokenize(seg);
