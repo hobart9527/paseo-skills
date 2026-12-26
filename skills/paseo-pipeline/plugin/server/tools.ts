@@ -13,11 +13,10 @@ import {
 } from "./config";
 import {
   activeReaderBatchLaunches, archiveWorkspaceSafe, assessWaveOverload, captureDirtyBaseline, cascadeBlockDependents, classifyOrchestrationRoute,
-  createReconSnapshot, dispatchLeasedWorker, dispatchReadOnlyWorker, getWarmReviewer, isConstrainedModuleGlob, isProviderHealthyForReuse,
+  createReconSnapshot, deferredReaderSettles, dispatchLeasedWorker, dispatchReadOnlyWorker, getWarmReviewer, isConstrainedModuleGlob, isProviderHealthyForReuse,
   isWaveConcurrentReady, listImmediateReservations, openOrCreateWorktreeWorkspace, pickReadyQueuedTasksForRepo, providerFamily, releaseImmediateLease,
   removeReconSnapshot, reserveImmediateLease, selectProviderPair, validateWaveDag, type DagMetric, type ProviderSelection,
 } from "./scheduler";
-import { maybeWakeReaderBatchComplete } from "./watchdog";
 import type { ControlStateStore } from "./state";
 
 const DEFAULT_BRANCHES = new Set(["main", "master"]);
@@ -415,14 +414,10 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
             queued.push({ slug: readerTasks[i].slug, status: "failed", error: res.error });
           }
         }
+        const deferredSettle = deferredReaderSettles.get(batchId);
+        deferredReaderSettles.delete(batchId);
         if (isolatedMode && snapshot && readerOk === 0) await removeReconSnapshot(wt.primaryRoot, snapshot.snapDir, { paseo, workspaceId: snapshotWsId });
-        else if (readerOk > 0) {
-          const peers = store.listActiveAgents(wt.primaryRoot).filter((a) => a.access === "reader" && a.role === "chanpin" && a.readerBatchId === batchId && a.parentAgentId === agent.id);
-          if (!peers.some((a) => a.inTurn)) {
-            if (peers[0]) await maybeWakeReaderBatchComplete(peers[0], { kind: "completed" }, paseo, store);
-            else if (isolatedMode && snapshot) await removeReconSnapshot(wt.primaryRoot, snapshot.snapDir, { paseo, workspaceId: snapshotWsId });
-          }
-        }
+        else if (readerOk > 0 && deferredSettle) await deferredSettle();
         readerMeta = isolatedMode && snapshot ? { snapshotMode: "isolated", worktree: snapshot.snapDir } : { snapshotMode: "shared", worktree: wt.wtRoot };
       }
 

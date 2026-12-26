@@ -204,8 +204,10 @@ test('SCEN-CIR-01: clean-worktree chanpin recon uses shared detached paseo-recon
   assert.match(parentMsgs[0], /WARNING: recon snapshot was mutated/);
 
   // P1-1 regression: fast reader settlement while sibling reader is still launching must NOT delete snapshot prematurely
-  let releaseSecondCreate;
+  let releaseSecondCreate, markBothStarted, markFirstCreated;
   const secondCreatePending = new Promise((res) => { releaseSecondCreate = res; });
+  const bothCreatesStarted = new Promise((res) => { markBothStarted = res; });
+  const firstCreated = new Promise((res) => { markFirstCreated = res; });
   let raceCreateCount = 0;
   const raceWs = [];
   const raceArchived = [];
@@ -220,9 +222,10 @@ test('SCEN-CIR-01: clean-worktree chanpin recon uses shared detached paseo-recon
         const handle = {
           id,
           agents: {
-            async create(req) {
+            async create() {
               const n = ++raceCreateCount;
-              if (n === 2) await secondCreatePending;
+              if (n === 2) { markBothStarted(); await secondCreatePending; }
+              else queueMicrotask(() => markFirstCreated());
               return { id: `race-r${n}`, workspaceId: id };
             },
           },
@@ -239,9 +242,10 @@ test('SCEN-CIR-01: clean-worktree chanpin recon uses shared detached paseo-recon
     { tasks: [{ slug: 'rr1', role: 'chanpin', goal: 'fast' }, { slug: 'rr2', role: 'chanpin', goal: 'slow' }] },
     { agent: { id: 'parent-race', cwd: repo, provider: 'antigravity' }, paseo: racePaseo },
   );
-  await new Promise((r) => setTimeout(r, 40));
+  await Promise.all([bothCreatesStarted, firstCreated]);
   assert.equal(raceCreateCount, 2);
-  const rr1 = store.getAgent('race-r1');
+  let rr1 = store.getAgent('race-r1');
+  for (let i = 0; !rr1 && i < 20; i += 1) { await new Promise((r) => setTimeout(r, 5)); rr1 = store.getAgent('race-r1'); }
   assert.ok(rr1);
   store.touchAgent('race-r1', { inTurn: false });
   const earlySettle = await watchdogMod.maybeWakeReaderBatchComplete(rr1, { kind: 'completed' }, racePaseo, store);
