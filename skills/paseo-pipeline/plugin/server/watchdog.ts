@@ -642,7 +642,8 @@ export async function auditLeaseTurn(
   }
 }
 
-const STOP_VERDICT_LINE_RE = /^\s*(?:VERDICT\s*:\s*)?(?:BLOCKED|INCOMPLETE)\b/i;
+const STOP_VERDICT_LINE_RE =
+  /^\s*(?:[-*#>]+\s*)?\*{0,2}(?:VERDICT\s*:\s*\*{0,2}(?:BLOCKED|INCOMPLETE)\b|(?:BLOCKED|INCOMPLETE)\*{0,2}\s*(?:$|:|[-—–]\s|\(|\[))/i;
 const STOP_CONFIRM_RE =
   /(?:[?？]\s*$|等待确认|等待你确认|请确认|需你|需要你|需要确认|是否继续|是否合入|是否合并|是否执行|是否推送|关闭点|请决定|请选|请选择|选项\s*[AB]|选\s*[AB]|(?!\s)A\s*\/\s*B)/im;
 

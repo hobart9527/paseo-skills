@@ -484,10 +484,9 @@ function isPureWaitBody(body) {
 function isNodePureTimerWait(script) {
   const s = script.trim().replace(/;+\s*$/, '');
   if (!s || REAL_WAIT_IO_RE.test(s)) return false;
-  const atomics = s.match(/^(?:(?:const|let|var)\s+\w+\s*=\s*new\s+(?:Int32Array|SharedArrayBuffer)\([^;{}]*\)\s*;\s*)*Atomics\.wait\s*\(([^()]+)\)$/);
+  const atomics = s.match(/^(?:(?:const|let|var)\s+\w+\s*=\s*new\s+(?:Int32Array|SharedArrayBuffer)\([^;{}]*\)\s*;\s*)*Atomics\.wait\s*\(\s*(?:\w+|new\s+Int32Array\s*\(\s*(?:\w+|new\s+SharedArrayBuffer\s*\(\s*\d[\d_]*\s*\))\s*\))\s*,\s*[^,()]+\s*,\s*[^,()]+\s*,\s*([^,()]+)\s*\)$/);
   if (atomics) {
-    const args = atomics[1].split(',');
-    const delay = args.length >= 4 ? evalSimpleProduct(args[3]) : null;
+    const delay = evalSimpleProduct(atomics[1]);
     return delay !== null && delay >= 15_000;
   }
   const st = s.match(/^setTimeout\s*\(([\s\S]+)\)$/);

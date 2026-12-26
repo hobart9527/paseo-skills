@@ -143,8 +143,9 @@ test('SCEN-W2A3-01: isBusyWaitPolling blocks pure Node/Python timer waits >=15s 
   assert.equal(isBusyWaitPolling(`node --eval "setTimeout(()=>process.stdout.write('ok'), 2*60*1000)"`), true);
   assert.equal(isBusyWaitPolling(`node -e 'setTimeout(function(){}, 120*1000)'`), true);
   assert.equal(isBusyWaitPolling(`node -e "setTimeout(()=>{}, 180000)"`), true);
-  // Blocked standalone Atomics.wait >=15000ms
+  // Blocked standalone Atomics.wait >=15000ms (including inline allocation)
   assert.equal(isBusyWaitPolling(`node -e 'const b=new Int32Array(new SharedArrayBuffer(4));Atomics.wait(b,0,0,15000)'`), true);
+  assert.equal(isBusyWaitPolling(`node -e 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,15000)'`), true);
   assert.equal(isBusyWaitPolling(`node -e 'Atomics.wait(buf, 0, 0, 2*60*1000)'`), true);
   // Blocked pure Python time.sleep >=15s
   assert.equal(isBusyWaitPolling(`python3 -c 'import time; time.sleep(30)'`), true);
@@ -316,15 +317,16 @@ test('SCEN-W2A3-04: STOP_SIGNAL_RE scopes to stripped tail and auditMainSessionT
   assert.deepEqual(resClean, { audited: true, continued: false, reason: 'no_new_commit' });
   assert.equal(msgsClean.length, 0);
 
-  // 2) Dirty real edit + earlier prose mentioning BLOCKED (and fenced VERDICT: BLOCKED) -> does NOT suppress auto-continue
+  // 2) Dirty real edit + earlier prose / line-leading historical BLOCKED (and fenced VERDICT: BLOCKED) -> does NOT suppress auto-continue
   fs.writeFileSync(path.join(wt, 'src', 'app.mjs'), 'export const v = 2;\n');
   const proseWithHistoricalBlocked = [
     'Earlier round reported BLOCKED on a missing fixture.',
     '```',
     'VERDICT: BLOCKED',
     '```',
-    'That issue is now fixed.',
+    'BLOCKED was the previous result; all issues are now fixed.',
     'Updated src/app.mjs locally.',
+    'Targeted tests passed.',
   ].join('\n');
   const msgsDirty = [];
   const resDirty = await watchdogMod.auditMainSessionTurn(
