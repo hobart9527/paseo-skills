@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { isBusyWaitPolling } from '../lib/bash-guard.mjs';
 import { CHANGE_STATE_FILE, readChangeState, readChangeWorkflow, writeChangeWorkflow } from '../lib/change-state.mjs';
 import { buildScorecard, renderScorecardMarkdown } from '../lib/scorecard.mjs';
+import { checkContractStructure } from '../lib/openspec.mjs';
 
 const SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPO_ROOT = path.resolve(SKILL_ROOT, '..', '..');
@@ -470,8 +471,17 @@ test('SCEN-W2A3-07: paseo-tier2 tasks.md template and schema.yaml include Wave m
   assert.match(tpl, /wave_dispatch\(\{\s*tasks:\s*\[\.\.\.\]\s*\}\)/);
   assert.match(schema, /Wave:/);
   assert.match(schema, /Wave 0/);
-  const cc = spawnSync(process.execPath, [CLI, 'contract-check', '--change', 'w2-a3-continuous-wave-planning', '--base', 'main', '--cwd', REPO_ROOT, '--json'], { env: GIT_ENV, encoding: 'utf8' });
-  assert.equal(cc.status, 0, cc.stderr || cc.stdout);
+  const activeDir = path.join(REPO_ROOT, 'openspec', 'changes', 'w2-a3-continuous-wave-planning');
+  if (fs.existsSync(activeDir)) {
+    const cc = spawnSync(process.execPath, [CLI, 'contract-check', '--change', 'w2-a3-continuous-wave-planning', '--base', 'main', '--cwd', REPO_ROOT, '--json'], { env: GIT_ENV, encoding: 'utf8' });
+    assert.equal(cc.status, 0, cc.stderr || cc.stdout);
+  } else {
+    const archiveRoot = path.join(REPO_ROOT, 'openspec', 'changes', 'archive');
+    const archived = fs.existsSync(archiveRoot) ? fs.readdirSync(archiveRoot).find((d) => d.endsWith('-w2-a3-continuous-wave-planning')) : null;
+    assert.ok(archived, 'expected w2-a3-continuous-wave-planning in openspec/changes or openspec/changes/archive');
+    const res = checkContractStructure({ dir: path.join(archiveRoot, archived), repoRoot: REPO_ROOT, requireFilledFacts: true, checkImmutableOverlap: true, base: 'main' });
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+  }
 });
 
 test('SCEN-W2A3-08: SKILL.md, plugin/OVERVIEW.md, and principles doc aligned with W2-A3', () => {
