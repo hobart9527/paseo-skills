@@ -8,6 +8,7 @@ import { runGit, worktreeForBranch, primaryWorktree, gitDirOf, commonGitDir, rep
 import { realOrResolved, filterDirtyPorcelain, isEphemeralScratch } from './paths.mjs';
 import { CliFail, fail, parseOrFail, relInside, shaOf, headBranchOf, hydrateWorktree } from './worktree-ops.mjs';
 import { findOpenSpecChange, validateOpenSpecChange, clearChangeBinding, writeChangeBinding, checkSpecClosure, readChangeBinding } from './openspec.mjs';
+import { emitTelemetry } from './hook-core.mjs';
 import { readVerifyReceipt, writeVerifyReceipt } from './change-state.mjs';
 
 const UNMERGED_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
@@ -423,6 +424,7 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
 
   const nonDefaultBase = ![defBranch, 'main', 'master'].includes(baseBranch);
   const isSliceOntoFeature = branch.startsWith('slice/') && nonDefaultBase;
+  const emitShip = (ok, stage, extra = {}) => emitTelemetry({ event: 'tier2_ship', ok, stage, branch, base: baseBranch, cwd: wtCwd, ...extra });
 
   // Fail-fast: reuse the single base worktree overlap guard before spending time on verify. A conflicting overlap stops
   // here with nothing modified; a reconcilable one rides along via autostash at landing time.
@@ -441,6 +443,7 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
       error: `[pipeline-run] ${preCheck.error}`,
     };
     if (!quiet) emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] stopped at precheck: reasonCode=${preCheck.reasonCode}\n${out.error}\nNEXT: ${preCheck.nextAction}`));
+    emitShip(false, 'precheck', { reasonCode: preCheck.reasonCode });
     return { status: 3, data: out };
   }
 
@@ -473,12 +476,14 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
             if (shaOf(wtCwd, 'HEAD') !== branchTip) {
               const out = { ok: false, stage: 'tier2-merge', branch, base: baseBranch, verify: null, merge: null, error: '[pipeline-run] Source changed before drift sync; verify again' };
               if (!quiet) emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] tier2-merge failed: ${out.error}`));
+              emitShip(false, 'tier2-merge');
               return { status: 3, data: out };
             }
             const sync = syncDriftMerge(wtCwd, branchTip, baseShaBefore, { baseBranch, branch });
             if (!sync.ok) {
               const out = { ok: false, stage: 'tier2-merge', branch, base: baseBranch, verify: null, merge: null, error: `[pipeline-run] ${sync.error}` };
               if (!quiet) emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] tier2-merge failed: ${out.error}`));
+              emitShip(false, 'tier2-merge');
               return { status: sync.code, data: out };
             }
             preSyncedDrift = true;
@@ -513,6 +518,7 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
       if (nextAction) console.error(`NEXT: ${nextAction}`);
       for (const a of verifyData?.nextActions || []) if (a.briefCmd) console.error(`NEXT: ${a.briefCmd} -> ${a.recordCmd}`);
     });
+    emitShip(false, 'tier2-verify', { reasonCode, verdict: out.verdict });
     return { status: verifyRes.status || 1, data: out };
   }
   try {
@@ -557,11 +563,13 @@ export async function runTier2Ship(argv, { cwd: defaultCwd = process.cwd(), quie
       }
       if (resetHint) console.log(resetHint);
     });
+    emitShip(true, 'shipped');
     return { status: 0, data: out };
   } catch (err) {
     const msg = err instanceof CliFail ? `[pipeline-run] ${err.message}` : (err.message || 'tier2-merge failed');
     const out = { ok: false, stage: 'tier2-merge', branch, base: baseBranch, verify: verifyData, merge: null, error: msg };
     if (!quiet) emitOut(parsed.options.json, out, () => console.error(`[tier2-ship] tier2-merge failed: ${out.error}`));
+    emitShip(false, 'tier2-merge');
     return { status: err instanceof CliFail ? err.code : 1, data: out };
   }
 }

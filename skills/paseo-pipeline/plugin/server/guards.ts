@@ -46,6 +46,8 @@ export interface ClassifiedAgentIntent {
   managed: boolean;
   providerPair: string | null;
   writeScope: string[];
+  parentAgentId?: string | null;
+  via?: string | null;
 }
 
 export interface AdmissionIntent {
@@ -206,8 +208,10 @@ export function classifyCreateIntent(
     labels: reqLabels,
   });
 
+  const parentAgentId = nonEmptyString(metaControl?.parentAgentId);
+  const via = nonEmptyString(metaControl?.via);
   const writeScope = extractLeaseScope(metaControl, reqLabels);
-  return { role, access, isOrchestrator, managed: managed || writeScope.length > 0, providerPair: resolvedPair, writeScope };
+  return { role, access, isOrchestrator, managed: managed || writeScope.length > 0, providerPair: resolvedPair, writeScope, ...(parentAgentId ? { parentAgentId } : {}), ...(via ? { via } : {}) };
 }
 
 export function checkAdmission(
@@ -496,11 +500,9 @@ export function evaluateAgentOpenBefore(
     if (!toAttach.length) return undefined;
 
     const toolReminder = [
-      "[pipeline-control] ADR-0019/0021 Golden Path 1-hop tools are mounted on this session: `change_start`, `wave_dispatch`, `wave_extend_lease`, `slice_review`, `wave_status`.",
-      "Routing (ADR-0021): `<=3` file mechanical fixes use `fast_path_inline`; `>=4` files or cross-module work defaults to `wave_dispatch` (single task or batch `tasks: [...]` with `dependsOn` and automatic backpressure queuing), and parallel read-only recon uses `wave_dispatch` with `role: \"chanpin\"` (also allowed on `main`/`master`). Use `wave_extend_lease` to atomically widen an active child lease.",
-      "If tools are deferred behind ToolSearch (e.g. Claude), load and use these tools instead of hand-rolling `git worktree add`, manual reviewer `create_agent`, or polling `get_agent_status`.",
-      "After slice_review or wave_dispatch succeeds, end your turn when no independent work remains. This is automatic handoff, not a user stop. No sleep or polling. On wake, use wave_status with consumeReviewAgentId once; only act on a current result, never on a notification or old SHA.",
-      "Note: `Tier 2-Lite (--none)` only skips heavy OpenSpec — outer `tier2-verify`, live `risk-scan`, and high-risk `anchasi` review remain required; run `proof-of-work <base>` before final delivery confirmation and use `tier2-verify --incremental` for R2/R3 fix rechecks (when an ancestor full closure receipt exists) before shipping via `tier2-ship --auto-verify --closure --cleanup`.",
+      "[pipeline-control] ADR-0019/0021 tools: `change_start`, `wave_dispatch`, `wave_extend_lease`, `slice_review`, `wave_status`. Routing (ADR-0021): `<=3` files -> `fast_path_inline`; `>=4`/cross-module -> `plan-wave` + `wave_dispatch({ fromTasks: true })` (or `tasks: [...]` with `dependsOn`); parallel read-only recon -> `wave_dispatch({ role: \"chanpin\" })` (allowed on `main`/`master`); multi-Change -> `change_start({ continuous: true })`; widen lease -> `wave_extend_lease`.",
+      "Load deferred tools via ToolSearch rather than hand-rolling `git worktree add`, manual reviewer `create_agent`, or polling `get_agent_status`. After slice_review or wave_dispatch succeeds, end your turn when no independent work remains (automatic wake, no sleep/polling). On wake, call `wave_status({ consumeReviewAgentId })` once; act only on a current result.",
+      "Note: `Tier 2-Lite (--none)` only skips heavy OpenSpec — `tier2-verify`, `risk-scan`, and high-risk `anchasi` review remain required; run `proof-of-work <base>` before final confirmation and use `tier2-verify --incremental` for R2/R3 fix rechecks before `tier2-ship --auto-verify --closure --cleanup`.",
     ].join("\n");
 
     return {

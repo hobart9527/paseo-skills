@@ -646,11 +646,13 @@ export async function auditMainSessionTurn(
   if (!wt || !wt.isLinked || !wt.branch || ["main", "master"].includes(wt.branch) || /^(?:slice|task)\//i.test(wt.branch)) {
     return { audited: false, continued: false };
   }
-  // Never auto-continue if active child leases/slices/reviews/readers are already running.
+  // Never auto-continue if active child leases/slices/reviews/readers or another active agent occupy wtRoot.
+  const wtReal = realOr(wt.wtRoot);
   if (
     store.listLeases(wt.wtRoot, false).length > 0 ||
     store.listReviews(wt.primaryRoot, false).some((r) => r.branch === wt.branch) ||
-    store.listActiveAgents(wt.primaryRoot).some((a) => a.inTurn && a.access === "reader" && a.role === "chanpin" && a.parentAgentId === agent.id)
+    store.findActiveInWorktree(wt.wtRoot).some((a) => a.agentId !== agent.id) ||
+    store.listActiveAgents(wt.primaryRoot).some((a) => a.agentId !== agent.id && a.inTurn && ((a.activeWorktree && realOr(a.activeWorktree) === wtReal) || (a.access === "reader" && a.role === "chanpin" && a.parentAgentId === agent.id)))
   ) {
     return { audited: false, continued: false };
   }
@@ -715,7 +717,7 @@ export async function auditMainSessionTurn(
     const hasBranchLeases = store.listLeases(wt.wtRoot, true).some((l) => l.branch === wt.branch);
     const usage = await readAgentUsageSnapshot(paseo, agent.id);
     const turnDurationMs = turnDurationFrom(turnStartedAt);
-    emitTelemetry({ event: "change_turn_audit", branch: wt.branch, agentId: agent.id, commitsAhead, sourceFilesAhead, boundMode: bound?.mode ?? "unbound", verifiedAtHead, reviewRequired, reviewSatisfied, uncheckedTasks: tasksSummary?.unchecked.length ?? 0, hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits), delegated: Boolean(hasBranchLeases), ...(turnDurationMs !== undefined ? { turnDurationMs } : {}), ...(usage ? { usage } : {}), cwd: wt.wtRoot });
+    emitTelemetry({ event: "change_turn_audit", branch: wt.branch, agentId: agent.id, commitsAhead, sourceFilesAhead, boundMode: bound?.mode ?? "unbound", verifiedAtHead, reviewRequired, reviewSatisfied, uncheckedTasks: tasksSummary?.unchecked.length ?? 0, hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits), delegated: Boolean(hasBranchLeases || agent.parentAgentId || tracked?.parentAgentId), ...(turnDurationMs !== undefined ? { turnDurationMs } : {}), ...(usage ? { usage } : {}), cwd: wt.wtRoot });
   }
 
   // Check bounded auto-continue for new commits OR uncommitted real dirty edits.

@@ -3,25 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { emitOut } from './cli.mjs';
-import {
-  commonGitDir,
-  defaultBranchOf,
-  gitDirOf,
-  parseNameStatusZ,
-  porcelainRaw,
-  repoTopLevel,
-  resolveCommit,
-  runGit,
-} from './git.mjs';
-import { readJsonObject } from './hook-core.mjs';
+import { commonGitDir, defaultBranchOf, gitDirOf, parseNameStatusZ, porcelainRaw, repoTopLevel, resolveCommit, runGit } from './git.mjs';
+import { emitTelemetry, readJsonObject } from './hook-core.mjs';
 import { CHANGE_STATE_FILE, readIncrementalVerifyReceipt, readVerifyReceipt } from './change-state.mjs';
-import {
-  findOpenSpecChange,
-  parseTier2Tasks,
-  readChangeBinding,
-  readProposalAmendments,
-  scanScenarios,
-} from './openspec.mjs';
+import { findOpenSpecChange, parseTier2Tasks, readChangeBinding, readProposalAmendments, scanScenarios } from './openspec.mjs';
 import { filterDirtyPorcelain, isTestPath } from './paths.mjs';
 import { activeBlockedStateInfo, findReviewSignoff, readReviewLedger } from './review-record.mjs';
 import { scanRepo } from './risk-scan.mjs';
@@ -51,15 +36,10 @@ function readReceiptStatus(rec, fileLabel, headSha, treeSha) {
       ? rec.verifyResults.reduce((acc, r) => acc + (Number(r.durationMs) || 0), 0)
       : null;
   return {
-    status: matches ? 'MATCH' : 'STALE',
-    file: fileLabel,
-    tip: rec.tip || null,
-    treeSha: rec.treeSha || null,
-    allVerifyPassed: Boolean(rec.allVerifyPassed),
-    closureRequested: Boolean(rec.closureRequested),
+    status: matches ? 'MATCH' : 'STALE', file: fileLabel, tip: rec.tip || null, treeSha: rec.treeSha || null,
+    allVerifyPassed: Boolean(rec.allVerifyPassed), closureRequested: Boolean(rec.closureRequested),
     closureOk: rec.closureOk === undefined ? null : Boolean(rec.closureOk),
-    verifyCount: Array.isArray(rec.verifyResults) ? rec.verifyResults.length : 0,
-    durationMs,
+    verifyCount: Array.isArray(rec.verifyResults) ? rec.verifyResults.length : 0, durationMs,
   };
 }
 
@@ -382,6 +362,7 @@ export function runProofOfWork(argv = []) {
     base: parsed.positional[0] || null,
     cwd: parsed.options.cwd || process.cwd(),
   });
+  emitTelemetry({ event: 'proof_of_work', ok: true, readyToShip: data.readyToShip, warningCount: data.warnings.length, branch: data.identity.branch, cwd: path.resolve(parsed.options.cwd || process.cwd()) });
   const md = renderProofOfWorkMarkdown(data);
   if (parsed.options.write) {
     const outPath = path.resolve(parsed.options.write);

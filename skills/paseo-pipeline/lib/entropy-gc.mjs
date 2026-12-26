@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { emitOut } from './cli.mjs';
 import { defaultBranchOf, listWorktreesMaybe, porcelainRaw, repoTopLevel, runGit } from './git.mjs';
-import { readJsonObject } from './hook-core.mjs';
+import { emitTelemetry, readJsonObject } from './hook-core.mjs';
 import { filterDirtyPorcelain, realOrResolved } from './paths.mjs';
 import { fail, parseOrFail } from './worktree-ops.mjs';
 
@@ -105,6 +105,7 @@ export function runEntropyGc(argv = []) {
   const ttlMin = parsed.options['ttl-min'] !== undefined ? Number(parsed.options['ttl-min']) : 60;
   if (!Number.isFinite(ttlMin) || ttlMin < 0) fail('--ttl-min must be a non-negative number', 2);
   const data = runEntropyGcData({ repo: parsed.options.repo || parsed.options.cwd || process.cwd(), apply: Boolean(parsed.options.apply), ttlMin });
+  emitTelemetry({ event: 'entropy_gc', ok: true, mode: data.mode, mergedWorktrees: data.candidates.mergedWorktrees.length, staleSnapshots: data.candidates.staleSnapshots.length, unarchivedChanges: data.advisories.unarchivedChangesOnDefault.length, cwd: data.repo });
   emitOut(parsed.options.json, data, () => {
     console.log(`[entropy-gc] mode=${data.mode} repo=${data.repo} default=${data.defaultBranch} ttlMin=${data.ttlMin}`);
     console.log(`  mergedWorktrees=${data.candidates.mergedWorktrees.length} staleSnapshots=${data.candidates.staleSnapshots.length} skipped=${data.skippedWorktrees.length}`);

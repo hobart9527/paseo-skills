@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { emitOut } from './cli.mjs';
 import { repoTopLevel } from './git.mjs';
+import { emitTelemetry } from './hook-core.mjs';
 import { findOpenSpecChange, parseTier2Tasks } from './openspec.mjs';
 import { normalizeRelPath, pathsOverlap } from './paths.mjs';
 import { fail, parseOrFail } from './worktree-ops.mjs';
@@ -131,6 +132,7 @@ export function runPlanWave(argv = []) {
   const tasksPath = path.join(found.dir, 'tasks.md');
   if (!fs.existsSync(tasksPath)) fail(`missing tasks.md in OpenSpec change ${found.name}`, 2);
   const plan = compileWavePlan(parseTier2Tasks(fs.readFileSync(tasksPath, 'utf8')), { includeCompleted: Boolean(parsed.options['include-completed']) });
+  emitTelemetry({ event: 'plan_wave', ok: plan.ok, change: found.name, waves: plan.simulatedWaves.length, maxWidth: plan.maxParallelWidth, speedupRatio: plan.speedupRatio, cwd });
   emitOut(parsed.options.json, { change: found.name, ...plan }, () => {
     console.log(`[plan-wave] ${found.name}: ${plan.ok ? 'PASS' : 'FAIL'} waves=${plan.simulatedWaves.length} maxWidth=${plan.maxParallelWidth} speedup=${plan.speedupRatio}x`);
     for (const w of plan.simulatedWaves) console.log(`  Wave ${w.wave}: ${w.taskIds.join(', ')}`);
