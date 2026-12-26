@@ -67,3 +67,10 @@ The repository SHALL expose dry-run-by-default `pipeline-run.mjs entropy-gc [--r
 - **WHEN** `skills/paseo-pipeline/SKILL.md`, `skills/paseo-pipeline/plugin/OVERVIEW.md`, and `docs/architecture/harness-principles-and-north-star.md` are inspected
 - **THEN** `SKILL.md` documents `change_start(..., continuous: true)`, `wave_dispatch` `yield_turn` + `singleWriterReason` + Wave DAG planning, and `detached: true, subscribe: true` for multi-round sub-orchestrators (plus checking `list_agent_subscriptions` on intermediate `idle`)
 - **AND** `plugin/OVERVIEW.md` reflects `continuous`, `yield_turn`, `singleWriterReason`, `wave_plan`, `auto_ship_local_and_continue`, and tail-scoped `STOP_SIGNAL_RE` + uncommitted dirty edits; and `harness-principles-and-north-star.md` lists `parallelWaveRate` and `singleWriterOverloadCount` under D2 and notes the W2-A3 closure
+
+### Requirement: Closure `PASS` `proofOfWorkCommand` Surfacing
+`tier2-verify.mjs` SHALL emit `proofOfWorkCommand` in both the JSON report and human stdout (`NEXT: <cmd>`) when `verdict === 'PASS' && !workingTreeMode && closureRequested`, without altering the `nextActions` array.
+
+#### Scenario: SCEN-W2A4-04 `tier2-verify` surfaces `proofOfWorkCommand` on closure PASS only
+- **WHEN** `tier2-verify --auto-verify --closure` finishes with `verdict === 'PASS'` on a clean committed zero-review branch, versus `--working-tree` mode or when closure is not requested (`skills/paseo-pipeline/tier2-verify.mjs:496`)
+- **THEN** the closure `PASS` JSON report contains `proofOfWorkCommand` and stdout prints `NEXT: node "$PIPELINE_HOME/pipeline-run.mjs" proof-of-work <base>` with `nextActions` left unchanged, while `--working-tree` and non-closure runs omit `proofOfWorkCommand`
