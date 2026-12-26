@@ -82,19 +82,20 @@ export function stripQuotedArgs(cmd) {
   return out;
 }
 
-function splitSegments(cmd, { splitAll = true } = {}) {
+function splitSegments(cmd, { splitAll = true, withSep = false } = {}) {
   const segs = [];
   let [cur, q] = ['', null];
+  const push = (sep) => { if (cur.trim()) segs.push(withSep ? { seg: cur, sep } : cur); cur = ''; };
   for (let i = 0; i < cmd.length; i += 1) {
     const ch = cmd[i];
     if (q) { cur += ch; if (ch === '\\' && q === '"' && i + 1 < cmd.length) cur += cmd[++i]; else if (ch === q) q = null; continue; }
     if (ch === '\\' && i + 1 < cmd.length) { cur += ch + cmd[++i]; continue; }
     if (ch === "'" || ch === '"') { q = ch; cur += ch; continue; }
-    if (!splitAll && ch === '&' && cmd[i + 1] === '&') { if (cur.trim()) segs.push(cur); cur = ''; i += 1; continue; }
-    if (ch === ';' || ch === '\n' || (splitAll && (ch === '&' || ch === '|'))) { if (cur.trim()) segs.push(cur); cur = ''; continue; }
+    if (!splitAll && ch === '&' && cmd[i + 1] === '&') { push('&&'); i += 1; continue; }
+    if (ch === ';' || ch === '\n' || (splitAll && (ch === '&' || ch === '|'))) { push(ch); continue; }
     cur += ch;
   }
-  if (cur.trim()) segs.push(cur);
+  push('');
   return segs;
 }
 
@@ -264,11 +265,12 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     return { reasonCode: 'shared_worktree_git_mutation', reason: `[tool-guard] Shared-worktree file-lease worker (${guard?.taskId || 'lease'}) cannot run git commit/reset/rebase/checkout/clean/restore; edit leased files only and let the parent coordinator commit.` };
   }
 
-  // Targets carry their segment cwd: a standalone literal `cd <dir>` is tracked, while any other unquoted `cd` (variable dir, subshell/brace group, extra args) leaves it unknown.
+  // Targets carry their segment cwd: advance only across `&&` after a standalone literal `cd <dir>`; any failed/conditional (`;`, `\n`, `||`) or variable/compound `cd` fails closed as unknown.
   const segs = []; let curDir = hookCwd || wtRoot;
-  for (const seg of splitSegments(command, { splitAll: false })) {
-    const start = curDir, toks = tokenize(stripQuotedArgs(seg)), k = toks.indexOf('cd'), dir = toks[k + 1];
-    if (k > -1) curDir = curDir && toks.length === k + 2 && dir !== '-' && /^[A-Za-z0-9_.@%+=:,\-/]+$/.test(dir) && !/["'\\$`]/.test(seg) && toks.slice(0, k).every((t) => /^(?:[A-Za-z_][A-Za-z0-9_]*=|do|then|else)$/.test(t)) ? (path.isAbsolute(dir) ? dir : path.resolve(curDir, dir)) : null;
+  for (const { seg, sep } of splitSegments(command, { splitAll: false, withSep: true })) {
+    const start = curDir, unq = stripQuotedArgs(seg), toks = tokenize(unq), k = toks.indexOf('cd'), dir = toks[k + 1], hasOr = /\|\|/.test(unq);
+    if (k > -1) curDir = sep === '&&' && !hasOr && curDir && toks.length === k + 2 && dir !== '-' && /^[A-Za-z0-9_.@%+=:,\-/]+$/.test(dir) && !/["'\\$`]/.test(seg) && toks.slice(0, k).every((t) => /^(?:[A-Za-z_][A-Za-z0-9_]*=|do|then|else)$/.test(t)) ? (path.isAbsolute(dir) ? dir : path.resolve(curDir, dir)) : null;
+    else if (hasOr) curDir = null;
     segs.push({ seg, start, dir: curDir });
   }
   const writeTargets = segs.flatMap(({ seg, start }) => extractRedirTargets(seg).map((raw) => ({ raw, op: 'redir', dir: start })));

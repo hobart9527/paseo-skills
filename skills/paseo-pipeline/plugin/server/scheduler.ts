@@ -439,6 +439,7 @@ export function pickReadyQueuedTasksForRepo(store: ControlStateStore, repoRoot: 
   return picked;
 }
 
+export const activeReaderBatchLaunches = new Set<string>();
 export async function removeReconSnapshot(sourceRoot: string, snapDir: string, opts?: { paseo?: PaseoApi; workspaceId?: string | null }): Promise<boolean> {
   const target = realOr(snapDir);
   const tmpRoots = [...new Set([os.tmpdir(), "/tmp", "/private/tmp"].map((p) => realOr(p).replace(/\/+$/, "")))];

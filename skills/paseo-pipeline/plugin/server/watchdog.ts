@@ -4,7 +4,7 @@ import path from "node:path";
 import {execCommand, type PluginHookAgent, type PluginNotifications, type PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import {PROVIDER_FAULT_RE, autoContinueMax, clearAgentGuardFile, emitTelemetry, filterDirtyPorcelainText, inspectWorktreeFast, isAutoContinueEnabled, isEphemeralScratchPath, isPathWithinLeaseScopes, isPluginBypassed, isReviewSatisfiedAtSha, markProviderUnhealthy, maxConcurrentWriters, notifyParentQueued, readBoundChange, readRiskState, readSharedAgentActiveWorktree, readTasksSummary, readVerifyReceipt, realOr, resolveHealthyFallback, retainedSnapshotTtlMs, reviewStallMs, runPipelineJson, writerStallMs, } from "./config";
-import {archiveWorkspaceSafe, cascadeBlockDependents, dispatchLeasedWorker, listImmediateReservations, pickReadyQueuedTasksForRepo, removeReconSnapshot } from "./scheduler";
+import {activeReaderBatchLaunches, archiveWorkspaceSafe, cascadeBlockDependents, dispatchLeasedWorker, listImmediateReservations, pickReadyQueuedTasksForRepo, removeReconSnapshot } from "./scheduler";
 export { cascadeBlockDependents };
 import type { ControlStateStore, StructuredReviewFinding, TrackedAgentRecord, TrackedLeaseRecord, TrackedReviewRecord } from "./state";
 function timelineItemOf(entry: unknown): Record<string, unknown> | null {
@@ -347,7 +347,7 @@ async function porcelainChangedFiles(worktree: string): Promise<string[]> {
 }
 export async function collectChangedFilesAgainstBaseline(worktree: string, baselineDirty: readonly string[], baselineHashes: Record<string, string | null>, opts?: { ownScopes?: readonly string[]; siblingScopes?: readonly string[] }): Promise<string[]> {
   const changed: string[] = [];
-  for (const rel of await porcelainChangedFiles(worktree)) {
+  for (const rel of new Set([...(await porcelainChangedFiles(worktree)), ...baselineDirty])) {
     if (isEphemeralScratchPath(rel)) continue;
     if (opts?.ownScopes?.length && isPathWithinLeaseScopes(rel, opts.ownScopes)) continue;
     if (opts?.siblingScopes?.length && isPathWithinLeaseScopes(rel, opts.siblingScopes)) continue;
@@ -616,7 +616,7 @@ export async function auditReaderTurn(reader: TrackedAgentRecord, outcome: Plugi
   return mutated;
 }
 export async function maybeWakeReaderBatchComplete(reader: TrackedAgentRecord, outcome: PluginTurnOutcome, paseo: PaseoApi, store: ControlStateStore): Promise<boolean> {
-  if (!reader.readerBatchId || !reader.parentAgentId) return false;
+  if (!reader.readerBatchId || !reader.parentAgentId || activeReaderBatchLaunches.has(reader.readerBatchId)) return false;
   const remaining = store.listActiveAgents(reader.repoRoot).filter((a) => a.agentId !== reader.agentId && a.inTurn && a.access === "reader" && a.role === "chanpin" && a.readerBatchId === reader.readerBatchId && a.parentAgentId === reader.parentAgentId);
   if (remaining.length > 0) return false;
   const batchKey = reader.readerBatchId, snapDir = reader.readerSnapshotWorktree || null;

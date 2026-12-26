@@ -203,6 +203,61 @@ test('SCEN-CIR-01: clean-worktree chanpin recon uses shared detached paseo-recon
   assert.equal(viols.length, 1);
   assert.match(parentMsgs[0], /WARNING: recon snapshot was mutated/);
 
+  // P1-1 regression: fast reader settlement while sibling reader is still launching must NOT delete snapshot prematurely
+  let releaseSecondCreate;
+  const secondCreatePending = new Promise((res) => { releaseSecondCreate = res; });
+  let raceCreateCount = 0;
+  const raceWs = [];
+  const raceArchived = [];
+  const raceParentMsgs = [];
+  const racePaseo = {
+    projects: { async list() { return { projects: [{ projectId: 'proj-1', projectRootPath: repo }] }; } },
+    workspaces: {
+      async list() { return { entries: raceWs.map((w) => ({ id: w.id, workspaceDirectory: w.dir })) }; },
+      async create(opts) {
+        const id = `ws-race-${raceWs.length + 1}`;
+        raceWs.push({ id, dir: opts.source.path });
+        const handle = {
+          id,
+          agents: {
+            async create(req) {
+              const n = ++raceCreateCount;
+              if (n === 2) await secondCreatePending;
+              return { id: `race-r${n}`, workspaceId: id };
+            },
+          },
+          async archive() { raceArchived.push(id); },
+        };
+        raceWs[raceWs.length - 1].handle = handle;
+        return handle;
+      },
+      ref(id) { return raceWs.find((w) => w.id === id)?.handle ?? { async archive() { raceArchived.push(id); } }; },
+    },
+    agents: { ref(id) { return { async send(msg) { if (id === 'parent-race') raceParentMsgs.push(msg); }, async refresh() { return { agent: null }; } }; } },
+  };
+  const racePromise = waveDispatch.execute(
+    { tasks: [{ slug: 'rr1', role: 'chanpin', goal: 'fast' }, { slug: 'rr2', role: 'chanpin', goal: 'slow' }] },
+    { agent: { id: 'parent-race', cwd: repo, provider: 'antigravity' }, paseo: racePaseo },
+  );
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(raceCreateCount, 2);
+  const rr1 = store.getAgent('race-r1');
+  assert.ok(rr1);
+  store.touchAgent('race-r1', { inTurn: false });
+  const earlySettle = await watchdogMod.maybeWakeReaderBatchComplete(rr1, { kind: 'completed' }, racePaseo, store);
+  assert.equal(earlySettle, false, 'must NOT settle batch while sibling reader launch is still in flight');
+  assert.equal(fs.existsSync(raceWs[0].dir), true, 'snapshot must survive while sibling launch is pending');
+  assert.equal(raceArchived.length, 0);
+  releaseSecondCreate();
+  const raceRes = await racePromise;
+  assert.equal(raceRes.isError, undefined, raceRes.text);
+  assert.equal(fs.existsSync(raceWs[0].dir), true);
+  store.touchAgent('race-r2', { inTurn: false });
+  const finalSettle = await watchdogMod.maybeWakeReaderBatchComplete(store.getAgent('race-r2'), { kind: 'completed' }, racePaseo, store);
+  assert.equal(finalSettle, true);
+  assert.equal(fs.existsSync(raceWs[0].dir), false);
+  assert.equal(raceArchived.filter((id) => id === raceWs[0].id).length, 1);
+
   // 0 succeeded readers cleans up snapshot + workspace immediately
   const failWs = [];
   const failArchived = [];
@@ -267,6 +322,12 @@ test('SCEN-CIR-02: dirty-worktree fallback uses resolveReadOnlyModeForProvider, 
   // Dedupe: second audit on same mutation doesn't emit a second violation
   await watchdogMod.auditReaderTurn(rec, { kind: 'completed' }, paseo, store);
   assert.equal(readTelEvents(tel, 'reader_dirty_violation').length, 1);
+
+  // P1-2 regression: deleting a pre-existing baseline untracked file must be flagged
+  fs.unlinkSync(path.join(repo, 'baseline-dirty.txt'));
+  const delMut = await watchdogMod.auditReaderTurn(rec, { kind: 'completed' }, paseo, store);
+  assert.deepEqual(delMut, ['baseline-dirty.txt', 'oops.txt']);
+  assert.equal(readTelEvents(tel, 'reader_dirty_violation').length, 2);
 
   // Direct dispatchReadOnlyWorker without snapshot args keeps antigravity -> plan
   const wt = configMod.inspectWorktreeFast(repo);
@@ -333,10 +394,10 @@ test('SCEN-CIR-04: upgraded isSafeReadOnlyShellCommand approves all 8 real 68ee2
     `echo "=== REFS: lib/approve-interception ===" && grep -rn "lib/approve-interception\\|'\\./approve-interception\\|'../lib/approve-interception\\|'../src/lib/approve-interception" packages/web/ --include='*.ts' --include='*.tsx' | sort`,
     `echo "=== SPEC: validation-prod-alignment (full) ===" && cat openspec/specs/validation-prod-alignment/spec.md\necho "=== SPEC: finance-rule-gate-policy-consistency (full) ===" && cat openspec/specs/finance-rule-gate-policy-consistency/spec.md`,
   ];
-  for (const cmd of [...REAL_68EE2024, 'ls\nls', 'ls\r\npwd', 'git -C /tmp/repo check-ignore foo', 'git -C /tmp/repo show-ref', 'git -C /tmp/repo for-each-ref', "sed -n '1,10p;20,30p' file", 'test -f a.md', '[ -f a.md ]', 'command -v node', 'command -V rg', 'type ls', 'tree -L 2', 'fd -t f foo', 'ag foo', 'ack foo', 'date -u', 'date +%Y-%m-%d', 'uname -a', 'du -sh .', 'df -h', '/usr/bin/grep foo bar', '/bin/ls -la', '/opt/homebrew/bin/rg foo', 'node --version', 'npm -v', 'python3 -V']) {
+  for (const cmd of [...REAL_68EE2024, 'ls\nls', 'ls\r\npwd', 'git -C /tmp/repo check-ignore foo', 'git -C /tmp/repo show-ref', 'git -C /tmp/repo for-each-ref', "sed -n '1,10p;20,30p' file", 'test -f a.md', '[ -f a.md ]', 'command -v node', 'command -V rg', 'type ls', 'tree -L 2', 'fd -t f foo', 'ag foo', 'ack foo', 'date -u', 'date +%Y-%m-%d', 'uname -a', 'du -sh .', 'df -h', '/usr/bin/grep foo bar', '/bin/ls -la', '/opt/homebrew/bin/rg foo', 'node --version', 'node -v', 'npm -v', 'python3 --version', 'python3 -V']) {
     assert.equal(guardsMod.isSafeReadOnlyShellCommand(cmd), true, `expected safe: ${cmd}`);
   }
-  for (const cmd of ['cat <<EOF\nhello\nEOF', 'ls\nrm -rf x', 'for x in -O; do echo $x; done', 'for x in *.md; do echo $x; done', 'for x in a; do echo $x; done; echo $x', 'for x in a; do; done', 'for x in a; do echo $x', 'for x in a | do echo $x; done', 'for x in a; do echo -$x; done', 'for x in a; do $x; done', 'for x in a; do git $x; done', 'for x in 1p; do sed -n $x file; done', 'echo $GREP_OPTS', 'command rm foo', 'tree -o out', 'fd -x rm', 'fd -X rm', 'ag --pager=less', 'date -s 2020', "sed 's/a/b/' file", 'uniq - -out', 'git grep -1O foo', 'GIT_CONFIG_COUNT=1 git status', 'node -e "1"', 'awk "1" f', 'xargs ls', 'env ls', 'unknowncmd', '/tmp/evil/ls']) {
+  for (const cmd of ['cat <<EOF\nhello\nEOF', 'ls\nrm -rf x', 'for x in -O; do echo $x; done', 'for x in *.md; do echo $x; done', 'for x in a; do echo $x; done; echo $x', 'for x in a; do; done', 'for x in a; do echo $x', 'for x in a | do echo $x; done', 'for x in a; do echo -$x; done', 'for x in a; do $x; done', 'for x in a; do git $x; done', 'for x in 1p; do sed -n $x file; done', 'echo $GREP_OPTS', 'command rm foo', 'tree -o out', 'fd -x rm', 'fd -X rm', 'ag --pager=less', 'date -s 2020', "sed 's/a/b/' file", 'uniq - -out', 'git grep -1O foo', 'GIT_CONFIG_COUNT=1 git status', 'node -e "1"', 'node -V', 'npm -V', 'python3 -v', 'awk "1" f', 'xargs ls', 'env ls', 'unknowncmd', '/tmp/evil/ls']) {
     assert.equal(guardsMod.isSafeReadOnlyShellCommand(cmd), false, `expected unsafe: ${cmd}`);
   }
 });
@@ -354,10 +415,14 @@ test('SCEN-CIR-05: bash-guard tracks literal cd per segment for ephemeral /tmp w
   assert.equal(assessBashWriteEscape(`cd ${tmpScratch} && sed -i '' 's/a/b/' localfile`, wt), null);
   assert.equal(assessBashWriteEscape(`cd ${tmpScratch} && echo hi > out.txt`, wt), null);
 
-  // Relative write into non-tmp outside path remains blocked
+  // Relative write into non-tmp outside path, variable cd, or conditional/failed cd (;, \n, ||) remain blocked
   const nonTmpDir = path.join('/nonexistent-outside-root', 'sub');
   assert.equal(assessBashWriteEscape(`cd ${nonTmpDir} && rm file`, wt)?.reasonCode, 'task_bash_scope_escape');
   assert.equal(assessBashWriteEscape('cd $VAR && rm file', wt)?.reasonCode, 'task_bash_scope_escape');
+  assert.equal(assessBashWriteEscape(`cd ${tmpScratch}/missing; sed -i '' 's/a/b/' secret.txt`, wt)?.reasonCode, 'task_bash_scope_escape');
+  assert.equal(assessBashWriteEscape(`cd ${tmpScratch}/missing || sed -i '' 's/a/b/' secret.txt`, wt)?.reasonCode, 'task_bash_scope_escape');
+  assert.equal(assessBashWriteEscape(`cd ${tmpScratch} && true || rm secret.txt`, wt)?.reasonCode, 'task_bash_scope_escape');
+  assert.equal(assessBashWriteEscape(`cd ${tmpScratch}\nrm secret.txt`, wt)?.reasonCode, 'task_bash_scope_escape');
 });
 
 test('SCEN-CIR-06: docs aligned, links valid, ARCHITECTURE.md untouched, zero new server TS files, D7 LOC <= 13312', () => {

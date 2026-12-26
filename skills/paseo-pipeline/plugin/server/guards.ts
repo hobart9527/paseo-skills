@@ -362,7 +362,7 @@ const SAFE_BIN_PREFIX_RE = /^(?:\/usr\/bin|\/bin|\/opt\/homebrew\/bin)\/([A-Za-z
 const SED_RANGE_RE = /^(?:[0-9]+|\$|\/(?:[^\/\\]|\\.)+\/)(?:,(?:[0-9]+|\$|\/(?:[^\/\\]|\\.)+\/))?p$/;
 const SAFE_DATE_ARG_RE = /^(?:-u|-R|--utc|--iso-8601(?:=[a-z]+)?|-I[a-z]*|\+.*)$/;
 const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const VERSION_ONLY_TOOLS = new Set(["node", "npm", "python3"]);
+const VERSION_ONLY_FLAGS: Record<string, Set<string>> = { node: new Set(["--version", "-v"]), npm: new Set(["--version", "-v"]), python3: new Set(["--version", "-V"]) };
 const SAFE_ENV_RE = /^(?:LANG|LC_ALL|LC_CTYPE|LC_COLLATE|NO_COLOR|FORCE_COLOR|TERM|TZ)=/;
 const GIT_DANGER_ARG_RE = /^(?:--output(?:=|$)|--ext-diff(?:=|$)|--textconv(?:=|$)|--exec-path(?:=|$)|--git-dir(?:=|$)|--work-tree(?:=|$)|--config-env(?:=|$))/;
 const SAFE_GIT_GLOBALS = new Set(["--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"]);
@@ -506,7 +506,7 @@ export function isSafeReadOnlyShellCommand(command: unknown): boolean {
     else if (cmd === "date" && args.some((a) => !SAFE_DATE_ARG_RE.test(a))) return false;
     else if (cmd === "[") { if (args[args.length - 1] !== "]") return false; }
     else if (cmd === "command") { let j = 0; while (j < args.length && (args[j] === "-v" || args[j] === "-V")) j += 1; if (j === 0 || j >= args.length || args.slice(j).some((a) => a.startsWith("-"))) return false; }
-    else if (VERSION_ONLY_TOOLS.has(cmd)) { if (args.length !== 1 || !["--version", "-v", "-V"].includes(args[0])) return false; }
+    else if (Object.prototype.hasOwnProperty.call(VERSION_ONLY_FLAGS, cmd)) { if (args.length !== 1 || !VERSION_ONLY_FLAGS[cmd].has(args[0])) return false; }
     else if (cmd === "uniq") {
       let pos = 0, endFlags = false;
       for (let j = 0; j < args.length; j += 1) {
