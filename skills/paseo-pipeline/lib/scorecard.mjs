@@ -56,9 +56,12 @@ export function summarizeUsageRows(rows) {
     if ([cost, inTok, cachedTok, outTok, usedTok, maxTok, ctxPct].every((v) => v === null)) continue;
     const branch = typeof r.branch === 'string' && r.branch.trim() ? r.branch.trim() : 'unknown';
     const key = typeof r.agentId === 'string' && r.agentId.trim() ? r.agentId.trim() : `__anon_${anonIdx++}`;
+    const prov = String(u.cacheConvention || r.providerPair || r.provider || '').toLowerCase();
+    const conv = u.inputIncludesCached === false || prov === 'exclusive' || /^(?:claude|anthropic)\b/.test(prov) ? 'exclusive' : (u.inputIncludesCached === true || prov === 'inclusive' || /^(?:codex|openai)\b/.test(prov) ? 'inclusive' : null);
     const ts = parseTs(r.ts) ?? -1;
-    const prev = byKey.get(key) || { branches: new Set(), latestTs: -1, totalCostUsd: null, inputTokens: null, cachedInputTokens: null, outputTokens: null, contextWindowUsedTokens: null, contextWindowMaxTokens: null, peakContextPct: null };
+    const prev = byKey.get(key) || { branches: new Set(), latestTs: -1, conv: null, totalCostUsd: null, inputTokens: null, cachedInputTokens: null, outputTokens: null, contextWindowUsedTokens: null, contextWindowMaxTokens: null, peakContextPct: null };
     prev.branches.add(branch);
+    if (conv) prev.conv = conv;
     const pickMax = (cur, next) => (next === null ? cur : cur === null ? next : Math.max(cur, next));
     prev.totalCostUsd = pickMax(prev.totalCostUsd, cost); prev.inputTokens = pickMax(prev.inputTokens, inTok);
     prev.cachedInputTokens = pickMax(prev.cachedInputTokens, cachedTok); prev.outputTokens = pickMax(prev.outputTokens, outTok);
@@ -82,7 +85,7 @@ export function summarizeUsageRows(rows) {
       hasTokens = true;
       const inT = entry.inputTokens ?? 0, cT = entry.cachedInputTokens ?? 0;
       inTokSum += inT; cachedTokSum += cT; outTokSum += entry.outputTokens ?? 0;
-      cacheDen += cT > inT ? inT + cT : inT;
+      cacheDen += entry.conv === 'exclusive' ? inT + cT : (entry.conv === 'inclusive' ? inT : (cT > inT ? inT + cT : inT));
     }
     if (entry.peakContextPct !== null) ctxValues.push(entry.peakContextPct);
   }

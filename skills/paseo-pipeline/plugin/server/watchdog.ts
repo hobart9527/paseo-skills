@@ -408,7 +408,7 @@ async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: T
   emitTelemetry({
     event: "review_completed", verdict, status, branch: review.branch, sha: review.sha.slice(0, 12), reviewRound: review.round ?? 1,
     reviewerReused: Boolean(review.reviewerReused), findingsCount: findings.length,
-    ...(review.agentId ? { agentId: review.agentId } : {}), ...(turnDurationMs !== undefined ? { turnDurationMs } : {}),
+    ...(review.agentId ? { agentId: review.agentId } : {}), ...(review.providerPair ? { providerPair: review.providerPair } : {}), ...(turnDurationMs !== undefined ? { turnDurationMs } : {}),
     ...(usage ? { usage } : {}), cwd: review.repoRoot,
   });
   if (done) {
@@ -525,7 +525,7 @@ export async function auditLeaseTurn(
   if (qTask) store.updateQueuedTask(qTask.key, { status: nextStatus === "violation" ? "failed" : nextStatus });
   const leaseUsage = await readAgentUsageSnapshot(paseo, lease.agentId);
   const leaseDurationMs = turnDurationFrom(turnStartedAt ?? leaseAgent?.lastActivityAt ?? leaseAgent?.startedAt ?? lease.createdAt);
-  emitTelemetry({ event: "lease_turn_completed", verdict: nextStatus, slug: lease.slug, branch: lease.branch, agentId: lease.agentId, escapedCount: escapedFiles.length, ...(leaseDurationMs !== undefined ? { turnDurationMs: leaseDurationMs } : {}), ...(leaseUsage ? { usage: leaseUsage } : {}), cwd: lease.worktree });
+  emitTelemetry({ event: "lease_turn_completed", verdict: nextStatus, slug: lease.slug, branch: lease.branch, agentId: lease.agentId, ...(leaseAgent?.providerPair ? { providerPair: leaseAgent.providerPair } : {}), escapedCount: escapedFiles.length, ...(leaseDurationMs !== undefined ? { turnDurationMs: leaseDurationMs } : {}), ...(leaseUsage ? { usage: leaseUsage } : {}), cwd: lease.worktree });
   if (escapedFiles.length > 0) {
     emitTelemetry({ event: "lease_diff_violation", verdict: "violation", slug: lease.slug, agentId: lease.agentId, escapedCount: escapedFiles.length, cwd: lease.worktree });
     await notifyParentQueued(paseo, lease.parentAgentId, `[pipeline-control] File-lease VIOLATION on \`${lease.slug}\` (agent ${lease.agentId.slice(0, 8)}): modified out-of-scope file(s) outside [${lease.scopes.join(", ")}]: ${escapedFiles.join(", ")}. Review or revert before committing Phase checkpoint.`);
@@ -717,7 +717,7 @@ export async function auditMainSessionTurn(
     const hasBranchLeases = store.listLeases(wt.wtRoot, true).some((l) => l.branch === wt.branch);
     const usage = await readAgentUsageSnapshot(paseo, agent.id);
     const turnDurationMs = turnDurationFrom(turnStartedAt);
-    emitTelemetry({ event: "change_turn_audit", branch: wt.branch, agentId: agent.id, commitsAhead, sourceFilesAhead, boundMode: bound?.mode ?? "unbound", verifiedAtHead, reviewRequired, reviewSatisfied, uncheckedTasks: tasksSummary?.unchecked.length ?? 0, hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits), delegated: Boolean(hasBranchLeases || agent.parentAgentId || tracked?.parentAgentId), ...(turnDurationMs !== undefined ? { turnDurationMs } : {}), ...(usage ? { usage } : {}), cwd: wt.wtRoot });
+    emitTelemetry({ event: "change_turn_audit", branch: wt.branch, agentId: agent.id, ...(tracked?.providerPair ? { providerPair: tracked.providerPair } : {}), commitsAhead, sourceFilesAhead, boundMode: bound?.mode ?? "unbound", verifiedAtHead, reviewRequired, reviewSatisfied, uncheckedTasks: tasksSummary?.unchecked.length ?? 0, hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits), delegated: Boolean(hasBranchLeases || agent.parentAgentId || tracked?.parentAgentId), ...(turnDurationMs !== undefined ? { turnDurationMs } : {}), ...(usage ? { usage } : {}), cwd: wt.wtRoot });
   }
 
   // Check bounded auto-continue for new commits OR uncommitted real dirty edits.

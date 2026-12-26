@@ -290,6 +290,15 @@ test('SCEN-HPS-04: Scorecard v2 computes calibrated D2-D7 metrics with backward-
   assert.equal(scFb.d3.reviews.warmReuseRate, 100);
   assert.equal(scFb.d6.powCoverageRate, null);
 
+  // summarizeUsageRows handles authoritative cache-exclusive low-hit, cache-inclusive, and legacy fallback
+  const excLow = summarizeUsageRows([{ ts: now, agentId: 'e1', providerPair: 'claude/sonnet', usage: { inputTokens: 1000, cachedInputTokens: 400 } }]);
+  assert.equal(excLow.cacheHitRate, 28.6);
+  const excFlag = summarizeUsageRows([{ ts: now, agentId: 'e2', usage: { inputTokens: 1000, cachedInputTokens: 400, inputIncludesCached: false } }]);
+  assert.equal(excFlag.cacheHitRate, 28.6);
+  const incFlag = summarizeUsageRows([{ ts: now, agentId: 'i1', providerPair: 'codex/gpt-5', usage: { inputTokens: 1000, cachedInputTokens: 400 } }]);
+  assert.equal(incFlag.cacheHitRate, 40);
+  const incExplicit = summarizeUsageRows([{ ts: now, agentId: 'i2', usage: { inputTokens: 1000, cachedInputTokens: 400, cacheConvention: 'inclusive' } }]);
+  assert.equal(incExplicit.cacheHitRate, 40);
   // summarizeUsageRows returns null cacheHitRate when no token samples exist
   const noTok = summarizeUsageRows([{ ts: now, agentId: 'x', usage: { totalCostUsd: 0.2 } }]);
   assert.equal(noTok.cacheHitRate, null);
