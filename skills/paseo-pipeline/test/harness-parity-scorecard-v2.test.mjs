@@ -299,6 +299,23 @@ test('SCEN-HPS-04: Scorecard v2 computes calibrated D2-D7 metrics with backward-
   assert.equal(incFlag.cacheHitRate, 40);
   const incExplicit = summarizeUsageRows([{ ts: now, agentId: 'i2', usage: { inputTokens: 1000, cachedInputTokens: 400, cacheConvention: 'inclusive' } }]);
   assert.equal(incExplicit.cacheHitRate, 40);
+  // Strict precedence: explicit flag / cacheConvention outrank conflicting providerPair hints
+  const flagBeatsProv = summarizeUsageRows([{ ts: now, agentId: 'p1', providerPair: 'claude/sonnet', usage: { inputTokens: 1000, cachedInputTokens: 400, inputIncludesCached: true } }]);
+  assert.equal(flagBeatsProv.cacheHitRate, 40);
+  const convBeatsProv = summarizeUsageRows([{ ts: now, agentId: 'p2', providerPair: 'claude/sonnet', usage: { inputTokens: 1000, cachedInputTokens: 400, cacheConvention: 'inclusive' } }]);
+  assert.equal(convBeatsProv.cacheHitRate, 40);
+  // Earlier explicit flag is not downgraded by a later provider-hint-only row for the same agentId
+  const stickyFlag = summarizeUsageRows([
+    { ts: now - 1000, agentId: 'p3', usage: { inputTokens: 1000, cachedInputTokens: 400, inputIncludesCached: true } },
+    { ts: now, agentId: 'p3', providerPair: 'claude/sonnet', usage: { inputTokens: 1000, cachedInputTokens: 400 } },
+  ]);
+  assert.equal(stickyFlag.cacheHitRate, 40);
+  // Legacy untagged rows intentionally retain cached > input fallback
+  const legacyUntagged = summarizeUsageRows([
+    { ts: now, agentId: 'l1', usage: { inputTokens: 1000, cachedInputTokens: 400 } },
+    { ts: now, agentId: 'l2', usage: { inputTokens: 200, cachedInputTokens: 800 } },
+  ]);
+  assert.equal(legacyUntagged.cacheHitRate, 60);
   // summarizeUsageRows returns null cacheHitRate when no token samples exist
   const noTok = summarizeUsageRows([{ ts: now, agentId: 'x', usage: { totalCostUsd: 0.2 } }]);
   assert.equal(noTok.cacheHitRate, null);
