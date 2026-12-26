@@ -20,6 +20,7 @@ import {
   normalizeLeaseScope,
   profilePair,
   readBoundChange,
+  readChangeWorkflow,
   readJsonObject,
   readProviderHealth,
   readSharedAgentActiveWorktree,
@@ -32,15 +33,18 @@ import {
   resolveProviderPair,
   runPipelineJson,
   writeAgentGuardFile,
+  writeChangeWorkflow,
 } from "./config";
 import {
   archiveWorkspaceSafe,
+  assessSingleWriterOverload,
   classifyOrchestrationRoute,
   dispatchLeasedWorker,
   dispatchReadOnlyWorker,
   getWarmReviewer,
   isConstrainedModuleGlob,
   isProviderHealthyForReuse,
+  isWaveConcurrentReady,
   listImmediateReservations,
   providerFamily,
   releaseImmediateLease,
@@ -240,6 +244,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       size: z.enum(["lite", "spec"]).optional().describe("lite: <=5 files / bugfix (auto bind-change --none); spec: multi-module / behavior change (prepare-author scaffold)"),
       change: z.string().optional().describe("Optional OpenSpec change name (defaults to slug)"),
       base: z.string().optional().describe("Base branch (defaults to repo default branch main/master)"),
+      continuous: z.boolean().optional().describe("Set true for intermediate Changes in a user-authorized continuous multi-Change plan; final machine PASS returns auto_ship_local_and_continue instead of pausing for delivery confirmation"),
       allowNonDefaultBase: z.boolean().optional().describe("Set true only when intentionally stacking on a non-default branch"),
       path: z.string().optional().describe("Optional explicit worktree path"),
       cwd: z.string().optional().describe("Repository directory (default: caller agent cwd)"),
@@ -265,6 +270,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
         catch (err) { return failTool(`git worktree add failed for ${branch}: ${err instanceof Error ? err.message : String(err)}`, { ok: false, stage: "worktree" }); }
       }
       const realWt = realOr(targetWt);
+      const realWtInfo = inspectWorktreeFast(realWt);
       const hydrateRes = await runPipelineJson(["hydrate", realWt, "--json"], { cwd: realWt, timeout: 120_000, signal });
       let contractInfo: Record<string, unknown>;
       if (size === "lite") {
@@ -272,7 +278,6 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
         contractInfo = { mode: "none", ok: bindRes.status === 0, reason: input.goal };
       } else {
         const prepRes = await runPipelineJson(["prepare-author", `openspec/changes/${changeName}`, "--repo", realWt, "--schema", "paseo-tier2", "--scaffold", "--json"], { cwd: realWt, timeout: 60_000, signal });
-        const realWtInfo = inspectWorktreeFast(realWt);
         const existingBinding = realWtInfo?.gitDir ? readBoundChange(realWtInfo.gitDir) : null;
         // Only an already-validated binding for this exact change skips pending init.
         const existingBound = Boolean(existingBinding && existingBinding.mode === "openspec" && existingBinding.change === changeName && existingBinding.pendingSpec !== true && existingBinding.specFrozen === true);
@@ -289,6 +294,9 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
           nextStep: `Fill ## Verified Code Facts in openspec/changes/${changeName}/baseline-facts.md, edit specs/tasks if needed, then run \`pipeline-run.mjs bind-change ${changeName} --cwd ${JSON.stringify(realWt)}\`. Non-openspec edits are locked until bind-change passes.`,
         };
       }
+      if (input.continuous !== undefined && realWtInfo?.gitDir) {
+        writeChangeWorkflow(realWtInfo.gitDir, { continuous: input.continuous });
+      }
       let workspaceId: string | null = null;
       try { workspaceId = (await paseo.workspaces.open(realWt)).id; } catch {}
 
@@ -301,11 +309,12 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
         : undefined;
       store.touchAgent(agent.id, { activeWorktree: realWt, activeWorktreeUpdatedAt: Date.now(), hasLocalEdits: false, changesStartedBranches });
       const routing = classifyOrchestrationRoute(size === "lite" ? 3 : 4);
-      emitTelemetry({ event: "change_start", verdict: size, ok: true, branch, base: baseBranch, dispatchMode: routing.mode, sessionChangesCount, cwd: realWt });
+      const continuous = Boolean(input.continuous);
+      emitTelemetry({ event: "change_start", verdict: size, ok: true, branch, base: baseBranch, continuous, dispatchMode: routing.mode, sessionChangesCount, cwd: realWt });
 
       return {
-        text: `Started Change \`${branch}\` (base \`${baseBranch}\`) at \`${realWt}\` [${size}]${hydrateRes.data?.ok ? " (hydrated)" : ""} [route: ${routing.mode}].${size === "spec" ? ` Next: ${String(contractInfo.nextStep)}` : " Bound as Tier 2-Lite; ready to build and verify."}${sessionHygieneWarning ? `\n\n⚠️ ${sessionHygieneWarning}` : ""}`,
-        structuredContent: { ok: true, branch, base: baseBranch, worktree: realWt, workspaceId, size, routing, hydrated: hydrateRes.data ?? null, contract: contractInfo, sessionChangesCount, ...(sessionHygieneWarning ? { sessionHygieneWarning } : {}) },
+        text: `Started Change \`${branch}\` (base \`${baseBranch}\`) at \`${realWt}\` [${size}]${continuous ? " [continuous]" : ""}${hydrateRes.data?.ok ? " (hydrated)" : ""} [route: ${routing.mode}].${size === "spec" ? ` Next: ${String(contractInfo.nextStep)}` : " Bound as Tier 2-Lite; ready to build and verify."}${sessionHygieneWarning ? `\n\n⚠️ ${sessionHygieneWarning}` : ""}`,
+        structuredContent: { ok: true, branch, base: baseBranch, worktree: realWt, workspaceId, size, continuous, routing, hydrated: hydrateRes.data ?? null, contract: contractInfo, sessionChangesCount, ...(sessionHygieneWarning ? { sessionHygieneWarning } : {}) },
       };
     },
   });
@@ -319,6 +328,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
     change: z.string().optional().describe("Optional bound OpenSpec change name"),
     task: z.string().optional().describe("Optional task ID inside the OpenSpec change"),
     dependsOn: z.array(z.string().min(1)).optional().describe("Optional prerequisite task slugs in this wave"),
+    singleWriterReason: z.string().min(10).optional().describe("Explicit coupling rationale (>=10 chars) required only when intentionally dispatching a single writer across >=8 files or >=2 top-level packages/layers (e.g. packages/server + packages/web)"),
   });
 
   const waveDispatchTool = defineAgentTool({
@@ -335,6 +345,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       change: z.string().optional().describe("Optional bound OpenSpec change name"),
       task: z.string().optional().describe("Optional task ID inside the OpenSpec change"),
       dependsOn: z.array(z.string().min(1)).optional().describe("Optional prerequisite task slugs"),
+      singleWriterReason: z.string().min(10).optional().describe("Explicit coupling rationale (>=10 chars) required only when intentionally dispatching a single writer across >=8 files or >=2 top-level packages/layers (e.g. packages/server + packages/web)"),
       tasks: z.array(LeaseTaskSchema).min(1).optional().describe("Optional batch DAG tasks (writers and/or read-only chanpin) sharing this worktree"),
       cwd: z.string().optional().describe("Target feature worktree directory (default: caller agent cwd)"),
     }),
@@ -346,7 +357,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       const rawTasks = input.tasks?.length
         ? input.tasks
         : (input.slug && input.goal && (input.role === "chanpin" || input.scope?.length)
-            ? [{ slug: input.slug, goal: input.goal, scope: input.scope, role: input.role, verify: input.verify, change: input.change, task: input.task, dependsOn: input.dependsOn }]
+            ? [{ slug: input.slug, goal: input.goal, scope: input.scope, role: input.role, verify: input.verify, change: input.change, task: input.task, dependsOn: input.dependsOn, singleWriterReason: input.singleWriterReason }]
             : []);
       if (!rawTasks.length) {
         return { isError: true, text: "wave_dispatch requires either { slug, goal, scope } (or role: 'chanpin' with omitted scope) or { tasks: [...] }." };
@@ -354,7 +365,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
 
       const bound = readBoundChange(wt.gitDir);
       const isBatch = Boolean(input.tasks?.length);
-      type ValidatedWriterTask = { slug: string; goal: string; scopes: string[]; role: "gongbu" | "gaogong" | "jiangzuo" | "ceshi"; verify?: string[]; change: string | null; task?: string; dependsOn: string[] };
+      type ValidatedWriterTask = { slug: string; goal: string; scopes: string[]; role: "gongbu" | "gaogong" | "jiangzuo" | "ceshi"; verify?: string[]; change: string | null; task?: string; dependsOn: string[]; singleWriterReason?: string };
       type ValidatedReaderTask = { slug: string; goal: string; role: "chanpin"; verify?: string[]; change: string | null; task?: string };
       const validated: ValidatedWriterTask[] = [];
       const readerTasks: ValidatedReaderTask[] = [];
@@ -367,11 +378,28 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
         }
         const checked = validateLeaseScopePaths(wt.wtRoot, bound, t.scope ?? [], { slug: t.slug, role, effectiveChange, toolName: "wave_dispatch" });
         if (!checked.ok) return checked.res;
-        validated.push({ slug: t.slug, goal: t.goal, scopes: checked.scopes, role, verify: t.verify, change: effectiveChange, task: t.task, dependsOn: t.dependsOn ?? [] });
+        validated.push({ slug: t.slug, goal: t.goal, scopes: checked.scopes, role, verify: t.verify, change: effectiveChange, task: t.task, dependsOn: t.dependsOn ?? [], singleWriterReason: t.singleWriterReason });
       }
 
       if (validated.length > 0 && (!wt.branch || DEFAULT_BRANCHES.has(wt.branch))) {
         return { isError: true, text: `wave_dispatch requires a non-default feature branch worktree (got ${wt.branch || "detached"}).` };
+      }
+
+      const singleOverload = validated.length === 1
+        ? assessSingleWriterOverload(validated[0].scopes, validated[0].role)
+        : { overloaded: false, reasons: [] as string[], fileCount: 0, buckets: [] as string[] };
+      const singleWriterReasonText = (validated[0]?.singleWriterReason || input.singleWriterReason || "").trim();
+      if (validated.length === 1 && singleOverload.overloaded && singleWriterReasonText.length < 10) {
+        const guidance = "Split into a multi-task Wave DAG via tasks: [...] (freeze shared contracts in Wave 0, then dispatch disjoint modules/packages concurrently in Wave 1 with dependsOn), OR pass singleWriterReason (>=10 chars) explaining tight coupling to proceed with a single writer.";
+        emitTelemetry({
+          event: "wave_plan", verdict: "guidance_requested", taskCount: 1, concurrentReady: false,
+          singleWriterOverload: true, crossLayer: singleOverload.buckets.length >= 2, maxScopeCount: singleOverload.fileCount,
+          branch: wt.branch || "HEAD", cwd: wt.wtRoot,
+        });
+        return failTool(`Single-writer overload guidance for \`${validated[0].slug}\` (${singleOverload.reasons.join("; ")}). ${guidance}`, {
+          ok: false, stage: "wave-plan-guidance", reasonCode: "SINGLE_WRITER_OVERLOAD_GUIDANCE",
+          fileCount: singleOverload.fileCount, buckets: singleOverload.buckets, reasons: singleOverload.reasons, guidance,
+        });
       }
 
       const dispatched: Array<Record<string, unknown>> = [];
@@ -475,24 +503,38 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
         dispatched.push(res);
       }
 
+      if (validated.length >= 1 && (dispatched.some((d) => d.role !== "chanpin") || queued.some((q) => q.status === "queued"))) {
+        emitTelemetry({
+          event: "wave_plan", verdict: "scheduled", taskCount: validated.length,
+          concurrentReady: isWaveConcurrentReady(validated), singleWriterOverload: singleOverload.overloaded,
+          singleWriterReasonProvided: Boolean(singleWriterReasonText),
+          crossLayer: singleOverload.buckets.length >= 2,
+          maxScopeCount: Math.max(...validated.map((t) => t.scopes.length)),
+          branch: wt.branch || "HEAD", cwd: wt.wtRoot,
+        });
+      }
+
+      const waveHandoffGuidance = "When no independent work remains, end your turn without sleeping or polling. Automatic wake resumes the task when the wave completes; no user input required.";
+      const waveHandoff = { nextAction: "yield_turn" as const, resume: "automatic" as const, requiresUserInput: false, guidance: waveHandoffGuidance };
       if (!isBatch && dispatched.length === 1) {
         const d = dispatched[0];
         if (d.role === "chanpin") {
           return {
-            text: `Dispatched read-only chanpin recon \`${String(d.slug)}\` on \`${wt.branch || "HEAD"}\` (${String(d.provider)}, mode=${String(d.modeId || "read-only")}), agentId=${String(d.agentId)}. No writer slot or file lease used; coordinator will be woken on completion.`,
-            structuredContent: d,
+            text: `Dispatched read-only chanpin recon \`${String(d.slug)}\` on \`${wt.branch || "HEAD"}\` (${String(d.provider)}, mode=${String(d.modeId || "read-only")}), agentId=${String(d.agentId)}. No writer slot or file lease used; coordinator will be woken on completion. ${waveHandoffGuidance}`,
+            structuredContent: { ...d, ...waveHandoff },
           };
         }
         return {
-          text: `Dispatched same-worktree file lease \`${String(d.slug)}\` on \`${wt.branch}\` (${(d.scopes as string[]).join(", ")}) to ${String(d.role)} (${String(d.provider)}), agentId=${String(d.agentId)}. Coordinator will be woken when the wave completes.`,
-          structuredContent: d,
+          text: `Dispatched same-worktree file lease \`${String(d.slug)}\` on \`${wt.branch}\` (${(d.scopes as string[]).join(", ")}) to ${String(d.role)} (${String(d.provider)}), agentId=${String(d.agentId)}. Coordinator will be woken when the wave completes. ${waveHandoffGuidance}`,
+          structuredContent: { ...d, ...waveHandoff },
         };
       }
       const totalQueue = store.listQueuedTasks(wt.wtRoot, false).filter((t) => t.status === "queued").length;
       const displayBranch = wt.branch || "HEAD";
+      const hasScheduledWork = dispatched.length > 0 || queued.some((q) => q.status === "queued");
       return {
-        text: `Wave scheduled on \`${displayBranch}\`: dispatched=${dispatched.length}, queued=${queued.length} (queueDepth=${totalQueue}, cap=${cap}). Ready queued tasks drain automatically on slot release.`,
-        structuredContent: { ok: true, branch: displayBranch, worktree: wt.wtRoot, dispatched, queued, queueDepth: totalQueue, dispatchMode: queued.length > 0 ? "queued_dag" : "direct_lease" },
+        text: `Wave scheduled on \`${displayBranch}\`: dispatched=${dispatched.length}, queued=${queued.length} (queueDepth=${totalQueue}, cap=${cap}). Ready queued tasks drain automatically on slot release.${hasScheduledWork ? ` ${waveHandoffGuidance}` : ""}`,
+        structuredContent: { ok: true, branch: displayBranch, worktree: wt.wtRoot, dispatched, queued, queueDepth: totalQueue, dispatchMode: queued.length > 0 ? "queued_dag" : "direct_lease", ...(hasScheduledWork ? waveHandoff : {}) },
       };
     },
   });
@@ -915,12 +957,25 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
         });
         const shellQuote = (arg: string) => (/^[\w./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`);
         const isFinalPass = !review.incremental && review.verdict === "PASS";
+        const continuous = isFinalPass && readChangeWorkflow(source.gitDir)?.continuous === true;
         const repair = review.verdict === "BLOCKED" && !review.result.budgetExhausted;
         const repairBrief = repair ? ["node", path.join(resolvePipelineHome(), "brief.mjs"), "repair", "--repo", cwd, ...(review.change ? ["--change", review.change] : []), "--base", review.baseBranch].map(shellQuote).join(" ") : undefined;
         const proofOfWorkCommand = isFinalPass ? ["node", path.join(resolvePipelineHome(), "pipeline-run.mjs"), "proof-of-work", review.baseBranch, "--cwd", cwd].map(shellQuote).join(" ") : undefined;
+        const shipLocalCommand = continuous ? ["node", path.join(resolvePipelineHome(), "pipeline-run.mjs"), "tier2-ship", review.baseBranch, "--auto-verify", "--closure", "--cleanup", "--cwd", cwd].map(shellQuote).join(" ") : undefined;
         const incrementalVerifyHint = repair ? `For R2/R3 fix rechecks (when an ancestor full closure receipt exists), run \`tier2-verify ${review.baseBranch} --auto-verify --incremental\` before re-running slice_review (full \`--closure\` remains required before \`tier2-ship\` into main).` : undefined;
         const result = {
-          ok: true, ...(isFinalPass ? { nextAction: "ready_for_delivery_confirmation", proofOfWorkCommand } : {}),
+          ok: true,
+          ...(isFinalPass
+            ? continuous
+              ? {
+                  nextAction: "auto_ship_local_and_continue",
+                  shipLocalCommand,
+                  proofOfWorkCommand,
+                  continuous: true,
+                  guidance: "Intermediate continuous Change passed machine verification and independent review: run local tier2-ship --cleanup (do NOT git push) and proceed directly to the next Change without calling AskUserQuestion. Stop once after the entire plan completes before git push.",
+                }
+              : { nextAction: "ready_for_delivery_confirmation", proofOfWorkCommand }
+            : {}),
           ...(repairBrief ? { repairBrief, incrementalVerifyHint } : {}),
           reviewKey: review.key, reviewer: review.agentId, branch: review.branch, sha: review.sha, sourceWorktree: cwd,
           status: review.status, verdict: review.verdict, incremental: Boolean(review.incremental), ...review.result, enqueuedAt: live.enqueuedAt, consumedAt,

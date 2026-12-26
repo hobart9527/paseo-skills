@@ -20,7 +20,7 @@
 | 维度 | 核心量化口径 | 数据源（已采集 vs `[PLANNED]`） | 健康目标 | 退化红线 |
 |---|---|---|---|---|
 | **D1 意图与规范前馈** (Guides / SDD) | `spec_amended` 次数、`unbound_feature_drift` 次数、`lite_high_risk` 次数 | `harness-metrics.jsonl`（已采集） | `unbound_feature_drift = 0`；单 Change `amend <= 2` | `unbound_feature_drift >= 2/周` 或单 Change 频繁 `>2` 次修正 |
-| **D2 分级路由与多 Agent 并发** (Scheduling) | `change_start` 分布（`lite`/`spec`、`fast_path_inline`/`delegated_wave`）；`change_turn_audit` 委派率（总 & `sourceFilesAhead >= 4`）；`wave_dispatch` 分布（`direct_lease`/`queued_dag`/`parallel_reader`）；租约冲突拦截；熔断次数 | `harness-metrics.jsonl`（已采集） | `>=4` 文件委派率高、冲突靠 DAG 排队而非硬报错 | 大改动委派率 `<50%`；`provider_circuit_breaker` 持续高频触发 |
+| **D2 分级路由与多 Agent 并发** (Scheduling) | `change_start` 分布（`lite`/`spec`、`fast_path_inline`/`delegated_wave`）；`change_turn_audit` 委派率（总 & `sourceFilesAhead >= 4`）；`wave_dispatch` 分布（`direct_lease`/`queued_dag`/`parallel_reader`）；`wave_plan` 并发度（`parallelWaveRate`、`singleWriterOverloadCount`）；租约冲突拦截；熔断次数 | `harness-metrics.jsonl`（已采集） | `>=4` 文件委派率高、冲突靠 DAG 排队而非硬报错 | 大改动委派率 `<50%`；`provider_circuit_breaker` 持续高频触发 |
 | **D3 审查与验证收敛** (Sensors / Convergence) | 审查总轮数、涉及分支数、R1 机器 PASS 率、R2/R3 温热收敛率（`BLOCKED -> PASS`）、`HUMAN_ACCEPT` 逃逸率、平均收敛轮数、`tier2_verify` 耗时 P50/P90 | `.git/paseo-reviews.jsonl` + `harness-metrics.jsonl`（已采集） | R1 PASS 率持续提升；R2/R3 收敛率 `>=75%`；平均轮数 `<=1.6` | R1 PASS 率 `<30%`；`HUMAN_ACCEPT` 逃逸率 `>25%`；预算耗尽频繁 |
 | **D4 状态持久性与环境隔离** (Durability & Isolation) | `watchdog` 恢复/告警数、`merge_train` 次数与成功率 | `harness-metrics.jsonl`（已采集） | `watchdog` 低噪自愈；`merge_train` 零脏合并 | 频繁 `orphan_slice` / `stall` 人工介入；跨树逃逸 |
 | **D5 上下文经济学与 ACI 信噪比** (Token & Context) | `step_budget_exceeded`、`tool_guard` deny/rewrite、`totalCostUsd`/`avgCostPerBranchUsd`、`peakContextPct`/`p90ContextPct`（40% 甜点区）、`avgTurnDurationMs` | `harness-metrics.jsonl`（已采集：含 `AgentUsage` 按 `(branch, agentId)` 去重聚合；无样本时诚实 `null`/`UNVERIFIED`） | 步数超限趋零；低误杀 deny 率；P90 上下文 `<=40%`；Token 成本单调下降 | 高 override/误杀率（`>20%`）；无节制大输出灌入上下文 |
@@ -42,7 +42,7 @@
 ## 4. Burn-in 驱动的后续完善路线图与坚决不做的边界
 
 - **Wave 1 — 观测闭环与 Burn-in 基线（进行中）：** 已落地两阶段分离审查契约、`<500ms` 前馈机械 Linter 以及 D5 真实 `AgentUsage` 上下文/Token/成本埋点（`watchdog.ts` → `scorecard` / `proof-of-work`）；仍待补齐终审耗时/直通率埋点（D6 `[PLANNED]`），持续积累干净遥测并校准 `scheduler.ts` 路由阈值。
-- **Wave 2 — 熵增治理与持续瘦身（W2-A2 进行中）：** 已裁撤零使用的 `slice_dispatch`/`slice_land`/`MergeTrain` 旧轨，收敛 `<gitDir>/paseo-change-state.json`（含旧文件透明回退）与 `.git/paseo-repo-map.md`，落地 `pipeline-run.mjs entropy-gc`（默认 dry-run，`--apply` 仅清理干净已合并 linked worktree 与过期 detached 审查快照），紧凑化 `pipeline-control-state.json`（6h/24h TTL + 消费后清空 `findingsReportSummary`），将 D7 生产 LOC 从 `14,699` 降至 `<= 13,000`；继续向 `<=7,000` LOC 收敛。
+- **Wave 2 — 熵增治理与持续流转（W2-A2/W2-A3）：** W2-A2 已裁撤零使用的 `slice_dispatch`/`slice_land`/`MergeTrain` 旧轨，收敛 `<gitDir>/paseo-change-state.json` 与 `.git/paseo-repo-map.md`，落地 `entropy-gc`，紧凑化 `pipeline-control-state.json`（6h/24h TTL + 消费后清空 `findingsReportSummary`），将 D7 生产 LOC 从 `14,699` 降至 `12,996`；W2-A3 补齐连续多 Change `workflow.continuous`（`auto_ship_local_and_continue`）、`wave_dispatch` 非轮询 `yield_turn` 交接、纯定时忙等拦截、尾部 scoped `STOP_SIGNAL_RE` 与脏树续跑、Wave-DAG 单写者过载软引导（`singleWriterReason`）以及 D2 `wavePlans`（`parallelWaveRate`、`singleWriterOverloadCount`）诚实度量；继续向 `<=7,000` LOC 收敛。
 - **Wave 3 — 离线基准回放（D8）：** 从真实生产事故沉淀脱敏 Golden Eval 集，在调整 `policy.json`、审查策略或路由器前做离线回归回放与误报/漏报对比。
 - **坚决不做的边界：**
   - 不重建重型静态 DAG `Tier 3` 编排器或恢复多套 schema；

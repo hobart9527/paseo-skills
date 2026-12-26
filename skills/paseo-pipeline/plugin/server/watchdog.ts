@@ -642,8 +642,18 @@ export async function auditLeaseTurn(
   }
 }
 
-const STOP_SIGNAL_RE =
-  /(?:[?？]\s*$|\bBLOCKED\b|\bINCOMPLETE\b|等待确认|等待你确认|请确认|需你|需要你|需要确认|是否继续|是否合入|是否合并|是否执行|是否推送|关闭点|请决定|选项\s*[AB]|选\s*[AB]|(?!\s)A\s*\/\s*B)/im;
+const STOP_VERDICT_LINE_RE = /^\s*(?:VERDICT\s*:\s*)?(?:BLOCKED|INCOMPLETE)\b/i;
+const STOP_CONFIRM_RE =
+  /(?:[?？]\s*$|等待确认|等待你确认|请确认|需你|需要你|需要确认|是否继续|是否合入|是否合并|是否执行|是否推送|关闭点|请决定|请选|请选择|选项\s*[AB]|选\s*[AB]|(?!\s)A\s*\/\s*B)/im;
+
+function hasStopSignal(tailText: string): boolean {
+  const stripped = stripFencedCodeBlocks(String(tailText || "")).trim();
+  if (!stripped) return false;
+  const nonEmpty = stripped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (!nonEmpty.length) return false;
+  const tailLines = nonEmpty.slice(-3);
+  return tailLines.some((line) => STOP_VERDICT_LINE_RE.test(line)) || STOP_CONFIRM_RE.test(tailLines.join("\n"));
+}
 
 export async function auditMainSessionTurn(
   agent: PluginHookAgent,
@@ -750,16 +760,31 @@ export async function auditMainSessionTurn(
     });
   }
 
-  // Only consider auto-continue when this turn actually committed code and auto-continue is enabled.
-  if (!isAutoContinueEnabled() || !madeNewCommit) {
+  // Check bounded auto-continue for new commits OR uncommitted real dirty edits.
+  if (!isAutoContinueEnabled()) {
     return { audited: true, continued: false, reason: !madeNewCommit ? "no_new_commit" : "disabled" };
+  }
+  let dirtyLines: string[] = [];
+  if (!madeNewCommit) {
+    try {
+      const statusOut = (await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], { cwd: wt.wtRoot, timeout: 3_000 })).stdout;
+      dirtyLines = filterDirtyPorcelainText(statusOut).realDirtyLines;
+    } catch {
+      return { audited: true, continued: false, reason: "no_new_commit" };
+    }
+    if (!dirtyLines.length) {
+      return { audited: true, continued: false, reason: "no_new_commit" };
+    }
   }
   const maxCont = autoContinueMax();
   if (maxCont <= 0) return { audited: true, continued: false, reason: "cap_zero" };
 
   const contKey = `${realOr(wt.primaryRoot)}::${wt.branch}`;
   const contRec = store.getContinuation(contKey);
-  if (contRec && contRec.lastSha === headSha) {
+  const contTarget = madeNewCommit
+    ? headSha
+    : `dirty:${crypto.createHash("sha256").update(`${headSha}\n${[...dirtyLines].sort().join("\n")}`).digest("hex").slice(0, 12)}`;
+  if (contRec && contRec.lastSha === contTarget) {
     return { audited: true, continued: false, reason: "same_sha_already_continued" };
   }
   if (contRec && contRec.count >= maxCont) {
@@ -767,8 +792,25 @@ export async function auditMainSessionTurn(
   }
 
   const tailText = await fetchTailAssistantText(paseo, agent.id, turnStartedAt);
-  if (STOP_SIGNAL_RE.test(tailText)) {
+  if (hasStopSignal(tailText)) {
     return { audited: true, continued: false, reason: "stop_or_question_signal" };
+  }
+
+  if (!madeNewCommit) {
+    const nextCount = (contRec?.count ?? 0) + 1;
+    const directive = `[pipeline-control] Auto-continue (${nextCount}/${maxCont}): ${dirtyLines.length} uncommitted file(s) remain on \`${wt.branch}\` (${contTarget}). Run targeted verification, commit local changes on \`${wt.branch}\`, and continue remaining tasks / outer gate (local commits only — do NOT merge into \`${defaultBranch}\` or git push without explicit user confirmation).`;
+    store.recordContinuation(contKey, wt.branch, contTarget);
+    emitTelemetry({
+      event: "auto_continue",
+      verdict: "queued",
+      reason: "uncommitted_edits",
+      branch: wt.branch,
+      sha: contTarget,
+      count: nextCount,
+      cwd: wt.wtRoot,
+    });
+    await notifyParentQueued(paseo, agent.id, directive);
+    return { audited: true, continued: true, reason: "uncommitted_edits" };
   }
 
   const needsOuterGate = bound?.mode === "openspec" || sourceFilesAhead > 5 || reviewRequired;

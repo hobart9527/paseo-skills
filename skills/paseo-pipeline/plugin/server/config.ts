@@ -28,6 +28,7 @@ export interface ReviewCounts { p0: number; p1: number; p2: number; }
 export interface ActiveBlockedReviewState { count: number; shas: Set<string>; blockedCounts: Array<ReviewCounts | null>; converging: boolean; effectiveMax: number; }
 export interface RiskStateRecord { ts?: number; base?: string; tip?: string; workingTree?: boolean; reviewRequired?: boolean; classes?: string[]; testMutationsCount?: number; caveatRemovalsCount?: number; sourceFilesCount?: number; }
 export interface VerifyReceiptRecord { tip?: string; treeSha?: string; allVerifyPassed?: boolean; closureOk?: boolean; closureRequested?: boolean; at?: number; }
+export interface ChangeWorkflowRecord { continuous?: boolean; updatedAt?: string; }
 
 export const TASK_BRANCH_RE = new RegExp(sharedPolicy.taskBranchPattern, "i");
 export const REVIEW_TITLE_RE = /(?:review(?:er)?|audit|tier2-review|r0|final|anchasi|审查|评审|复审|复核|签注|按察)/i;
@@ -52,6 +53,14 @@ const leasePatternMatches = (pat: string, target: string) =>
 const CHANGE_STATE_FILE = "paseo-change-state.json";
 const LEGACY_STATE_FILES = { binding: "paseo-change-binding.json", verify: "paseo-tier2-verify.json", verifyIncremental: "paseo-tier2-verify-incremental.json", risk: "paseo-risk-state.json" } as const;
 
+const SLEEP_BUF = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+const sleepMsSync = (ms: number) => {
+  const wait = Math.max(1, Math.floor(Number(ms) || 1));
+  if (SLEEP_BUF) try { Atomics.wait(SLEEP_BUF, 0, 0, wait); return; } catch {}
+  const end = Date.now() + wait;
+  while (Date.now() < end) {}
+};
+
 export function readChangeStateField<T = Record<string, unknown>>(gitDir: string | null | undefined, key: keyof typeof LEGACY_STATE_FILES): T | null {
   if (!gitDir) return null;
   const unified = readJsonObject<Record<string, unknown>>(path.join(gitDir, CHANGE_STATE_FILE));
@@ -60,6 +69,43 @@ export function readChangeStateField<T = Record<string, unknown>>(gitDir: string
     return val && typeof val === "object" && !Array.isArray(val) ? (val as T) : null;
   }
   return readJsonObject<T>(path.join(gitDir, LEGACY_STATE_FILES[key]));
+}
+
+export function readChangeWorkflow(gitDir: string | null | undefined): ChangeWorkflowRecord | null {
+  if (!gitDir) return null;
+  const unified = readJsonObject<Record<string, unknown>>(path.join(gitDir, CHANGE_STATE_FILE));
+  const val = unified && Object.prototype.hasOwnProperty.call(unified, "workflow") ? unified.workflow : null;
+  return val && typeof val === "object" && !Array.isArray(val) ? (val as ChangeWorkflowRecord) : null;
+}
+
+export function writeChangeWorkflow(gitDir: string | null | undefined, patch: Partial<ChangeWorkflowRecord>): string | null {
+  if (!gitDir) return null;
+  const filePath = path.join(gitDir, CHANGE_STATE_FILE);
+  const lockDir = `${filePath}.lock`;
+  fs.mkdirSync(path.dirname(lockDir), { recursive: true });
+  const deadline = Date.now() + 5_000;
+  let acquired = false;
+  for (;;) {
+    try { fs.mkdirSync(lockDir); acquired = true; break; }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") break;
+      try { if (Date.now() - fs.statSync(lockDir).mtimeMs > 10_000) fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+      if (Date.now() >= deadline) break;
+      sleepMsSync(15);
+    }
+  }
+  if (!acquired) throw new Error(`Timed out acquiring lock for ${filePath}`);
+  try {
+    const cur = readJsonObject<Record<string, unknown>>(filePath) || {};
+    const prevWf = cur.workflow && typeof cur.workflow === "object" && !Array.isArray(cur.workflow) ? (cur.workflow as ChangeWorkflowRecord) : {};
+    const next = { ...cur, version: 1, workflow: { ...prevWf, ...patch, updatedAt: patch.updatedAt || new Date().toISOString() } };
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    fs.renameSync(tmp, filePath);
+    return filePath;
+  } finally {
+    try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+  }
 }
 
 export const paseoHome = (): string => process.env.PASEO_HOME || path.join(os.homedir(), ".paseo");

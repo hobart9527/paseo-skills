@@ -33,6 +33,39 @@ export function classifyOrchestrationRoute(fileCount: number): { mode: "fast_pat
     : { mode: "delegated_wave", maxFilesInline: 3, reason: `${n} file(s) >= 4: default delegated single-writer or disjoint wave` };
 }
 
+export function assessSingleWriterOverload(
+  scopes: readonly string[],
+  role: string,
+): { overloaded: boolean; reasons: string[]; fileCount: number; buckets: string[] } {
+  if (role === "ceshi") return { overloaded: false, reasons: [], fileCount: scopes.length, buckets: [] };
+  const fileCount = scopes.length;
+  const bucketSet = new Set<string>();
+  for (const raw of scopes) {
+    const s = String(raw || "").trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+    if (!s || /^(?:docs?|openspec)\//i.test(s) || /\.(?:md|mdx)$/i.test(s)) continue;
+    const pkg = s.match(/^(?:packages|apps|services|modules)\/([^/]+)\//);
+    if (pkg) { bucketSet.add(pkg[0].slice(0, -1)); continue; }
+    const layer = s.match(/^(server|backend|api|web|client|frontend|ui)\//);
+    if (layer) bucketSet.add(layer[1]);
+  }
+  const buckets = [...bucketSet].sort();
+  const reasons: string[] = [];
+  if (fileCount >= 8) reasons.push(`fileCount ${fileCount} >= 8`);
+  if (buckets.length >= 2) reasons.push(`cross-layer buckets: ${buckets.join(" + ")}`);
+  return { overloaded: reasons.length > 0, reasons, fileCount, buckets };
+}
+
+export function isWaveConcurrentReady(tasks: ReadonlyArray<{ dependsOn?: readonly string[] }>): boolean {
+  if (tasks.length < 2) return false;
+  const seen = new Set<string>();
+  for (const t of tasks) {
+    const sig = [...new Set((t.dependsOn ?? []).map((d) => d.trim()).filter(Boolean))].sort().join("\0");
+    if (seen.has(sig)) return true;
+    seen.add(sig);
+  }
+  return false;
+}
+
 export function isConstrainedModuleGlob(scope: string): { ok: boolean; reason?: string } {
   if (!scope.includes("*") && !scope.includes("?")) return { ok: true };
   const parts = scope.split("/").filter(Boolean);

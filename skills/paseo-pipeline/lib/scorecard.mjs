@@ -346,6 +346,7 @@ export function buildScorecard({
   const branchAudit = new Map();
   let unbranchedIdx = 0;
   const waveDispatch = { total: 0, directLease: 0, queuedDag: 0, queuedEnqueued: 0, parallelReader: 0 };
+  const wavePlans = { total: 0, multiTaskWaves: 0, concurrentWaves: 0, singleWriterOverloadCount: 0, overloadGuidedCount: 0 };
   let leaseConflicts = 0;
   let providerCircuitBreaker = 0;
   // D3 verify
@@ -388,6 +389,14 @@ export function buildScorecard({
       if (r.dispatchMode === 'direct_lease') waveDispatch.directLease += 1;
       else if (r.dispatchMode === 'queued_dag') waveDispatch.queuedEnqueued += 1;
       else if (r.dispatchMode === 'parallel_reader') waveDispatch.parallelReader += 1;
+    } else if (ev === 'wave_plan') {
+      if (r.verdict === 'guidance_requested') wavePlans.overloadGuidedCount += 1;
+      else if (r.verdict === 'scheduled') {
+        wavePlans.total += 1;
+        if (Number(r.taskCount) >= 2) wavePlans.multiTaskWaves += 1;
+        if (r.concurrentReady === true) wavePlans.concurrentWaves += 1;
+        if (r.singleWriterOverload === true) wavePlans.singleWriterOverloadCount += 1;
+      }
     } else if (ev === 'tool_guard') {
       if (r.action === 'deny') {
         toolGuard.deny += 1;
@@ -464,6 +473,10 @@ export function buildScorecard({
         largeBranchDelegationRate: pct(largeDelegatedBranches, largeUniqueBranches),
       },
       waveDispatch,
+      wavePlans: {
+        ...wavePlans,
+        parallelWaveRate: pct(wavePlans.concurrentWaves, wavePlans.total),
+      },
       leaseConflicts,
       providerCircuitBreaker,
     },
@@ -506,6 +519,7 @@ export function renderScorecardMarkdown(s) {
     `| D2 | change_start (lite/spec, inline/wave) | ${d2.changeStart.total} (${d2.changeStart.lite}/${d2.changeStart.spec}, ${d2.changeStart.fastPathInline}/${d2.changeStart.delegatedWave}) | Entry routing |`,
     `| D2 | delegation rate (all / >=4 files) | ${fmtPct(d2.changeTurnAudit.delegationRate)} / ${fmtPct(d2.changeTurnAudit.largeDelegationRate)} | turns=${d2.changeTurnAudit.total}/${d2.changeTurnAudit.largeTotal}; branches=${fmtPct(d2.changeTurnAudit.branchDelegationRate)}/${fmtPct(d2.changeTurnAudit.largeBranchDelegationRate)} (n=${d2.changeTurnAudit.uniqueBranches}/${d2.changeTurnAudit.largeUniqueBranches}) |`,
     `| D2 | wave_dispatch (direct/queued/reader) | ${d2.waveDispatch.total} (${d2.waveDispatch.directLease}/${d2.waveDispatch.queuedDag}/${d2.waveDispatch.parallelReader}) | enqueued=${d2.waveDispatch.queuedEnqueued || 0} |`,
+    `| D2 | wave concurrency (parallel / overload) | ${fmtPct(d2.wavePlans.parallelWaveRate)} / ${d2.wavePlans.singleWriterOverloadCount} | waves=${d2.wavePlans.total}, multi=${d2.wavePlans.multiTaskWaves}, guided=${d2.wavePlans.overloadGuidedCount} |`,
     `| D2 | lease conflicts / circuit breakers | ${d2.leaseConflicts} / ${d2.providerCircuitBreaker} | Contention & failover |`,
     `| D3 | review rounds / branches (watermarks) | ${r.totalRounds} / ${r.branches} (${r.incrementalWatermarks}) | Review ledger |`,
     `| D3 | R1 PASS / R2-R3 converge / HUMAN_ACCEPT | ${fmtPct(r.r1PassRate)} / ${fmtPct(r.warmConvergenceRate)} / ${fmtPct(r.humanAcceptEscapeRate)} | avg=${fmtVal(r.avgRoundsToClose)} rounds |`,

@@ -463,12 +463,76 @@ export function assessDirtyFeatureBranchOff(command, hookCwd = null) {
   return null;
 }
 
+const REAL_WAIT_IO_RE = /\b(?:fs\.|fetch\b|https?\b|spawn\b|exec\b|sqlite\b|git\b)|\b(?:require|import)\s*\(/i;
+const PURE_WAIT_CALL_RE = /^(?:console\.log|process\.stdout\.write|process\.exit)\s*\((?:[^()"'`]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)*\)$/;
+const PY_PRINT_CALL_RE = /^print\s*\((?:[^()"']|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')*\)$/;
+
+function evalSimpleProduct(expr, allowFloat = false) {
+  const clean = String(expr || '').trim();
+  const re = allowFloat ? /^\d+(?:\.\d+)?(?:\s*\*\s*\d+(?:\.\d+)?)*$/ : /^\d[\d_]*(?:\s*\*\s*\d[\d_]*)*$/;
+  if (!re.test(clean)) return null;
+  const val = clean.split('*').reduce((acc, part) => acc * Number(part.replace(/_/g, '').trim()), 1);
+  return Number.isFinite(val) ? val : null;
+}
+
+function isPureWaitBody(body) {
+  const inner = body.trim().replace(/^\{|\}$/g, '').trim();
+  if (!inner) return true;
+  return inner.split(';').map((s) => s.trim()).filter(Boolean).every((s) => PURE_WAIT_CALL_RE.test(s));
+}
+
+function isNodePureTimerWait(script) {
+  const s = script.trim().replace(/;+\s*$/, '');
+  if (!s || REAL_WAIT_IO_RE.test(s)) return false;
+  const atomics = s.match(/^(?:(?:const|let|var)\s+\w+\s*=\s*new\s+(?:Int32Array|SharedArrayBuffer)\([^;{}]*\)\s*;\s*)*Atomics\.wait\s*\(([^()]+)\)$/);
+  if (atomics) {
+    const args = atomics[1].split(',');
+    const delay = args.length >= 4 ? evalSimpleProduct(args[3]) : null;
+    return delay !== null && delay >= 15_000;
+  }
+  const st = s.match(/^setTimeout\s*\(([\s\S]+)\)$/);
+  if (!st) return false;
+  const inner = st[1];
+  const comma = inner.lastIndexOf(',');
+  if (comma < 0) return false;
+  const delay = evalSimpleProduct(inner.slice(comma + 1));
+  if (delay === null || delay < 15_000) return false;
+  const cb = inner.slice(0, comma).trim();
+  const arrow = cb.match(/^(?:async\s*)?\(\s*\)\s*=>\s*([\s\S]*)$/);
+  if (arrow) return isPureWaitBody(arrow[1]);
+  const fn = cb.match(/^(?:async\s*)?function\s*\(\s*\)\s*(\{[\s\S]*\})$/);
+  return Boolean(fn && isPureWaitBody(fn[1]));
+}
+
+function isPythonPureSleep(script) {
+  const stmts = script.split(/[;\n]+/).map((s) => s.trim()).filter(Boolean);
+  if (!stmts.length) return false;
+  let hasTimeImport = false;
+  let hasSleepImport = false;
+  let hasLongSleep = false;
+  for (const stmt of stmts) {
+    if (stmt === 'import time') { hasTimeImport = true; continue; }
+    if (stmt === 'from time import sleep') { hasSleepImport = true; continue; }
+    if (PY_PRINT_CALL_RE.test(stmt)) continue;
+    const sleepMatch = stmt.match(/^(time\.sleep|sleep)\s*\(([^()]+)\)$/);
+    if (!sleepMatch) return false;
+    if ((sleepMatch[1] === 'time.sleep' && !hasTimeImport) || (sleepMatch[1] === 'sleep' && !hasSleepImport)) return false;
+    const secs = evalSimpleProduct(sleepMatch[2], true);
+    if (secs === null) return false;
+    if (secs >= 15) hasLongSleep = true;
+  }
+  return hasLongSleep;
+}
+
 export function isBusyWaitPolling(command) {
   if (typeof command !== 'string' || !command.trim()) return false;
-  const standalone = command.trim().match(/^sleep\s+(\d+(?:\.\d+)?)(?:\s*&&\s*(?:echo|true|date)\b[^\n]*)?$/i);
+  const trimmed = command.trim();
+  const standalone = trimmed.match(/^sleep\s+(\d+(?:\.\d+)?)(?:\s*&&\s*(?:echo|true|date)\b[^\n]*)?$/i);
   if (standalone && Number(standalone[1]) >= 15) return true;
-  const timer = command.trim().match(/^node\s+(?:-e|--eval)\s+(["'])\s*setTimeout\s*\(\s*\(\s*\)\s*=>\s*\{\s*\}\s*,\s*(\d+)\s*\)\s*;?\s*\1$/);
-  if (timer && Number(timer[2]) >= 15_000) return true;
+  const nodeEval = trimmed.match(/^node\s+(?:-e|--eval)\s+(["'])([\s\S]*)\1$/);
+  if (nodeEval && isNodePureTimerWait(nodeEval[2])) return true;
+  const pyEval = trimmed.match(/^python3?\s+-c\s+(["'])([\s\S]*)\1$/);
+  if (pyEval && isPythonPureSleep(pyEval[2])) return true;
   if (/\b(?:pgrep|ps)\b[^\n]*\bsleep\b/i.test(command)) return true;
   if (!/\b(?:while|until)\b[^\n]*\bsleep\b/i.test(command)) return false;
   if (PASEO_POLL_RE.test(command)) return true;
