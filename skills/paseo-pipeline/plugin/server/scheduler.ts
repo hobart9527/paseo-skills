@@ -355,10 +355,10 @@ export async function archiveWorkspaceSafe(paseo: PaseoApi | null | undefined, w
 
 export async function openOrCreateWorktreeWorkspace(paseo: PaseoApi, opts: { wtRoot: string; primaryRoot: string; title?: string; background?: boolean }): Promise<Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>> {
   type Entry = { id?: string; workspaceDirectory?: string | null; projectRootPath?: string | null; status?: string | null; archivingAt?: unknown; archivedAt?: unknown };
-  const ws = paseo?.workspaces as unknown as { list?: () => Promise<{ entries?: Entry[] }>; ref?: (id: string) => Promise<Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>> | Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>; create?: (o: Record<string, unknown>) => Promise<Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>>; open?: (input: string) => Promise<Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>> } | undefined;
+  const ws = paseo?.workspaces as unknown as { list?: (o?: { includeBackground?: boolean }) => Promise<{ entries?: Entry[] }>; ref?: (id: string) => Promise<Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>> | Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>; create?: (o: Record<string, unknown>) => Promise<Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>>; open?: (input: string) => Promise<Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>> } | undefined;
   const target = realOr(opts.wtRoot), list = ws?.list, ref = ws?.ref, create = ws?.create;
   if (typeof list === "function" && typeof ref === "function") try {
-    const hit = ((await list.call(ws))?.entries ?? []).find((e) => e && !e.archivingAt && !e.archivedAt && e.status !== "archived" && Boolean(e.workspaceDirectory || e.projectRootPath) && realOr(String(e.workspaceDirectory || e.projectRootPath)) === target);
+    const hit = ((await list.call(ws, { includeBackground: true }))?.entries ?? []).find((e) => e && !e.archivingAt && !e.archivedAt && e.status !== "archived" && Boolean(e.workspaceDirectory || e.projectRootPath) && realOr(String(e.workspaceDirectory || e.projectRootPath)) === target);
     if (hit?.id) return await ref.call(ws, hit.id);
   } catch {}
   let projectId: string | undefined; try {

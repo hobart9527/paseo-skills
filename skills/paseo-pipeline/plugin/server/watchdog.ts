@@ -1025,10 +1025,10 @@ export async function reapExpiredRetainedSnapshots(store: ControlStateStore, pas
 const ORPHAN_WORKSPACE_RE = /(?:-wt-[A-Za-z0-9._-]+|\/paseo-(?:review|baseline)-[^/]+)$/;
 export async function reapOrphanManagedWorkspaces(store: ControlStateStore, paseo: PaseoApi): Promise<number> {
   type Entry = { id?: string; workspaceDirectory?: string | null; projectRootPath?: string | null; status?: string | null; archivingAt?: unknown; archivedAt?: unknown };
-  const list = (paseo as unknown as { workspaces?: { list?: () => Promise<{ entries?: Entry[] }> } })?.workspaces?.list;
+  const list = (paseo as unknown as { workspaces?: { list?: (o?: { includeBackground?: boolean }) => Promise<{ entries?: Entry[] }> } })?.workspaces?.list;
   if (typeof list !== "function") return 0;
   let entries: Entry[];
-  try { entries = (await list.call(paseo.workspaces))?.entries ?? []; } catch { return 0; }
+  try { entries = (await list.call(paseo.workspaces, { includeBackground: true }))?.entries ?? []; } catch { return 0; }
   const activeAgents = store.listActiveAgents().filter((a) => a.inTurn);
   const runningReviews = store.listReviews(null, true).filter((r) => r.status === "running");
   let reaped = 0;
@@ -1037,7 +1037,7 @@ export async function reapOrphanManagedWorkspaces(store: ControlStateStore, pase
     if (!id || !dir || entry.archivingAt || entry.archivedAt || entry.status === "archived" || entry.status === "running") continue;
     if (!ORPHAN_WORKSPACE_RE.test(dir) || fs.existsSync(dir)) continue;
     const realDir = realOr(dir);
-    if (activeAgents.some((a) => a.workspaceId === id || (a.wtRoot && realOr(a.wtRoot) === realDir) || (a.cwd && realOr(a.cwd) === realDir))) continue;
+    if (activeAgents.some((a) => a.workspaceId === id || (a.activeWorktree && realOr(a.activeWorktree) === realDir) || (a.wtRoot && realOr(a.wtRoot) === realDir) || (a.cwd && realOr(a.cwd) === realDir))) continue;
     if (runningReviews.some((r) => r.workspaceId === id || (r.reviewWorktree && realOr(r.reviewWorktree) === realDir))) continue;
     if (await archiveWorkspaceSafe(paseo, id)) { reaped += 1; emitTelemetry({ event: "watchdog", action: "orphan_workspace_reaped", workspaceId: id, cwd: entry.projectRootPath || dir }); }
   }

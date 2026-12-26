@@ -103,12 +103,12 @@ test('SCEN-WWL-01: openOrCreateWorktreeWorkspace reuses, attaches to projectId, 
   const realRepo = fs.realpathSync(repo);
   const realWt = fs.realpathSync(wt);
 
-  // 1) Reuse existing non-archived workspace directly via ref()
+  // 1) Reuse existing non-archived workspace directly via ref() (including background workspaces)
   const existingHandle = { id: 'ws-existing' };
   const calls1 = [];
   const p1 = {
     workspaces: {
-      list: async () => ({ entries: [{ id: 'ws-existing', workspaceDirectory: realWt, status: 'done' }] }),
+      list: async (opts) => { calls1.push(['list', opts]); return { entries: [{ id: 'ws-existing', workspaceDirectory: realWt, status: 'done' }] }; },
       ref: (id) => { calls1.push(['ref', id]); return existingHandle; },
       create: async () => { calls1.push(['create']); throw new Error('should not create'); },
       open: async () => { calls1.push(['open']); throw new Error('should not open'); },
@@ -116,7 +116,7 @@ test('SCEN-WWL-01: openOrCreateWorktreeWorkspace reuses, attaches to projectId, 
     projects: { list: async () => ({ projects: [{ projectId: 'prj-1', projectRootPath: realRepo }] }) },
   };
   assert.equal(await schedulerMod.openOrCreateWorktreeWorkspace(p1, { wtRoot: wt, primaryRoot: repo, title: 'feat/open' }), existingHandle);
-  assert.deepEqual(calls1, [['ref', 'ws-existing']]);
+  assert.deepEqual(calls1, [['list', { includeBackground: true }], ['ref', 'ws-existing']]);
 
   // 2) Create under primary projectId (with background: true), skipping archived entry
   const createdCalls = [];
@@ -175,6 +175,7 @@ test('SCEN-WWL-02: reapOrphanManagedWorkspaces reaps only missing derived pipeli
   const missingBase = path.join(os.tmpdir(), `paseo-baseline-gone-${Date.now()}`);
   const missingPrimary = path.join(tmp, 'unrelated-project');
   const missingActiveAgent = path.join(tmp, 'myrepo-wt-agent');
+  const missingActiveWt = path.join(tmp, 'myrepo-wt-pinned');
   const missingRunningRev = path.join(os.tmpdir(), `paseo-review-run-${Date.now()}`);
   const missingRunningStatus = path.join(tmp, 'myrepo-wt-live');
 
@@ -182,6 +183,12 @@ test('SCEN-WWL-02: reapOrphanManagedWorkspaces reaps only missing derived pipeli
     agentId: 'ag-active', parentAgentId: null, workspaceId: 'ws-active', cwd: missingActiveAgent,
     repoRoot: fs.realpathSync(repo), wtRoot: missingActiveAgent, branch: 'feat/a', role: 'gongbu',
     access: 'writer', isOrchestrator: false, managed: true, providerPair: 'claude/sonnet', title: 'active',
+    startedAt: now, lastActivityAt: now, inTurn: true, stallHandled: false,
+  });
+  store.upsertAgent({
+    agentId: 'ag-pinned', parentAgentId: null, workspaceId: 'ws-primary-home', cwd: fs.realpathSync(repo),
+    repoRoot: fs.realpathSync(repo), wtRoot: fs.realpathSync(repo), activeWorktree: missingActiveWt, branch: 'main',
+    role: null, access: 'writer', isOrchestrator: true, managed: false, providerPair: 'claude/sonnet', title: 'caller',
     startedAt: now, lastActivityAt: now, inTurn: true, stallHandled: false,
   });
   store.upsertReview({
@@ -199,17 +206,20 @@ test('SCEN-WWL-02: reapOrphanManagedWorkspaces reaps only missing derived pipeli
     { id: 'ws-existing', workspaceDirectory: wt, status: 'done' },
     { id: 'ws-primary', workspaceDirectory: missingPrimary, status: 'done' },
     { id: 'ws-active', workspaceDirectory: missingActiveAgent, status: 'done' },
+    { id: 'ws-pinned', workspaceDirectory: missingActiveWt, status: 'done' },
     { id: 'ws-rev-run', workspaceDirectory: missingRunningRev, status: 'done' },
     { id: 'ws-running', workspaceDirectory: missingRunningStatus, status: 'running' },
     { id: 'ws-archived', workspaceDirectory: path.join(tmp, 'myrepo-wt-arch'), status: 'archived' },
   ];
+  const listOpts = [];
   const paseo = {
     workspaces: {
-      list: async () => ({ entries }),
+      list: async (opts) => { listOpts.push(opts); return { entries }; },
       ref: (id) => ({ archive: async () => { archived.push(id); } }),
     },
   };
   const count = await watchdogMod.reapOrphanManagedWorkspaces(store, paseo);
+  assert.deepEqual(listOpts, [{ includeBackground: true }]);
   assert.equal(count, 3);
   assert.deepEqual(archived.sort(), ['ws-gone-base', 'ws-gone-rev', 'ws-gone-wt']);
   const telEvents = readJsonl(tel).filter((r) => r.event === 'watchdog' && r.action === 'orphan_workspace_reaped');
