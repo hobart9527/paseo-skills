@@ -7,7 +7,7 @@
 
 ## 1. Wave 1 — Disjoint Control Plane & Bash Guard Fix
 
-- [ ] 1.1 T-01 Add fail-closed read-only shell auto-approval hook and 30s watchdog sweep in plugin control plane
+- [x] 1.1 T-01 Add fail-closed read-only shell auto-approval hook and 30s watchdog sweep in plugin control plane
   - Wave: 1
   - Depends on: none
   - Role: gongbu
@@ -15,7 +15,7 @@
   - Verify with: npm --prefix skills/paseo-pipeline/plugin run typecheck
   - Scenarios: SCEN-RPA-01, SCEN-RPA-02
 
-- [ ] 1.2 T-02 Exempt read-only search/display commands from false-positive HUMAN_ACCEPT/PASS blocks in bash-guard
+- [x] 1.2 T-02 Exempt read-only search/display commands from false-positive HUMAN_ACCEPT/PASS blocks in bash-guard
   - Wave: 1
   - Depends on: none
   - Role: gongbu
@@ -25,7 +25,7 @@
 
 ## 2. Wave 2 — Verification Tests & Documentation Alignment
 
-- [ ] 2.1 T-03 Add SCEN-RPA-01..05 tests and align docs while preserving existing invariants
+- [x] 2.1 T-03 Add SCEN-RPA-01..05 tests and align docs while preserving existing invariants
   - Wave: 2
   - Depends on: T-01, T-02
   - Role: gongbu

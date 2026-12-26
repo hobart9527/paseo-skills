@@ -1,24 +1,17 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execCommand, type PluginHookAgent, type PluginNotifications, type PluginTurnOutcome } from "@getpaseo/plugin/server";
+import {execCommand, type PluginHookAgent, type PluginNotifications, type PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
-import {
-  PROVIDER_FAULT_RE, autoContinueMax, clearAgentGuardFile, emitTelemetry, filterDirtyPorcelainText, inspectWorktreeFast,
-  isAutoContinueEnabled, isEphemeralScratchPath, isPathWithinLeaseScopes, isPluginBypassed, isReviewSatisfiedAtSha,
-  markProviderUnhealthy, maxConcurrentWriters, notifyParentQueued, readBoundChange, readRiskState, readSharedAgentActiveWorktree,
-  readTasksSummary, readVerifyReceipt, realOr, resolveHealthyFallback, retainedSnapshotTtlMs, reviewStallMs, runPipelineJson, writerStallMs,
-} from "./config";
-import { archiveWorkspaceSafe, cascadeBlockDependents, dispatchLeasedWorker, listImmediateReservations, pickReadyQueuedTasksForRepo } from "./scheduler";
+import {PROVIDER_FAULT_RE, autoContinueMax, clearAgentGuardFile, emitTelemetry, filterDirtyPorcelainText, inspectWorktreeFast, isAutoContinueEnabled, isEphemeralScratchPath, isPathWithinLeaseScopes, isPluginBypassed, isReviewSatisfiedAtSha, markProviderUnhealthy, maxConcurrentWriters, notifyParentQueued, readBoundChange, readRiskState, readSharedAgentActiveWorktree, readTasksSummary, readVerifyReceipt, realOr, resolveHealthyFallback, retainedSnapshotTtlMs, reviewStallMs, runPipelineJson, writerStallMs, } from "./config";
+import {archiveWorkspaceSafe, cascadeBlockDependents, dispatchLeasedWorker, listImmediateReservations, pickReadyQueuedTasksForRepo } from "./scheduler";
 export { cascadeBlockDependents };
 import type { ControlStateStore, StructuredReviewFinding, TrackedAgentRecord, TrackedLeaseRecord, TrackedReviewRecord } from "./state";
-
 function timelineItemOf(entry: unknown): Record<string, unknown> | null {
   if (!entry || typeof entry !== "object") return null;
   const rec = entry as Record<string, unknown>;
   return rec.item && typeof rec.item === "object" ? (rec.item as Record<string, unknown>) : rec;
 }
-
 function entryTimestampMs(entry: unknown): number | null {
   if (!entry || typeof entry !== "object") return null;
   const raw = (entry as Record<string, unknown>).timestamp;
@@ -29,14 +22,12 @@ function entryTimestampMs(entry: unknown): number | null {
   }
   return null;
 }
-
 function isTurnBoundaryItem(item: Record<string, unknown>): boolean {
   const t = String(item.type || "");
   if (t === "user_message" || t === "turn_start") return true;
   if (t === "tool_call" && typeof item.callId === "string" && item.callId.startsWith("paseo-agent-message:")) return true;
   return false;
 }
-
 async function collectTurnEntries(paseo: PaseoApi, agentId: string, turnStartedAt: number | null = null, limit = 20): Promise<unknown[] | null> {
   try {
     const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit });
@@ -52,24 +43,18 @@ async function collectTurnEntries(paseo: PaseoApi, agentId: string, turnStartedA
       turnEntries.push(entry);
     }
     return turnEntries.reverse();
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
-
 async function fetchTailAssistantText(paseo: PaseoApi, agentId: string, turnStartedAt: number | null = null): Promise<string> {
   const turnEntries = await collectTurnEntries(paseo, agentId, turnStartedAt, 40);
   if (!turnEntries) return "";
   const chunks: string[] = [];
   for (const entry of turnEntries) {
     const item = timelineItemOf(entry);
-    if (item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim().length > 0) {
-      chunks.push(item.text.trim());
-    }
+    if (item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim().length > 0) chunks.push(item.text.trim());
   }
   return chunks.join("\n\n");
 }
-
 function stripFencedCodeBlocks(raw: string): string {
   const out: string[] = [];
   let fenceChar: "`" | "~" | null = null;
@@ -94,19 +79,16 @@ function stripFencedCodeBlocks(raw: string): string {
   }
   return out.join("\n");
 }
-
 const FIRST_LINE_VERDICT_RE =
   /^(?:[-*#>]+\s*)?(?:\*{0,2})(?:(?:VERDICT|RESULT|Decision)\s*:?\s*)?\*{0,2}\s*\b(PASS|BLOCKED|INCOMPLETE)\b\*{0,2}(?:\s*[-—:]\s*(.+))?$/i;
 const EXPLICIT_VERDICT_LINE_RE =
   /^(?:[-*#>]+\s*)?(?:\*{0,2})(?:VERDICT|RESULT|Decision)\s*:\s*\*{0,2}\s*\b(PASS|BLOCKED|INCOMPLETE)\b\*{0,2}(?:\s*[-—:]\s*(.+))?$/i;
 const REVIEW_COUNTS_RE = /\bP0\s*=\s*(\d+)\b[\s,;]+P1\s*=\s*(\d+)\b(?:[\s,;]+P2\s*=\s*(\d+)\b)?/i;
-
 function parseReviewCountsText(text: string): { p0: number; p1: number; p2: number } | null {
   const m = REVIEW_COUNTS_RE.exec(text);
   if (!m) return null;
   return { p0: Number(m[1]), p1: Number(m[2]), p2: m[3] !== undefined ? Number(m[3]) : 0 };
 }
-
 export function parseReviewVerdictText(text: string): {
   verdict: "PASS" | "BLOCKED" | "INCOMPLETE" | null;
   reason: string;
@@ -165,13 +147,8 @@ export function parseReviewVerdictText(text: string): {
   if (firstPass) return finalize(firstPass.verdict, firstPass.reason);
   return { verdict: null, reason: lines.slice(-3).join(" ").slice(0, 200), counts };
 }
-
 const reconcilingReviews = new Map<string, Promise<void>>();
-
-export function isReviewReconciling(reviewKey: string): boolean {
-  return reconcilingReviews.has(reviewKey);
-}
-
+export function isReviewReconciling(reviewKey: string): boolean { return reconcilingReviews.has(reviewKey); }
 // Queue acceptance is not consumption. Persist the result first; a retry carries
 // only the attempt ID, so even a delayed or duplicated wake cannot replay a decision.
 const sendingWakes = new Set<string>();
@@ -190,11 +167,8 @@ async function wakeReviewParent(store: ControlStateStore, paseo: PaseoApi, revie
     if (store.getReview(key) === review) store.updateReview(key, { enqueuedAt: Date.now() });
   } catch (err) {
     console.error("[pipeline-control] review wake pending; watchdog will retry", agentId, err instanceof Error ? err.message : String(err));
-  } finally {
-    sendingWakes.delete(agentId);
-  }
+  } finally { sendingWakes.delete(agentId); }
 }
-
 const FINDING_LINE_RE = /^\s*(?:[-*+]\s*|\d+[.)]\s*)?\*{0,2}\[?(P[012])\]?\*{0,2}(?:\s*[:—-]\s*|\s+)(.+)$/i;
 const NAMED_FINDING_LINE_RE = /^\s*(?:[-*+]\s*|\d+[.)]\s*)?\*{0,2}Finding\s+\d+\s*(?:\[(P[012])\]|\((P[012])\)|[:—-]\s*(P[012]))\*{0,2}(?:\s*[:—-]\s*(.*))?$/i;
 const FINDING_HEADING_RE = /^\s*#{1,6}\s+(?:Finding\s+\d+\s*(?:\[(?<sev1>P[012])\]|\((?<sev2>P[012])\)|\b(?<sev3>P[012])\b)\s*(?:[:—-]\s*(?<title1>.*))?|\[?(?<sev4>P[012])\]?\s*[:—-]\s+(?<title2>.+))$/i;
@@ -204,14 +178,12 @@ const BOLD_FINDING_RE = /^\s*\*{2}\[?(P[012])\]?\s*(?:[:—-]\s*|\s+)(.+?)\*{2}(
 const LIST_ITEM_RE = /^\s*(?:[-*+]|\d+[.)])\s+(.+)$/;
 const SUB_BULLET_LABEL_RE = /^\s*(?:[-*+]\s*)?\*{0,2}(?:触发|根因|错误结果|验证|实证|影响|修复|位置|Trigger|Root\s*cause|Wrong\s*outcome|Verification|Impact|Evidence|Fix|Location)\*{0,2}\s*[:：]/i;
 const LOCATION_RE = /([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|json|ya?ml|md|sh):\d+(?:[-:]\d+)?)/;
-
 export function parseReviewFindingsText(text: string): StructuredReviewFinding[] {
   const out: StructuredReviewFinding[] = [];
   const seen = new Set<string>();
   let headingSeverity: "P0" | "P1" | "P2" | null = null;
   let activeFinding: StructuredReviewFinding | null = null;
   let activeFromHeading = false;
-
   const pushFinding = (severity: "P0" | "P1" | "P2", rawBody: string, fromHeading = false): StructuredReviewFinding | null => {
     const body = rawBody.replace(/\*\*/g, "").trim();
     if (!body || /^(?:blocking|advisory|non-blocking|\d+)\b/i.test(body)) return null;
@@ -228,7 +200,6 @@ export function parseReviewFindingsText(text: string): StructuredReviewFinding[]
     activeFromHeading = fromHeading;
     return rec;
   };
-
   const absorbContinuation = (rawLine: string) => {
     if (!activeFinding) return;
     const cleaned = rawLine.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").replace(/\*\*/g, "").trim();
@@ -237,18 +208,14 @@ export function parseReviewFindingsText(text: string): StructuredReviewFinding[]
       const locMatch = LOCATION_RE.exec(cleaned);
       if (locMatch) activeFinding.location = locMatch[1];
     }
-    if (/^Finding\s+\d+$/i.test(activeFinding.summary) && cleaned.length > 0) {
-      activeFinding.summary = `${activeFinding.summary}: ${cleaned}`.slice(0, 260);
-    }
+    if (/^Finding\s+\d+$/i.test(activeFinding.summary) && cleaned.length > 0) activeFinding.summary = `${activeFinding.summary}: ${cleaned}`.slice(0, 260);
   };
-
   for (const rawLine of stripFencedCodeBlocks(text).split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed) {
       if (!activeFromHeading) activeFinding = null;
       continue;
     }
-
     const boldSecMatch = BOLD_SECTION_RE.exec(rawLine);
     if (boldSecMatch) {
       headingSeverity = boldSecMatch[1].toUpperCase() as "P0" | "P1" | "P2";
@@ -256,7 +223,6 @@ export function parseReviewFindingsText(text: string): StructuredReviewFinding[]
       activeFromHeading = false;
       continue;
     }
-
     const findingHeadingMatch = FINDING_HEADING_RE.exec(rawLine);
     if (findingHeadingMatch?.groups) {
       const g = findingHeadingMatch.groups;
@@ -270,7 +236,6 @@ export function parseReviewFindingsText(text: string): StructuredReviewFinding[]
         continue;
       }
     }
-
     const headingMatch = HEADING_RE.exec(rawLine);
     if (headingMatch) {
       const h = headingMatch[1];
@@ -281,7 +246,6 @@ export function parseReviewFindingsText(text: string): StructuredReviewFinding[]
       activeFromHeading = false;
       continue;
     }
-
     const namedMatch = NAMED_FINDING_LINE_RE.exec(rawLine);
     if (namedMatch) {
       const sev = (namedMatch[1] || namedMatch[2] || namedMatch[3]).toUpperCase() as "P0" | "P1" | "P2";
@@ -289,7 +253,6 @@ export function parseReviewFindingsText(text: string): StructuredReviewFinding[]
       pushFinding(sev, body, false);
       continue;
     }
-
     const boldFindingMatch = BOLD_FINDING_RE.exec(rawLine);
     if (boldFindingMatch && !/\b(?:Blockers?|Findings?|Issues?|Advisories?)\b/i.test(boldFindingMatch[2])) {
       const sev = boldFindingMatch[1].toUpperCase() as "P0" | "P1" | "P2";
@@ -297,40 +260,33 @@ export function parseReviewFindingsText(text: string): StructuredReviewFinding[]
       pushFinding(sev, rest, false);
       continue;
     }
-
     const isSubBullet = SUB_BULLET_LABEL_RE.test(rawLine);
     const isIndentedList = /^\s{2,}(?:[-*+]|\d+[.)])\s+/.test(rawLine);
     if (activeFinding && (isSubBullet || isIndentedList)) {
       absorbContinuation(rawLine);
       continue;
     }
-
     const inlineMatch = FINDING_LINE_RE.exec(rawLine);
     if (inlineMatch) {
       const sev = inlineMatch[1].toUpperCase() as "P0" | "P1" | "P2";
       pushFinding(sev, inlineMatch[2], false);
       continue;
     }
-
     if (activeFinding && activeFromHeading) {
       absorbContinuation(rawLine);
       continue;
     }
-
     if (headingSeverity) {
       const listMatch = LIST_ITEM_RE.exec(rawLine);
       if (listMatch) {
         if (isSubBullet && activeFinding) {
           absorbContinuation(rawLine);
-        } else {
-          pushFinding(headingSeverity, listMatch[1], false);
-        }
+        } else pushFinding(headingSeverity, listMatch[1], false);
       }
     }
   }
   return out;
 }
-
 export interface NormalizedAgentUsage {
   inputTokens?: number;
   cachedInputTokens?: number;
@@ -340,31 +296,23 @@ export interface NormalizedAgentUsage {
   contextWindowMaxTokens?: number;
   contextPct?: number;
 }
-
 const finiteNonNeg = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
-
 const turnDurationFrom = (startedAt: number | null | undefined, now = Date.now()): number | undefined =>
   typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0 && now >= startedAt
     ? Math.round(now - startedAt)
     : undefined;
-
 export async function readAgentUsageSnapshot(paseo: PaseoApi, agentId: string | null | undefined): Promise<NormalizedAgentUsage | null> {
   if (!agentId) return null;
   try {
     const u = (await paseo?.agents?.ref?.(agentId)?.refresh?.())?.agent?.lastUsage;
     if (!u || typeof u !== "object") return null;
     const out: NormalizedAgentUsage = {};
-    for (const k of ["inputTokens", "cachedInputTokens", "outputTokens", "totalCostUsd", "contextWindowUsedTokens", "contextWindowMaxTokens"] as const) {
-      const v = finiteNonNeg(u[k]); if (v !== undefined) out[k] = v;
-    }
-    if (out.contextWindowUsedTokens !== undefined && out.contextWindowMaxTokens) {
-      out.contextPct = Number(((out.contextWindowUsedTokens / out.contextWindowMaxTokens) * 100).toFixed(1));
-    }
+    for (const k of ["inputTokens", "cachedInputTokens", "outputTokens", "totalCostUsd", "contextWindowUsedTokens", "contextWindowMaxTokens"] as const) { const v = finiteNonNeg(u[k]); if (v !== undefined) out[k] = v; }
+    if (out.contextWindowUsedTokens !== undefined && out.contextWindowMaxTokens) out.contextPct = Number(((out.contextWindowUsedTokens / out.contextWindowMaxTokens) * 100).toFixed(1));
     return Object.keys(out).length > 0 ? out : null;
   } catch { return null; }
 }
-
 async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: TrackedReviewRecord,
   status: "completed" | "failed" | "canceled", report: string, verdict = "INCOMPLETE",
   counts?: NonNullable<TrackedReviewRecord["result"]>["counts"], budget?: Record<string, unknown> | null) {
@@ -390,14 +338,12 @@ async function finishReview(store: ControlStateStore, paseo: PaseoApi, review: T
     await wakeReviewParent(store, paseo, done);
   }
 }
-
 const NOT_FOUND_ERROR_RE = /\b(?:not[_\s-]?found|404|no such agent|unknown agent|missing agent|does not exist)\b/i;
 const isNotFoundError = (err: unknown): boolean => {
   const e = err as { code?: unknown; status?: unknown };
   const msg = err instanceof Error ? err.message : String(err);
   return e?.code === "NOT_FOUND" || e?.code === "ENOENT" || e?.status === 404 || NOT_FOUND_ERROR_RE.test(msg);
 };
-
 async function handleReviewTurnCompleted(
   review: TrackedReviewRecord, agent: PluginHookAgent, tracked: TrackedAgentRecord | null,
   turnStartedAt: number | null, paseo: PaseoApi, store: ControlStateStore,
@@ -428,17 +374,13 @@ async function handleReviewTurnCompleted(
   reconcilingReviews.set(review.key, run);
   try { await run; } finally { if (reconcilingReviews.get(review.key) === run) reconcilingReviews.delete(review.key); }
 }
-
 function fileSha256(absPath: string): string | null {
   try {
     const st = fs.lstatSync(absPath);
     if (!st.isFile()) return st.isSymbolicLink() ? `symlink:${fs.readlinkSync(absPath)}` : null;
     return crypto.createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
-
 export async function auditLeaseTurn(
   lease: TrackedLeaseRecord,
   outcome: PluginTurnOutcome,
@@ -461,19 +403,15 @@ export async function auditLeaseTurn(
     for (const line of filtered.realDirtyLines) {
       let rel = line.slice(3).trim();
       if (rel.includes(" -> ")) rel = rel.split(" -> ").at(-1)!.trim();
-      if (rel.startsWith('"') && rel.endsWith('"') && rel.length >= 2) {
-        rel = rel.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
-      }
+      if (rel.startsWith('"') && rel.endsWith('"') && rel.length >= 2) rel = rel.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
       if (rel) currentDirty.push(rel.replace(/\\/g, "/"));
     }
   } catch {}
-
   // Exclude scopes owned by sibling leases that overlap temporally with this lease so concurrent in-scope edits are never misattributed without hiding regressions against earlier completed leases.
   const siblingScopes = store
     .listLeases(lease.worktree, true)
     .filter((other) => other.key !== lease.key && other.status !== "canceled" && (other.status === "running" || other.updatedAt >= lease.createdAt))
     .flatMap((other) => other.scopes);
-
   const escapedFiles: string[] = [];
   for (const rel of [...new Set(currentDirty)]) {
     if (isEphemeralScratchPath(rel)) continue;
@@ -485,7 +423,6 @@ export async function auditLeaseTurn(
     escapedFiles.push(rel);
   }
   escapedFiles.sort();
-
   const nextStatus =
     escapedFiles.length > 0
       ? "violation"
@@ -508,12 +445,9 @@ export async function auditLeaseTurn(
   } else if (outcome.kind === "canceled") {
     await notifyParentQueued(paseo, lease.parentAgentId, `[pipeline-control] File-lease worker \`${lease.slug}\` (${lease.agentId.slice(0, 8)}) canceled${outcome.reason ? `: ${outcome.reason}` : ""}.`);
   }
-
   // Auto-drain any queued DAG tasks across ALL worktrees belonging to lease.repoRoot, backfilling any creation failure.
   const newlyBlocked: string[] = [];
-  if (nextStatus === "failed" || nextStatus === "violation" || nextStatus === "canceled") {
-    newlyBlocked.push(...cascadeBlockDependents(store, lease.worktree, lease.slug));
-  }
+  if (nextStatus === "failed" || nextStatus === "violation" || nextStatus === "canceled") newlyBlocked.push(...cascadeBlockDependents(store, lease.worktree, lease.slug));
   const normRepo = realOr(lease.repoRoot);
   const failedDrainTasks: Array<{ slug: string; error: string }> = [];
   for (;;) {
@@ -562,7 +496,6 @@ export async function auditLeaseTurn(
     }
     if (!hadFailure) break;
   }
-
   // Wake parent once no running leases, in-flight dispatched reservations, or runnable queued tasks remain.
   const remaining = store.listLeases(lease.worktree, false);
   const remainingReserved = listImmediateReservations(lease.repoRoot).filter((r) => realOr(r.worktree) === realOr(lease.worktree));
@@ -588,12 +521,10 @@ export async function auditLeaseTurn(
     await notifyParentQueued(paseo, lease.parentAgentId, `[pipeline-control] Wave complete on \`${lease.branch}\`: 0 active leases, ${remainingQueued.length} queued (${okCount} completed, ${violCount} violation, ${failCount} failed/canceled).${blockedNote}${newlyBlockedNote} Integrate, run targeted verification, and commit a single Phase checkpoint.`);
   }
 }
-
 const STOP_VERDICT_LINE_RE =
   /^\s*(?:[-*#>]+\s*)?\*{0,2}(?:VERDICT\s*:\s*\*{0,2}(?:BLOCKED|INCOMPLETE)\b|(?:BLOCKED|INCOMPLETE)\*{0,2}\s*(?:$|:|[-—–]\s|\(|\[))/i;
 const STOP_CONFIRM_RE =
   /(?:[?？]\s*$|等待确认|等待你确认|请确认|需你|需要你|需要确认|是否继续|是否合入|是否合并|是否执行|是否推送|关闭点|请决定|请选|请选择|选项\s*[AB]|选\s*[AB]|(?!\s)A\s*\/\s*B)/im;
-
 function hasStopSignal(tailText: string): boolean {
   const stripped = stripFencedCodeBlocks(String(tailText || "")).trim();
   if (!stripped) return false;
@@ -602,7 +533,6 @@ function hasStopSignal(tailText: string): boolean {
   const tailLines = nonEmpty.slice(-3);
   return tailLines.some((line) => STOP_VERDICT_LINE_RE.test(line)) || STOP_CONFIRM_RE.test(tailLines.join("\n"));
 }
-
 export async function auditMainSessionTurn(
   agent: PluginHookAgent,
   tracked: TrackedAgentRecord | null,
@@ -617,9 +547,7 @@ export async function auditMainSessionTurn(
   const selectedWtPath = useShared ? shared!.wtRoot : (trackedWt || tracked?.wtRoot || agent.cwd);
   const selectedWtUpdatedAt = useShared ? shared!.updatedAt : trackedUpdatedAt;
   const wt = selectedWtPath ? inspectWorktreeFast(selectedWtPath) : null;
-  if (!wt || !wt.isLinked || !wt.branch || ["main", "master"].includes(wt.branch) || /^(?:slice|task)\//i.test(wt.branch)) {
-    return { audited: false, continued: false };
-  }
+  if (!wt || !wt.isLinked || !wt.branch || ["main", "master"].includes(wt.branch) || /^(?:slice|task)\//i.test(wt.branch)) return { audited: false, continued: false };
   // Never auto-continue if active child leases/slices/reviews/readers or another active agent occupy wtRoot.
   const wtReal = realOr(wt.wtRoot);
   if (
@@ -627,10 +555,7 @@ export async function auditMainSessionTurn(
     store.listReviews(wt.primaryRoot, false).some((r) => r.branch === wt.branch) ||
     store.findActiveInWorktree(wt.wtRoot).some((a) => a.agentId !== agent.id) ||
     store.listActiveAgents(wt.primaryRoot).some((a) => a.agentId !== agent.id && a.inTurn && ((a.activeWorktree && realOr(a.activeWorktree) === wtReal) || (a.wtRoot && realOr(a.wtRoot) === wtReal) || (a.cwd && realOr(a.cwd) === wtReal) || (a.access === "reader" && a.role === "chanpin" && a.parentAgentId === agent.id)))
-  ) {
-    return { audited: false, continued: false };
-  }
-
+  ) { return { audited: false, continued: false }; }
   let headSha = "";
   let commitsAhead = 0;
   let sourceFilesAhead = 0;
@@ -638,9 +563,7 @@ export async function auditMainSessionTurn(
   try {
     try {
       await execCommand("git", ["rev-parse", "--verify", "--quiet", "refs/heads/main"], { cwd: wt.wtRoot, timeout: 3_000 });
-    } catch {
-      defaultBranch = "master";
-    }
+    } catch { defaultBranch = "master"; }
     headSha = (await execCommand("git", ["rev-parse", "--verify", "HEAD^{commit}"], { cwd: wt.wtRoot, timeout: 3_000 })).stdout.trim();
     const revOut = (await execCommand("git", ["rev-list", "--count", `${defaultBranch}..HEAD`], { cwd: wt.wtRoot, timeout: 3_000 })).stdout.trim();
     commitsAhead = Number(revOut) || 0;
@@ -648,10 +571,7 @@ export async function auditMainSessionTurn(
     sourceFilesAhead = diffOut
       .split(/\r?\n/)
       .filter((f) => f && !/\.(?:md|mdx)$/i.test(f) && !f.startsWith("openspec/") && !/(?:^|\/)(?:test|tests|__tests__|spec|e2e)\//i.test(f)).length;
-  } catch {
-    return { audited: false, continued: false };
-  }
-
+  } catch { return { audited: false, continued: false }; }
   const prevHead = tracked?.lastTurnHead ?? null;
   const madeNewCommit = Boolean(headSha && prevHead !== headSha && commitsAhead > 0);
   const bound = readBoundChange(wt.gitDir);
@@ -665,71 +585,50 @@ export async function auditMainSessionTurn(
         cwd: wt.wtRoot,
         timeout: 10_000,
       });
-      if (liveRs.data && typeof liveRs.data.reviewRequired === "boolean") {
-        reviewRequired = liveRs.data.reviewRequired;
-      }
+      if (liveRs.data && typeof liveRs.data.reviewRequired === "boolean") reviewRequired = liveRs.data.reviewRequired;
     } catch {}
   }
   const reviewSatisfied = !reviewRequired || isReviewSatisfiedAtSha(wt, headSha);
   const tasksSummary = bound?.mode === "openspec" && bound.change ? readTasksSummary(wt.wtRoot, bound.change) : null;
-
   store.touchAgent(agent.id, {
     activeWorktree: wt.wtRoot,
     ...(selectedWtUpdatedAt > 0 ? { activeWorktreeUpdatedAt: selectedWtUpdatedAt } : {}),
     lastTurnHead: headSha,
     ...(madeNewCommit ? { hasLocalEdits: true } : {}),
   });
-
   // A fast reviewer can finish before the dispatching turn ends. Its wake
   // owns continuation, including after a BLOCKED verdict.
   if (store.listReviews(wt.primaryRoot, true).some(r => r.parentAgentId === agent.id && r.branch === wt.branch &&
       r.sha === headSha && (r.status === "running" || r.result))) {
     return { audited: true, continued: false, reason: "review_handoff" };
   }
-
   if (madeNewCommit || tracked?.hasLocalEdits) {
     const hasBranchLeases = store.listLeases(wt.wtRoot, true).some((l) => l.branch === wt.branch);
     const usage = await readAgentUsageSnapshot(paseo, agent.id);
     const turnDurationMs = turnDurationFrom(turnStartedAt);
     emitTelemetry({ event: "change_turn_audit", branch: wt.branch, agentId: agent.id, ...(tracked?.providerPair ? { providerPair: tracked.providerPair } : {}), commitsAhead, sourceFilesAhead, boundMode: bound?.mode ?? "unbound", verifiedAtHead, reviewRequired, reviewSatisfied, uncheckedTasks: tasksSummary?.unchecked.length ?? 0, hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits), delegated: Boolean(hasBranchLeases || agent.parentAgentId || tracked?.parentAgentId), ...(turnDurationMs !== undefined ? { turnDurationMs } : {}), ...(usage ? { usage } : {}), cwd: wt.wtRoot });
   }
-
   // Check bounded auto-continue for new commits OR uncommitted real dirty edits.
-  if (!isAutoContinueEnabled()) {
-    return { audited: true, continued: false, reason: !madeNewCommit ? "no_new_commit" : "disabled" };
-  }
+  if (!isAutoContinueEnabled()) return { audited: true, continued: false, reason: !madeNewCommit ? "no_new_commit" : "disabled" };
   let dirtyLines: string[] = [];
   if (!madeNewCommit) {
     try {
       const statusOut = (await execCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"], { cwd: wt.wtRoot, timeout: 3_000 })).stdout;
       dirtyLines = filterDirtyPorcelainText(statusOut).realDirtyLines;
-    } catch {
-      return { audited: true, continued: false, reason: "no_new_commit" };
-    }
-    if (!dirtyLines.length) {
-      return { audited: true, continued: false, reason: "no_new_commit" };
-    }
+    } catch { return { audited: true, continued: false, reason: "no_new_commit" }; }
+    if (!dirtyLines.length) return { audited: true, continued: false, reason: "no_new_commit" };
   }
   const maxCont = autoContinueMax();
   if (maxCont <= 0) return { audited: true, continued: false, reason: "cap_zero" };
-
   const contKey = `${realOr(wt.primaryRoot)}::${wt.branch}`;
   const contRec = store.getContinuation(contKey);
   const contTarget = madeNewCommit
     ? headSha
     : `dirty:${crypto.createHash("sha256").update(`${headSha}\n${[...dirtyLines].sort().join("\n")}`).digest("hex").slice(0, 12)}`;
-  if (contRec && contRec.lastSha === contTarget) {
-    return { audited: true, continued: false, reason: "same_sha_already_continued" };
-  }
-  if (contRec && contRec.count >= maxCont) {
-    return { audited: true, continued: false, reason: "max_continuations_reached" };
-  }
-
+  if (contRec && contRec.lastSha === contTarget) return { audited: true, continued: false, reason: "same_sha_already_continued" };
+  if (contRec && contRec.count >= maxCont) return { audited: true, continued: false, reason: "max_continuations_reached" };
   const tailText = await fetchTailAssistantText(paseo, agent.id, turnStartedAt);
-  if (hasStopSignal(tailText)) {
-    return { audited: true, continued: false, reason: "stop_or_question_signal" };
-  }
-
+  if (hasStopSignal(tailText)) return { audited: true, continued: false, reason: "stop_or_question_signal" };
   if (!madeNewCommit) {
     const nextCount = (contRec?.count ?? 0) + 1;
     const directive = `[pipeline-control] Auto-continue (${nextCount}/${maxCont}): ${dirtyLines.length} uncommitted file(s) remain on \`${wt.branch}\` (${contTarget}). Run targeted verification, commit local changes on \`${wt.branch}\`, and continue remaining tasks / outer gate (local commits only — do NOT merge into \`${defaultBranch}\` or git push without explicit user confirmation).`;
@@ -738,7 +637,6 @@ export async function auditMainSessionTurn(
     await notifyParentQueued(paseo, agent.id, directive);
     return { audited: true, continued: true, reason: "uncommitted_edits" };
   }
-
   const needsOuterGate = bound?.mode === "openspec" || sourceFilesAhead > 5 || reviewRequired;
   let directive: string | null = null;
   if (tasksSummary && tasksSummary.ready.length > 0) {
@@ -751,12 +649,10 @@ export async function auditMainSessionTurn(
   } else if (reviewRequired && !reviewSatisfied) {
     directive = `[pipeline-control] Auto-continue (${(contRec?.count ?? 0) + 1}/${maxCont}): \`risk-scan\` flagged high-risk changes on \`${wt.branch}\` @ \`${headSha.slice(0, 7)}\` without a recorded \`PASS\`/\`HUMAN_ACCEPT\` signoff. Dispatch \`slice_review\` now on \`${wt.branch}\` before stopping once for final merge/push confirmation (do NOT merge into \`${defaultBranch}\` or git push).`;
   }
-
   if (!directive) {
     store.resetContinuation(contKey);
     return { audited: true, continued: false, reason: "closed" };
   }
-
   store.recordContinuation(contKey, wt.branch, headSha);
   emitTelemetry({ event: "auto_continue", verdict: "queued", branch: wt.branch, sha: headSha.slice(0, 12), count: (contRec?.count ?? 0) + 1, cwd: wt.wtRoot });
   await notifyParentQueued(paseo, agent.id, directive);
@@ -784,7 +680,6 @@ export async function maybeWakeReaderBatchComplete(
   );
   return true;
 }
-
 export async function handleTurnAfter(
   { agent, outcome }: { agent: PluginHookAgent; outcome: PluginTurnOutcome },
   paseo: PaseoApi,
@@ -796,7 +691,6 @@ export async function handleTurnAfter(
   const tracked = store.touchAgent(agent.id, { inTurn: false });
   const review = store.findReviewByAgent(agent.id);
   const lease = store.findLeaseByAgent(agent.id);
-
   if (lease && lease.status === "running") {
     await auditLeaseTurn(lease, outcome, paseo, store, turnStartedAt);
     if (outcome.kind === "failed") {
@@ -809,11 +703,9 @@ export async function handleTurnAfter(
     }
     return;
   }
-
   const isChanpinReader = Boolean(
     !review && existing?.role === "chanpin" && existing?.access === "reader" && existing?.readerBatchId && existing?.parentAgentId,
   );
-
   if (outcome.kind === "failed") {
     const errMsg = outcome.error?.message || "";
     const pair = tracked?.providerPair || agent.provider;
@@ -832,35 +724,27 @@ export async function handleTurnAfter(
       await finishReview(store, paseo, review, "failed", errMsg.slice(0, 160));
       return;
     }
-    if (isChanpinReader && existing) {
-      await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
-    }
+    if (isChanpinReader && existing) await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
     return;
   }
-
   if (outcome.kind === "canceled") {
     if (review && review.status === "running") {
       await finishReview(store, paseo, review, "canceled", outcome.reason || "Review canceled");
       return;
     }
-    if (isChanpinReader && existing) {
-      await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
-    }
+    if (isChanpinReader && existing) await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
     return;
   }
-
   if (review && review.status === "running") {
     await handleReviewTurnCompleted(review, agent, tracked, turnStartedAt, paseo, store);
     return;
   }
-
   if (isChanpinReader && existing) {
     await maybeWakeReaderBatchComplete(existing, outcome, paseo, store);
     return;
   }
   await auditMainSessionTurn(agent, tracked, turnStartedAt, paseo, store);
 }
-
 export async function stopAndConfirm(rec: TrackedAgentRecord, store: ControlStateStore, paseo: PaseoApi): Promise<boolean> {
   if (store.getAgent(rec.agentId) !== rec) return false;
   try {
@@ -876,7 +760,6 @@ export async function stopAndConfirm(rec: TrackedAgentRecord, store: ControlStat
     return false;
   }
 }
-
 export async function reconcileReviewCompletion(review: TrackedReviewRecord, tracked: TrackedAgentRecord | null, paseo: PaseoApi, store: ControlStateStore, status: string): Promise<boolean> {
   const inflight = reconcilingReviews.get(review.key);
   if (inflight) { await inflight; return true; }
@@ -893,7 +776,6 @@ export async function reconcileReviewCompletion(review: TrackedReviewRecord, tra
   emitTelemetry({ event: "watchdog", action: "review_completion_reconciled", agentId: latest.agentId, branch: latest.branch, sha: latest.sha.slice(0, 12), status, cwd: latest.repoRoot });
   return true;
 }
-
 export async function checkReviewers(store: ControlStateStore, notifications: PluginNotifications, paseo: PaseoApi) {
   for (const review of store.listReviews(null, true)) {
     if (review.status !== "running") { await wakeReviewParent(store, paseo, review); continue; }
@@ -946,12 +828,9 @@ export async function checkReviewers(store: ControlStateStore, notifications: Pl
         : "Stop unconfirmed. Check status before dispatching anyone else."}`;
       await notifyParentQueued(paseo, rec.parentAgentId, body);
       await notifications.send({ title: "Reviewer inactivity", body, key: `reviewer-stall:${rec.agentId}` });
-    } catch (err) {
-      console.error("[pipeline-control] review activity unavailable", rec.agentId, String(err));
-    }
+    } catch (err) { console.error("[pipeline-control] review activity unavailable", rec.agentId, String(err)); }
   }
 }
-
 export async function checkStaleWriters(store: ControlStateStore, paseo: PaseoApi): Promise<void> {
   const threshold = writerStallMs();
   for (const rec of store.listActiveAgents()) {
@@ -985,7 +864,6 @@ export async function checkStaleWriters(store: ControlStateStore, paseo: PaseoAp
     emitTelemetry({ event: "watchdog", action: "stale_writer_reconciled", agentId: rec.agentId, pair: rec.providerPair, status: reconcileReason, elapsedSec: Math.floor(elapsed / 1000), cwd: rec.cwd });
   }
 }
-
 export async function reapExpiredRetainedSnapshots(store: ControlStateStore, paseo: PaseoApi, now = Date.now()): Promise<number> {
   const ttlMs = retainedSnapshotTtlMs();
   const allReviews = store.listReviews(null, true);
@@ -1006,9 +884,7 @@ export async function reapExpiredRetainedSnapshots(store: ControlStateStore, pas
     if (now - review.updatedAt <= ttlMs) continue;
     const normWt = realOr(review.reviewWorktree);
     if (protectedWorktrees.has(normWt)) continue;
-    if (!review.workspaceId || !protectedWorkspaces.has(review.workspaceId)) {
-      await archiveWorkspaceSafe(paseo, review.workspaceId);
-    }
+    if (!review.workspaceId || !protectedWorkspaces.has(review.workspaceId)) await archiveWorkspaceSafe(paseo, review.workspaceId);
     let removed = false;
     try {
       await execCommand("git", ["worktree", "remove", review.reviewWorktree], { cwd: review.repoRoot, timeout: 10_000 });
@@ -1021,7 +897,6 @@ export async function reapExpiredRetainedSnapshots(store: ControlStateStore, pas
   }
   return reaped;
 }
-
 const ORPHAN_WORKSPACE_RE = /(?:-wt-[A-Za-z0-9._-]+|\/paseo-(?:review|baseline)-[^/]+)$/;
 export async function reapOrphanManagedWorkspaces(store: ControlStateStore, paseo: PaseoApi): Promise<number> {
   type Entry = { id?: string; workspaceDirectory?: string | null; projectRootPath?: string | null; status?: string | null; archivingAt?: unknown; archivedAt?: unknown };
@@ -1043,8 +918,47 @@ export async function reapOrphanManagedWorkspaces(store: ControlStateStore, pase
   }
   return reaped;
 }
-
-export function startWatchdog(store: ControlStateStore, notifications: PluginNotifications, getPaseo: () => PaseoApi | null) {
+export type PendingPermissionRequest = { id: string; [key: string]: unknown };
+export type PermissionRequestHandler = (paseo: PaseoApi, agentId: string, request: PendingPermissionRequest, role: string | null, trigger: "hook" | "watchdog") => Promise<unknown>;
+const pendingPermissionsOf = (agent: Record<string, unknown> | null | undefined): PendingPermissionRequest[] =>
+  Array.isArray(agent?.pendingPermissions) ? (agent.pendingPermissions as unknown[]).filter((r): r is PendingPermissionRequest => Boolean(r && typeof r === "object" && typeof (r as { id?: unknown }).id === "string")) : [];
+export async function sweepReadOnlyPendingPermissions(store: ControlStateStore, paseo: PaseoApi, handlePermission: PermissionRequestHandler): Promise<number> {
+  if (isPluginBypassed()) return 0;
+  const agents = paseo.agents as unknown as {
+    list?: (options?: Record<string, unknown>) => Promise<{ entries?: Array<Record<string, unknown>> }>;
+    ref?: (agentId: string) => { refresh?: () => Promise<{ agent?: Record<string, unknown> } | null> };
+  };
+  const pending = new Map<string, { role: string | null; requests: PendingPermissionRequest[] }>();
+  let listed = false;
+  if (typeof agents.list === "function") {
+    try {
+      const res = await agents.list.call(paseo.agents);
+      listed = true;
+      for (const entry of res?.entries ?? []) {
+        const agent = (entry?.agent && typeof entry.agent === "object" ? entry.agent : entry) as Record<string, unknown>;
+        const id = typeof agent?.id === "string" ? agent.id : "";
+        const meta = agent?.metadata && typeof agent.metadata === "object" ? (agent.metadata as Record<string, unknown>) : null;
+        const ctrl = meta?.["pipeline.control"] && typeof meta["pipeline.control"] === "object" ? (meta["pipeline.control"] as Record<string, unknown>) : null;
+        const role = store.getAgent(id)?.role ?? (typeof ctrl?.role === "string" ? ctrl.role : null);
+        if (id) pending.set(id, { role, requests: pendingPermissionsOf(agent) });
+      }
+    } catch (err) { console.error("[pipeline-control] pending permission list unavailable", err instanceof Error ? err.message : String(err)); }
+  }
+  for (const rec of store.listActiveAgents()) {
+    if (listed && pending.has(rec.agentId)) continue;
+    if (typeof agents.ref !== "function") continue;
+    const ref = agents.ref(rec.agentId);
+    if (typeof ref?.refresh !== "function") continue;
+    try {
+      const res = await ref.refresh();
+      pending.set(rec.agentId, { role: rec.role ?? null, requests: pendingPermissionsOf(res?.agent) });
+    } catch (err) { console.error("[pipeline-control] pending permission refresh unavailable", rec.agentId, err instanceof Error ? err.message : String(err)); }
+  }
+  let swept = 0;
+  for (const [agentId, info] of pending) for (const request of info.requests) { await handlePermission(paseo, agentId, request, info.role, "watchdog"); swept += 1; }
+  return swept;
+}
+export function startWatchdog(store: ControlStateStore, notifications: PluginNotifications, getPaseo: () => PaseoApi | null, handlePermission?: PermissionRequestHandler) {
   let busy = false;
   const timer = setInterval(async () => {
     const paseo = getPaseo();
@@ -1055,9 +969,8 @@ export function startWatchdog(store: ControlStateStore, notifications: PluginNot
       await checkStaleWriters(store, paseo);
       await reapExpiredRetainedSnapshots(store, paseo);
       await reapOrphanManagedWorkspaces(store, paseo);
-    } finally {
-      busy = false;
-    }
+      if (handlePermission) await sweepReadOnlyPendingPermissions(store, paseo, handlePermission);
+    } finally { busy = false; }
   }, 30_000);
   timer.unref?.();
   return () => clearInterval(timer);

@@ -373,10 +373,25 @@ function extractReasonArg(seg) {
   return (m[1] ?? m[2] ?? m[3] ?? '').replace(/\r?\n+/g, ' ').trim();
 }
 
+// Search/display segments only mention verdict text; they cannot record one unless they nest a command
+// substitution or an exec-capable flag (rg --pre/--pre-glob/--hostname-bin, ag/ack --pager, git grep -O, git --ext-diff/--textconv).
+const REVIEW_SEARCH_CMDS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack', 'echo', 'printf']);
+const REVIEW_SEARCH_GIT = new Set(['grep', 'log', 'show', 'diff']);
+const REVIEW_SEARCH_EXEC_FLAG_RE = /(?:^|\s)--(?:pre(?:-glob)?|hostname-bin|pager|open-files-in-pager|ext-diff|textconv)\b|(?:^|\s)-[A-Za-z]*O/;
+function isReviewSearchSegment(seg) {
+  if (/`|[$<>]\(/.test(seg)) return false;
+  const t = tokenize(seg);
+  let i = 0;
+  while (i < t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[i])) i += 1;
+  const isEcho = t[i] === 'echo' || t[i] === 'printf';
+  if (!isEcho && !REVIEW_SEARCH_CMDS.has(t[i]) && !(t[i] === 'git' && REVIEW_SEARCH_GIT.has(t[i + 1]))) return false;
+  return isEcho || !REVIEW_SEARCH_EXEC_FLAG_RE.test(seg);
+}
+
 export function assessAiHumanAccept(command) {
   if (typeof command !== 'string' || !command.trim()) return null;
   for (const seg of splitSegments(stripHeredocBodies(command), { splitAll: true })) {
-    if (!/\brecord-review\b/i.test(seg)) continue;
+    if (!/\brecord-review\b/i.test(seg) || isReviewSearchSegment(seg)) continue;
     if (/(?:--verdict(?:=|\s+)|['"\s])HUMAN_ACCEPT\b/i.test(seg) || /\bhuman-accept\b/i.test(seg)) {
       const reason = extractReasonArg(seg);
       if (!isValidHumanAcceptReason(reason)) {
@@ -406,7 +421,7 @@ export function assessSelfSignedReviewPass(command, hookCwd = null) {
   if (isReviewerGuard) return null;
 
   for (const seg of splitSegments(stripHeredocBodies(command), { splitAll: true })) {
-    if (!/\brecord-review\b/i.test(seg)) continue;
+    if (!/\brecord-review\b/i.test(seg) || isReviewSearchSegment(seg)) continue;
     if (/(?:--verdict(?:=|\s+))['"]?PASS\b/i.test(seg)) {
       return {
         reasonCode: 'self_signed_review_pass',

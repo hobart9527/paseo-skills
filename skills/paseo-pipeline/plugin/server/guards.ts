@@ -1,44 +1,15 @@
 import type {
   AgentToolDefinition,
+  PluginHookEvents,
   PluginHookRequests,
   PluginHookResult,
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
-import {
-  ORCHESTRATOR_TITLE_RE,
-  PolicyError,
-  READ_ONLY_TITLE_RE,
-  REVIEW_BUDGET_CONVERGED_HARD_CAP,
-  REVIEW_TITLE_RE,
-  ROLE_META,
-  TASK_BRANCH_RE,
-  WRITE_TITLE_RE,
-  canAllowNextReviewRound,
-  getActiveBlockedReviewState,
-  emitTelemetry,
-  inspectWorktreeFast,
-  isPluginBypassed,
-  isProviderCoolingDown,
-  leaseScopesOverlap,
-  loadProfiles,
-  maxConcurrentWriters,
-  normalizeLeaseScope,
-  paseoHome,
-  profilePair,
-  readBoundChange,
-  readTaskGuard,
-  resolveHealthyFallback,
-  resolveProviderPair,
-  resolveReadOnlyModeForProvider,
-  roleForProfile,
-  writeAgentGuardFile,
-} from "./config";
+import {ORCHESTRATOR_TITLE_RE, PolicyError, READ_ONLY_TITLE_RE, REVIEW_BUDGET_CONVERGED_HARD_CAP, REVIEW_TITLE_RE, ROLE_META, TASK_BRANCH_RE, WRITE_TITLE_RE, canAllowNextReviewRound, getActiveBlockedReviewState, emitTelemetry, inspectWorktreeFast, isPluginBypassed, isProviderCoolingDown, leaseScopesOverlap, loadProfiles, maxConcurrentWriters, normalizeLeaseScope, paseoHome, profilePair, readBoundChange, readTaskGuard, resolveHealthyFallback, resolveProviderPair, resolveReadOnlyModeForProvider, roleForProfile, writeAgentGuardFile, } from "./config";
 import type { AgentAccess, ControlStateStore } from "./state";
 import type { WorktreeInspection } from "./config";
-
 const STRICT_READ_ONLY_MODES = new Set(["plan", "read-only"]);
 const WRITE_MODES = new Set(["auto", "accept-edits", "acceptedits", "bypasspermissions", "full-access"]);
-
 export interface ClassifiedAgentIntent {
   role: string | null;
   access: AgentAccess;
@@ -49,7 +20,6 @@ export interface ClassifiedAgentIntent {
   parentAgentId?: string | null;
   via?: string | null;
 }
-
 export interface AdmissionIntent {
   access: AgentAccess;
   isOrchestrator: boolean;
@@ -60,37 +30,21 @@ export interface AdmissionIntent {
   via?: string | null;
   writeScope?: string[];
 }
-
 export interface AdmissionWarning {
   worktree: string;
   peers: Array<{ agentId: string; title: string | null }>;
   message: string;
 }
-
-export interface AdmissionOptions {
-  warnOnOrdinaryOverlap?: boolean;
-}
-
+export interface AdmissionOptions { warnOnOrdinaryOverlap?: boolean; }
 const PIPELINE_TITLE_ROLE_RE = /^\[(?:Pipeline|Slice)\]\s+([a-z]+)\b/i;
 const EXPLICIT_REVIEW_PREFIX_RE = /^\[(?:review|tier2-review|r0|anchasi|审查|评审|复审|复核|按察司?)(?:[\s\]:-]|$)/i;
-
-function nonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
+function nonEmptyString(value: unknown): string | null { return typeof value === "string" && value.trim() ? value.trim() : null; }
 function cleanRole(value: unknown): string | null {
   const role = nonEmptyString(value);
   return role ? role.toLowerCase() : null;
 }
-
-function roleFromPipelineTitle(title: string): string | null {
-  return title.match(PIPELINE_TITLE_ROLE_RE)?.[1]?.toLowerCase() ?? null;
-}
-
-export function hasWorkerControlLabels(labels: Readonly<Record<string, string>> | null | undefined): boolean {
-  return Boolean(labels?.["pipeline.slice"] || labels?.["pipeline.role"] || labels?.["pipeline.lease"]);
-}
-
+function roleFromPipelineTitle(title: string): string | null { return title.match(PIPELINE_TITLE_ROLE_RE)?.[1]?.toLowerCase() ?? null; }
+export function hasWorkerControlLabels(labels: Readonly<Record<string, string>> | null | undefined): boolean { return Boolean(labels?.["pipeline.slice"] || labels?.["pipeline.role"] || labels?.["pipeline.lease"]); }
 export function extractLeaseScope(
   metaControl: Record<string, unknown> | null | undefined,
   labels?: Readonly<Record<string, string>> | null,
@@ -99,13 +53,11 @@ export function extractLeaseScope(
   if (fromMeta.length) return fromMeta;
   return normalizeLeaseScope(labels?.["pipeline.lease"]);
 }
-
 export interface RecoveredSessionIntent {
   role: string | null;
   access: AgentAccess;
   isOrchestrator: boolean;
 }
-
 export function recoverSessionIntent(signals: {
   title?: string | null;
   role?: unknown;
@@ -123,7 +75,6 @@ export function recoverSessionIntent(signals: {
       ? signals.access
       : null;
   const modeId = String(signals.modeId ?? "").trim().toLowerCase();
-
   let access: AgentAccess;
   if (isOrchestrator || role === "chanpin") {
     access = "reader";
@@ -143,12 +94,9 @@ export function recoverSessionIntent(signals: {
     access = "reviewer";
   } else if (READ_ONLY_TITLE_RE.test(title) && !WRITE_TITLE_RE.test(title)) {
     access = "reader";
-  } else {
-    access = "writer";
-  }
+  } else access = "writer";
   return { role, access, isOrchestrator };
 }
-
 export function managedFromControlMeta(
   meta: Record<string, unknown> | null | undefined,
   title?: string | null,
@@ -159,7 +107,6 @@ export function managedFromControlMeta(
   // Legacy records carry a plugin-inferred role with no assignment provenance; role alone is ordinary.
   return Boolean(nonEmptyString(meta.via) || nonEmptyString(meta.parentAgentId) || titleManaged);
 }
-
 // Explicit provenance wins; legacy records without it fall back to assignment signals.
 export function isManagedProvenance(
   rec: Pick<AdmissionIntent, "managed" | "role" | "parentAgentId" | "title" | "via">,
@@ -168,11 +115,7 @@ export function isManagedProvenance(
   const titleManaged = Boolean(rec.title && PIPELINE_TITLE_ROLE_RE.test(rec.title));
   return Boolean(nonEmptyString(rec.parentAgentId) || nonEmptyString(rec.via) || titleManaged);
 }
-
-function isManagedTargetWorktree(wt: WorktreeInspection | null, guard: unknown): boolean {
-  return Boolean(guard) || Boolean(wt && wt.isLinked && TASK_BRANCH_RE.test(wt.branch || ""));
-}
-
+function isManagedTargetWorktree(wt: WorktreeInspection | null, guard: unknown): boolean { return Boolean(guard) || Boolean(wt && wt.isLinked && TASK_BRANCH_RE.test(wt.branch || "")); }
 export function classifyCreateIntent(
   request: PluginHookRequests["agent.create.before"],
   home = paseoHome(),
@@ -182,11 +125,9 @@ export function classifyCreateIntent(
     request.metadata && typeof request.metadata["pipeline.control"] === "object" && request.metadata["pipeline.control"]
       ? (request.metadata["pipeline.control"] as Record<string, unknown>)
       : null;
-
   const pair = cfg.provider ? (cfg.model ? `${cfg.provider}/${cfg.model}` : cfg.provider) : null;
   const profiles = loadProfiles(home);
   const matchedProf = pair ? profiles.find((p) => profilePair(p) === pair) : null;
-
   const reqLabels = (request.config as { labels?: Readonly<Record<string, string>> }).labels
     ?? (request as { labels?: Readonly<Record<string, string>> }).labels;
   const metaRole = cleanRole(metaControl?.role) || cleanRole(reqLabels?.["pipeline.role"]);
@@ -207,13 +148,11 @@ export function classifyCreateIntent(
     modeId: cfg.modeId,
     labels: reqLabels,
   });
-
   const parentAgentId = nonEmptyString(metaControl?.parentAgentId);
   const via = nonEmptyString(metaControl?.via);
   const writeScope = extractLeaseScope(metaControl, reqLabels);
   return { role, access, isOrchestrator, managed: managed || writeScope.length > 0, providerPair: resolvedPair, writeScope, ...(parentAgentId ? { parentAgentId } : {}), ...(via ? { via } : {}) };
 }
-
 export function checkAdmission(
   cwd: string,
   intent: AdmissionIntent,
@@ -225,9 +164,7 @@ export function checkAdmission(
   const wt = inspectWorktreeFast(cwd);
   const guard = wt?.isLinked ? readTaskGuard(wt.gitDir) : null;
   if (wt && guard?.readOnly && guard.taskId?.startsWith("review:")) {
-    if (intent.access !== "reviewer" || wt.branch || !guard.reviewBranch) {
-      throw new PolicyError("worktree_concurrency_conflict", "Detached review snapshot is reviewer-only");
-    }
+    if (intent.access !== "reviewer" || wt.branch || !guard.reviewBranch) throw new PolicyError("worktree_concurrency_conflict", "Detached review snapshot is reviewer-only");
     // Budget belongs to the source branch, never to detached HEAD.
     wt.branch = guard.reviewBranch;
   }
@@ -340,7 +277,6 @@ export function checkAdmission(
   }
   return warning;
 }
-
 export function evaluateAgentCreateBefore(
   request: PluginHookRequests["agent.create.before"],
   store: ControlStateStore,
@@ -355,9 +291,7 @@ export function evaluateAgentCreateBefore(
       request.metadata && typeof request.metadata["pipeline.control"] === "object" && request.metadata["pipeline.control"]
         ? (request.metadata["pipeline.control"] as Record<string, unknown>)
         : null;
-
     checkAdmission(cwd, intent, store);
-
     let nextConfig = request.config;
     if (intent.providerPair && isProviderCoolingDown(intent.providerPair, home)) {
       const roleForFailover = intent.role || (intent.access === "reviewer" ? "anchasi" : "gongbu");
@@ -391,7 +325,6 @@ export function evaluateAgentCreateBefore(
         });
       }
     }
-
     const nextMeta = {
       ...(request.metadata || {}),
       "pipeline.control": {
@@ -411,7 +344,6 @@ export function evaluateAgentCreateBefore(
         ...(intent.writeScope.length ? { writeScope: intent.writeScope } : {}),
       },
     };
-
     return { ...request, config: nextConfig, metadata: nextMeta };
   } catch (err) {
     if (err instanceof PolicyError) throw err;
@@ -419,7 +351,6 @@ export function evaluateAgentCreateBefore(
     return undefined;
   }
 }
-
 export function isSliceWorkerOpen(request: PluginSessionOpenRequest): { isWorker: boolean; scopes: string[] } {
   const ctrl =
     request.metadata && typeof request.metadata["pipeline.control"] === "object" && request.metadata["pipeline.control"]
@@ -437,12 +368,9 @@ export function isSliceWorkerOpen(request: PluginSessionOpenRequest): { isWorker
     return { isWorker: true, scopes: Array.isArray(guard?.scopes) ? guard.scopes : [] };
   }
   // ADR-0019: Shared-worktree file-lease writers on feat/* must receive worker guardrails and NOT orchestrator tools.
-  if (leaseScopes.length > 0 && ctrl?.isOrchestrator !== true && ctrl?.access !== "reader" && ctrl?.access !== "reviewer") {
-    return { isWorker: true, scopes: [] };
-  }
+  if (leaseScopes.length > 0 && ctrl?.isOrchestrator !== true && ctrl?.access !== "reader" && ctrl?.access !== "reviewer") return { isWorker: true, scopes: [] };
   return { isWorker: false, scopes: [] };
 }
-
 export function evaluateAgentOpenBefore(
   request: PluginSessionOpenRequest,
   orchestratorTools: readonly AgentToolDefinition[],
@@ -453,7 +381,6 @@ export function evaluateAgentOpenBefore(
     const wt = request.cwd ? inspectWorktreeFast(request.cwd) : null;
     if (readTaskGuard(wt?.gitDir)?.readOnly) return undefined;
     const { isWorker, scopes } = isSliceWorkerOpen(request);
-
     if (isWorker) {
       const ctrl =
         request.metadata && typeof request.metadata["pipeline.control"] === "object" && request.metadata["pipeline.control"]
@@ -492,19 +419,16 @@ export function evaluateAgentOpenBefore(
         ...(request.capabilities.appendSystemPrompt ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), reminder] } : {}),
       };
     }
-
     if (request.background || !request.capabilities.tools || orchestratorTools.length === 0) return undefined;
     const disabled = new Set(request.capabilities.disabledTools ?? []);
     const existing = new Set((request.tools ?? []).map((t) => t.name));
     const toAttach = orchestratorTools.filter((t) => !disabled.has(t.name) && !existing.has(t.name));
     if (!toAttach.length) return undefined;
-
     const toolReminder = [
       "[pipeline-control] ADR-0019/0021 tools: `change_start`, `wave_dispatch`, `wave_extend_lease`, `slice_review`, `wave_status`. Routing (ADR-0021): `<=3` files -> `fast_path_inline`; `>=4`/cross-module -> `plan-wave` + `wave_dispatch({ fromTasks: true })` (or `tasks: [...]` with `dependsOn`); parallel read-only recon -> `wave_dispatch({ role: \"chanpin\" })` (allowed on `main`/`master`); multi-Change -> `change_start({ continuous: true })`; widen lease -> `wave_extend_lease`.",
       "Load deferred tools via ToolSearch rather than hand-rolling `git worktree add`, manual reviewer `create_agent`, or polling `get_agent_status`. After slice_review or wave_dispatch succeeds, end your turn when no independent work remains (automatic wake, no sleep/polling). On wake, call `wave_status({ consumeReviewAgentId })` once; act only on a current result.",
       "Note: `Tier 2-Lite (--none)` only skips heavy OpenSpec — `tier2-verify`, `risk-scan`, and high-risk `anchasi` review remain required; run `proof-of-work <base>` before final confirmation and use `tier2-verify --incremental` for R2/R3 fix rechecks before `tier2-ship --auto-verify --closure --cleanup`.",
     ].join("\n");
-
     return {
       ...request,
       tools: [...(request.tools ?? []), ...toAttach],
@@ -516,4 +440,123 @@ export function evaluateAgentOpenBefore(
     console.error("[pipeline-control] agent.open.before fail-open:", err);
     return undefined;
   }
+}
+export type PermissionRequest = PluginHookEvents["agent.permission.before"]["request"];
+export type PermissionResponse = PluginHookEvents["agent.permission.after"]["resolution"];
+const READONLY_SHELL_TOOLS = new Set("rg grep egrep fgrep find ls stat wc head tail cat pwd which sort uniq cut tr sed jq diff shasum sha256sum md5 basename dirname realpath readlink file nl column true false echo printf cd git".split(" "));
+const READONLY_GIT_SUBS = new Set("status diff log show grep rev-parse ls-files ls-tree cat-file blame shortlog describe name-rev merge-base".split(" "));
+const READONLY_ROLES = new Set(["chanpin", "anchasi"]);
+const UNSAFE_ENV_RE = /^(?:LD_PRELOAD|LD_LIBRARY_PATH|DYLD_[A-Z0-9_]+|PATH|GIT_EXTERNAL_DIFF|GIT_PAGER|GIT_SSH_COMMAND|PAGER|BASH_ENV|ENV|SHELL|IFS|CDPATH|EDITOR|VISUAL|LESSOPEN|LESSCLOSE)=/;
+const GIT_DANGER_ARG_RE = /^(?:--output(?:=|$)|--ext-diff(?:=|$)|--textconv(?:=|$)|--exec-path(?:=|$)|--git-dir(?:=|$)|--work-tree(?:=|$)|--config-env(?:=|$))/;
+const SAFE_GIT_GLOBALS = new Set(["--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"]);
+const GIT_LIST_FLAGS = new Set(["--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--sort", "--column", "--no-column", "--color", "--no-color", "-i", "--ignore-case"]);
+const GIT_LIST_VALUED = new Set(["--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--sort", "--column"]);
+const FILE_WRITE_TOOL_RE = /^(?:write|edit|multiedit|notebookedit|notebook_edit)$|^(?:write_to_file|write_file|edit_file|file_write|file_edit|patch_file|modify_file|save_file|append_file|create_file|delete_file|move_file|rename_file|remove_file|replace_file_content|multi_replace_file_content|str_replace_editor|str_replace_based_edit_tool|delete_path|move_path|create_directory|make_directory|touch_file|overwrite_file|apply_patch|apply_diff|write_content|edit_content)$|(?:^|[_\-\s.])(?:write|edit|replace|patch|delete|remove|move|rename|create|mkdir|rmdir|save|append|overwrite|modify|truncate|touch)(?:_(?:to|from|by))?_(?:file|files|path|paths|content|contents|directory|dir|folder|notebook)/i;
+function permissionActionId(req: unknown, behavior: "allow" | "deny"): string | undefined {
+  const actions = req && typeof req === "object" ? (req as { actions?: unknown }).actions : null;
+  const hit = Array.isArray(actions) ? actions.find((a) => a && typeof a === "object" && (a as { behavior?: unknown }).behavior === behavior && typeof (a as { id?: unknown }).id === "string") as { id: string } | undefined : undefined;
+  return hit?.id;
+}
+function isStrictReadOnlySed(args: string[]): boolean {
+  return args[0] === "-n" && typeof args[1] === "string" && /^(?:[0-9]+|\$|\/(?:[^\/\\]|\\.)+\/)(?:,(?:[0-9]+|\$|\/(?:[^\/\\]|\\.)+\/))?p$/.test(args[1]) && args.slice(2).every((a) => a === "--" || !a.startsWith("-"));
+}
+function gitListArgsOk(rest: string[], extra: string[], allowVerify: boolean): boolean {
+  let listMode = false, verify = false;
+  const ok = new Set([...extra, ...GIT_LIST_FLAGS]);
+  for (let j = 0; j < rest.length; j += 1) {
+    const a = rest[j];
+    if (!a.startsWith("-")) { if (!listMode && !verify) return false; continue; }
+    if (a === "--list" || a === "-l") listMode = true;
+    if (allowVerify && (a === "-v" || a === "--verify")) verify = true;
+    if (/^-n[0-9]*$/.test(a)) continue;
+    const eq = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+    if (!ok.has(eq)) return false;
+    if (GIT_LIST_VALUED.has(eq) && !a.includes("=") && j + 1 < rest.length) j += 1;
+  }
+  return true;
+}
+function isSafeGitArgs(args: string[]): boolean {
+  let i = 0;
+  while (i < args.length && args[i].startsWith("-")) { if (args[i] === "--") { i += 1; break; } if (!SAFE_GIT_GLOBALS.has(args[i])) return false; i += 1; }
+  const sub = args[i], rest = args.slice(i + 1);
+  if (!sub || rest.some((a) => GIT_DANGER_ARG_RE.test(a))) return false;
+  if (sub === "grep" && rest.some((a) => a === "--open-files-in-pager" || a.startsWith("--open-files-in-pager=") || (a.startsWith("-O") && !a.startsWith("--")))) return false;
+  if (READONLY_GIT_SUBS.has(sub)) return true;
+  if (sub === "worktree") return rest[0] === "list" && rest.slice(1).every((a) => ["-v", "--porcelain", "--porcelain=v1", "--porcelain=v2", "-n"].includes(a));
+  if (sub === "stash") return rest[0] === "list" || rest[0] === "show";
+  if (sub === "branch") return gitListArgsOk(rest, ["--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current"], false);
+  if (sub === "tag") return !rest.length || gitListArgsOk(rest, ["-l", "--list", "-v", "--verify"], true);
+  if (sub === "remote") { const a0 = rest[0]; if (a0 === "-v" || a0 === "--verbose") return rest.length === 1; if (a0 === "get-url") return rest.length >= 2 && rest.length <= 3 && rest.slice(1).every((a) => a === "--push" || a === "--all" || !a.startsWith("-")); if (a0 === "show") return rest.length >= 2 && rest.slice(1).every((a) => a === "-n" || !a.startsWith("-")); return false; }
+  if (sub !== "config") return false;
+  let read = false, pos = 0;
+  const ok = new Set(["--get", "--get-all", "--get-regexp", "--list", "-l", "--local", "--global", "--system", "--worktree", "--file", "-f", "--show-origin", "--show-scope", "--null", "-z", "--name-only", "--type", "--bool", "--int", "--path", "--default"]);
+  const valued = new Set(["--file", "-f", "--type", "--default"]);
+  for (let j = 0; j < rest.length; j += 1) { const a = rest[j]; if (a.startsWith("-")) { const eq = a.includes("=") ? a.slice(0, a.indexOf("=")) : a; if (!ok.has(eq)) return false; if (eq === "--get" || eq === "--get-all" || eq === "--get-regexp" || eq === "--list" || eq === "-l") read = true; if (valued.has(eq) && !a.includes("=") && j + 1 < rest.length) j += 1; continue; } pos += 1; }
+  return read && (rest.some((a) => a === "--list" || a === "-l") ? pos === 0 : pos >= 1 && pos <= 2);
+}
+export function isSafeReadOnlyShellCommand(command: unknown): boolean {
+  if (typeof command !== "string") return false;
+  if (!command.trim() || command.length > 16384 || /[\x00-\x08\x0b-\x1f\x7f\r\n]/.test(command) || command.includes("`") || command.includes("$(") || command.includes("<(")) return false;
+  const segments: string[][] = [];
+  let cur: string[] = [], tok = "", inTok = false, quote: "'" | '"' | null = null;
+  const flushTok = () => { if (inTok) { cur.push(tok); tok = ""; inTok = false; } };
+  const flushSeg = () => { flushTok(); if (!cur.length) return false; segments.push(cur); cur = []; return true; };
+  const boundaryAt = (idx: number) => idx >= command.length || /[\s|;&]/.test(command[idx]);
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote === "'") { if (ch === "'") quote = null; else tok += ch; inTok = true; continue; }
+    if (quote === '"') {
+      if (ch === '"') { quote = null; continue; }
+      if (ch === "\\") { const nx = command[i + 1]; if (nx === undefined) return false; if (nx === '"' || nx === "\\" || nx === "$") { tok += nx; i += 1; } else tok += ch; inTok = true; continue; }
+      if (ch === "$" && command[i + 1] === "{") return false;
+      tok += ch; inTok = true; continue;
+    }
+    if (ch === "\\") { const nx = command[i + 1]; if (nx === undefined) return false; tok += nx; inTok = true; i += 1; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; inTok = true; continue; }
+    if (ch === " " || ch === "\t") { flushTok(); continue; }
+    if (ch === "$" && command[i + 1] === "{") return false;
+    if (ch === ">" || ch === "<") {
+      if (ch === ">") {
+        if (tok === "2" && command.startsWith(">/dev/null", i) && boundaryAt(i + 10)) { tok = ""; inTok = false; i += 9; continue; }
+        if (tok === "2" && command.startsWith(">&1", i) && boundaryAt(i + 3)) { tok = ""; inTok = false; i += 2; continue; }
+        if (tok === "1" && command.startsWith(">&2", i) && boundaryAt(i + 3)) { tok = ""; inTok = false; i += 2; continue; }
+      }
+      return false;
+    }
+    if (ch === "&") { if (command[i + 1] === "&") { if (!flushSeg()) return false; i += 1; continue; } return false; }
+    if (ch === "|") { if (command[i + 1] === "&") return false; if (!flushSeg()) return false; if (command[i + 1] === "|") i += 1; continue; }
+    if (ch === ";") { if (command[i + 1] === ";") return false; if (!flushSeg()) return false; continue; }
+    if (ch === "(" || ch === ")" || ch === "{" || ch === "}" || ch === "#") return false;
+    tok += ch; inTok = true;
+  }
+  if (quote || !flushSeg()) return false;
+  for (const seg of segments) {
+    let idx = 0;
+    while (idx < seg.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(seg[idx])) { if (UNSAFE_ENV_RE.test(seg[idx]) || !/^[A-Za-z0-9_./:@%+,=-]*$/.test(seg[idx].slice(seg[idx].indexOf("=") + 1))) return false; idx += 1; }
+    const cmd = seg[idx], args = seg.slice(idx + 1);
+    if (!cmd || cmd.includes("/") || !READONLY_SHELL_TOOLS.has(cmd)) return false;
+    if (cmd === "git" && !isSafeGitArgs(args)) return false;
+    else if (cmd === "rg" && args.some((a) => /^--(?:pre|pre-glob|hostname-bin)(?:=|$)/.test(a))) return false;
+    else if (cmd === "find" && args.some((a) => a === "-exec" || a === "-execdir" || a === "-ok" || a === "-okdir" || a === "-delete" || a.startsWith("-fprint") || a.startsWith("-fls"))) return false;
+    else if (cmd === "sort" && args.some((a) => (/^-[A-Za-z]*o/.test(a) && !a.startsWith("--")) || /^--(?:output|compress-program)(?:=|$)/.test(a))) return false;
+    else if (cmd === "sed" && !isStrictReadOnlySed(args)) return false;
+    else if (cmd === "file" && args.some((a) => a === "-C" || a === "--compile")) return false;
+    else if (cmd === "uniq") { const pos = args.filter((a) => !a.startsWith("-")); const val = args.filter((a) => ["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"].includes(a)).length; if (pos.length - val > 1) return false; }
+  }
+  return true;
+}
+export function extractPermissionShellCommand(req: unknown): string | null {
+  if (!req || typeof req !== "object") return null;
+  const r = req as Record<string, unknown>, detail = r.detail && typeof r.detail === "object" ? (r.detail as Record<string, unknown>) : null, input = r.input && typeof r.input === "object" ? (r.input as Record<string, unknown>) : null;
+  for (const c of [detail?.type === "shell" ? detail.command : null, input?.CommandLine, input?.commandLine, input?.command, input?.cmd]) if (typeof c === "string" && c.trim()) return c;
+  return null;
+}
+export function evaluatePermissionBefore(req: unknown, role?: string | null): PermissionResponse | null {
+  if (!req || typeof req !== "object") return null;
+  const command = extractPermissionShellCommand(req);
+  if (command !== null) { if (!isSafeReadOnlyShellCommand(command)) return null; const selectedActionId = permissionActionId(req, "allow"); return selectedActionId ? { behavior: "allow", selectedActionId } : { behavior: "allow" }; }
+  const name = typeof (req as { name?: unknown }).name === "string" ? (req as { name: string }).name : "";
+  if (!READONLY_ROLES.has(String(role ?? "").trim().toLowerCase()) || !name.trim() || (/(?:stdin|stdout|terminal|shell|command)$/i.test(name.trim()) && !/file|edit/i.test(name)) || !FILE_WRITE_TOOL_RE.test(name.trim())) return null;
+  const selectedActionId = permissionActionId(req, "deny");
+  return selectedActionId ? { behavior: "deny", selectedActionId } : { behavior: "deny" };
 }
