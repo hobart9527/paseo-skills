@@ -18,7 +18,7 @@
   - Write scope: skills/paseo-pipeline/lib/bash-guard.mjs, skills/paseo-pipeline/plugin/server/tools.ts, skills/paseo-pipeline/plugin/server/guards.ts, skills/paseo-pipeline/plugin/server/watchdog.ts, skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs
   - Entry: CLI `node --test skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs`
   - Verify with: node --test skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs
-  - Scenarios: SCEN-W2A3-01, SCEN-W2A3-02, SCEN-W2A3-04, SCEN-HH-05, SCEN-HH-06, SCEN-HH-15, SCEN-W2A1-06, SCEN-ISGP-04
+  - Scenarios: SCEN-W2A3-01, SCEN-W2A3-02, SCEN-W2A3-04
 
 ## 2. Continuous Multi-Change Delivery Semantics
 
@@ -28,7 +28,7 @@
   - Write scope: skills/paseo-pipeline/lib/change-state.mjs, skills/paseo-pipeline/plugin/server/config.ts, skills/paseo-pipeline/plugin/server/tools.ts, skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs
   - Entry: CLI `node --test skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs`
   - Verify with: node --test skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs
-  - Scenarios: SCEN-W2A3-03, SCEN-W2A2-06
+  - Scenarios: SCEN-W2A3-03
 
 ## 3. Dependency-Graph Wave Planning & Overload Soft-Guidance
 
@@ -38,7 +38,7 @@
   - Write scope: skills/paseo-pipeline/plugin/server/scheduler.ts, skills/paseo-pipeline/plugin/server/tools.ts, skills/paseo-pipeline/openspec-schema-tier2/templates/tasks.md, skills/paseo-pipeline/openspec-schema-tier2/schema.yaml, skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs
   - Entry: CLI `node --test skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs`
   - Verify with: node --test skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs
-  - Scenarios: SCEN-W2A3-05, SCEN-W2A3-07, SCEN-GPS-02, SCEN-GPS-06, SCEN-W2A1-01, SCEN-W2A1-02
+  - Scenarios: SCEN-W2A3-05, SCEN-W2A3-07
 
 ## 4. Honest Scorecard D2 Concurrency Metrics & Docs Alignment
 
@@ -48,4 +48,4 @@
   - Write scope: skills/paseo-pipeline/lib/scorecard.mjs, skills/paseo-pipeline/SKILL.md, skills/paseo-pipeline/plugin/OVERVIEW.md, docs/architecture/harness-principles-and-north-star.md, skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs
   - Entry: CLI `node --test skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs`
   - Verify with: node --test skills/paseo-pipeline/test/w2-a3-continuous-wave-planning.test.mjs
-  - Scenarios: SCEN-W2A3-06, SCEN-W2A3-08, SCEN-HSP-01, SCEN-HSP-02, SCEN-HSP-05, SCEN-W2A1-05
+  - Scenarios: SCEN-W2A3-06, SCEN-W2A3-08

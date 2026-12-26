@@ -17,3 +17,7 @@ Real production sessions revealed four structural friction points after W2-A2:
 - Merging into `main`, pushing to remote, reloading the Paseo plugin, or restarting the daemon.
 - Adding new tools beyond the 5 Golden Path tools (`change_start`, `wave_dispatch`, `wave_extend_lease`, `slice_review`, `wave_status`).
 - Modifying `~/.paseo/`, `~/.claude/`, or external repositories.
+
+## Amendments
+
+- 2026-12-26: Use ADDED Requirements delta sections for SCEN-W2A3-01..08 to match W2-A2 convention and keep unmodified historical SCEN IDs out of changed-test closure checks
