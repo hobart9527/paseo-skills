@@ -252,15 +252,22 @@ export function partitionPushSegments(cwd, defBranch, remoteSha, localSha, signe
     );
     return { sha, prev, ...info, isMerge, isArchive, isSigned };
   });
+  const closesOnArchive = (idx) => {
+    const m = metas[idx];
+    if (!m?.isArchive) return false;
+    const p = idx > 0 ? metas[idx - 1] : null;
+    return Boolean(p && (p.isSigned || p.isMerge));
+  };
   const segments = [];
   let segBase = remoteSha;
   for (let i = 0; i < metas.length; i += 1) {
     const cur = metas[i];
     const isLast = i === metas.length - 1;
     const next = !isLast ? metas[i + 1] : null;
-    const nextIsArchive = Boolean(next?.isArchive);
+    const isClosingArchive = closesOnArchive(i);
+    const nextIsClosingArchive = !isLast && closesOnArchive(i + 1);
     const nextIsMerge = Boolean(next?.isMerge);
-    if (isLast || cur.isArchive || ((cur.isSigned || cur.isMerge) && !nextIsArchive) || nextIsMerge) {
+    if (isLast || isClosingArchive || ((cur.isSigned || cur.isMerge) && !nextIsClosingArchive) || nextIsMerge) {
       segments.push({ baseSha: segBase, targetSha: cur.sha, candidateShas: cur.candidateShas, mergeBranch: cur.mergeBranch });
       segBase = cur.sha;
     }

@@ -365,6 +365,45 @@ test('SCEN-W2A4-03 INV-03 segmented pre-push passes valid multi-Change pushes an
     const res = runPrePush(env.repo, baseSha, mergeSha);
     assert.notEqual(res.status, 0, 'unreviewed raw commit before signed --no-ff merge must be blocked');
   }
+
+  // Case E: valid reviewed Change B containing intermediate OpenSpec-only refinement commit -> PASS
+  {
+    const env = makeTempEnv(t, 'paseo-w2a4-push-mid-spec-');
+    const baseSha = git(env.repo, ['rev-parse', 'HEAD']);
+    fs.mkdirSync(path.join(env.repo, 'src', 'auth'), { recursive: true });
+    fs.writeFileSync(path.join(env.repo, 'src', 'auth', 'a.mjs'), 'export const authA = true;\n');
+    git(env.repo, ['add', '.']);
+    git(env.repo, ['commit', '-m', 'feat: change A auth']);
+    const shaA = git(env.repo, ['rev-parse', 'HEAD']);
+    appendReviewPass(env.repo, { sha: shaA, branch: 'main' });
+    const archA = makeArchiveCommit(env.repo, 'change-a');
+
+    fs.writeFileSync(path.join(env.repo, 'src', 'auth', 'b1.mjs'), 'export const authB1 = true;\n');
+    git(env.repo, ['add', '.']);
+    git(env.repo, ['commit', '-m', 'feat: change B auth part 1']);
+
+    const specDir = path.join(env.repo, 'openspec', 'changes', 'change-b');
+    fs.mkdirSync(specDir, { recursive: true });
+    fs.writeFileSync(path.join(specDir, 'proposal.md'), '# Mid-change refinement\n');
+    git(env.repo, ['add', '.']);
+    git(env.repo, ['commit', '-m', 'docs(openspec): refine change-b mid-flight']);
+
+    fs.writeFileSync(path.join(env.repo, 'src', 'auth', 'b2.mjs'), 'export const authB2 = true;\n');
+    git(env.repo, ['add', '.']);
+    git(env.repo, ['commit', '-m', 'feat: change B auth part 2']);
+    const shaB = git(env.repo, ['rev-parse', 'HEAD']);
+    appendReviewPass(env.repo, { sha: shaB, branch: 'main' });
+    const archB = makeArchiveCommit(env.repo, 'change-b');
+
+    const segs = partitionPushSegments(env.repo, 'main', baseSha, archB, new Set([shaA.toLowerCase(), shaB.toLowerCase()]));
+    assert.equal(segs.length, 2, 'intermediate OpenSpec-only commit must not prematurely split Change B');
+    assert.equal(segs[0].targetSha, archA);
+    assert.equal(segs[1].baseSha, archA);
+    assert.equal(segs[1].targetSha, archB);
+
+    const res = runPrePush(env.repo, baseSha, archB);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  }
 });
 
 test('SCEN-W2A4-04 INV-04 tier2-verify surfaces proofOfWorkCommand on closure PASS only', async (t) => {
@@ -461,22 +500,31 @@ test('SCEN-W2A4-05 INV-05..07 yield_turn handoff, pending-spec lock, and entropy
   assert.equal(allowedSpecWrite.status, 0);
   assert.equal(allowedSpecWrite.stdout.trim(), '');
 
-  // INV-07: entropy-gc never deletes dirty/unmerged worktrees or local branches.
+  // INV-07: entropy-gc never deletes dirty worktrees, clean unmerged worktrees, or local branches.
   const wtMerged = path.join(env.dir, 'wt-merged');
   git(env.repo, ['worktree', 'add', '-q', '-b', 'feat/merged-clean', wtMerged, 'main']);
+  const wtUnmerged = path.join(env.dir, 'wt-unmerged');
+  git(env.repo, ['worktree', 'add', '-q', '-b', 'feat/unmerged-clean', wtUnmerged, 'main']);
+  fs.writeFileSync(path.join(wtUnmerged, 'src', 'unmerged.mjs'), 'export const unmerged = true;\n');
+  git(wtUnmerged, ['add', '.']);
+  git(wtUnmerged, ['commit', '-m', 'feat: unmerged clean commit']);
   fs.writeFileSync(path.join(wtPending, 'src', 'dirty.txt'), 'uncommitted\n');
+
   const gcDry = spawnSync(process.execPath, [CLI, 'entropy-gc', '--repo', env.repo, '--json'], { encoding: 'utf8', env: GIT_ENV });
   assert.equal(gcDry.status, 0, gcDry.stderr);
   assert.equal(fs.existsSync(wtMerged), true);
   assert.equal(fs.existsSync(wtPending), true);
+  assert.equal(fs.existsSync(wtUnmerged), true);
 
   const gcApply = spawnSync(process.execPath, [CLI, 'entropy-gc', '--repo', env.repo, '--apply', '--json'], { encoding: 'utf8', env: GIT_ENV });
   assert.equal(gcApply.status, 0, gcApply.stderr);
   assert.equal(fs.existsSync(wtMerged), false, 'clean merged worktree should be removed');
-  assert.equal(fs.existsSync(wtPending), true, 'dirty/unmerged worktree must be spared');
+  assert.equal(fs.existsSync(wtPending), true, 'dirty worktree must be spared');
+  assert.equal(fs.existsSync(wtUnmerged), true, 'clean committed unmerged worktree must be spared');
   const branches = git(env.repo, ['branch', '--list']).split(/\r?\n/).map((b) => b.replace(/^[*+]?\s*/, '').trim());
   assert.ok(branches.includes('feat/merged-clean'), 'local branch must never be deleted by entropy-gc');
   assert.ok(branches.includes('feat/pending-lock'), 'local branch must never be deleted by entropy-gc');
+  assert.ok(branches.includes('feat/unmerged-clean'), 'local branch must never be deleted by entropy-gc');
 });
 
 test('SCEN-W2A4-06 INV-08..10 review consumption completion contracts and read-only SSOT lockstep', async (t) => {
