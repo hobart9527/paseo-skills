@@ -113,3 +113,14 @@ The scheduler watchdog SHALL export `cascadeBlockDependents(store, wtRoot, faile
 #### Scenario: SCEN-DAG-04 Provider spread, conflict-graph concurrency, and serial-chain overload guidance
 - **WHEN** Wave 0 launches parallel writers with multiple healthy providers, OR `isWaveConcurrentReady` evaluates overlapping vs disjoint Diamond waves, OR `wave_dispatch` receives a width=1 serial chain containing an overloaded non-`ceshi` task without `singleWriterReason`
 - **THEN** parallel workers spread across distinct healthy providers when available; `isWaveConcurrentReady` preserves all four prior concurrency-readiness cases, returns `false` for overlapping concurrent scopes, and returns `true` for 3-task Diamond waves; and overloaded serial chains emit `SINGLE_WRITER_OVERLOAD_GUIDANCE`
+
+### Requirement: Parent-Child Lease Provenance & Wave/Continuous Entry Reminders
+`classifyCreateIntent` SHALL preserve optional `parentAgentId` and `via` metadata from `pipeline.control` so `checkAdmission` honors the ADR-0019 parent-child lease exemption during `agent.create.before` even for non-coordinator callers on `feat/*`. `evaluateAgentOpenBefore` `toolReminder` SHALL concisely name `plan-wave`, `fromTasks`, and `continuous: true`.
+
+#### Scenario: SCEN-HPS-01 Non-coordinator caller wave_dispatch avoids self-conflict via parentAgentId propagation
+- **WHEN** `classifyCreateIntent` classifies an `agent.create.before` request carrying `metadata["pipeline.control"].parentAgentId` and `via` alongside a disjoint `writeScope`
+- **THEN** the returned intent includes `parentAgentId` and `via`, and `checkAdmission` exempts the active parent writer from `worktree_concurrency_conflict` during `agent.create.before` even when the caller title omits `coordinator`/`尚书`
+
+#### Scenario: SCEN-HPS-03 Updated toolReminder names plan-wave, fromTasks, and continuous: true
+- **WHEN** `evaluateAgentOpenBefore` injects `toolReminder` for an interactive non-worker session
+- **THEN** the reminder mentions `plan-wave`, `fromTasks`, and `continuous: true` while preserving existing ADR-0021 routing and `yield_turn` handoff cues
