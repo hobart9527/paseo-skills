@@ -217,6 +217,45 @@ test('SCEN-DAG-01: static DAG validation fails closed and valid Wave 0 launches 
   assert.deepEqual(bfCreated, ['bf-indep'], 'independent ready task must backfill when Wave 0 fails creation');
   assert.equal(bfStore.listQueuedTasks(envBf.wt, true).find((q) => q.slug === 'bf-child').status, 'blocked');
   assert.equal(bfRes.structuredContent.queueDepth, 0);
+
+  // R2 P1-1: backfill preserves original queued task parentAgentId rather than caller
+  const ownEnv = makeTempEnv(t);
+  process.env.PIPELINE_MAX_CONCURRENT_WRITERS = '1';
+  const ownStore = new stateMod.ControlStateStore(ownEnv.home);
+  const ownDispatch = toolsMod.createPipelineTools(ownStore).find((x) => x.name === 'wave_dispatch');
+  const ownGitDir = path.resolve(ownEnv.wt, git(ownEnv.wt, ['rev-parse', '--git-dir']));
+  const ownNow = Date.now();
+  ownStore.upsertQueuedTask({
+    key: ownStore.queueKey(ownEnv.wt, 'owner-a-task'), slug: 'owner-a-task', repoRoot: ownEnv.repo,
+    worktree: ownEnv.wt, gitDir: ownGitDir, branch: 'feat/dag', role: 'gongbu', goal: 'from A',
+    scopes: ['src/d.mjs'], dependsOn: [], priority: 100, parentAgentId: 'original-parent',
+    status: 'queued', enqueuedAt: ownNow - 1000, updatedAt: ownNow - 1000,
+  });
+  const ownParents = [];
+  const ownPaseo = {
+    workspaces: {
+      open: async () => ({
+        id: 'ws-own',
+        agents: {
+          create: async (opts) => {
+            if (opts.labels['pipeline.lease-slug'] === 'b-fail') throw new Error('spawn failed');
+            ownParents.push(opts.parent);
+            return { id: 'own-1', workspaceId: 'ws-own' };
+          },
+        },
+      }),
+    },
+    agents: { ref: () => ({ send: async () => {} }) },
+  };
+  await ownDispatch.execute({
+    cwd: ownEnv.wt,
+    tasks: [
+      { slug: 'b-fail', goal: 'b fails', scope: ['src/a.mjs'] },
+      { slug: 'b-child', goal: 'b child', scope: ['src/b.mjs'], dependsOn: ['b-fail'] },
+    ],
+  }, { agent: { id: 'current-parent', cwd: ownEnv.wt, provider: 'claude', metadata: {} }, paseo: ownPaseo });
+  assert.deepEqual(ownParents, ['original-parent']);
+  assert.equal(ownStore.listLeases(ownEnv.wt, false)[0].parentAgentId, 'original-parent');
 });
 
 test('SCEN-DAG-02: Critical-Path First + worktree fair-share queue drain and dead pickReadyQueuedTasks removed', async (t) => {

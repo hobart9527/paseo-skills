@@ -520,7 +520,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
             if (!backfill.length) break;
             const bfProviders = await pickBatchProviders(backfill);
             const bfResults = await Promise.all(backfill.map((q, idx) =>
-              dispatchLeasedWorker({ store, paseo, parentAgentId: agent.id, wt, bound, item: { slug: q.slug, goal: q.goal, scopes: q.scopes, role: q.role, verify: q.verify, change: q.change ?? null, task: q.task ?? null, dependsOn: q.dependsOn }, enqueuedAt: q.enqueuedAt, queueKey: q.key, precomputedBaseline, preselectedProvider: bfProviders[idx] }),
+              dispatchLeasedWorker({ store, paseo, parentAgentId: q.parentAgentId, wt, bound, item: { slug: q.slug, goal: q.goal, scopes: q.scopes, role: q.role, verify: q.verify, change: q.change ?? null, task: q.task ?? null, dependsOn: q.dependsOn }, enqueuedAt: q.enqueuedAt, queueKey: q.key, precomputedBaseline, preselectedProvider: bfProviders[idx] }),
             ));
             hadWaveFailure = false;
             for (let i = 0; i < bfResults.length; i += 1) {
