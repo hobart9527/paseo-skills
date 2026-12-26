@@ -265,13 +265,14 @@ export function assessBashWriteEscape(rawCommand, hookCwd) {
     return { reasonCode: 'shared_worktree_git_mutation', reason: `[tool-guard] Shared-worktree file-lease worker (${guard?.taskId || 'lease'}) cannot run git commit/reset/rebase/checkout/clean/restore; edit leased files only and let the parent coordinator commit.` };
   }
 
-  // Targets carry their segment cwd: advance only across `&&` after a standalone literal `cd <dir>`; any failed/conditional (`;`, `\n`, `||`) or variable/compound `cd` fails closed as unknown.
-  const segs = []; let curDir = hookCwd || wtRoot;
+  // Targets carry their segment cwd: advance only across pure `&&` after a standalone literal `cd <dir>`; any `;`/`\n`/`||` after `cd` fails closed as unknown.
+  const segs = []; let curDir = hookCwd || wtRoot, cdTouched = false;
   for (const { seg, sep } of splitSegments(command, { splitAll: false, withSep: true })) {
     const start = curDir, unq = stripQuotedArgs(seg), toks = tokenize(unq), k = toks.indexOf('cd'), dir = toks[k + 1], hasOr = /\|\|/.test(unq);
-    if (k > -1) curDir = sep === '&&' && !hasOr && curDir && toks.length === k + 2 && dir !== '-' && /^[A-Za-z0-9_.@%+=:,\-/]+$/.test(dir) && !/["'\\$`]/.test(seg) && toks.slice(0, k).every((t) => /^(?:[A-Za-z_][A-Za-z0-9_]*=|do|then|else)$/.test(t)) ? (path.isAbsolute(dir) ? dir : path.resolve(curDir, dir)) : null;
-    else if (hasOr) curDir = null;
-    segs.push({ seg, start, dir: curDir });
+    if (k > -1) { cdTouched = true; curDir = sep === '&&' && !hasOr && curDir && toks.length === k + 2 && dir !== '-' && /^[A-Za-z0-9_.@%+=:,\-/]+$/.test(dir) && !/["'\\$`]/.test(seg) && toks.slice(0, k).every((t) => /^(?:[A-Za-z_][A-Za-z0-9_]*=|do|then|else)$/.test(t)) ? (path.isAbsolute(dir) ? dir : path.resolve(curDir, dir)) : null; }
+    else if (hasOr && cdTouched) curDir = null;
+    segs.push({ seg, start: hasOr && cdTouched ? null : start, dir: curDir });
+    if (sep && sep !== '&&' && cdTouched) curDir = null;
   }
   const writeTargets = segs.flatMap(({ seg, start }) => extractRedirTargets(seg).map((raw) => ({ raw, op: 'redir', dir: start })));
   for (const { seg, dir } of segs) for (const fine of splitSegments(seg, { splitAll: true })) {

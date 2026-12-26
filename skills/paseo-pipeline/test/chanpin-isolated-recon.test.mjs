@@ -418,8 +418,9 @@ test('SCEN-CIR-05: bash-guard tracks literal cd per segment for ephemeral /tmp w
   fs.mkdirSync(tmpScratch, { recursive: true });
   assert.equal(assessBashWriteEscape(`cd ${tmpScratch} && sed -i '' 's/a/b/' localfile`, wt), null);
   assert.equal(assessBashWriteEscape(`cd ${tmpScratch} && echo hi > out.txt`, wt), null);
+  assert.equal(assessBashWriteEscape('cd /tmp/a && echo x > unit.mjs', wt), null);
 
-  // Relative write into non-tmp outside path, variable cd, or conditional/failed cd (;, \n, ||) remain blocked
+  // Relative write into non-tmp outside path, variable cd, skipped cd, or conditional/failed cd (;, \n, ||) remain blocked
   const nonTmpDir = path.join('/nonexistent-outside-root', 'sub');
   assert.equal(assessBashWriteEscape(`cd ${nonTmpDir} && rm file`, wt)?.reasonCode, 'task_bash_scope_escape');
   assert.equal(assessBashWriteEscape('cd $VAR && rm file', wt)?.reasonCode, 'task_bash_scope_escape');
@@ -427,6 +428,10 @@ test('SCEN-CIR-05: bash-guard tracks literal cd per segment for ephemeral /tmp w
   assert.equal(assessBashWriteEscape(`cd ${tmpScratch}/missing || sed -i '' 's/a/b/' secret.txt`, wt)?.reasonCode, 'task_bash_scope_escape');
   assert.equal(assessBashWriteEscape(`cd ${tmpScratch} && true || rm secret.txt`, wt)?.reasonCode, 'task_bash_scope_escape');
   assert.equal(assessBashWriteEscape(`cd ${tmpScratch}\nrm secret.txt`, wt)?.reasonCode, 'task_bash_scope_escape');
+  assert.equal(assessBashWriteEscape("false && cd /tmp && true; sed -i '' 's/a/b/' secret.txt", wt)?.reasonCode, 'task_bash_scope_escape');
+  assert.equal(assessBashWriteEscape('false && cd /tmp && true || echo x > secret.txt', wt)?.reasonCode, 'task_bash_scope_escape');
+  assert.equal(assessBashWriteEscape("cd /tmp; sed -i '' 's/a/b/' secret.txt", wt)?.reasonCode, 'task_bash_scope_escape');
+  assert.equal(assessBashWriteEscape("cd /tmp/a; sed -i '' 's/a/b/' secret.txt", wt)?.reasonCode, 'task_bash_scope_escape');
 });
 
 test('SCEN-CIR-06: docs aligned, links valid, ARCHITECTURE.md untouched, zero new server TS files, D7 LOC <= 13312', () => {
