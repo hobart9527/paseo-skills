@@ -68,120 +68,55 @@ export function summarizeUsageRows(rows) {
     if (dur !== null) { durationSum += dur; durationCount += 1; }
     const u = r?.usage;
     if (!u || typeof u !== 'object') continue;
-    const cost = finiteNonNeg(u.totalCostUsd);
-    const inTok = finiteNonNeg(u.inputTokens);
-    const cachedTok = finiteNonNeg(u.cachedInputTokens);
-    const outTok = finiteNonNeg(u.outputTokens);
-    const usedTok = finiteNonNeg(u.contextWindowUsedTokens);
-    const maxTok = finiteNonNeg(u.contextWindowMaxTokens);
+    const cost = finiteNonNeg(u.totalCostUsd), inTok = finiteNonNeg(u.inputTokens), cachedTok = finiteNonNeg(u.cachedInputTokens);
+    const outTok = finiteNonNeg(u.outputTokens), usedTok = finiteNonNeg(u.contextWindowUsedTokens), maxTok = finiteNonNeg(u.contextWindowMaxTokens);
     let ctxPct = finiteNonNeg(u.contextPct);
-    if (ctxPct === null && usedTok !== null && maxTok !== null && maxTok > 0) {
-      ctxPct = Number(((usedTok / maxTok) * 100).toFixed(1));
-    }
-    if (cost === null && inTok === null && cachedTok === null && outTok === null && usedTok === null && maxTok === null && ctxPct === null) continue;
+    if (ctxPct === null && usedTok !== null && maxTok !== null && maxTok > 0) ctxPct = Number(((usedTok / maxTok) * 100).toFixed(1));
+    if ([cost, inTok, cachedTok, outTok, usedTok, maxTok, ctxPct].every((v) => v === null)) continue;
     const branch = typeof r.branch === 'string' && r.branch.trim() ? r.branch.trim() : 'unknown';
-    const agentId = typeof r.agentId === 'string' && r.agentId.trim() ? r.agentId.trim() : `__anon_${anonIdx++}`;
-    const key = agentId;
+    const key = typeof r.agentId === 'string' && r.agentId.trim() ? r.agentId.trim() : `__anon_${anonIdx++}`;
     const ts = parseTs(r.ts) ?? -1;
-    const prev = byKey.get(key) || {
-      branches: new Set(),
-      latestTs: -1,
-      totalCostUsd: null,
-      inputTokens: null,
-      cachedInputTokens: null,
-      outputTokens: null,
-      contextWindowUsedTokens: null,
-      contextWindowMaxTokens: null,
-      peakContextPct: null,
-    };
+    const prev = byKey.get(key) || { branches: new Set(), latestTs: -1, totalCostUsd: null, inputTokens: null, cachedInputTokens: null, outputTokens: null, contextWindowUsedTokens: null, contextWindowMaxTokens: null, peakContextPct: null };
     prev.branches.add(branch);
     const pickMax = (cur, next) => (next === null ? cur : cur === null ? next : Math.max(cur, next));
-    prev.totalCostUsd = pickMax(prev.totalCostUsd, cost);
-    prev.inputTokens = pickMax(prev.inputTokens, inTok);
-    prev.cachedInputTokens = pickMax(prev.cachedInputTokens, cachedTok);
-    prev.outputTokens = pickMax(prev.outputTokens, outTok);
-    prev.contextWindowUsedTokens = pickMax(prev.contextWindowUsedTokens, usedTok);
-    prev.peakContextPct = pickMax(prev.peakContextPct, ctxPct);
-    if (maxTok !== null && (ts >= prev.latestTs || prev.contextWindowMaxTokens === null)) {
-      prev.contextWindowMaxTokens = maxTok;
-    }
+    prev.totalCostUsd = pickMax(prev.totalCostUsd, cost); prev.inputTokens = pickMax(prev.inputTokens, inTok);
+    prev.cachedInputTokens = pickMax(prev.cachedInputTokens, cachedTok); prev.outputTokens = pickMax(prev.outputTokens, outTok);
+    prev.contextWindowUsedTokens = pickMax(prev.contextWindowUsedTokens, usedTok); prev.peakContextPct = pickMax(prev.peakContextPct, ctxPct);
+    if (maxTok !== null && (ts >= prev.latestTs || prev.contextWindowMaxTokens === null)) prev.contextWindowMaxTokens = maxTok;
     if (ts >= prev.latestTs) prev.latestTs = ts;
     byKey.set(key, prev);
   }
   const usageSamples = byKey.size;
   const avgTurnDurationMs = durationCount > 0 ? Math.round(durationSum / durationCount) : null;
   if (usageSamples === 0) {
-    return {
-      usageSamples: 0,
-      usageSamplesWithoutCost: 0,
-      tokenCostStatus: 'UNVERIFIED (no AgentUsage samples)',
-      totalCostUsd: null,
-      avgCostPerBranchUsd: null,
-      peakContextPct: null,
-      p90ContextPct: null,
-      contextSweetSpotPct: CONTEXT_SWEET_SPOT_PCT,
-      contextSweetSpotStatus: 'UNVERIFIED',
-      avgTurnDurationMs: null,
-    };
+    return { usageSamples: 0, usageSamplesWithoutCost: 0, tokenCostStatus: 'UNVERIFIED (no AgentUsage samples)', totalCostUsd: null, avgCostPerBranchUsd: null, peakContextPct: null, p90ContextPct: null, contextSweetSpotPct: CONTEXT_SWEET_SPOT_PCT, contextSweetSpotStatus: 'UNVERIFIED', avgTurnDurationMs: null };
   }
-  let costSum = 0;
-  let hasCost = false;
-  let usageSamplesWithoutCost = 0;
-  const branchesWithCost = new Set();
-  const ctxValues = [];
+  let costSum = 0, hasCost = false, usageSamplesWithoutCost = 0;
+  const branchesWithCost = new Set(), ctxValues = [];
   for (const entry of byKey.values()) {
-    if (entry.totalCostUsd !== null) {
-      costSum += entry.totalCostUsd;
-      hasCost = true;
-      for (const b of entry.branches) branchesWithCost.add(b);
-    } else {
-      usageSamplesWithoutCost += 1;
-    }
+    if (entry.totalCostUsd !== null) { costSum += entry.totalCostUsd; hasCost = true; for (const b of entry.branches) branchesWithCost.add(b); }
+    else usageSamplesWithoutCost += 1;
     if (entry.peakContextPct !== null) ctxValues.push(entry.peakContextPct);
   }
   ctxValues.sort((a, b) => a - b);
   const totalCostUsd = hasCost ? Number(costSum.toFixed(4)) : null;
   const avgCostPerBranchUsd = hasCost && branchesWithCost.size > 0 ? Number((costSum / branchesWithCost.size).toFixed(4)) : null;
-  const tokenCostStatus = !hasCost
-    ? 'UNVERIFIED (no USD reported)'
-    : (usageSamplesWithoutCost > 0 ? 'PARTIAL (some providers omit USD)' : 'OBSERVED');
+  const tokenCostStatus = !hasCost ? 'UNVERIFIED (no USD reported)' : (usageSamplesWithoutCost > 0 ? 'PARTIAL (some providers omit USD)' : 'OBSERVED');
   const peakContextPct = ctxValues.length ? Number(ctxValues[ctxValues.length - 1].toFixed(1)) : null;
   const p90ContextPct = percentileOneDecimal(ctxValues, 90);
-  const contextSweetSpotStatus = p90ContextPct === null
-    ? 'UNVERIFIED'
-    : (p90ContextPct <= CONTEXT_SWEET_SPOT_PCT ? 'WITHIN_SWEET_SPOT' : 'ABOVE_SWEET_SPOT');
-  return {
-    usageSamples,
-    usageSamplesWithoutCost,
-    tokenCostStatus,
-    totalCostUsd,
-    avgCostPerBranchUsd,
-    peakContextPct,
-    p90ContextPct,
-    contextSweetSpotPct: CONTEXT_SWEET_SPOT_PCT,
-    contextSweetSpotStatus,
-    avgTurnDurationMs,
-  };
+  const contextSweetSpotStatus = p90ContextPct === null ? 'UNVERIFIED' : (p90ContextPct <= CONTEXT_SWEET_SPOT_PCT ? 'WITHIN_SWEET_SPOT' : 'ABOVE_SWEET_SPOT');
+  return { usageSamples, usageSamplesWithoutCost, tokenCostStatus, totalCostUsd, avgCostPerBranchUsd, peakContextPct, p90ContextPct, contextSweetSpotPct: CONTEXT_SWEET_SPOT_PCT, contextSweetSpotStatus, avgTurnDurationMs };
 }
 
 function walkLoc(dir) {
-  let lines = 0;
-  let files = 0;
-  let entries;
+  let lines = 0, files = 0, entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return { lines: 0, files: 0 }; }
   for (const e of entries) {
     if (LOC_SKIP_DIRS.has(e.name)) continue;
     const full = path.join(dir, e.name);
-    if (e.isDirectory()) {
-      const sub = walkLoc(full);
-      lines += sub.lines;
-      files += sub.files;
-    } else if (e.isFile() && LOC_EXT_RE.test(e.name)) {
-      try {
-        const text = fs.readFileSync(full, 'utf8');
-        if (text.length) lines += text.replace(/\n$/, '').split('\n').length;
-        files += 1;
-      } catch {}
+    if (e.isDirectory()) { const sub = walkLoc(full); lines += sub.lines; files += sub.files; }
+    else if (e.isFile() && LOC_EXT_RE.test(e.name)) {
+      try { const text = fs.readFileSync(full, 'utf8'); if (text.length) lines += text.replace(/\n$/, '').split('\n').length; files += 1; } catch {}
     }
   }
   return { lines, files };
@@ -193,23 +128,13 @@ function computeD7Loc(targetCwd) {
     return { productionLoc: null, fileCount: null, targetLoc: LOC_TARGET, deltaFromTarget: null, withinTarget: null };
   }
   const { lines, files } = walkLoc(pipelineDir);
-  return {
-    productionLoc: lines,
-    fileCount: files,
-    targetLoc: LOC_TARGET,
-    deltaFromTarget: lines - LOC_TARGET,
-    withinTarget: lines <= LOC_TARGET,
-  };
+  return { productionLoc: lines, fileCount: files, targetLoc: LOC_TARGET, deltaFromTarget: lines - LOC_TARGET, withinTarget: lines <= LOC_TARGET };
 }
 
 function computeD3Reviews(ledgerEntries, sinceMs) {
-  const inWindow = ledgerEntries.filter((e) => {
-    const ts = parseTs(e.ts);
-    return ts === null || ts >= sinceMs;
-  });
+  const inWindow = ledgerEntries.filter((e) => { const ts = parseTs(e.ts); return ts === null || ts >= sinceMs; });
   const byBranch = new Map();
-  let incrementalWatermarks = 0;
-  let totalRounds = 0;
+  let incrementalWatermarks = 0, totalRounds = 0;
   for (const e of inWindow) {
     if (e.incremental === true) { incrementalWatermarks += 1; continue; }
     totalRounds += 1;
@@ -217,47 +142,26 @@ function computeD3Reviews(ledgerEntries, sinceMs) {
     if (!byBranch.has(br)) byBranch.set(br, []);
     byBranch.get(br).push(e);
   }
-  let r1Total = 0;
-  let r1Pass = 0;
-  let recheckCycles = 0;
-  let recheckConvergedPass = 0;
-  let humanAcceptCount = 0;
-  let resolvedCycles = 0;
-  let resolvedRoundsSum = 0;
+  let r1Total = 0, r1Pass = 0, recheckCycles = 0, recheckConvergedPass = 0, humanAcceptCount = 0, resolvedCycles = 0, resolvedRoundsSum = 0;
   for (const entries of byBranch.values()) {
     entries.sort((a, b) => (parseTs(a.ts) || 0) - (parseTs(b.ts) || 0));
-    let cycleRounds = 0;
-    let sawBlocked = false;
+    let cycleRounds = 0, sawBlocked = false;
     for (const e of entries) {
       const v = String(e.verdict || '').toUpperCase();
       cycleRounds += 1;
-      if (cycleRounds === 1) {
-        r1Total += 1;
-        if (v === 'PASS') r1Pass += 1;
-      }
-      if (v === 'BLOCKED') {
-        sawBlocked = true;
-      } else if (v === 'PASS' || v === 'HUMAN_ACCEPT') {
-        resolvedCycles += 1;
-        resolvedRoundsSum += cycleRounds;
+      if (cycleRounds === 1) { r1Total += 1; if (v === 'PASS') r1Pass += 1; }
+      if (v === 'BLOCKED') sawBlocked = true;
+      else if (v === 'PASS' || v === 'HUMAN_ACCEPT') {
+        resolvedCycles += 1; resolvedRoundsSum += cycleRounds;
         if (v === 'HUMAN_ACCEPT') humanAcceptCount += 1;
-        if (sawBlocked) {
-          recheckCycles += 1;
-          if (v === 'PASS') recheckConvergedPass += 1;
-        }
-        cycleRounds = 0;
-        sawBlocked = false;
+        if (sawBlocked) { recheckCycles += 1; if (v === 'PASS') recheckConvergedPass += 1; }
+        cycleRounds = 0; sawBlocked = false;
       }
     }
   }
   return {
-    totalRounds,
-    branches: byBranch.size,
-    incrementalWatermarks,
-    r1Total,
-    r1Pass,
-    r1PassRate: pct(r1Pass, r1Total),
-    recheckCycles,
+    totalRounds, branches: byBranch.size, incrementalWatermarks, r1Total, r1Pass,
+    r1PassRate: pct(r1Pass, r1Total), recheckCycles,
     recheckConvergedPass,
     warmConvergenceRate: pct(recheckConvergedPass, recheckCycles),
     resolvedCycles,
@@ -272,6 +176,7 @@ export function buildScorecard({
   since = null,
   cwd = process.cwd(),
   repo = null,
+  allRepos = false,
   telemetryFile = null,
   now = Date.now(),
 } = {}) {
@@ -289,7 +194,7 @@ export function buildScorecard({
   const root = repoTopLevel(targetCwd);
   const cDir = root ? commonGitDir(root) : null;
   const primaryFromCommon = cDir && path.basename(cDir) === '.git' ? path.dirname(cDir) : null;
-  const repoFilterRoot = repo ? (primaryFromCommon || root || targetCwd) : null;
+  const repoFilterRoot = allRepos ? null : (repo ? (primaryFromCommon || root || targetCwd) : (primaryFromCommon || root || null));
   const repoFilterBases = new Set([
     ...(repoFilterRoot ? [path.basename(repoFilterRoot)] : []),
     ...(repo && root ? [path.basename(root)] : []),
@@ -446,56 +351,18 @@ export function buildScorecard({
 
   return {
     window: { days: parsedSince !== null ? null : safeDays, sinceIso: new Date(sinceMs).toISOString(), sinceMs },
-    repoRoot: root || targetCwd,
-    repoFilter: repoFilterRoot,
-    telemetry: {
-      file: resolvedTelemetry,
-      exists: telemetryExists,
-      totalRows,
-      filteredFixtureRows,
-      filteredOtherRepoRows,
-      outOfWindowRows,
-      malformedRows,
-      cleanRows: cleanRows.length,
-    },
+    repoRoot: root || targetCwd, repoFilter: repoFilterRoot,
+    telemetry: { file: resolvedTelemetry, exists: telemetryExists, totalRows, filteredFixtureRows, filteredOtherRepoRows, outOfWindowRows, malformedRows, cleanRows: cleanRows.length },
     d1: { specAmended, unboundFeatureDrift, liteHighRisk },
     d2: {
       changeStart,
-      changeTurnAudit: {
-        ...changeTurnAudit,
-        delegationRate: pct(changeTurnAudit.delegated, changeTurnAudit.total),
-        largeDelegationRate: pct(changeTurnAudit.largeDelegated, changeTurnAudit.largeTotal),
-        uniqueBranches,
-        delegatedBranches,
-        largeUniqueBranches,
-        largeDelegatedBranches,
-        branchDelegationRate: pct(delegatedBranches, uniqueBranches),
-        largeBranchDelegationRate: pct(largeDelegatedBranches, largeUniqueBranches),
-      },
-      waveDispatch,
-      wavePlans: {
-        ...wavePlans,
-        parallelWaveRate: pct(wavePlans.concurrentWaves, wavePlans.total),
-      },
-      leaseConflicts,
-      providerCircuitBreaker,
+      changeTurnAudit: { ...changeTurnAudit, delegationRate: pct(changeTurnAudit.delegated, changeTurnAudit.total), largeDelegationRate: pct(changeTurnAudit.largeDelegated, changeTurnAudit.largeTotal), uniqueBranches, delegatedBranches, largeUniqueBranches, largeDelegatedBranches, branchDelegationRate: pct(delegatedBranches, uniqueBranches), largeBranchDelegationRate: pct(largeDelegatedBranches, largeUniqueBranches) },
+      waveDispatch, wavePlans: { ...wavePlans, parallelWaveRate: pct(wavePlans.concurrentWaves, wavePlans.total) },
+      leaseConflicts, providerCircuitBreaker,
     },
-    d3: {
-      reviews: reviewStats,
-      tier2Verify: {
-        count: verifyDurations.length,
-        okCount: verifyOk,
-        p50Ms: percentile(verifyDurations, 50),
-        p90Ms: percentile(verifyDurations, 90),
-      },
-    },
+    d3: { reviews: reviewStats, tier2Verify: { count: verifyDurations.length, okCount: verifyOk, p50Ms: percentile(verifyDurations, 50), p90Ms: percentile(verifyDurations, 90) } },
     d4: { watchdogEvents, watchdogActions, mergeTrain },
-    d5: {
-      stepBudgetExceeded,
-      toolGuard,
-      tokenCostPerChange: d5Usage.avgCostPerBranchUsd,
-      ...d5Usage,
-    },
+    d5: { stepBudgetExceeded, toolGuard, tokenCostPerChange: d5Usage.avgCostPerBranchUsd, ...d5Usage },
     d6: { humanReviewSec: null, status: 'UNVERIFIED (use proof-of-work; timing planned Wave 1)' },
     d7: computeD7Loc(root || targetCwd),
     d8: { goldenEvalPassRate: null, status: 'UNVERIFIED (planned Wave 3)' },
@@ -510,8 +377,8 @@ export function renderScorecardMarkdown(s) {
     `# Harness 8-Dimension Scorecard`,
     ``,
     `- **Window:** since \`${s.window.sinceIso}\`${s.window.days ? ` (${s.window.days}d)` : ''}`,
-    `- **Repo:** \`${s.repoRoot}\``,
-    `- **Telemetry:** \`${telemetry.file}\` (${telemetry.exists ? `total=${telemetry.totalRows}, clean=${telemetry.cleanRows}, filteredFixtureRows=${telemetry.filteredFixtureRows}, outOfWindow=${telemetry.outOfWindowRows}` : 'MISSING'})`,
+    `- **Repo:** \`${s.repoRoot}\`${s.repoFilter === null ? ' (all-repos)' : ''}`,
+    `- **Telemetry:** \`${telemetry.file}\` (${telemetry.exists ? `total=${telemetry.totalRows}, clean=${telemetry.cleanRows}, filteredFixtureRows=${telemetry.filteredFixtureRows}, filteredOtherRepo=${telemetry.filteredOtherRepoRows}, outOfWindow=${telemetry.outOfWindowRows}` : 'MISSING'})`,
     ``,
     `| Dim | Metric | Value | Note |`,
     `|---|---|---|---|`,
@@ -535,22 +402,9 @@ export function renderScorecardMarkdown(s) {
 }
 
 export function runScorecard(argv = []) {
-  const parsed = parseOrFail({
-    days: 'value',
-    since: 'value',
-    repo: 'value',
-    telemetry: 'value',
-    cwd: 'value',
-    json: 'boolean',
-  }, argv);
-  if (parsed.positional.length) fail('Usage: pipeline-run.mjs scorecard [--days <n>] [--since <iso-or-ms>] [--repo <path>] [--telemetry <file>] [--cwd <dir>] [--json]', 2);
-  const data = buildScorecard({
-    days: parsed.options.days ?? 7,
-    since: parsed.options.since ?? null,
-    repo: parsed.options.repo ?? null,
-    telemetryFile: parsed.options.telemetry ?? null,
-    cwd: parsed.options.cwd || process.cwd(),
-  });
+  const parsed = parseOrFail({ days: 'value', since: 'value', repo: 'value', 'all-repos': 'boolean', telemetry: 'value', cwd: 'value', json: 'boolean' }, argv);
+  if (parsed.positional.length) fail('Usage: pipeline-run.mjs scorecard [--days <n>] [--since <iso-or-ms>] [--repo <path>] [--all-repos] [--telemetry <file>] [--cwd <dir>] [--json]', 2);
+  const data = buildScorecard({ days: parsed.options.days ?? 7, since: parsed.options.since ?? null, repo: parsed.options.repo ?? null, allRepos: Boolean(parsed.options['all-repos']), telemetryFile: parsed.options.telemetry ?? null, cwd: parsed.options.cwd || process.cwd() });
   emitOut(parsed.options.json, data, () => console.log(renderScorecardMarkdown(data)));
   return 0;
 }

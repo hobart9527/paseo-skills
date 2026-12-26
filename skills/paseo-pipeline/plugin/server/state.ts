@@ -34,8 +34,8 @@ export interface ContinuationRecord { branch: string; count: number; lastSha: st
 export interface QueuedWaveTask {
   key: string; slug: string; repoRoot: string; worktree: string; gitDir: string; branch: string;
   role: "gongbu" | "gaogong" | "jiangzuo" | "ceshi"; goal: string; scopes: string[]; verify?: string[];
-  change?: string | null; task?: string | null; dependsOn?: string[]; parentAgentId: string;
-  status: "queued" | "dispatched" | "completed" | "failed" | "canceled";
+  change?: string | null; task?: string | null; dependsOn?: string[]; blockedBy?: string[]; priority?: number; parentAgentId: string;
+  status: "queued" | "dispatched" | "completed" | "failed" | "canceled" | "blocked";
   enqueuedAt: number; dispatchedAt?: number; queueWaitMs?: number; agentId?: string | null; updatedAt: number;
 }
 interface PersistedState {

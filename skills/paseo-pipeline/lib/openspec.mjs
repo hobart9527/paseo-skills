@@ -7,6 +7,7 @@ import { runGit, repoTopLevel, gitDirOf, listWorktreesMaybe, resolveCommit, defa
 import { normalizeRelPath, isTestPath, isDocPath, pathsOverlap, isEphemeralScratch } from './paths.mjs';
 import { emitTelemetry } from './hook-core.mjs';
 import { patchChangeState, readChangeStateField } from './change-state.mjs';
+import { compileWavePlan } from './wave-plan.mjs';
 
 export const OPENSPEC_MIN_VERSION = '2.4.1';
 const SCEN_ID_RE = /SCEN-[A-Z0-9]+-\d+/gi;
@@ -169,98 +170,39 @@ const MAX_AMENDMENTS_BEFORE_SPLIT = 2;
 
 export function amendChange({ cwd = process.cwd(), dir, binding = null, reason = '', skipStrictValidate = false } = {}) {
   const cleanReason = String(reason || '').replace(/\s+/g, ' ').trim();
-  if (cleanReason.length < 10) {
-    return { ok: false, code: 2, error: 'amend-change requires --reason with at least 10 characters explaining the same-target adjustment.' };
-  }
-  if (!dir || !fs.existsSync(dir)) {
-    return { ok: false, code: 2, error: `OpenSpec change directory not found: ${dir || ''}` };
-  }
-  const changeName = path.basename(dir);
-  const gitDir = gitDirOf(cwd);
-  const existing = binding || readChangeBinding(gitDir);
-  if (!existing || existing.mode !== 'openspec' || existing.change !== changeName) {
-    return { ok: false, code: 2, error: `Change "${changeName}" is not bound in ${cwd}; run bind-change ${changeName} first.` };
-  }
+  if (cleanReason.length < 10) return { ok: false, code: 2, error: 'amend-change requires --reason with at least 10 characters explaining the same-target adjustment.' };
+  if (!dir || !fs.existsSync(dir)) return { ok: false, code: 2, error: `OpenSpec change directory not found: ${dir || ''}` };
+  const changeName = path.basename(dir), gitDir = gitDirOf(cwd), existing = binding || readChangeBinding(gitDir);
+  if (!existing || existing.mode !== 'openspec' || existing.change !== changeName) return { ok: false, code: 2, error: `Change "${changeName}" is not bound in ${cwd}; run bind-change ${changeName} first.` };
   if (existing.pendingSpec === true) {
-    return {
-      ok: false,
-      code: 48,
-      reasonCode: 'SPEC_PENDING_AMEND',
-      error: `SPEC_PENDING_AMEND: Change "${changeName}" is still pending initial binding. Complete \`bind-change ${changeName}\` before amending; amendments cannot clear the contract-before-code lock.`,
-    };
+    return { ok: false, code: 48, reasonCode: 'SPEC_PENDING_AMEND', error: `SPEC_PENDING_AMEND: Change "${changeName}" is still pending initial binding. Complete \`bind-change ${changeName}\` before amending; amendments cannot clear the contract-before-code lock.` };
   }
   const rootDir = repoTopLevel(cwd) || cwd;
   const includeTasks = existing.specHashScope === 'specs+tasks' || existing.strictTdd === true;
   if (!skipStrictValidate) {
     const validated = validateOpenSpecChange({ cwd, name: changeName });
-    if (!validated.ok) {
-      return { ok: false, code: 44, reasonCode: 'STRICT_VALIDATE_FAILED', error: `amend-change aborted: OpenSpec validate --strict failed for ${changeName}: ${validated.error}` };
-    }
-    const structure = checkContractStructure({
-      dir,
-      repoRoot: rootDir,
-      binding: existing,
-      requireFilledFacts: false,
-      checkImmutableOverlap: true,
-      requireExplicitFileScopes: existing.strictTdd === true,
-      emitSizeTelemetry: true,
-    });
-    if (!structure.ok) {
-      return {
-        ok: false,
-        code: 46,
-        reasonCode: 'CONTRACT_CHECK_FAILED',
-        errors: structure.errors,
-        error: `amend-change aborted: contract-check failed for ${changeName}: ${structure.errors.map((e) => e.message).join('; ')}`,
-      };
-    }
+    if (!validated.ok) return { ok: false, code: 44, reasonCode: 'STRICT_VALIDATE_FAILED', error: `amend-change aborted: OpenSpec validate --strict failed for ${changeName}: ${validated.error}` };
+    const structure = checkContractStructure({ dir, repoRoot: rootDir, binding: existing, requireFilledFacts: false, checkImmutableOverlap: true, requireExplicitFileScopes: existing.strictTdd === true, emitSizeTelemetry: true });
+    if (!structure.ok) return { ok: false, code: 46, reasonCode: 'CONTRACT_CHECK_FAILED', errors: structure.errors, error: `amend-change aborted: contract-check failed for ${changeName}: ${structure.errors.map((e) => e.message).join('; ')}` };
   }
-  const proposalPath = path.join(dir, 'proposal.md');
-  const today = new Date().toISOString().slice(0, 10);
-  const bullet = `- ${today}: ${cleanReason}`;
+  const proposalPath = path.join(dir, 'proposal.md'), bullet = `- ${new Date().toISOString().slice(0, 10)}: ${cleanReason}`;
   if (fs.existsSync(proposalPath)) {
     const raw = fs.readFileSync(proposalPath, 'utf8').replace(/\r\n/g, '\n');
-    const lines = raw.split('\n');
-    const idx = lines.findIndex((l) => /^##\s+Amendments\b/i.test(l));
+    const lines = raw.split('\n'), idx = lines.findIndex((l) => /^##\s+Amendments\b/i.test(l));
     if (idx >= 0) {
       let end = idx + 1;
       while (end < lines.length && !/^##\s+/.test(lines[end])) end += 1;
       while (end > idx + 1 && !lines[end - 1].trim()) end -= 1;
       lines.splice(end, 0, bullet);
       fs.writeFileSync(proposalPath, `${lines.join('\n').replace(/\n+$/, '')}\n`, 'utf8');
-    } else {
-      fs.writeFileSync(proposalPath, `${raw.trimEnd()}\n\n## Amendments\n\n${bullet}\n`, 'utf8');
-    }
-  } else {
-    fs.writeFileSync(proposalPath, `# Proposal: ${changeName}\n\n## Amendments\n\n${bullet}\n`, 'utf8');
-  }
-  const specHash = computeSpecHash(dir, { includeTasks });
-  const specHashScope = includeTasks ? 'specs+tasks' : 'specs';
+    } else fs.writeFileSync(proposalPath, `${raw.trimEnd()}\n\n## Amendments\n\n${bullet}\n`, 'utf8');
+  } else fs.writeFileSync(proposalPath, `# Proposal: ${changeName}\n\n## Amendments\n\n${bullet}\n`, 'utf8');
+  const specHash = computeSpecHash(dir, { includeTasks }), specHashScope = includeTasks ? 'specs+tasks' : 'specs';
   const amendmentCount = (Number.isInteger(existing.amendmentCount) ? existing.amendmentCount : 0) + 1;
-  const bindingPath = writeChangeBinding(gitDir, {
-    mode: 'openspec',
-    change: changeName,
-    specHash,
-    specHashScope,
-    immutableTests: existing.immutableTests || [],
-    strictTdd: existing.strictTdd === true,
-    adoptedMidflight: existing.adoptedMidflight === true,
-    adoptedReason: existing.adoptedReason || null,
-    amendmentCount,
-  });
+  const bindingPath = writeChangeBinding(gitDir, { mode: 'openspec', change: changeName, specHash, specHashScope, immutableTests: existing.immutableTests || [], strictTdd: existing.strictTdd === true, adoptedMidflight: existing.adoptedMidflight === true, adoptedReason: existing.adoptedReason || null, amendmentCount });
   const warned = amendmentCount > MAX_AMENDMENTS_BEFORE_SPLIT;
   emitTelemetry({ event: 'spec_amended', verdict: warned ? 'split_recommended' : 'amended', ok: true, cwd, change: changeName, amendmentCount });
-  return {
-    ok: true,
-    change: changeName,
-    proposalPath,
-    bindingPath,
-    specHash,
-    specHashScope,
-    amendmentCount,
-    warned,
-    ...(warned ? { warning: `Change "${changeName}" has ${amendmentCount} amendments (>${MAX_AMENDMENTS_BEFORE_SPLIT}); ship this minimal closed loop to main and open a new Change for further scope.` } : {}),
-  };
+  return { ok: true, change: changeName, proposalPath, bindingPath, specHash, specHashScope, amendmentCount, warned, ...(warned ? { warning: `Change "${changeName}" has ${amendmentCount} amendments (>${MAX_AMENDMENTS_BEFORE_SPLIT}); ship this minimal closed loop to main and open a new Change for further scope.` } : {}) };
 }
 
 export function clearChangeBinding(gitDir, { allowInternal = false } = {}) {
@@ -413,7 +355,7 @@ export function parseTier2Tasks(text) {
       cur = {
         id: idMatch ? idMatch[1].toUpperCase() : `TASK-${tasks.length + 1}`,
         title: body, checked: m[1].toLowerCase() === 'x', line: i,
-        dependsOn: null, writeScope: [], entry: '', verifyWith: '', acceptance: '', scenarios: [], deferred: false, scopeReason: '', text: [line],
+        dependsOn: null, dependsOnList: [], wave: null, role: null, writeScope: [], entry: '', verifyWith: '', acceptance: '', scenarios: [], deferred: false, scopeReason: '', text: [line],
       };
       continue;
     }
@@ -425,6 +367,8 @@ export function parseTier2Tasks(text) {
       const key = field[1].trim().toLowerCase();
       const val = field[2].trim();
       if (key === 'depends on') cur.dependsOn = val;
+      else if (key === 'wave') { const wm = val.match(/^\d+/); cur.wave = wm ? Number(wm[0]) : null; }
+      else if (key === 'role') { const rm = val.match(/^(gongbu|gaogong|jiangzuo|ceshi|chanpin)\b/i); cur.role = rm ? rm[1].toLowerCase() : null; }
       else if (key === 'write scope') cur.writeScope = val.split(',').map((s) => normalizeRelPath(s)).filter(Boolean);
       else if (key === 'entry') cur.entry = val;
       else if (key === 'verify with') cur.verifyWith = val;
@@ -442,6 +386,7 @@ export function parseTier2Tasks(text) {
     if (/\[deferred\]|\(deferred\)/i.test(t.title)) t.deferred = true;
     if (t.dependsOn !== null) {
       const dep = String(t.dependsOn).trim();
+      t.dependsOnList = [...new Set(dep.split(',').map((s) => s.trim().toUpperCase()).filter((s) => s && !/^(?:none|-|—|n\/a)$/i.test(s)))];
       t.dependsOn = /^(?:none|-|—|n\/a)$/i.test(dep) || !dep ? null : dep;
     }
   }
@@ -769,16 +714,21 @@ export function checkContractStructure({ dir, repoRoot = null, binding = null, r
       if (!dep) advisories.push(`ADVISORY_SHARED_SCOPE_NO_WAVE0: tasks ${a.id} and ${b.id} share write scope (${shared.slice(0, 3).join(', ')}) without Depends on:; add a Wave 0 interface contract task`);
     }
   }
+  const wavePlan = compileWavePlan(tasks, { includeCompleted: true });
+  for (const e of wavePlan.errors) {
+    if (e.code === 'ERR_DAG_CYCLE' || e.code === 'ERR_DAG_DANGLING_DEP' || e.code === 'ERR_DAG_DUPLICATE_ID') errors.push(e);
+  }
+  for (const a of wavePlan.advisories) {
+    if (!advisories.includes(a)) advisories.push(a);
+  }
   const stale = findStaleChanges({ root, exclude: changeName });
   if (stale.length) advisories.push(`ADVISE_ARCHIVE_STALE: ${stale.length} other unarchived OpenSpec change(s): ${stale.join(', ')}`);
   lintMechanicalContract({ absDir, root, tasks, errors, advisories });
   return {
-    ok: errors.length === 0,
-    errors, advisories,
-    declaredScenarios: declared,
-    claimedScenarios: [...claimedSet].sort(),
+    ok: errors.length === 0, errors, advisories, declaredScenarios: declared, claimedScenarios: [...claimedSet].sort(),
     tasks: tasks.map((t) => ({ id: t.id, checked: t.checked, deferred: t.deferred, dependsOn: t.dependsOn, writeScope: t.writeScope, scenarios: t.scenarios, ...(t.scopeReason ? { scopeReason: t.scopeReason } : {}) })),
     staleChanges: stale,
+    wavePlan: { ok: wavePlan.ok, errors: wavePlan.errors, advisories: wavePlan.advisories, simulatedWaves: wavePlan.simulatedWaves, maxParallelWidth: wavePlan.maxParallelWidth, speedupRatio: wavePlan.speedupRatio, hotspotFiles: wavePlan.hotspotFiles, implicitConflicts: wavePlan.implicitConflicts, dispatchTasks: wavePlan.dispatchTasks },
   };
 }
 

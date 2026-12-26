@@ -315,7 +315,7 @@ test('SCEN-GPS-02: cross-worktree queue drain & no premature wave-complete wake 
   await waveDispatch.execute(waveDispatch.input.parse({
     tasks: [
       { slug: 'bf-a', goal: 'a', scope: ['src/a.mjs'] },
-      { slug: 'bf-b', goal: 'b fails', scope: ['src/b.mjs'] },
+      { slug: 'bf-b', goal: 'b fails', scope: ['src/b.mjs'], dependsOn: ['bf-a'] },
       { slug: 'bf-c', goal: 'c backfills', scope: ['src/c.mjs'] },
       { slug: 'bf-d', goal: 'd blocked on b', scope: ['src/d.mjs'], dependsOn: ['bf-b'] },
     ],
@@ -323,6 +323,7 @@ test('SCEN-GPS-02: cross-worktree queue drain & no premature wave-complete wake 
   await wdMod.auditLeaseTurn(store.listLeases(wt, false).find((l) => l.slug === 'bf-a'), { kind: 'completed' }, bfPaseo, store);
   assert.equal(backfillCreated.filter((x) => x.slug === 'bf-c').length, 1, 'bf-c must automatically backfill after bf-b fails creation');
   assert.equal(store.listQueuedTasks(wt, true).find((q) => q.slug === 'bf-b').status, 'failed');
+  assert.equal(store.listQueuedTasks(wt, true).find((q) => q.slug === 'bf-d').status, 'blocked');
   assert.ok(sent.some((s) => /bf-b.*failed/i.test(s.msg)), 'parent must be notified of bf-b creation failure');
 
   await wdMod.auditLeaseTurn(store.listLeases(wt, false).find((l) => l.slug === 'bf-c'), { kind: 'completed' }, bfPaseo, store);

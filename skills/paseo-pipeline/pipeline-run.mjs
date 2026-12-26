@@ -12,6 +12,7 @@ const USAGE = {
   'amend-change': 'amend-change --reason "<text>" [--change <name>] [--cwd <dir>] [--json]',
   'quick-fix': 'quick-fix <slug> [--into-branch <feat>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]',
   'contract-check': 'contract-check [--change <name>] [--cwd <dir>] [--json]',
+  'plan-wave': 'plan-wave [<change>] [--cwd <dir>] [--include-completed] [--json]',
   'escalate-tier2': 'escalate-tier2 [<slug>] [--into <worktree>] [--branch <name>] [--path <dir>] [--cwd <dir>] [--hydrate] [--json]',
   'risk-scan': 'risk-scan <base> [<head>] [--cwd <dir>] [--working-tree] [--files <p1,p2>] [--tracked-only] [--json] [--require-clean]',
   brief: 'brief <tier2|tier2-review|repair> --repo <path> [--change <name>] [--base <sha>] [--goal <text>] [--inherit-facts <file>] [--findings <file>] [--json]',
@@ -21,7 +22,7 @@ const USAGE = {
   'entropy-gc': 'entropy-gc [--repo <path>] [--apply] [--ttl-min <n>] [--json]',
   hydrate: 'hydrate [<dir>] [--json]',
   'prepare-author': 'prepare-author <change-dir> [--repo <path>] [--schema paseo-tier2] [--scaffold] [--capability <cap>] [--hydrate] [--base main] [--json]',
-  scorecard: 'scorecard [--days <n>] [--since <iso-or-ms>] [--repo <path>] [--telemetry <file>] [--cwd <dir>] [--json]',
+  scorecard: 'scorecard [--days <n>] [--since <iso-or-ms>] [--repo <path>] [--all-repos] [--telemetry <file>] [--cwd <dir>] [--json]',
   'proof-of-work': 'proof-of-work [<base>] [--cwd <dir>] [--write <file>] [--json]',
   'role-spec': 'role-spec <role> [--cwd <dir>] [--config <file>] [--json]',
 };
@@ -46,6 +47,7 @@ const DIRECT = {
   'escalate-tier2': ['./lib/merge-ops.mjs', 'runEscalateTier2'],
   'quick-fix': ['./lib/merge-ops.mjs', 'runQuickFix'],
   scorecard: ['./lib/scorecard.mjs', 'runScorecard'],
+  'plan-wave': ['./lib/wave-plan.mjs', 'runPlanWave'],
   'proof-of-work': ['./lib/proof-of-work.mjs', 'runProofOfWork'],
   'entropy-gc': ['./lib/entropy-gc.mjs', 'runEntropyGc'],
 };

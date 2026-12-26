@@ -451,7 +451,7 @@ test('SCEN-W2A3-06: scorecard aggregates d2.wavePlans honestly and excludes guid
     { ts: now, event: 'wave_plan', verdict: 'scheduled', taskCount: 3, concurrentReady: true, singleWriterOverload: false, repo: realRepoName, cwd: realCwd },
   ];
   fs.writeFileSync(telemetryFile, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
-  const card = buildScorecard({ telemetryFile, days: 7, now });
+  const card = buildScorecard({ telemetryFile, days: 7, now, allRepos: true });
   assert.deepEqual(card.d2.wavePlans, {
     total: 3,
     multiTaskWaves: 2,

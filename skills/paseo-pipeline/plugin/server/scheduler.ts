@@ -55,15 +55,138 @@ export function assessSingleWriterOverload(
   return { overloaded: reasons.length > 0, reasons, fileCount, buckets };
 }
 
-export function isWaveConcurrentReady(tasks: ReadonlyArray<{ dependsOn?: readonly string[] }>): boolean {
-  if (tasks.length < 2) return false;
-  const seen = new Set<string>();
+export interface DagTaskNode { slug: string; dependsOn?: readonly string[]; scopes?: readonly string[]; }
+export interface DagMetric { criticalPathDepth: number; downstreamCount: number; priority: number; }
+export type DagValidationResult =
+  | { ok: true; metrics: Record<string, DagMetric>; normalizedDeps: Record<string, string[]> }
+  | { ok: false; reasonCode: "DAG_DUPLICATE_SLUG" | "DAG_DANGLING_DEPENDENCY" | "DAG_CYCLE_DETECTED"; error: string };
+
+const scopesConflict = (a?: readonly string[], b?: readonly string[]): boolean =>
+  Boolean(a?.length && b?.length && leaseScopesOverlap(a, b).length > 0);
+
+function computeDagMetrics(
+  tasks: ReadonlyArray<{ slug: string; dependsOn?: readonly string[] }>,
+  normalizedDeps?: Record<string, string[]>,
+): { metrics: Record<string, DagMetric>; hasCycle: boolean; cycleNodes: string[] } {
+  const byLower = new Map<string, string>();
+  const children = new Map<string, string[]>();
+  const inDeg = new Map<string, number>();
   for (const t of tasks) {
-    const sig = [...new Set((t.dependsOn ?? []).map((d) => d.trim()).filter(Boolean))].sort().join("\0");
-    if (seen.has(sig)) return true;
-    seen.add(sig);
+    byLower.set(t.slug.toLowerCase(), t.slug);
+    children.set(t.slug, []);
+    inDeg.set(t.slug, 0);
+  }
+  for (const t of tasks) {
+    const seen = new Set<string>();
+    const rawDeps = normalizedDeps?.[t.slug] ?? t.dependsOn ?? [];
+    for (const d of rawDeps) {
+      const dep = byLower.get(d.trim().toLowerCase());
+      if (!dep || seen.has(dep)) continue;
+      seen.add(dep);
+      children.get(dep)!.push(t.slug);
+      inDeg.set(t.slug, (inDeg.get(t.slug) ?? 0) + 1);
+    }
+  }
+  const queue = [...inDeg.entries()].filter(([, d]) => d === 0).map(([s]) => s); const topo: string[] = [];
+  while (queue.length > 0) {
+    const u = queue.shift()!; topo.push(u);
+    for (const c of children.get(u)!) { const nd = (inDeg.get(c) ?? 1) - 1; inDeg.set(c, nd); if (nd === 0) queue.push(c); }
+  }
+  const metrics: Record<string, DagMetric> = {};
+  if (topo.length < tasks.length) {
+    const inTopo = new Set(topo);
+    for (const t of tasks) metrics[t.slug] = { criticalPathDepth: 1, downstreamCount: 0, priority: 100 };
+    return { metrics, hasCycle: true, cycleNodes: tasks.filter((t) => !inTopo.has(t.slug)).map((t) => t.slug) };
+  }
+  const downstream = new Map<string, Set<string>>();
+  for (let i = topo.length - 1; i >= 0; i -= 1) {
+    const u = topo[i]; const ch = children.get(u)!; const ds = new Set<string>(); let maxChild = 0;
+    for (const c of ch) { ds.add(c); for (const x of downstream.get(c)!) ds.add(x); maxChild = Math.max(maxChild, metrics[c].criticalPathDepth); }
+    downstream.set(u, ds); const depth = ch.length ? 1 + maxChild : 1;
+    metrics[u] = { criticalPathDepth: depth, downstreamCount: ds.size, priority: depth * 100 + ds.size };
+  }
+  return { metrics, hasCycle: false, cycleNodes: [] };
+}
+
+export function validateWaveDag(tasks: ReadonlyArray<DagTaskNode>, doneSlugs: ReadonlySet<string> = new Set()): DagValidationResult {
+  const batchByLower = new Map<string, string>();
+  for (const t of tasks) {
+    const lower = t.slug.trim().toLowerCase();
+    if (batchByLower.has(lower)) return { ok: false, reasonCode: "DAG_DUPLICATE_SLUG", error: `Duplicate task slug "${t.slug}" in wave batch.` };
+    batchByLower.set(lower, t.slug);
+  }
+  const doneByLower = new Map<string, string>(); for (const s of doneSlugs) doneByLower.set(s.trim().toLowerCase(), s);
+  const normalizedDeps: Record<string, string[]> = {};
+  for (const t of tasks) {
+    const seen = new Set<string>(); const out: string[] = [];
+    for (const raw of t.dependsOn ?? []) {
+      const lower = raw.trim().toLowerCase(); if (!lower) continue;
+      const canonical = batchByLower.get(lower) ?? doneByLower.get(lower);
+      if (!canonical) return { ok: false, reasonCode: "DAG_DANGLING_DEPENDENCY", error: `Task "${t.slug}" depends on unknown slug "${raw}".` };
+      if (!seen.has(canonical)) { seen.add(canonical); out.push(canonical); }
+    }
+    normalizedDeps[t.slug] = out;
+  }
+  const { metrics, hasCycle, cycleNodes } = computeDagMetrics(tasks, normalizedDeps);
+  return hasCycle ? { ok: false, reasonCode: "DAG_CYCLE_DETECTED", error: `Cycle detected in wave DAG involving: ${cycleNodes.join(", ")}.` } : { ok: true, metrics, normalizedDeps };
+}
+
+function maxDisjointWaveSize(items: ReadonlyArray<{ scopes?: readonly string[] }>): number {
+  const picked: Array<{ scopes?: readonly string[] }> = [];
+  for (const item of items) if (!picked.some((p) => scopesConflict(item.scopes, p.scopes))) picked.push(item);
+  return picked.length;
+}
+
+export function isWaveConcurrentReady(
+  tasks: ReadonlyArray<{ slug?: string; scopes?: readonly string[]; dependsOn?: readonly string[] }>,
+): boolean {
+  if (tasks.length < 2) return false;
+  if (!tasks.every((t) => Boolean(t.slug?.trim()))) {
+    const groups = new Map<string, Array<{ scopes?: readonly string[] }>>();
+    for (const t of tasks) {
+      const sig = [...new Set((t.dependsOn ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean))].sort().join("\0");
+      const list = groups.get(sig) ?? [];
+      list.push(t);
+      groups.set(sig, list);
+    }
+    return [...groups.values()].some((g) => g.length >= 2 && maxDisjointWaveSize(g) >= 2);
+  }
+  const slugs = new Set(tasks.map((t) => t.slug!.trim().toLowerCase()));
+  const done = new Set<string>();
+  const pending = tasks.map((t) => ({
+    key: t.slug!.trim().toLowerCase(),
+    scopes: t.scopes,
+    deps: [...new Set((t.dependsOn ?? []).map((d) => d.trim().toLowerCase()).filter((d) => slugs.has(d)))],
+  }));
+  while (pending.length > 0) {
+    const ready = pending.filter((t) => t.deps.every((d) => done.has(d)));
+    if (ready.length === 0) return false;
+    const wave: typeof pending = [];
+    for (const t of ready) if (!wave.some((w) => scopesConflict(t.scopes, w.scopes))) wave.push(t);
+    if (wave.length >= 2) return true;
+    for (const w of wave) {
+      done.add(w.key);
+      pending.splice(pending.indexOf(w), 1);
+    }
   }
   return false;
+}
+
+export function assessWaveOverload(
+  tasks: ReadonlyArray<{ slug?: string; scopes: readonly string[]; role: string; dependsOn?: readonly string[] }>,
+): { overloaded: boolean; reasons: string[]; fileCount: number; buckets: string[]; serialChain?: boolean; taskSlug?: string } {
+  if (tasks.length === 1) return assessSingleWriterOverload(tasks[0].scopes, tasks[0].role);
+  if (tasks.length >= 2 && !isWaveConcurrentReady(tasks)) {
+    let worst: { slug?: string; fileCount: number; buckets: string[]; reasons: string[] } | null = null;
+    for (const t of tasks) {
+      const res = assessSingleWriterOverload(t.scopes, t.role);
+      if (res.overloaded && (!worst || res.fileCount > worst.fileCount)) worst = { ...res, slug: t.slug };
+    }
+    if (worst) {
+      return { overloaded: true, reasons: worst.reasons, fileCount: worst.fileCount, buckets: worst.buckets, serialChain: true, taskSlug: worst.slug };
+    }
+  }
+  return { overloaded: false, reasons: [], fileCount: 0, buckets: [] };
 }
 
 export function isConstrainedModuleGlob(scope: string): { ok: boolean; reason?: string } {
@@ -175,10 +298,11 @@ async function readSdkSignals(paseo: PaseoApi | null | undefined, candidateProvi
 
 export async function selectProviderPair(opts: {
   paseo?: PaseoApi | null; role: string; excludedPairs?: readonly string[];
-  requireHeterogeneousFrom?: readonly string[]; fallbackPair?: string;
+  requireHeterogeneousFrom?: readonly string[]; preferDifferentFrom?: readonly string[]; fallbackPair?: string;
 }): Promise<ProviderSelection | null> {
   const excluded = new Set((opts.excludedPairs || []).map((p) => p.trim()).filter(Boolean));
   const forbiddenFamilies = new Set((opts.requireHeterogeneousFrom || []).map(providerFamily).filter((f) => f && f !== "unknown"));
+  const preferredAvoid = new Set((opts.preferDifferentFrom || []).map((p) => p.trim()).filter(Boolean));
   const primaryProf = resolveProfileForRole(opts.role);
   const candidates: Array<{ pair: string; profile: ProfileEntry | null; source: "primary" | "fallback" }> = [];
   const seen = new Set<string>();
@@ -190,7 +314,7 @@ export async function selectProviderPair(opts: {
   }
   const signals = await readSdkSignals(opts.paseo, candidates.map((c) => c.pair.split("/")[0] || ""));
 
-  let best: ProviderSelection | null = null;
+  const eligible: ProviderSelection[] = [];
   for (const cand of candidates) {
     if (excluded.has(cand.pair) || isProviderCoolingDown(cand.pair)) continue;
     const fam = providerFamily(cand.pair);
@@ -204,12 +328,15 @@ export async function selectProviderPair(opts: {
       thinkingOptionId: cand.profile?.thinkingOptionId ?? primaryProf?.thinkingOptionId,
       remainingPct: u?.remainingPct ?? null, source: u?.remainingPct != null ? "sdk" : cand.source,
     };
-    if (!best) {
-      best = sel;
-      if (cand.source === "primary" && (sel.remainingPct == null || sel.remainingPct > 20)) return sel;
-    } else if ((sel.remainingPct ?? 50) > (best.remainingPct ?? 50)) best = sel;
+    if (cand.source === "primary" && !preferredAvoid.has(cand.pair) && (sel.remainingPct == null || sel.remainingPct > 20)) return sel;
+    eligible.push(sel);
   }
-  return best;
+  if (!eligible.length) return null;
+  const preferred = preferredAvoid.size > 0
+    ? eligible.filter((s) => !preferredAvoid.has(s.pair) && (s.remainingPct == null || s.remainingPct > 20))
+    : [];
+  const pool = preferred.length > 0 ? preferred : eligible;
+  return pool.reduce((best, sel) => ((sel.remainingPct ?? 50) > (best.remainingPct ?? 50) ? sel : best));
 }
 
 export const getWarmReviewer = (store: ControlStateStore, repoRoot: string, branch: string, tip: string, excludedSet: Set<string>): TrackedReviewRecord | null => {
@@ -237,6 +364,25 @@ export async function archiveWorkspaceSafe(paseo: PaseoApi | null | undefined, w
   return false;
 }
 
+export function cascadeBlockDependents(store: ControlStateStore, wtRoot: string, failedSlug: string): string[] {
+  const root = failedSlug.trim(); if (!root) return [];
+  const queue = [root], visited = new Set([root.toLowerCase()]), newlyBlocked: string[] = [];
+  while (queue.length > 0) {
+    const cur = queue.shift()!, curLower = cur.toLowerCase();
+    for (const task of store.listQueuedTasks(wtRoot, true)) {
+      if (task.status !== "queued" && task.status !== "blocked") continue;
+      if (!(task.dependsOn || []).some((d) => d.trim().toLowerCase() === curLower)) continue;
+      const blockedBy = [...new Set([...(task.blockedBy || []), cur])];
+      if (task.status === "blocked") { if (blockedBy.length !== (task.blockedBy?.length ?? 0)) store.updateQueuedTask(task.key, { blockedBy }); continue; }
+      store.updateQueuedTask(task.key, { status: "blocked", blockedBy });
+      newlyBlocked.push(task.slug);
+      const sl = task.slug.toLowerCase();
+      if (!visited.has(sl)) { visited.add(sl); queue.push(task.slug); }
+    }
+  }
+  return newlyBlocked;
+}
+
 export function pickReadyQueuedTasksForRepo(store: ControlStateStore, repoRoot: string, availableSlots: number): QueuedWaveTask[] {
   if (availableSlots <= 0) return [];
   const normRepo = realOr(repoRoot);
@@ -244,62 +390,55 @@ export function pickReadyQueuedTasksForRepo(store: ControlStateStore, repoRoot: 
   const allRepoLeases = store.listLeases(null, true).filter((l) => realOr(l.repoRoot) === normRepo);
   const doneByWt = new Map<string, Set<string>>();
   const reservedByWt = new Map<string, string[][]>();
-  const ensureSet = (wt: string) => {
-    const k = realOr(wt);
-    let s = doneByWt.get(k);
-    if (!s) { s = new Set(); doneByWt.set(k, s); }
-    return s;
-  };
-  const ensureScopes = (wt: string) => {
-    const k = realOr(wt);
-    let arr = reservedByWt.get(k);
-    if (!arr) { arr = []; reservedByWt.set(k, arr); }
-    return arr;
-  };
-  for (const r of listImmediateReservations(repoRoot)) {
-    ensureScopes(r.worktree).push(r.scopes);
-  }
+  const activeCountByWt = new Map<string, number>();
+  const ensureSet = (wt: string) => { const k = realOr(wt); let s = doneByWt.get(k); if (!s) { s = new Set(); doneByWt.set(k, s); } return s; };
+  const ensureScopes = (wt: string) => { const k = realOr(wt); let a = reservedByWt.get(k); if (!a) { a = []; reservedByWt.set(k, a); } return a; };
+  const bumpActive = (wt: string) => { const k = realOr(wt); activeCountByWt.set(k, (activeCountByWt.get(k) ?? 0) + 1); };
+  for (const r of listImmediateReservations(repoRoot)) { ensureScopes(r.worktree).push(r.scopes); bumpActive(r.worktree); }
   for (const t of allRepoTasks) {
-    if (t.status === "completed") ensureSet(t.worktree).add(t.slug);
-    else if (t.status === "dispatched") ensureScopes(t.worktree).push(t.scopes);
+    if (t.status === "completed") ensureSet(t.worktree).add(t.slug.toLowerCase());
+    else if (t.status === "dispatched") { ensureScopes(t.worktree).push(t.scopes); bumpActive(t.worktree); }
   }
   for (const l of allRepoLeases) {
-    if (l.status === "completed") ensureSet(l.worktree).add(l.slug);
-    else if (l.status === "running") ensureScopes(l.worktree).push(l.scopes);
+    if (l.status === "completed") ensureSet(l.worktree).add(l.slug.toLowerCase());
+    else if (l.status === "running") { ensureScopes(l.worktree).push(l.scopes); bumpActive(l.worktree); }
   }
+  const remaining = allRepoTasks.filter((t) => t.status === "queued");
+  const metricsByWt = new Map<string, Record<string, DagMetric>>();
+  const grouped = new Map<string, QueuedWaveTask[]>();
+  for (const t of remaining) {
+    const k = realOr(t.worktree);
+    const list = grouped.get(k) ?? [];
+    list.push(t);
+    grouped.set(k, list);
+  }
+  for (const [wtKey, list] of grouped) metricsByWt.set(wtKey, computeDagMetrics(list).metrics);
+
   const picked: QueuedWaveTask[] = [];
-  for (const task of allRepoTasks.filter((t) => t.status === "queued").sort((a, b) => a.enqueuedAt - b.enqueuedAt)) {
-    if (picked.length >= availableSlots) break;
-    const wtKey = realOr(task.worktree);
-    const doneIds = ensureSet(wtKey);
-    if ((task.dependsOn || []).some((d) => !doneIds.has(d))) continue;
-    const reserved = ensureScopes(wtKey);
-    if (reserved.some((rs) => leaseScopesOverlap(task.scopes, rs).length > 0)) continue;
+  while (picked.length < availableSlots && remaining.length > 0) {
+    const ready = remaining.filter((task) => {
+      const wtKey = realOr(task.worktree);
+      const doneIds = ensureSet(wtKey);
+      if ((task.dependsOn || []).some((d) => !doneIds.has(d.toLowerCase()))) return false;
+      return !ensureScopes(wtKey).some((rs) => leaseScopesOverlap(task.scopes, rs).length > 0);
+    });
+    if (ready.length === 0) break;
+    ready.sort((a, b) => {
+      const wa = realOr(a.worktree); const wb = realOr(b.worktree);
+      const fair = ((activeCountByWt.get(wa) ?? 0) === 0 ? 0 : 1) - ((activeCountByWt.get(wb) ?? 0) === 0 ? 0 : 1);
+      if (fair !== 0) return fair;
+      const ma = metricsByWt.get(wa)?.[a.slug] ?? { criticalPathDepth: 1, downstreamCount: 0, priority: 100 };
+      const mb = metricsByWt.get(wb)?.[b.slug] ?? { criticalPathDepth: 1, downstreamCount: 0, priority: 100 };
+      return (mb.criticalPathDepth - ma.criticalPathDepth) || (mb.downstreamCount - ma.downstreamCount) || (b.scopes.length - a.scopes.length) || (a.enqueuedAt - b.enqueuedAt);
+    });
+    const task = ready[0];
+    remaining.splice(remaining.indexOf(task), 1);
     // Synchronously reserve before any async create call to prevent duplicate dispatch under concurrent completions.
     const claimed = store.updateQueuedTask(task.key, { status: "dispatched", dispatchedAt: Date.now() });
     if (!claimed) continue;
     picked.push(claimed);
-    reserved.push(claimed.scopes);
-  }
-  return picked;
-}
-
-export function pickReadyQueuedTasks(store: ControlStateStore, wtRoot: string, availableSlots: number, activeScopes: readonly string[][]): QueuedWaveTask[] {
-  if (availableSlots <= 0) return [];
-  const all = store.listQueuedTasks(wtRoot, true);
-  const doneIds = new Set([
-    ...all.filter((t) => t.status === "completed").map((t) => t.slug),
-    ...store.listLeases(wtRoot, true).filter((l) => l.status === "completed").map((l) => l.slug),
-  ]);
-  const picked: QueuedWaveTask[] = [];
-  const reserved: string[][] = [...activeScopes];
-  for (const task of all.filter((t) => t.status === "queued").sort((a, b) => a.enqueuedAt - b.enqueuedAt)) {
-    if (picked.length >= availableSlots) break;
-    if ((task.dependsOn || []).some((d) => !doneIds.has(d))) continue;
-    if (reserved.some((rs) => leaseScopesOverlap(task.scopes, rs).length > 0)) continue;
-    const claimed = store.updateQueuedTask(task.key, { status: "dispatched", dispatchedAt: Date.now() });
-    if (!claimed) continue;
-    picked.push(claimed); reserved.push(claimed.scopes);
+    ensureScopes(claimed.worktree).push(claimed.scopes);
+    bumpActive(claimed.worktree);
   }
   return picked;
 }
@@ -320,37 +459,31 @@ export async function captureDirtyBaseline(wtRoot: string): Promise<{ dirty: str
   return { dirty: [...new Set(dirty)].sort(), hashes };
 }
 
+async function prepareWorkerSession(opts: {
+  paseo: PaseoApi; role: string; slug: string; wtRoot: string; readOnly?: boolean; preferDifferentFrom?: readonly string[];
+}): Promise<{ ok: true; pair: string; modeId?: string; thinkingOptionId?: string; ws: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>> } | { ok: false; stage: string; error: string }> {
+  let selected;
+  try { selected = await selectProviderPair({ paseo: opts.paseo, role: opts.role, fallbackPair: "claude/flash", preferDifferentFrom: opts.preferDifferentFrom }); }
+  catch (err) { return { ok: false, stage: "provider-unavailable", error: `Provider selection failed for \`${opts.role}\`: ${err instanceof Error ? err.message : String(err)}` }; }
+  if (!selected) return { ok: false, stage: "provider-unavailable", error: `No healthy provider available for role \`${opts.role}\` (all candidates cooling down, unavailable, or quota-exhausted).` };
+  const prof = resolveProfileForRole(opts.role);
+  const modeId = opts.readOnly ? resolveReadOnlyModeForProvider(selected.pair, selected.modeId ?? prof?.modeId) : (selected.modeId ?? prof?.modeId);
+  try { return { ok: true, pair: selected.pair, modeId, thinkingOptionId: selected.thinkingOptionId ?? prof?.thinkingOptionId, ws: await opts.paseo.workspaces.open(opts.wtRoot) }; }
+  catch (err) { return { ok: false, stage: "workspace-open", error: `Failed to open workspace for \`${opts.slug}\`: ${err instanceof Error ? err.message : String(err)}` }; }
+}
+
 export async function dispatchLeasedWorker(opts: {
   store: ControlStateStore; paseo: PaseoApi; parentAgentId: string; wt: WorktreeInspection;
   bound: ReturnType<typeof readBoundChange>;
   item: { slug: string; goal: string; scopes: string[]; role: "gongbu" | "gaogong" | "jiangzuo" | "ceshi"; verify?: string[]; change: string | null; task?: string | null; dependsOn?: string[] };
-  enqueuedAt: number; queueKey?: string;
+  enqueuedAt: number; queueKey?: string; precomputedBaseline?: { dirty: string[]; hashes: Record<string, string | null> }; preferDifferentFrom?: readonly string[];
 }): Promise<Record<string, unknown> & { ok: boolean; error?: string }> {
   const { store, paseo, parentAgentId, wt, bound, item, enqueuedAt, queueKey } = opts;
   const branch = wt.branch || "HEAD";
-  const baseline = await captureDirtyBaseline(wt.wtRoot);
-  let selected;
-  try {
-    selected = await selectProviderPair({ paseo, role: item.role, fallbackPair: "claude/flash" });
-  } catch (err) {
-    if (queueKey) store.updateQueuedTask(queueKey, { status: "failed" });
-    return { ok: false, stage: "provider-unavailable", error: `Provider selection failed for \`${item.role}\`: ${err instanceof Error ? err.message : String(err)}` };
-  }
-  if (!selected) {
-    if (queueKey) store.updateQueuedTask(queueKey, { status: "failed" });
-    return { ok: false, stage: "provider-unavailable", error: `No healthy provider available for role \`${item.role}\` (all candidates cooling down, unavailable, or quota-exhausted).` };
-  }
-  const prof = resolveProfileForRole(item.role);
-  const pair = selected.pair;
-  const modeId = selected.modeId ?? prof?.modeId;
-  const thinkingOptionId = selected.thinkingOptionId ?? prof?.thinkingOptionId;
-  let ws;
-  try {
-    ws = await paseo.workspaces.open(wt.wtRoot);
-  } catch (err) {
-    if (queueKey) store.updateQueuedTask(queueKey, { status: "failed" });
-    return { ok: false, stage: "workspace-open", error: `Failed to open workspace for \`${item.slug}\`: ${err instanceof Error ? err.message : String(err)}` };
-  }
+  const baseline = opts.precomputedBaseline ?? await captureDirtyBaseline(wt.wtRoot);
+  const prep = await prepareWorkerSession({ paseo, role: item.role, slug: item.slug, wtRoot: wt.wtRoot, preferDifferentFrom: opts.preferDifferentFrom });
+  if (!prep.ok) { if (queueKey) store.updateQueuedTask(queueKey, { status: "failed" }); return prep; }
+  const { pair, modeId, thinkingOptionId, ws } = prep;
   const prompt = [
     `# Same-Worktree File-Lease Task: ${item.slug}`, "", "## Goal", item.goal, "", "## File Lease Rules (ADR-0019/0021)",
     `- Worktree: \`${wt.wtRoot}\` (branch: \`${branch}\`)`, `- Leased Write scope (ONLY edit these files): ${item.scopes.join(", ")}`,
@@ -387,29 +520,12 @@ export async function dispatchReadOnlyWorker(opts: {
 }): Promise<Record<string, unknown> & { ok: boolean; error?: string }> {
   const { store, paseo, parentAgentId, wt, item, batchId } = opts;
   const branch = wt.branch || "HEAD";
-  let selected;
-  try {
-    selected = await selectProviderPair({ paseo, role: "chanpin", fallbackPair: "claude/flash" });
-  } catch (err) {
-    return { ok: false, stage: "provider-unavailable", error: `Provider selection failed for \`chanpin\`: ${err instanceof Error ? err.message : String(err)}` };
-  }
-  if (!selected) {
-    return { ok: false, stage: "provider-unavailable", error: "No healthy provider available for role `chanpin` (all candidates cooling down, unavailable, or quota-exhausted)." };
-  }
-  const prof = resolveProfileForRole("chanpin");
-  const pair = selected.pair;
-  const modeId = resolveReadOnlyModeForProvider(pair, selected.modeId ?? prof?.modeId);
-  const thinkingOptionId = selected.thinkingOptionId ?? prof?.thinkingOptionId;
-  let ws;
-  try {
-    ws = await paseo.workspaces.open(wt.wtRoot);
-  } catch (err) {
-    return { ok: false, stage: "workspace-open", error: `Failed to open workspace for \`${item.slug}\`: ${err instanceof Error ? err.message : String(err)}` };
-  }
+  const prep = await prepareWorkerSession({ paseo, role: "chanpin", slug: item.slug, wtRoot: wt.wtRoot, readOnly: true });
+  if (!prep.ok) return prep;
+  const { pair, modeId, thinkingOptionId, ws } = prep;
   const prompt = [
     `# Read-Only Recon Task: ${item.slug}`, "", "## Goal", item.goal, "", "## Read-Only Rules",
-    `- Worktree: \`${wt.wtRoot}\` (branch: \`${branch}\`)`,
-    "- Strictly read-only: do NOT edit, create, delete, or commit files.",
+    `- Worktree: \`${wt.wtRoot}\` (branch: \`${branch}\`)`, "- Strictly read-only: do NOT edit, create, delete, or commit files.",
     "- Return concise findings with exact `path:line` evidence for the parent coordinator.",
     ...(item.change ? [`- OpenSpec change: \`${item.change}\`${item.task ? ` (task \`${item.task}\`)` : ""}`] : []),
   ].join("\n");
@@ -425,13 +541,7 @@ export async function dispatchReadOnlyWorker(opts: {
     return { ok: false, stage: "agent-create", error: `Failed to create read-only chanpin agent for \`${item.slug}\`: ${err instanceof Error ? err.message : String(err)}` };
   }
   const now = Date.now();
-  store.upsertAgent({
-    agentId: created.id, parentAgentId, workspaceId: created.workspaceId ?? ws.id ?? null, cwd: wt.wtRoot,
-    repoRoot: wt.primaryRoot, wtRoot: wt.wtRoot, branch, role: "chanpin", access: "reader", isOrchestrator: false,
-    managed: true, providerPair: pair, title: `[Recon] chanpin ${item.slug}`.slice(0, 60),
-    writeScope: [], readerBatchId: batchId, readerSlug: item.slug,
-    startedAt: now, lastActivityAt: now, inTurn: true, stallHandled: false,
-  });
+  store.upsertAgent({ agentId: created.id, parentAgentId, workspaceId: created.workspaceId ?? ws.id ?? null, cwd: wt.wtRoot, repoRoot: wt.primaryRoot, wtRoot: wt.wtRoot, branch, role: "chanpin", access: "reader", isOrchestrator: false, managed: true, providerPair: pair, title: `[Recon] chanpin ${item.slug}`.slice(0, 60), writeScope: [], readerBatchId: batchId, readerSlug: item.slug, startedAt: now, lastActivityAt: now, inTurn: true, stallHandled: false });
   emitTelemetry({ event: "wave_dispatch", action: "allow", reasonCode: "readonly_reader_admitted", dispatchMode: "parallel_reader", delegated: true, cwd: wt.wtRoot, role: "chanpin", slug: item.slug });
   return { ok: true, slug: item.slug, role: "chanpin", access: "reader", batchId, branch, worktree: wt.wtRoot, agentId: created.id, provider: pair, modeId, scopes: [] };
 }

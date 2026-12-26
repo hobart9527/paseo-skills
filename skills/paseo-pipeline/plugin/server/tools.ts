@@ -4,54 +4,20 @@ import path from "node:path";
 import { defineAgentTool, execCommand, type AgentToolDefinition, type PluginHookAgent } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  REVIEW_BUDGET_CONVERGED_HARD_CAP,
-  TASK_BRANCH_RE,
-  canAllowNextReviewRound,
-  countActiveBlockedReviews,
-  getActiveBlockedReviewState,
-  emitTelemetry,
-  filterDirtyPorcelainText,
-  inspectWorktreeFast,
-  isProviderCoolingDown,
-  isReviewSatisfiedAtSha,
-  leaseScopesOverlap,
-  listPassReviewShas,
-  maxConcurrentWriters,
-  normalizeLeaseScope,
-  profilePair,
-  readBoundChange,
-  readChangeWorkflow,
-  readJsonObject,
-  readProviderHealth,
-  readSharedAgentActiveWorktree,
-  readTasksSummary,
-  readIncrementalVerifyReceipt,
-  readVerifyReceipt,
-  realOr,
-  resolvePipelineHome,
-  resolveProfileForRole,
-  resolveProviderPair,
-  runPipelineJson,
-  writeAgentGuardFile,
-  writeChangeWorkflow,
+  REVIEW_BUDGET_CONVERGED_HARD_CAP, TASK_BRANCH_RE, canAllowNextReviewRound, countActiveBlockedReviews,
+  getActiveBlockedReviewState, emitTelemetry, filterDirtyPorcelainText, inspectWorktreeFast, isProviderCoolingDown,
+  isReviewSatisfiedAtSha, leaseScopesOverlap, listPassReviewShas, maxConcurrentWriters, normalizeLeaseScope,
+  profilePair, readBoundChange, readChangeWorkflow, readJsonObject, readProviderHealth, readSharedAgentActiveWorktree,
+  readTasksSummary, readIncrementalVerifyReceipt, readVerifyReceipt, realOr, resolvePipelineHome,
+  resolveProfileForRole, resolveProviderPair, runPipelineJson, writeAgentGuardFile, writeChangeWorkflow,
 } from "./config";
 import {
-  archiveWorkspaceSafe,
-  assessSingleWriterOverload,
-  classifyOrchestrationRoute,
-  dispatchLeasedWorker,
-  dispatchReadOnlyWorker,
-  getWarmReviewer,
-  isConstrainedModuleGlob,
-  isProviderHealthyForReuse,
-  isWaveConcurrentReady,
-  listImmediateReservations,
-  providerFamily,
-  releaseImmediateLease,
-  reserveImmediateLease,
-  selectProviderPair,
+  archiveWorkspaceSafe, assessWaveOverload, captureDirtyBaseline, cascadeBlockDependents, classifyOrchestrationRoute,
+  dispatchLeasedWorker, dispatchReadOnlyWorker, getWarmReviewer, isConstrainedModuleGlob, isProviderHealthyForReuse,
+  isWaveConcurrentReady, listImmediateReservations, providerFamily, releaseImmediateLease, reserveImmediateLease,
+  selectProviderPair, validateWaveDag, type DagMetric,
 } from "./scheduler";
-import type { ControlStateStore, QueuedWaveTask } from "./state";
+import type { ControlStateStore } from "./state";
 
 const DEFAULT_BRANCHES = new Set(["main", "master"]);
 const failTool = (text: string, structuredContent?: Record<string, unknown>) =>
@@ -219,16 +185,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
     if (opts.effectiveChange) {
       const frozenDir = `openspec/changes/${opts.effectiveChange}`;
       const overlapFrozen = leaseScopesOverlap(scopes, [frozenDir]);
-      if (overlapFrozen.length > 0) {
-        return {
-          ok: false,
-          res: {
-            isError: true,
-            text: `FROZEN_CONTRACT_IN_SCOPE: ${field} overlaps frozen OpenSpec change directory \`${frozenDir}\` (${overlapFrozen.join(", ")}). Edit contracts in the coordinator before dispatching workers.`,
-            structuredContent: { ok: false, stage: "validate", reasonCode: "FROZEN_CONTRACT_IN_SCOPE", overlap: overlapFrozen },
-          },
-        };
-      }
+      if (overlapFrozen.length > 0) return { ok: false, res: { isError: true, text: `FROZEN_CONTRACT_IN_SCOPE: ${field} overlaps frozen OpenSpec change directory \`${frozenDir}\` (${overlapFrozen.join(", ")}). Edit contracts in the coordinator before dispatching workers.`, structuredContent: { ok: false, stage: "validate", reasonCode: "FROZEN_CONTRACT_IN_SCOPE", overlap: overlapFrozen } } };
     }
     return { ok: true, scopes };
   };
@@ -347,6 +304,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       dependsOn: z.array(z.string().min(1)).optional().describe("Optional prerequisite task slugs"),
       singleWriterReason: z.string().min(10).optional().describe("Explicit coupling rationale (>=10 chars) required only when intentionally dispatching a single writer across >=8 files or >=2 top-level packages/layers (e.g. packages/server + packages/web)"),
       tasks: z.array(LeaseTaskSchema).min(1).optional().describe("Optional batch DAG tasks (writers and/or read-only chanpin) sharing this worktree"),
+      fromTasks: z.boolean().optional().describe("Compile dispatchable wave tasks from bound tasks.md via plan-wave --json when tasks is omitted"),
       cwd: z.string().optional().describe("Target feature worktree directory (default: caller agent cwd)"),
     }),
     async execute(input, { agent, paseo }) {
@@ -354,17 +312,28 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       const wt = inspectWorktreeFast(targetCwd);
       if (!wt) return { isError: true, text: `Not a git repository: ${targetCwd}` };
 
-      const rawTasks = input.tasks?.length
+      let rawTasks = input.tasks?.length
         ? input.tasks
         : (input.slug && input.goal && (input.role === "chanpin" || input.scope?.length)
             ? [{ slug: input.slug, goal: input.goal, scope: input.scope, role: input.role, verify: input.verify, change: input.change, task: input.task, dependsOn: input.dependsOn, singleWriterReason: input.singleWriterReason }]
             : []);
+      let fromTasksBatch = false;
+      if (input.fromTasks === true && !input.tasks?.length && !input.slug) {
+        const planRes = await runPipelineJson(["plan-wave", ...(input.change ? [input.change] : []), "--cwd", wt.wtRoot, "--json"], { cwd: wt.wtRoot, timeout: 15_000 });
+        const planTasks = Array.isArray(planRes.data?.dispatchTasks) ? planRes.data.dispatchTasks : [];
+        if (planRes.status !== 0 || !planRes.data?.ok || !planTasks.length) {
+          const errMsg = (typeof planRes.data?.error === "string" && planRes.data.error) || planRes.stderr.trim() || "plan-wave returned no dispatchable tasks.";
+          return failTool(`plan-wave failed: ${errMsg}`, { ok: false, stage: "plan-wave", code: planRes.status, data: planRes.data ?? null });
+        }
+        rawTasks = planTasks.map((t: Record<string, unknown>) => ({ ...t, ...(input.change && !t.change ? { change: input.change } : {}) })) as typeof rawTasks;
+        fromTasksBatch = true;
+      }
       if (!rawTasks.length) {
-        return { isError: true, text: "wave_dispatch requires either { slug, goal, scope } (or role: 'chanpin' with omitted scope) or { tasks: [...] }." };
+        return { isError: true, text: "wave_dispatch requires either { slug, goal, scope } (or role: 'chanpin' with omitted scope), { tasks: [...] }, or { fromTasks: true }." };
       }
 
       const bound = readBoundChange(wt.gitDir);
-      const isBatch = Boolean(input.tasks?.length);
+      const isBatch = Boolean(input.tasks?.length || fromTasksBatch);
       type ValidatedWriterTask = { slug: string; goal: string; scopes: string[]; role: "gongbu" | "gaogong" | "jiangzuo" | "ceshi"; verify?: string[]; change: string | null; task?: string; dependsOn: string[]; singleWriterReason?: string };
       type ValidatedReaderTask = { slug: string; goal: string; role: "chanpin"; verify?: string[]; change: string | null; task?: string };
       const validated: ValidatedWriterTask[] = [];
@@ -385,20 +354,33 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
         return { isError: true, text: `wave_dispatch requires a non-default feature branch worktree (got ${wt.branch || "detached"}).` };
       }
 
-      const singleOverload = validated.length === 1
-        ? assessSingleWriterOverload(validated[0].scopes, validated[0].role)
+      const doneSlugs = new Set([
+        ...store.listQueuedTasks(wt.wtRoot, true).filter((q) => q.status === "completed").map((q) => q.slug),
+        ...store.listLeases(wt.wtRoot, true).filter((l) => l.status === "completed").map((l) => l.slug),
+      ]);
+      let dagMetrics: Record<string, DagMetric> = {};
+      if (validated.length > 0) {
+        const dag = validateWaveDag(validated, doneSlugs);
+        if (!dag.ok) return failTool(dag.error, { ok: false, stage: "validate-dag", reasonCode: dag.reasonCode });
+        dagMetrics = dag.metrics;
+        for (const item of validated) item.dependsOn = dag.normalizedDeps[item.slug] ?? item.dependsOn;
+      }
+
+      const overload = validated.length > 0
+        ? assessWaveOverload(validated)
         : { overloaded: false, reasons: [] as string[], fileCount: 0, buckets: [] as string[] };
-      const singleWriterReasonText = (validated[0]?.singleWriterReason || input.singleWriterReason || "").trim();
-      if (validated.length === 1 && singleOverload.overloaded && singleWriterReasonText.length < 10) {
+      const singleWriterReasonText = (validated[0]?.singleWriterReason || input.singleWriterReason || validated.find((t) => t.singleWriterReason)?.singleWriterReason || "").trim();
+      if (overload.overloaded && singleWriterReasonText.length < 10) {
         const guidance = "Split into a multi-task Wave DAG via tasks: [...] (freeze shared contracts in Wave 0, then dispatch disjoint modules/packages concurrently in Wave 1 with dependsOn), OR pass singleWriterReason (>=10 chars) explaining tight coupling to proceed with a single writer.";
         emitTelemetry({
-          event: "wave_plan", verdict: "guidance_requested", taskCount: 1, concurrentReady: false,
-          singleWriterOverload: true, crossLayer: singleOverload.buckets.length >= 2, maxScopeCount: singleOverload.fileCount,
+          event: "wave_plan", verdict: "guidance_requested", taskCount: validated.length, concurrentReady: false,
+          singleWriterOverload: true, crossLayer: overload.buckets.length >= 2, maxScopeCount: overload.fileCount,
           branch: wt.branch || "HEAD", cwd: wt.wtRoot,
         });
-        return failTool(`Single-writer overload guidance for \`${validated[0].slug}\` (${singleOverload.reasons.join("; ")}). ${guidance}`, {
+        const targetSlug = overload.taskSlug || validated[0].slug;
+        return failTool(`Single-writer overload guidance for \`${targetSlug}\` (${overload.reasons.join("; ")}). ${guidance}`, {
           ok: false, stage: "wave-plan-guidance", reasonCode: "SINGLE_WRITER_OVERLOAD_GUIDANCE",
-          fileCount: singleOverload.fileCount, buckets: singleOverload.buckets, reasons: singleOverload.reasons, guidance,
+          fileCount: overload.fileCount, buckets: overload.buckets, reasons: overload.reasons, guidance,
         });
       }
 
@@ -428,7 +410,6 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       const normWt = realOr(wt.wtRoot);
       const activeLeases = store.listLeases(wt.wtRoot, false);
       const activeReservedHere = listImmediateReservations(wt.primaryRoot).filter((r) => realOr(r.worktree) === normWt);
-      // Preserve explicit error for immediate overlapping single-task dispatches with no dependencies.
       if (!isBatch && validated.length === 1 && validated[0].dependsOn.length === 0) {
         for (const existing of [...activeLeases, ...activeReservedHere]) {
           const hits = leaseScopesOverlap(validated[0].scopes, existing.scopes);
@@ -443,72 +424,95 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       }
 
       const now = Date.now();
-      const doneSlugs = new Set([
-        ...store.listQueuedTasks(wt.wtRoot, true).filter((q) => q.status === "completed").map((q) => q.slug),
-        ...store.listLeases(wt.wtRoot, true).filter((l) => l.status === "completed").map((l) => l.slug),
-      ]);
-
-      for (const item of validated) {
-        // Synchronously evaluate AND reserve before any await so concurrent wave_dispatch calls cannot bypass cap or scope overlap.
+      const doneSlugsLower = new Set([...doneSlugs].map((s) => s.toLowerCase()));
+      if (validated.length > 0) {
+        // Synchronously evaluate Wave 0 AND acquire all reservations before any await.
         const activeWriters = store.countActiveWritersForRepo(wt.primaryRoot);
         const repoActiveLeases = store.listLeases(null, false).filter((l) => realOr(l.repoRoot) === normRepo);
         const repoReserved = listImmediateReservations(wt.primaryRoot);
         const repoDispatched = store.listQueuedTasks(null, false).filter((q) => realOr(q.repoRoot) === normRepo && q.status === "dispatched");
         const unmaterialized = repoDispatched.filter((q) => !repoActiveLeases.some((l) => realOr(l.worktree) === realOr(q.worktree) && l.slug === q.slug));
-        const curActiveScopes = [
+        const activeCount = Math.max(activeWriters.length, repoActiveLeases.length + unmaterialized.length + repoReserved.length);
+        const availSlots = Math.max(0, cap - activeCount);
+        const curActiveScopes: string[][] = [
           ...repoActiveLeases.filter((l) => realOr(l.worktree) === normWt).map((l) => l.scopes),
           ...repoReserved.filter((r) => realOr(r.worktree) === normWt).map((r) => r.scopes),
         ];
-        const depsReady = item.dependsOn.every((dep) => doneSlugs.has(dep));
-        const hasOverlap = curActiveScopes.some((sc) => leaseScopesOverlap(item.scopes, sc).length > 0);
-        const slotsFree = Math.max(activeWriters.length, repoActiveLeases.length + unmaterialized.length + repoReserved.length) < cap;
-        if (!depsReady || !slotsFree || hasOverlap) {
+
+        const readyItems = validated
+          .filter((item) => item.dependsOn.every((dep) => doneSlugsLower.has(dep.toLowerCase())))
+          .sort((a, b) => {
+            const ma = dagMetrics[a.slug] ?? { criticalPathDepth: 1, downstreamCount: 0, priority: 100 };
+            const mb = dagMetrics[b.slug] ?? { criticalPathDepth: 1, downstreamCount: 0, priority: 100 };
+            return (mb.criticalPathDepth - ma.criticalPathDepth) || (mb.downstreamCount - ma.downstreamCount) || (b.scopes.length - a.scopes.length);
+          });
+
+        const wave0: ValidatedWriterTask[] = [];
+        const wave0Set = new Set<ValidatedWriterTask>();
+        for (const item of readyItems) {
+          if (wave0.length >= availSlots) break;
+          if (curActiveScopes.some((sc) => leaseScopesOverlap(item.scopes, sc).length > 0)) continue;
+          wave0.push(item);
+          wave0Set.add(item);
+          curActiveScopes.push(item.scopes);
+        }
+
+        const reservations = wave0.map((item) => ({
+          item,
+          resId: reserveImmediateLease({ repoRoot: wt.primaryRoot, worktree: wt.wtRoot, slug: item.slug, scopes: item.scopes }),
+        }));
+
+        for (const item of validated) {
+          if (wave0Set.has(item)) continue;
+          const depsReady = item.dependsOn.every((dep) => doneSlugsLower.has(dep.toLowerCase()));
           const qKey = store.queueKey(wt.wtRoot, item.slug);
-          const qTask: QueuedWaveTask = {
-            key: qKey,
-            slug: item.slug,
-            repoRoot: wt.primaryRoot,
-            worktree: wt.wtRoot,
-            gitDir: wt.gitDir,
-            branch: wt.branch || "HEAD",
-            role: item.role,
-            goal: item.goal,
-            scopes: item.scopes,
-            verify: item.verify,
-            change: item.change,
-            task: item.task ?? null,
-            dependsOn: item.dependsOn,
-            parentAgentId: agent.id,
-            status: "queued",
-            enqueuedAt: now,
-            updatedAt: now,
-          };
-          store.upsertQueuedTask(qTask);
-          queued.push({ slug: item.slug, queueKey: qKey, status: "queued", dependsOn: item.dependsOn, reason: !depsReady ? "dependencies" : (!slotsFree ? "backpressure" : "scope-wait") });
+          store.upsertQueuedTask({
+            key: qKey, slug: item.slug, repoRoot: wt.primaryRoot, worktree: wt.wtRoot, gitDir: wt.gitDir,
+            branch: wt.branch || "HEAD", role: item.role, goal: item.goal, scopes: item.scopes,
+            verify: item.verify, change: item.change, task: item.task ?? null, dependsOn: item.dependsOn,
+            priority: dagMetrics[item.slug]?.priority ?? 0, parentAgentId: agent.id,
+            status: "queued", enqueuedAt: now, updatedAt: now,
+          });
+          queued.push({ slug: item.slug, queueKey: qKey, status: "queued", dependsOn: item.dependsOn, reason: !depsReady ? "dependencies" : (wave0.length >= availSlots ? "backpressure" : "scope-wait") });
           emitTelemetry({ event: "wave_dispatch", dispatchMode: "queued_dag", delegated: true, queueWaitMs: 0, slug: item.slug, cwd: wt.wtRoot });
-          continue;
         }
-        const resId = reserveImmediateLease({ repoRoot: wt.primaryRoot, worktree: wt.wtRoot, slug: item.slug, scopes: item.scopes });
-        let res;
-        try {
-          res = await dispatchLeasedWorker({ store, paseo, parentAgentId: agent.id, wt, bound, item, enqueuedAt: now });
-        } finally {
-          releaseImmediateLease(resId);
+
+        if (reservations.length > 0) {
+          const usedPrimaryPairs: string[] = [];
+          const launchPlan = reservations.map(({ item, resId }, idx) => {
+            const preferDifferentFrom = [...usedPrimaryPairs];
+            const rolePair = profilePair(resolveProfileForRole(item.role));
+            if (rolePair && (idx === 0 || !usedPrimaryPairs.includes(rolePair))) usedPrimaryPairs.push(rolePair);
+            return { item, resId, preferDifferentFrom };
+          });
+          let wave0Results: Array<Record<string, unknown> & { ok: boolean; error?: string }>;
+          try {
+            const precomputedBaseline = await captureDirtyBaseline(wt.wtRoot);
+            wave0Results = await Promise.all(launchPlan.map(async ({ item, resId, preferDifferentFrom }) => {
+              try { return await dispatchLeasedWorker({ store, paseo, parentAgentId: agent.id, wt, bound, item, enqueuedAt: now, precomputedBaseline, preferDifferentFrom }); }
+              finally { releaseImmediateLease(resId); }
+            }));
+          } finally { for (const r of reservations) releaseImmediateLease(r.resId); }
+          for (let i = 0; i < wave0Results.length; i += 1) {
+            const res = wave0Results[i], item = launchPlan[i].item;
+            if (!res.ok) {
+              const blocked = cascadeBlockDependents(store, wt.wtRoot, item.slug);
+              for (const bSlug of blocked) { const entry = queued.find((q) => q.slug === bSlug && q.status === "queued"); if (entry) entry.status = "blocked"; }
+              if (!isBatch) return { isError: true, text: res.error || "Failed to dispatch leased worker.", structuredContent: res };
+              queued.push({ slug: item.slug, status: "failed", error: res.error, ...(blocked.length ? { blocked } : {}) });
+              continue;
+            }
+            dispatched.push(res);
+          }
         }
-        if (!res.ok) {
-          if (!isBatch) return { isError: true, text: res.error || "Failed to dispatch leased worker.", structuredContent: res };
-          queued.push({ slug: item.slug, status: "failed", error: res.error });
-          continue;
-        }
-        dispatched.push(res);
       }
 
       if (validated.length >= 1 && (dispatched.some((d) => d.role !== "chanpin") || queued.some((q) => q.status === "queued"))) {
         emitTelemetry({
           event: "wave_plan", verdict: "scheduled", taskCount: validated.length,
-          concurrentReady: isWaveConcurrentReady(validated), singleWriterOverload: singleOverload.overloaded,
+          concurrentReady: isWaveConcurrentReady(validated), singleWriterOverload: overload.overloaded,
           singleWriterReasonProvided: Boolean(singleWriterReasonText),
-          crossLayer: singleOverload.buckets.length >= 2,
+          crossLayer: overload.buckets.length >= 2,
           maxScopeCount: Math.max(...validated.map((t) => t.scopes.length)),
           branch: wt.branch || "HEAD", cwd: wt.wtRoot,
         });
@@ -518,25 +522,20 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       const waveHandoff = { nextAction: "yield_turn" as const, resume: "automatic" as const, requiresUserInput: false, guidance: waveHandoffGuidance };
       if (!isBatch && dispatched.length === 1) {
         const d = dispatched[0];
-        if (d.role === "chanpin") {
-          return {
-            text: `Dispatched read-only chanpin recon \`${String(d.slug)}\` on \`${wt.branch || "HEAD"}\` (${String(d.provider)}, mode=${String(d.modeId || "plan")}), agentId=${String(d.agentId)}. No writer slot or file lease used; coordinator will be woken on completion. ${waveHandoffGuidance}`,
-            structuredContent: { ...d, ...waveHandoff },
-          };
-        }
-        return {
-          text: `Dispatched same-worktree file lease \`${String(d.slug)}\` on \`${wt.branch}\` (${(d.scopes as string[]).join(", ")}) to ${String(d.role)} (${String(d.provider)}), agentId=${String(d.agentId)}. Coordinator will be woken when the wave completes. ${waveHandoffGuidance}`,
-          structuredContent: { ...d, ...waveHandoff },
-        };
+        const msg = d.role === "chanpin"
+          ? `Dispatched read-only chanpin recon \`${String(d.slug)}\` on \`${wt.branch || "HEAD"}\` (${String(d.provider)}, mode=${String(d.modeId || "plan")}), agentId=${String(d.agentId)}. No writer slot or file lease used; coordinator will be woken on completion. ${waveHandoffGuidance}`
+          : `Dispatched same-worktree file lease \`${String(d.slug)}\` on \`${wt.branch}\` (${(d.scopes as string[]).join(", ")}) to ${String(d.role)} (${String(d.provider)}), agentId=${String(d.agentId)}. Coordinator will be woken when the wave completes. ${waveHandoffGuidance}`;
+        return { text: msg, structuredContent: { ...d, ...waveHandoff } };
       }
       const totalQueue = store.listQueuedTasks(wt.wtRoot, false).filter((t) => t.status === "queued").length;
       const displayBranch = wt.branch || "HEAD";
       const hasScheduledWork = dispatched.length > 0 || queued.some((q) => q.status === "queued");
       if (isBatch && !hasScheduledWork && queued.some((q) => q.status === "failed")) {
-        const failedCount = queued.filter((q) => q.status === "failed").length;
+        const failedItems = queued.filter((q) => q.status === "failed");
+        const errDetail = failedItems.map((q) => `${String(q.slug)}: ${String(q.error || "failed")}`).join("; ").slice(0, 300);
         return failTool(
-          `Batch wave dispatch failed on \`${displayBranch}\`: 0 dispatched, 0 queued, ${failedCount} failed.`,
-          { ok: false, stage: "batch-dispatch-failed", branch: displayBranch, worktree: wt.wtRoot, dispatched, queued, queueDepth: totalQueue, failedCount },
+          `Batch wave dispatch failed on \`${displayBranch}\`: 0 dispatched, 0 queued, ${failedItems.length} failed (${errDetail}).`,
+          { ok: false, stage: "batch-dispatch-failed", branch: displayBranch, worktree: wt.wtRoot, dispatched, queued, queueDepth: totalQueue, failedCount: failedItems.length },
         );
       }
       return {

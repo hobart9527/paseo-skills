@@ -15,7 +15,7 @@
 
 ## 2. 8 维北极星指标体系（D1–D8）
 
-观测命令：`node skills/paseo-pipeline/pipeline-run.mjs scorecard --days 7`（无样本一律诚实输出 `null` / `UNVERIFIED`，严禁编造）。
+观测命令：`node skills/paseo-pipeline/pipeline-run.mjs scorecard --days 7`（在 git 仓库内默认按当前仓库过滤，`--all-repos` 查看全局；无样本一律诚实输出 `null` / `UNVERIFIED`，严禁编造）。
 
 | 维度 | 核心量化口径 | 数据源（已采集 vs `[PLANNED]`） | 健康目标 | 退化红线 |
 |---|---|---|---|---|
@@ -42,7 +42,7 @@
 ## 4. Burn-in 驱动的后续完善路线图与坚决不做的边界
 
 - **Wave 1 — 观测闭环与 Burn-in 基线（进行中）：** 已落地两阶段分离审查契约、`<500ms` 前馈机械 Linter 以及 D5 真实 `AgentUsage` 上下文/Token/成本埋点（`watchdog.ts` → `scorecard` / `proof-of-work`）；仍待补齐终审耗时/直通率埋点（D6 `[PLANNED]`），持续积累干净遥测并校准 `scheduler.ts` 路由阈值。
-- **Wave 2 — 熵增治理与持续流转（W2-A2/W2-A3）：** W2-A2 已裁撤零使用的 `slice_dispatch`/`slice_land`/`MergeTrain` 旧轨，收敛 `<gitDir>/paseo-change-state.json` 与 `.git/paseo-repo-map.md`，落地 `entropy-gc`，紧凑化 `pipeline-control-state.json`（6h/24h TTL + 消费后清空 `findingsReportSummary`），将 D7 生产 LOC 从 `14,699` 降至 `12,996`；W2-A3 补齐连续多 Change `workflow.continuous`（`auto_ship_local_and_continue`）、`wave_dispatch` 非轮询 `yield_turn` 交接、纯定时忙等拦截、尾部 scoped `STOP_SIGNAL_RE` 与脏树续跑、Wave-DAG 单写者过载软引导（`singleWriterReason`）以及 D2 `wavePlans`（`parallelWaveRate`、`singleWriterOverloadCount`）诚实度量；继续向 `<=7,000` LOC 收敛。
+- **Wave 2 — 熵增治理与持续流转（W2-A2/W2-A3/DAG）：** W2-A2 已裁撤零使用的 `slice_dispatch`/`slice_land`/`MergeTrain` 旧轨，收敛 `<gitDir>/paseo-change-state.json` 与 `.git/paseo-repo-map.md`，落地 `entropy-gc`，紧凑化 `pipeline-control-state.json`（6h/24h TTL + 消费后清空 `findingsReportSummary`），将 D7 生产 LOC 从 `14,699` 降至 `12,996`；W2-A3 补齐连续多 Change `workflow.continuous`（`auto_ship_local_and_continue`）、`wave_dispatch` 非轮询 `yield_turn` 交接、纯定时忙等拦截、尾部 scoped `STOP_SIGNAL_RE` 与脏树续跑、Wave-DAG 单写者过载软引导（`singleWriterReason`）以及 D2 `wavePlans`（`parallelWaveRate`、`singleWriterOverloadCount`）诚实度量；`dag-vertical-wave-scheduler` 新增确定性 Diamond-DAG `plan-wave` 编译器、运行时 `validateWaveDag`、原子 Wave 0 `Promise.all` 并发启动（共享 dirty baseline + provider 分散）、Critical-Path First + worktree 公平调度队列、上游失败级联 `blocked` 传播、冲突图版 `isWaveConcurrentReady`、串行链过载引导及 `scorecard` 默认当前仓库隔离（`--all-repos` 切全局），并通过 One-In-One-Out 剪枝维持 D7 生产 LOC `<=13,338` 基线；继续向 `<=7,000` LOC 收敛。
 - **Wave 3 — 离线基准回放（D8）：** 从真实生产事故沉淀脱敏 Golden Eval 集，在调整 `policy.json`、审查策略或路由器前做离线回归回放与误报/漏报对比。
 - **坚决不做的边界：**
   - 不重建重型静态 DAG `Tier 3` 编排器或恢复多套 schema；

@@ -30,7 +30,8 @@ import {
   runPipelineJson,
   writerStallMs,
 } from "./config";
-import { archiveWorkspaceSafe, dispatchLeasedWorker, listImmediateReservations, pickReadyQueuedTasksForRepo } from "./scheduler";
+import { archiveWorkspaceSafe, cascadeBlockDependents, dispatchLeasedWorker, listImmediateReservations, pickReadyQueuedTasksForRepo } from "./scheduler";
+export { cascadeBlockDependents };
 import type { ControlStateStore, StructuredReviewFinding, TrackedAgentRecord, TrackedLeaseRecord, TrackedReviewRecord } from "./state";
 
 function timelineItemOf(entry: unknown): Record<string, unknown> | null {
@@ -524,47 +525,21 @@ export async function auditLeaseTurn(
   if (qTask) store.updateQueuedTask(qTask.key, { status: nextStatus === "violation" ? "failed" : nextStatus });
   const leaseUsage = await readAgentUsageSnapshot(paseo, lease.agentId);
   const leaseDurationMs = turnDurationFrom(turnStartedAt ?? leaseAgent?.lastActivityAt ?? leaseAgent?.startedAt ?? lease.createdAt);
-  emitTelemetry({
-    event: "lease_turn_completed",
-    verdict: nextStatus,
-    slug: lease.slug,
-    branch: lease.branch,
-    agentId: lease.agentId,
-    escapedCount: escapedFiles.length,
-    ...(leaseDurationMs !== undefined ? { turnDurationMs: leaseDurationMs } : {}),
-    ...(leaseUsage ? { usage: leaseUsage } : {}),
-    cwd: lease.worktree,
-  });
-
+  emitTelemetry({ event: "lease_turn_completed", verdict: nextStatus, slug: lease.slug, branch: lease.branch, agentId: lease.agentId, escapedCount: escapedFiles.length, ...(leaseDurationMs !== undefined ? { turnDurationMs: leaseDurationMs } : {}), ...(leaseUsage ? { usage: leaseUsage } : {}), cwd: lease.worktree });
   if (escapedFiles.length > 0) {
-    emitTelemetry({
-      event: "lease_diff_violation",
-      verdict: "violation",
-      slug: lease.slug,
-      agentId: lease.agentId,
-      escapedCount: escapedFiles.length,
-      cwd: lease.worktree,
-    });
-    await notifyParentQueued(
-      paseo,
-      lease.parentAgentId,
-      `[pipeline-control] File-lease VIOLATION on \`${lease.slug}\` (agent ${lease.agentId.slice(0, 8)}): modified out-of-scope file(s) outside [${lease.scopes.join(", ")}]: ${escapedFiles.join(", ")}. Review or revert before committing Phase checkpoint.`,
-    );
+    emitTelemetry({ event: "lease_diff_violation", verdict: "violation", slug: lease.slug, agentId: lease.agentId, escapedCount: escapedFiles.length, cwd: lease.worktree });
+    await notifyParentQueued(paseo, lease.parentAgentId, `[pipeline-control] File-lease VIOLATION on \`${lease.slug}\` (agent ${lease.agentId.slice(0, 8)}): modified out-of-scope file(s) outside [${lease.scopes.join(", ")}]: ${escapedFiles.join(", ")}. Review or revert before committing Phase checkpoint.`);
   } else if (outcome.kind === "failed") {
-    await notifyParentQueued(
-      paseo,
-      lease.parentAgentId,
-      `[pipeline-control] File-lease worker \`${lease.slug}\` (${lease.agentId.slice(0, 8)}) failed: ${outcome.error?.message?.slice(0, 160) || "unknown error"}.`,
-    );
+    await notifyParentQueued(paseo, lease.parentAgentId, `[pipeline-control] File-lease worker \`${lease.slug}\` (${lease.agentId.slice(0, 8)}) failed: ${outcome.error?.message?.slice(0, 160) || "unknown error"}.`);
   } else if (outcome.kind === "canceled") {
-    await notifyParentQueued(
-      paseo,
-      lease.parentAgentId,
-      `[pipeline-control] File-lease worker \`${lease.slug}\` (${lease.agentId.slice(0, 8)}) canceled${outcome.reason ? `: ${outcome.reason}` : ""}.`,
-    );
+    await notifyParentQueued(paseo, lease.parentAgentId, `[pipeline-control] File-lease worker \`${lease.slug}\` (${lease.agentId.slice(0, 8)}) canceled${outcome.reason ? `: ${outcome.reason}` : ""}.`);
   }
 
   // Auto-drain any queued DAG tasks across ALL worktrees belonging to lease.repoRoot, backfilling any creation failure.
+  const newlyBlocked: string[] = [];
+  if (nextStatus === "failed" || nextStatus === "violation" || nextStatus === "canceled") {
+    newlyBlocked.push(...cascadeBlockDependents(store, lease.worktree, lease.slug));
+  }
   const normRepo = realOr(lease.repoRoot);
   const failedDrainTasks: Array<{ slug: string; error: string }> = [];
   for (;;) {
@@ -584,6 +559,7 @@ export async function auditLeaseTurn(
       const wtInfo = inspectWorktreeFast(nextTask.worktree);
       if (!wtInfo) {
         store.updateQueuedTask(nextTask.key, { status: "failed" });
+        newlyBlocked.push(...cascadeBlockDependents(store, nextTask.worktree, nextTask.slug));
         const errMsg = `worktree missing: ${nextTask.worktree}`;
         failedDrainTasks.push({ slug: nextTask.slug, error: errMsg });
         await notifyParentQueued(paseo, nextTask.parentAgentId, `[pipeline-control] Queued task \`${nextTask.slug}\` failed to dispatch: ${errMsg}.`);
@@ -603,6 +579,7 @@ export async function auditLeaseTurn(
       });
       if (!dispRes.ok) {
         store.updateQueuedTask(nextTask.key, { status: "failed" });
+        newlyBlocked.push(...cascadeBlockDependents(store, nextTask.worktree, nextTask.slug));
         const errMsg = dispRes.error || dispRes.stage || "dispatch failed";
         failedDrainTasks.push({ slug: nextTask.slug, error: String(errMsg) });
         await notifyParentQueued(paseo, nextTask.parentAgentId, `[pipeline-control] Queued task \`${nextTask.slug}\` failed to dispatch: ${errMsg}.`);
@@ -620,10 +597,10 @@ export async function auditLeaseTurn(
   const allWtTasks = store.listQueuedTasks(lease.worktree, true);
   const allWtLeases = store.listLeases(lease.worktree, true);
   const doneSlugs = new Set([
-    ...allWtTasks.filter((t) => t.status === "completed").map((t) => t.slug),
-    ...allWtLeases.filter((l) => l.status === "completed").map((l) => l.slug),
+    ...allWtTasks.filter((t) => t.status === "completed").map((t) => t.slug.toLowerCase()),
+    ...allWtLeases.filter((l) => l.status === "completed").map((l) => l.slug.toLowerCase()),
   ]);
-  const blockedQueued = remainingQueued.filter((q) => (q.dependsOn || []).some((d) => !doneSlugs.has(d)));
+  const blockedQueued = remainingQueued.filter((q) => (q.dependsOn || []).some((d) => !doneSlugs.has(d.toLowerCase())));
   const noInFlight = remaining.length === 0 && remainingReserved.length === 0 && remainingDispatched.length === 0;
   const noRunnableQueued = remainingQueued.length === 0 || (remainingQueued.length === blockedQueued.length);
   if (noInFlight && noRunnableQueued && lease.parentAgentId) {
@@ -631,14 +608,10 @@ export async function auditLeaseTurn(
     const okCount = waveLeases.filter((l) => l.status === "completed").length;
     const violCount = waveLeases.filter((l) => l.status === "violation").length;
     const failCount = waveLeases.filter((l) => l.status === "failed" || l.status === "canceled").length + failedDrainTasks.length;
-    const blockedNote = blockedQueued.length > 0
-      ? ` Blocked queued task(s): ${blockedQueued.map((q) => `${q.slug} (depends on ${(q.dependsOn || []).filter((d) => !doneSlugs.has(d)).join(", ")})`).join("; ")}.`
-      : "";
-    await notifyParentQueued(
-      paseo,
-      lease.parentAgentId,
-      `[pipeline-control] Wave complete on \`${lease.branch}\`: 0 active leases, ${remainingQueued.length} queued (${okCount} completed, ${violCount} violation, ${failCount} failed/canceled).${blockedNote} Integrate, run targeted verification, and commit a single Phase checkpoint.`,
-    );
+    const blockedNote = blockedQueued.length > 0 ? ` Blocked queued task(s): ${blockedQueued.map((q) => `${q.slug} (depends on ${(q.dependsOn || []).filter((d) => !doneSlugs.has(d.toLowerCase())).join(", ")})`).join("; ")}.` : "";
+    const cascadeBlocked = allWtTasks.filter((q) => q.status === "blocked" && (newlyBlocked.includes(q.slug) || q.updatedAt >= lease.createdAt - 60 * 60_000));
+    const newlyBlockedNote = cascadeBlocked.length > 0 ? ` Cascade-blocked task(s): ${cascadeBlocked.map((q) => `${q.slug} (blockedBy: ${(q.blockedBy || []).join(", ") || "unknown"})`).join("; ")}.` : "";
+    await notifyParentQueued(paseo, lease.parentAgentId, `[pipeline-control] Wave complete on \`${lease.branch}\`: 0 active leases, ${remainingQueued.length} queued (${okCount} completed, ${violCount} violation, ${failCount} failed/canceled).${blockedNote}${newlyBlockedNote} Integrate, run targeted verification, and commit a single Phase checkpoint.`);
   }
 }
 
@@ -742,23 +715,7 @@ export async function auditMainSessionTurn(
     const hasBranchLeases = store.listLeases(wt.wtRoot, true).some((l) => l.branch === wt.branch);
     const usage = await readAgentUsageSnapshot(paseo, agent.id);
     const turnDurationMs = turnDurationFrom(turnStartedAt);
-    emitTelemetry({
-      event: "change_turn_audit",
-      branch: wt.branch,
-      agentId: agent.id,
-      commitsAhead,
-      sourceFilesAhead,
-      boundMode: bound?.mode ?? "unbound",
-      verifiedAtHead,
-      reviewRequired,
-      reviewSatisfied,
-      uncheckedTasks: tasksSummary?.unchecked.length ?? 0,
-      hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits),
-      delegated: Boolean(hasBranchLeases),
-      ...(turnDurationMs !== undefined ? { turnDurationMs } : {}),
-      ...(usage ? { usage } : {}),
-      cwd: wt.wtRoot,
-    });
+    emitTelemetry({ event: "change_turn_audit", branch: wt.branch, agentId: agent.id, commitsAhead, sourceFilesAhead, boundMode: bound?.mode ?? "unbound", verifiedAtHead, reviewRequired, reviewSatisfied, uncheckedTasks: tasksSummary?.unchecked.length ?? 0, hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits), delegated: Boolean(hasBranchLeases), ...(turnDurationMs !== undefined ? { turnDurationMs } : {}), ...(usage ? { usage } : {}), cwd: wt.wtRoot });
   }
 
   // Check bounded auto-continue for new commits OR uncommitted real dirty edits.
@@ -801,15 +758,7 @@ export async function auditMainSessionTurn(
     const nextCount = (contRec?.count ?? 0) + 1;
     const directive = `[pipeline-control] Auto-continue (${nextCount}/${maxCont}): ${dirtyLines.length} uncommitted file(s) remain on \`${wt.branch}\` (${contTarget}). Run targeted verification, commit local changes on \`${wt.branch}\`, and continue remaining tasks / outer gate (local commits only — do NOT merge into \`${defaultBranch}\` or git push without explicit user confirmation).`;
     store.recordContinuation(contKey, wt.branch, contTarget);
-    emitTelemetry({
-      event: "auto_continue",
-      verdict: "queued",
-      reason: "uncommitted_edits",
-      branch: wt.branch,
-      sha: contTarget,
-      count: nextCount,
-      cwd: wt.wtRoot,
-    });
+    emitTelemetry({ event: "auto_continue", verdict: "queued", reason: "uncommitted_edits", branch: wt.branch, sha: contTarget, count: nextCount, cwd: wt.wtRoot });
     await notifyParentQueued(paseo, agent.id, directive);
     return { audited: true, continued: true, reason: "uncommitted_edits" };
   }
@@ -833,14 +782,7 @@ export async function auditMainSessionTurn(
   }
 
   store.recordContinuation(contKey, wt.branch, headSha);
-  emitTelemetry({
-    event: "auto_continue",
-    verdict: "queued",
-    branch: wt.branch,
-    sha: headSha.slice(0, 12),
-    count: (contRec?.count ?? 0) + 1,
-    cwd: wt.wtRoot,
-  });
+  emitTelemetry({ event: "auto_continue", verdict: "queued", branch: wt.branch, sha: headSha.slice(0, 12), count: (contRec?.count ?? 0) + 1, cwd: wt.wtRoot });
   await notifyParentQueued(paseo, agent.id, directive);
   return { audited: true, continued: true, reason: "queued" };
 }
@@ -1064,15 +1006,7 @@ export async function checkStaleWriters(store: ControlStateStore, paseo: PaseoAp
       if (wt?.gitDir) clearAgentGuardFile(wt.gitDir, rec.agentId);
     }
     store.touchAgent(rec.agentId, { inTurn: false });
-    emitTelemetry({
-      event: "watchdog",
-      action: "stale_writer_reconciled",
-      agentId: rec.agentId,
-      pair: rec.providerPair,
-      status: reconcileReason,
-      elapsedSec: Math.floor(elapsed / 1000),
-      cwd: rec.cwd,
-    });
+    emitTelemetry({ event: "watchdog", action: "stale_writer_reconciled", agentId: rec.agentId, pair: rec.providerPair, status: reconcileReason, elapsedSec: Math.floor(elapsed / 1000), cwd: rec.cwd });
   }
 }
 
@@ -1110,13 +1044,7 @@ export async function reapExpiredRetainedSnapshots(
     } catch {}
     if (removed) {
       reaped += 1;
-      emitTelemetry({
-        event: "watchdog",
-        action: "retained_snapshot_reaped",
-        branch: review.branch,
-        sha: review.sha.slice(0, 12),
-        cwd: review.repoRoot,
-      });
+      emitTelemetry({ event: "watchdog", action: "retained_snapshot_reaped", branch: review.branch, sha: review.sha.slice(0, 12), cwd: review.repoRoot });
     }
   }
   return reaped;
