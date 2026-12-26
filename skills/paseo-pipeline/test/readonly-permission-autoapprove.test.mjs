@@ -85,6 +85,8 @@ const UNSAFE_COMMANDS = [
   'sort -1o/tmp/out',
   'sort --output=out in',
   'uniq - /tmp/out',
+  'uniq - -out',
+  'uniq in.txt -c',
   'uniq -- in.txt out.txt',
   'sort --compress-program=sh in',
   'git -c core.pager=sh log',

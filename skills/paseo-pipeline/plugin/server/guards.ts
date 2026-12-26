@@ -560,6 +560,7 @@ export function isSafeReadOnlyShellCommand(command: unknown): boolean {
           continue;
         }
         pos += 1;
+        endFlags = true;
         if (pos > 1) return false;
       }
     }
