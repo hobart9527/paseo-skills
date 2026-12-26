@@ -173,6 +173,50 @@ test('SCEN-DAG-01: static DAG validation fails closed and valid Wave 0 launches 
   assert.equal(store.listQueuedTasks(wt, true).find((q) => q.slug === 'w1-dep').status, 'blocked');
   assert.deepEqual(store.listQueuedTasks(wt, true).find((q) => q.slug === 'w1-dep').blockedBy, ['w0-fail']);
   assert.equal(schedMod.listImmediateReservations(wt).length, 0);
+
+  // R1 P1-2: new task depending on an existing running lease must queue, not fail as DAG_DANGLING_DEPENDENCY
+  const depOnRunning = await waveDispatch.execute({
+    cwd: wt,
+    tasks: [{ slug: 'w2-after-ok', goal: 'after running', scope: ['src/d.mjs'], dependsOn: ['w0-ok'] }],
+  }, { agent: coord, paseo: parallelPaseo });
+  assert.equal(depOnRunning.isError, undefined, depOnRunning.text);
+  assert.equal(store.listQueuedTasks(wt, true).find((q) => q.slug === 'w2-after-ok').status, 'queued');
+
+  // R1 P1-1: cap=1 Wave 0 creation failure blocks child and immediately backfills independent ready task
+  const envBf = makeTempEnv(t);
+  process.env.PIPELINE_MAX_CONCURRENT_WRITERS = '1';
+  const bfStore = new stateMod.ControlStateStore(envBf.home);
+  const bfDispatch = toolsMod.createPipelineTools(bfStore).find((x) => x.name === 'wave_dispatch');
+  const bfCreated = [];
+  const bfPaseo = {
+    workspaces: {
+      open: async () => ({
+        id: 'ws-bf',
+        agents: {
+          create: async (opts) => {
+            const slug = opts.labels['pipeline.lease-slug'];
+            if (slug === 'bf-root') throw new Error('spawn failed');
+            const id = `bf-${bfCreated.length + 1}`;
+            bfCreated.push(slug);
+            return { id, workspaceId: 'ws-bf' };
+          },
+        },
+      }),
+    },
+    agents: { ref: () => ({ send: async () => {} }) },
+  };
+  const bfRes = await bfDispatch.execute({
+    cwd: envBf.wt,
+    tasks: [
+      { slug: 'bf-root', goal: 'root fails', scope: ['src/a.mjs'] },
+      { slug: 'bf-child', goal: 'child', scope: ['src/b.mjs'], dependsOn: ['bf-root'] },
+      { slug: 'bf-indep', goal: 'independent', scope: ['src/c.mjs'] },
+    ],
+  }, { agent: { id: 'coord-bf', cwd: envBf.wt, provider: 'claude', metadata: {} }, paseo: bfPaseo });
+  assert.equal(bfRes.isError, undefined, bfRes.text);
+  assert.deepEqual(bfCreated, ['bf-indep'], 'independent ready task must backfill when Wave 0 fails creation');
+  assert.equal(bfStore.listQueuedTasks(envBf.wt, true).find((q) => q.slug === 'bf-child').status, 'blocked');
+  assert.equal(bfRes.structuredContent.queueDepth, 0);
 });
 
 test('SCEN-DAG-02: Critical-Path First + worktree fair-share queue drain and dead pickReadyQueuedTasks removed', async (t) => {
@@ -281,6 +325,45 @@ test('SCEN-DAG-04: provider spread, conflict-graph isWaveConcurrentReady, and se
   }, { agent: { id: 'coord-1', cwd: wt, provider: 'claude', metadata: {} }, paseo: paseoHealthy });
   assert.equal(blocked.isError, true);
   assert.equal(blocked.structuredContent.reasonCode, 'SINGLE_WRITER_OVERLOAD_GUIDANCE');
+
+  // R1 P1-3: Wave 0 spreads across actual fallback selections when configured primary is unavailable
+  const fbEnv = makeTempEnv(t, {
+    profiles: [
+      { id: 'agent_profile_gongbu', name: 'gongbu', provider: 'claude', model: 'flash' },
+      { id: 'agent_profile_gaogong', name: 'gaogong', provider: 'codex', model: 'gpt-5' },
+      { id: 'agent_profile_jiangzuo', name: 'jiangzuo', provider: 'antigravity', model: 'gemini-helium' },
+    ],
+  });
+  const fbProviders = [];
+  const fbPaseo = {
+    providers: {
+      listAvailable: async () => ({ providers: [{ provider: 'claude', available: false }, { provider: 'codex', available: true }, { provider: 'antigravity', available: true }] }),
+      listUsage: async () => ({ providers: [{ providerId: 'codex', windows: [{ remainingPct: 80 }] }, { providerId: 'antigravity', windows: [{ remainingPct: 85 }] }] }),
+    },
+    workspaces: {
+      open: async () => ({
+        id: 'ws-spread',
+        agents: {
+          create: async (opts) => {
+            fbProviders.push(opts.config.provider);
+            return { id: `sp-${fbProviders.length}`, workspaceId: 'ws-spread' };
+          },
+        },
+      }),
+    },
+    agents: { ref: () => ({ send: async () => {} }) },
+  };
+  const fbStore = new stateMod.ControlStateStore(fbEnv.home);
+  const fbDispatch = toolsMod.createPipelineTools(fbStore).find((x) => x.name === 'wave_dispatch');
+  const spRes = await fbDispatch.execute({
+    cwd: fbEnv.wt,
+    tasks: [
+      { slug: 'sp-1', goal: 'one', scope: ['src/a.mjs'] },
+      { slug: 'sp-2', goal: 'two', scope: ['src/b.mjs'] },
+    ],
+  }, { agent: { id: 'coord-sp', cwd: fbEnv.wt, provider: 'claude', metadata: {} }, paseo: fbPaseo });
+  assert.equal(spRes.isError, undefined, spRes.text);
+  assert.deepEqual(fbProviders.sort(), ['antigravity/gemini-helium', 'codex/gpt-5'], 'Wave 0 must spread across actual healthy fallback providers');
 });
 
 test('SCEN-DAG-05: parseTier2Tasks, plan-wave CLI, and checkContractStructure hard-fail DAG errors', (t) => {

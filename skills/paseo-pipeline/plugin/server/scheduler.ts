@@ -383,9 +383,10 @@ export function cascadeBlockDependents(store: ControlStateStore, wtRoot: string,
   return newlyBlocked;
 }
 
-export function pickReadyQueuedTasksForRepo(store: ControlStateStore, repoRoot: string, availableSlots: number): QueuedWaveTask[] {
+export function pickReadyQueuedTasksForRepo(store: ControlStateStore, repoRoot: string, availableSlots: number, onlyWorktree?: string): QueuedWaveTask[] {
   if (availableSlots <= 0) return [];
   const normRepo = realOr(repoRoot);
+  const normOnly = onlyWorktree ? realOr(onlyWorktree) : null;
   const allRepoTasks = store.listQueuedTasks(null, true).filter((t) => realOr(t.repoRoot) === normRepo);
   const allRepoLeases = store.listLeases(null, true).filter((l) => realOr(l.repoRoot) === normRepo);
   const doneByWt = new Map<string, Set<string>>();
@@ -403,7 +404,7 @@ export function pickReadyQueuedTasksForRepo(store: ControlStateStore, repoRoot: 
     if (l.status === "completed") ensureSet(l.worktree).add(l.slug.toLowerCase());
     else if (l.status === "running") { ensureScopes(l.worktree).push(l.scopes); bumpActive(l.worktree); }
   }
-  const remaining = allRepoTasks.filter((t) => t.status === "queued");
+  const remaining = allRepoTasks.filter((t) => t.status === "queued" && (!normOnly || realOr(t.worktree) === normOnly));
   const metricsByWt = new Map<string, Record<string, DagMetric>>();
   const grouped = new Map<string, QueuedWaveTask[]>();
   for (const t of remaining) {
@@ -460,11 +461,13 @@ export async function captureDirtyBaseline(wtRoot: string): Promise<{ dirty: str
 }
 
 async function prepareWorkerSession(opts: {
-  paseo: PaseoApi; role: string; slug: string; wtRoot: string; readOnly?: boolean; preferDifferentFrom?: readonly string[];
+  paseo: PaseoApi; role: string; slug: string; wtRoot: string; readOnly?: boolean; preferDifferentFrom?: readonly string[]; preselectedProvider?: ProviderSelection | null;
 }): Promise<{ ok: true; pair: string; modeId?: string; thinkingOptionId?: string; ws: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>> } | { ok: false; stage: string; error: string }> {
-  let selected;
-  try { selected = await selectProviderPair({ paseo: opts.paseo, role: opts.role, fallbackPair: "claude/flash", preferDifferentFrom: opts.preferDifferentFrom }); }
-  catch (err) { return { ok: false, stage: "provider-unavailable", error: `Provider selection failed for \`${opts.role}\`: ${err instanceof Error ? err.message : String(err)}` }; }
+  let selected = opts.preselectedProvider;
+  if (selected === undefined) {
+    try { selected = await selectProviderPair({ paseo: opts.paseo, role: opts.role, fallbackPair: "claude/flash", preferDifferentFrom: opts.preferDifferentFrom }); }
+    catch (err) { return { ok: false, stage: "provider-unavailable", error: `Provider selection failed for \`${opts.role}\`: ${err instanceof Error ? err.message : String(err)}` }; }
+  }
   if (!selected) return { ok: false, stage: "provider-unavailable", error: `No healthy provider available for role \`${opts.role}\` (all candidates cooling down, unavailable, or quota-exhausted).` };
   const prof = resolveProfileForRole(opts.role);
   const modeId = opts.readOnly ? resolveReadOnlyModeForProvider(selected.pair, selected.modeId ?? prof?.modeId) : (selected.modeId ?? prof?.modeId);
@@ -476,12 +479,12 @@ export async function dispatchLeasedWorker(opts: {
   store: ControlStateStore; paseo: PaseoApi; parentAgentId: string; wt: WorktreeInspection;
   bound: ReturnType<typeof readBoundChange>;
   item: { slug: string; goal: string; scopes: string[]; role: "gongbu" | "gaogong" | "jiangzuo" | "ceshi"; verify?: string[]; change: string | null; task?: string | null; dependsOn?: string[] };
-  enqueuedAt: number; queueKey?: string; precomputedBaseline?: { dirty: string[]; hashes: Record<string, string | null> }; preferDifferentFrom?: readonly string[];
+  enqueuedAt: number; queueKey?: string; precomputedBaseline?: { dirty: string[]; hashes: Record<string, string | null> }; preferDifferentFrom?: readonly string[]; preselectedProvider?: ProviderSelection | null;
 }): Promise<Record<string, unknown> & { ok: boolean; error?: string }> {
   const { store, paseo, parentAgentId, wt, bound, item, enqueuedAt, queueKey } = opts;
   const branch = wt.branch || "HEAD";
   const baseline = opts.precomputedBaseline ?? await captureDirtyBaseline(wt.wtRoot);
-  const prep = await prepareWorkerSession({ paseo, role: item.role, slug: item.slug, wtRoot: wt.wtRoot, preferDifferentFrom: opts.preferDifferentFrom });
+  const prep = await prepareWorkerSession({ paseo, role: item.role, slug: item.slug, wtRoot: wt.wtRoot, preferDifferentFrom: opts.preferDifferentFrom, preselectedProvider: opts.preselectedProvider });
   if (!prep.ok) { if (queueKey) store.updateQueuedTask(queueKey, { status: "failed" }); return prep; }
   const { pair, modeId, thinkingOptionId, ws } = prep;
   const prompt = [
