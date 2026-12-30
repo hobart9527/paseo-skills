@@ -39,7 +39,7 @@ export function loadHarnessConfig(repoRoot) {
   const wtRaw = raw.worktree && typeof raw.worktree === 'object' && !Array.isArray(raw.worktree) ? raw.worktree : {};
   return {
     path: file,
-    verify: { fast: arr(verifyRaw.fast), domains, invariants: arr(verifyRaw.invariants), full: arr(verifyRaw.full), ephemeralPaths, env: envMap },
+    verify: { fast: arr(verifyRaw.fast), domains, invariants: arr(verifyRaw.invariants), full: arr(verifyRaw.full), fullIncludesInvariants: verifyRaw.fullIncludesInvariants === true, ephemeralPaths, env: envMap },
     riskPaths,
     worktree: { hydrate: typeof wtRaw.hydrate === 'string' && wtRaw.hydrate.trim() ? wtRaw.hydrate.trim() : null },
   };

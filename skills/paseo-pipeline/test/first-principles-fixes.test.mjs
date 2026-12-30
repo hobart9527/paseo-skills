@@ -23,7 +23,7 @@ const GIT_ENV = {
   PIPELINE_TELEMETRY: '0',
 };
 
-let outDir, stateMod, schedMod, watchdogMod;
+let outDir, stateMod, schedMod, watchdogMod, toolsMod;
 
 before(() => {
   const req = createRequire(path.join(PLUGIN_DIR, 'package.json'));
@@ -41,6 +41,7 @@ before(() => {
   stateMod = load(path.join(outDir, 'server', 'state.js'));
   schedMod = load(path.join(outDir, 'server', 'scheduler.js'));
   watchdogMod = load(path.join(outDir, 'server', 'watchdog.js'));
+  toolsMod = load(path.join(outDir, 'server', 'tools.js'));
 });
 
 after(() => { if (outDir) fs.rmSync(outDir, { recursive: true, force: true }); });
@@ -131,6 +132,25 @@ test('Fix 1: selectProviderPair keeps healthy primary instead of slow same-provi
   };
   const lowFallback = await schedMod.selectProviderPair({ paseo: paseoLow, role: 'gongbu', preferDifferentFrom: ['claude/flash'] });
   assert.equal(lowFallback.pair, 'codex/codex');
+
+  // Mixed fallback pool (claude/glm 80% + codex/gpt-5 60%): must pick cross-provider codex/gpt-5, NOT claude/glm
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
+    daemon: {
+      agentProfiles: [
+        { id: 'agent_profile_gongbu', name: 'gongbu', provider: 'claude', model: 'flash' },
+        { id: 'agent_profile_gaogong', name: 'gaogong', provider: 'claude', model: 'glm' },
+        { id: 'agent_profile_jiangzuo', name: 'jiangzuo', provider: 'codex', model: 'gpt-5' },
+      ],
+    },
+  }));
+  const paseoMixed = {
+    providers: {
+      listAvailable: async () => ({ providers: [{ provider: 'claude', available: true }, { provider: 'codex', available: true }] }),
+      listUsage: async () => ({ providers: [{ providerId: 'claude', windows: [{ remainingPct: 80 }] }, { providerId: 'codex', windows: [{ remainingPct: 60 }] }] }),
+    },
+  };
+  const mixedPick = await schedMod.selectProviderPair({ paseo: paseoMixed, role: 'gongbu', preferDifferentFrom: ['claude/flash'] });
+  assert.equal(mixedPick.pair, 'codex/gpt-5');
 });
 
 test('Fix 2: sortBlockedReviewsNewestFirst and getWarmReviewer ignore consumedAt-bumped updatedAt', (t) => {
@@ -171,26 +191,129 @@ test('Fix 2: sortBlockedReviewsNewestFirst and getWarmReviewer ignore consumedAt
   assert.equal(warm?.findingsReportSummary, 'R2 newest finding');
 });
 
-test('Fix 3: full tier2-verify skips duplicate invariants when verify.full exists, and >=3 overlapping domains fold to full', (t) => {
+test('Fix 2b: slice_review R3 uses latest R2 findings and cold-starts instead of reusing older R1 reviewer', async (t) => {
+  const dir = mkTmp(t, 'paseo-fp2b-');
+  const home = path.join(dir, 'home');
+  const repo = path.join(dir, 'app');
+  const wt = path.join(dir, 'wt');
+  const r2Snap = path.join(dir, 'snap-r2');
+  fs.mkdirSync(home, { recursive: true });
+  initRepo(repo, { 'src/a.mjs': 'export const a = 1;\n' });
+  git(repo, ['worktree', 'add', '-q', '-b', 'feat/r3-decouple', wt, 'main']);
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
+    daemon: {
+      agentProfiles: [
+        { id: 'agent_profile_gongbu', name: 'gongbu', provider: 'claude', model: 'flash' },
+        { id: 'agent_profile_anchasi', name: 'anchasi', provider: 'codex', model: 'gpt-5' },
+      ],
+    },
+  }));
+  withEnv(t, { PASEO_HOME: home, PIPELINE_CONTROL_STATE_FILE: path.join(home, 'state.json'), PIPELINE_TELEMETRY: '0' });
+  const store = new stateMod.ControlStateStore(home);
+  const realRepo = fs.realpathSync(repo);
+  const realWt = fs.realpathSync(wt);
+  const now = Date.now();
+
+  write(wt, 'src/a.mjs', 'export const a = 2;\n');
+  git(wt, ['add', '.']);
+  git(wt, ['commit', '-qm', 'r1']);
+  const sha1 = git(wt, ['rev-parse', 'HEAD']);
+
+  write(wt, 'src/a.mjs', 'export const a = 3;\n');
+  git(wt, ['add', '.']);
+  git(wt, ['commit', '-qm', 'r2']);
+  const sha2 = git(wt, ['rev-parse', 'HEAD']);
+  git(repo, ['worktree', 'add', '-q', '--detach', r2Snap, sha2]);
+
+  write(wt, 'src/a.mjs', 'export const a = 4;\n');
+  git(wt, ['add', '.']);
+  git(wt, ['commit', '-qm', 'r3']);
+  const sha3 = git(wt, ['rev-parse', 'HEAD']);
+
+  // Seed review ledger with R1 (codex) and R2 (antigravity - later excluded via implementer pair)
+  fs.writeFileSync(path.join(realRepo, '.git', 'paseo-reviews.jsonl'), [
+    JSON.stringify({ ts: now - 20_000, mode: 'tier2', branch: 'feat/r3-decouple', verdict: 'BLOCKED', reviewer: 'rev-r1', sha: sha1, counts: { p0: 0, p1: 2, p2: 0 } }),
+    JSON.stringify({ ts: now - 10_000, mode: 'tier2', branch: 'feat/r3-decouple', verdict: 'BLOCKED', reviewer: 'rev-r2', sha: sha2, counts: { p0: 0, p1: 1, p2: 0 } }),
+  ].join('\n') + '\n', 'utf8');
+
+  // R1 reviewer is healthy codex/gpt-5 (reusable), R2 reviewer is cooling down / excluded providerPair
+  const r1Key = store.reviewKey(realRepo, 'feat/r3-decouple', sha1);
+  const r2Key = store.reviewKey(realRepo, 'feat/r3-decouple', sha2);
+  store.upsertReview({
+    key: r1Key, repoRoot: realRepo, sourceWorktree: realWt, reviewWorktree: r2Snap, workspaceId: 'ws-r1',
+    branch: 'feat/r3-decouple', baseBranch: 'main', sha: sha1, change: null, agentId: 'rev-r1', parentAgentId: 'orch',
+    providerPair: 'codex/gpt-5', status: 'completed', verdict: 'BLOCKED', round: 1,
+    findings: [{ severity: 'P1', location: 'src/a.mjs:1', summary: 'R1_STALE_FINDING' }],
+    result: { report: 'R1_STALE_FINDING', budgetExhausted: false, hardCapReached: false, converging: true, completedAt: now - 20_000 },
+    createdAt: now - 20_000, updatedAt: now - 20_000,
+  });
+  store.upsertReview({
+    key: r2Key, repoRoot: realRepo, sourceWorktree: realWt, reviewWorktree: r2Snap, workspaceId: 'ws-r2',
+    branch: 'feat/r3-decouple', baseBranch: 'main', sha: sha2, change: null, agentId: 'rev-r2', parentAgentId: 'orch',
+    providerPair: 'antigravity/gemini-4-hydrogen', status: 'completed', verdict: 'BLOCKED', round: 2,
+    findings: [{ severity: 'P1', location: 'src/a.mjs:2', summary: 'R2_ACTIVE_FINDING' }],
+    result: { report: 'R2_ACTIVE_FINDING', budgetExhausted: false, hardCapReached: false, converging: true, completedAt: now - 10_000 },
+    createdAt: now - 10_000, updatedAt: now - 10_000,
+  });
+  // Exclude antigravity via cooldown so getWarmReviewer returns R1 while latestBlockedReview is R2
+  fs.writeFileSync(path.join(home, 'provider-health.json'), JSON.stringify({
+    'antigravity/gemini-4-hydrogen': { cooldownUntil: Date.now() + 60_000, reason: 'quota' },
+  }));
+
+  let sentWarm = 0;
+  let createdPrompt = '';
+  const paseo = {
+    providers: {
+      listAvailable: async () => ({ providers: [{ provider: 'codex', available: true }] }),
+      listUsage: async () => ({ providers: [{ providerId: 'codex', windows: [{ remainingPct: 80 }] }] }),
+    },
+    workspaces: {
+      open: async (directory) => ({ id: 'ws-r3', directory, agents: { create: async (req) => { createdPrompt = req.prompt || req.initialPrompt || ''; return { id: 'rev-r3', workspaceId: 'ws-r3' }; } } }),
+      ref: () => ({ archive: async () => {} }),
+    },
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: 'idle' } }),
+        send: async () => { sentWarm += 1; },
+      }),
+    },
+  };
+  const sliceReview = toolsMod.createPipelineTools(store).find((x) => x.name === 'slice_review');
+  const res = await sliceReview.execute(sliceReview.input.parse({ cwd: wt, sha: sha3 }), {
+    agent: { id: 'orch', cwd: wt, provider: 'claude', metadata: {} },
+    paseo,
+  });
+  assert.equal(Boolean(res.isError), false, res.text);
+  assert.equal(sentWarm, 0, 'must NOT warm-reuse older R1 reviewer when latest R2 reviewer is ineligible');
+  assert.equal(res.structuredContent.reviewerReused, false);
+  assert.match(createdPrompt, /R2_ACTIVE_FINDING/);
+  assert.doesNotMatch(createdPrompt, /R1_STALE_FINDING/);
+  assert.match(createdPrompt, new RegExp(sha2.slice(0, 7)));
+  assert.equal(fs.existsSync(r2Snap), false, 'unusable latest R2 retained snapshot must be released on cold fallback');
+});
+
+test('Fix 3: invariants are preserved by default and deduplicated only when fullIncludesInvariants=true', (t) => {
   const dir = mkTmp(t, 'paseo-fp3-');
   const repo = path.join(dir, 'app');
   const wt = path.join(dir, 'wt');
   const tel = path.join(dir, 'metrics.jsonl');
+  const makeHarness = (extra = {}) => JSON.stringify({
+    verify: {
+      fast: 'npm run typecheck',
+      domains: {
+        'src/bill*': 'node --test test/a.test.mjs',
+        'src/*validation*': 'node --test test/b.test.mjs',
+        'src/*svc*': 'node --test test/c.test.mjs',
+        'src/single*': 'node --test test/a.test.mjs',
+      },
+      invariants: 'node --test test/inv.test.mjs',
+      full: ['npm test'],
+      ...extra,
+    },
+  });
   initRepo(repo, {
     'package.json': JSON.stringify({ name: 'fp3', type: 'module', scripts: { test: 'node --test test/a.test.mjs', typecheck: 'node --check src/bill-validation-svc.mjs' } }),
-    '.paseo/harness.json': JSON.stringify({
-      verify: {
-        fast: 'npm run typecheck',
-        domains: {
-          'src/bill*': 'node --test test/a.test.mjs',
-          'src/*validation*': 'node --test test/b.test.mjs',
-          'src/*svc*': 'node --test test/c.test.mjs',
-          'src/single*': 'node --test test/a.test.mjs',
-        },
-        invariants: 'node --test test/inv.test.mjs',
-        full: ['npm test'],
-      },
-    }),
+    '.paseo/harness.json': makeHarness(),
     'src/bill-validation-svc.mjs': 'export const v = 1;\n',
     'src/single.mjs': 'export const s = 1;\n',
     'test/a.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; test("a", () => assert.equal(1, 1));\n',
@@ -200,26 +323,41 @@ test('Fix 3: full tier2-verify skips duplicate invariants when verify.full exist
   });
   git(repo, ['worktree', 'add', '-q', '-b', 'feat/fp3', wt, 'main']);
 
-  // 3 overlapping domains fold to fast + full
-  const multi = discoverIncrementalVerifyCommands(wt, 'main', { files: ['src/bill-validation-svc.mjs'] });
-  assert.equal(multi.fallbackToFull, true);
-  assert.equal(multi.harnessDomainMatched, true);
-  assert.deepEqual(multi.commands, ['npm run typecheck', 'npm test']);
+  // Default (fail-closed): 3 overlapping domains fold to fast + full + invariants
+  const multiDefault = discoverIncrementalVerifyCommands(wt, 'main', { files: ['src/bill-validation-svc.mjs'] });
+  assert.equal(multiDefault.fallbackToFull, true);
+  assert.deepEqual(multiDefault.commands, ['npm run typecheck', 'npm test', 'node --test test/inv.test.mjs']);
 
-  // Single domain keeps fast + domain + invariants
+  // Default (fail-closed): full tier2-verify MUST still run invariants and FAIL if an invariant fails
+  write(wt, 'src/single.mjs', 'export const s = 2;\n');
+  write(wt, 'test/inv.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("inv", () => assert.equal(1, 2));\n');
+  git(wt, ['add', '.']);
+  git(wt, ['commit', '-qm', 'break invariant']);
+  const failRes = spawnSync(process.execPath, [TIER2_VERIFY, 'main', '--auto-verify', '--closure', '--no-fail-fast', '--json'], {
+    cwd: wt, encoding: 'utf8', env: { ...GIT_ENV, PIPELINE_TELEMETRY_FILE: tel },
+  });
+  assert.notEqual(failRes.status, 0, 'failing independent invariant must fail full tier2-verify');
+  assert.deepEqual(JSON.parse(failRes.stdout).verifyResults.map((r) => r.command), ['node --test test/inv.test.mjs', 'npm test']);
+
+  // Explicit opt-in (fullIncludesInvariants: true): skips duplicate invariants in full and folded incremental, keeps them in single-domain incremental
+  write(wt, 'test/inv.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("inv", () => assert.equal(1, 1));\n');
+  write(wt, '.paseo/harness.json', makeHarness({ fullIncludesInvariants: true }));
+  git(wt, ['add', '.']);
+  git(wt, ['commit', '-qm', 'opt in fullIncludesInvariants']);
+
+  const multiOptIn = discoverIncrementalVerifyCommands(wt, 'main', { files: ['src/bill-validation-svc.mjs'] });
+  assert.equal(multiOptIn.fallbackToFull, true);
+  assert.deepEqual(multiOptIn.commands, ['npm run typecheck', 'npm test']);
+
   const single = discoverIncrementalVerifyCommands(wt, 'main', { files: ['src/single.mjs'] });
   assert.equal(single.fallbackToFull, false);
   assert.deepEqual(single.commands, ['npm run typecheck', 'node --test test/a.test.mjs', 'node --test test/inv.test.mjs']);
 
-  // Full tier2-verify with verify.full does NOT append duplicate invariants
-  write(wt, 'src/single.mjs', 'export const s = 2;\n');
-  git(wt, ['add', '.']);
-  git(wt, ['commit', '-qm', 'update single']);
-  const fullRes = spawnSync(process.execPath, [TIER2_VERIFY, 'main', '--auto-verify', '--closure', '--json'], {
+  const fullOptIn = spawnSync(process.execPath, [TIER2_VERIFY, 'main', '--auto-verify', '--closure', '--json'], {
     cwd: wt, encoding: 'utf8', env: { ...GIT_ENV, PIPELINE_TELEMETRY_FILE: tel },
   });
-  assert.equal(fullRes.status, 0, fullRes.stdout + fullRes.stderr);
-  const fullJson = JSON.parse(fullRes.stdout);
+  assert.equal(fullOptIn.status, 0, fullOptIn.stdout + fullOptIn.stderr);
+  const fullJson = JSON.parse(fullOptIn.stdout);
   assert.equal(fullJson.verifyLayer, 'full');
   assert.deepEqual(fullJson.verifyResults.map((r) => r.command), ['npm test']);
 });

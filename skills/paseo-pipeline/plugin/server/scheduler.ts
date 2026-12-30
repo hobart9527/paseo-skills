@@ -304,8 +304,8 @@ export async function selectProviderPair(opts: { paseo?: PaseoApi | null; role: 
     eligible.push(sel);
   }
   if (!eligible.length) return null;
-  const preferred = preferredAvoid.size > 0 ? eligible.filter((s) => !preferredAvoid.has(s.pair) && (s.remainingPct == null || s.remainingPct > 20)) : [];
-  if (healthyPrimary && preferred.length > 0 && !preferred.some((s) => provOf(s.pair) !== provOf(healthyPrimary!.pair))) return healthyPrimary;
+  const preferred = preferredAvoid.size > 0 ? eligible.filter((s) => !preferredAvoid.has(s.pair) && (s.remainingPct == null || s.remainingPct > 20) && (!healthyPrimary || provOf(s.pair) !== provOf(healthyPrimary.pair))) : [];
+  if (healthyPrimary && !preferred.length) return healthyPrimary;
   const pool = preferred.length > 0 ? preferred : eligible;
   return pool.reduce((best, sel) => ((sel.remainingPct ?? 50) > (best.remainingPct ?? 50) ? sel : best));
 }

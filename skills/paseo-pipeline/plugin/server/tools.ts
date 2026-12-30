@@ -743,15 +743,12 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       const selectedReviewer = await selectProviderPair({ paseo, role: "anchasi", excludedPairs, requireHeterogeneousFrom: excludedPairs, fallbackPair: "codex/gpt-5" });
       if (!selectedReviewer) return failTool(`No healthy heterogeneous reviewer provider available for \`${branchName}\` (excluded implementer pairs: ${excludedPairs.join(", ") || "none"}).`, { ok: false, stage: "heterogeneity", excludedPairs });
       let { pair, modeId, thinkingOptionId } = selectedReviewer;
-      const priorBlockedReview = blockedRounds > 0
-        ? getWarmReviewer(store, sourceWt.primaryRoot, branchName, tip, excludedSet) ||
-          sortBlockedReviewsNewestFirst(store.listReviews(sourceWt.primaryRoot, true)).find((r) => r.branch === branchName && r.status === "completed" && r.verdict === "BLOCKED" && r.sha && r.sha !== tip) || null
-        : null;
-      const priorFindings = (priorBlockedReview?.findings ?? []).filter((f) => f.severity === "P0" || f.severity === "P1");
-      const priorFindingsText = priorFindings.length > 0
-        ? priorFindings.map((f) => `- [${f.severity}]${f.location ? ` ${f.location}` : ""}: ${f.summary}`).join("\n")
-        : priorBlockedReview?.findingsReportSummary || priorBlockedReview?.result?.report?.slice(0, 2000) || "";
-      const prevBlockedSha = priorBlockedReview?.sha ?? null;
+      const latestBlockedReview = blockedRounds > 0 ? sortBlockedReviewsNewestFirst(store.listReviews(sourceWt.primaryRoot, true)).find((r) => r.branch === branchName && r.status === "completed" && r.verdict === "BLOCKED" && r.sha && r.sha !== tip) || null : null;
+      const warmReview = latestBlockedReview ? getWarmReviewer(store, sourceWt.primaryRoot, branchName, tip, excludedSet) : null;
+      const priorBlockedReview = warmReview && latestBlockedReview && warmReview.sha === latestBlockedReview.sha ? warmReview : null;
+      const priorFindings = (latestBlockedReview?.findings ?? []).filter((f) => f.severity === "P0" || f.severity === "P1");
+      const priorFindingsText = priorFindings.length > 0 ? priorFindings.map((f) => `- [${f.severity}]${f.location ? ` ${f.location}` : ""}: ${f.summary}`).join("\n") : latestBlockedReview?.findingsReportSummary || latestBlockedReview?.result?.report?.slice(0, 2000) || "";
+      const prevBlockedSha = latestBlockedReview?.sha ?? null;
 
       const isIncremental = input.incremental === true;
       const bound = readBoundChange(sourceWt.gitDir);
@@ -869,7 +866,8 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       }
 
       if (!reusedAgentId) {
-        if (priorSnapDir && priorBlockedReview) await releaseSnapshotWorktree(sourceWt.wtRoot, priorSnapDir, { paseo, workspaceId: priorBlockedReview.workspaceId });
+        const releaseTarget = priorBlockedReview || latestBlockedReview;
+        if (releaseTarget?.reviewWorktree) await releaseSnapshotWorktree(sourceWt.wtRoot, releaseTarget.reviewWorktree, { paseo, workspaceId: releaseTarget.workspaceId });
         let priorFindingsFile: string | null = null;
         if (prevBlockedSha && priorFindingsText) {
           try { priorFindingsFile = path.join((await import("node:os")).tmpdir(), `paseo-prior-findings-${Date.now()}-${process.pid}.md`); fs.writeFileSync(priorFindingsFile, priorFindingsText, "utf8"); }

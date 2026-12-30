@@ -390,7 +390,7 @@ export function discoverIncrementalVerifyCommands(rootDir, baseRef, { files = nu
   const harnessHit = harnessCfg ? matchHarnessDomains(harnessCfg, changed.filter((f) => !EXEMPT(f))) : null;
   if (harnessHit?.commands.length && !harnessHit.unmatchedFiles.length) {
     if (harnessCfg.verify.full?.length > 0 && harnessHit.commands.length >= Math.max(3, harnessCfg.verify.full.length + 1)) {
-      return { commands: [...new Set([...(harnessCfg.verify.fast || []), ...harnessCfg.verify.full])], matchedTests: harnessHit.matchedFiles, unmappedSources: [], fallbackToFull: true, harnessDomainMatched: true };
+      return { commands: [...new Set([...(harnessCfg.verify.fast || []), ...harnessCfg.verify.full, ...(harnessCfg.verify.fullIncludesInvariants ? [] : (harnessCfg.verify.invariants || []))])], matchedTests: harnessHit.matchedFiles, unmappedSources: [], fallbackToFull: true, harnessDomainMatched: true };
     }
     return { commands: [...new Set([...(harnessCfg.verify.fast || []), ...harnessHit.commands, ...(harnessCfg.verify.invariants || [])])], matchedTests: harnessHit.matchedFiles, unmappedSources: [], fallbackToFull: false, harnessDomainMatched: true };
   }

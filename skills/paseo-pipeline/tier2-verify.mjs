@@ -247,7 +247,7 @@ export async function runTier2Verify(argv = process.argv.slice(2), { cwd: defaul
 
   if (closureRequested) verifyLayer = 'full';
   const harnessCfg = loadHarnessConfig(ctx.root);
-  if (harnessCfg?.verify?.invariants?.length && verifyCommands.length && !(verifyLayer === 'full' && harnessCfg?.verify?.full?.length > 0)) {
+  if (harnessCfg?.verify?.invariants?.length && verifyCommands.length && !(verifyLayer === 'full' && harnessCfg?.verify?.full?.length > 0 && harnessCfg?.verify?.fullIncludesInvariants === true)) {
     for (const invCmd of harnessCfg.verify.invariants) {
       if (!verifyCommands.includes(invCmd)) { verifyCommands.push(invCmd); autoDiscoveredVerify.push(invCmd); advisories.push(`HARNESS_INVARIANTS: appended repo invariant suite (${invCmd})`); }
     }
