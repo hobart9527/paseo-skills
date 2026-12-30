@@ -339,11 +339,21 @@ test('Fix 3: invariants are preserved by default and deduplicated only when full
   assert.notEqual(failRes.status, 0, 'failing independent invariant must fail full tier2-verify');
   assert.deepEqual(JSON.parse(failRes.stdout).verifyResults.map((r) => r.command), ['node --test test/inv.test.mjs', 'npm test']);
 
-  // Explicit opt-in (fullIncludesInvariants: true): skips duplicate invariants in full and folded incremental, keeps them in single-domain incremental
-  write(wt, 'test/inv.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("inv", () => assert.equal(1, 1));\n');
+  // Explicit opt-in (fullIncludesInvariants: true) must STILL run invariants when explicit --verify omits verify.full
   write(wt, '.paseo/harness.json', makeHarness({ fullIncludesInvariants: true }));
   git(wt, ['add', '.']);
-  git(wt, ['commit', '-qm', 'opt in fullIncludesInvariants']);
+  git(wt, ['commit', '-qm', 'opt in fullIncludesInvariants with failing invariant']);
+
+  const explicitRes = spawnSync(process.execPath, [TIER2_VERIFY, 'main', '--verify', 'node --check src/single.mjs', '--closure', '--no-fail-fast', '--json'], {
+    cwd: wt, encoding: 'utf8', env: { ...GIT_ENV, PIPELINE_TELEMETRY_FILE: tel },
+  });
+  assert.notEqual(explicitRes.status, 0, 'explicit --verify omitting verify.full must still fail on failing invariant');
+  assert.ok(JSON.parse(explicitRes.stdout).verifyResults.map((r) => r.command).includes('node --test test/inv.test.mjs'));
+
+  // Explicit opt-in (fullIncludesInvariants: true) with actual verify.full execution: skips duplicate invariants in full and folded incremental
+  write(wt, 'test/inv.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; test("inv", () => assert.equal(1, 1));\n');
+  git(wt, ['add', '.']);
+  git(wt, ['commit', '-qm', 'restore passing invariant']);
 
   const multiOptIn = discoverIncrementalVerifyCommands(wt, 'main', { files: ['src/bill-validation-svc.mjs'] });
   assert.equal(multiOptIn.fallbackToFull, true);
