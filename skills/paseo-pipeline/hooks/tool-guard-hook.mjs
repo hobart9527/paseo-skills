@@ -301,6 +301,11 @@ async function main() {
       }
     }
     if (wt.isLinked && payload.session_id) recordSessionActiveWorktree(payload.session_id, wt.wtRoot);
+    if (!wt.isLinked && process.env.PIPELINE_ALLOW_PRIMARY_MAIN_EDIT !== '1') {
+      const br = readWorktreeBranch(wt.gitDir), relN = String(wt.rel || '').replace(/\\/g, '/').replace(/^\.\//, '');
+      const managed = fs.existsSync(path.join(wt.wtRoot, '.paseo', 'harness.json')) || fs.existsSync(path.join(wt.wtRoot, 'openspec', 'config.yaml'));
+      if (managed && (br === 'main' || br === 'master') && relN && !/\.(?:md|mdx|txt)$/i.test(relN) && !relN.startsWith('openspec/') && !relN.startsWith('.paseo/') && relN !== 'handoff-progress.md') output({ additionalContext: `[tool-guard] Warning: editing behavioral source on primary \`main\`/\`master\` (${relN}). Prefer \`change_start\` on an isolated \`feat/*\` worktree so outer-gate verification & review are not bypassed.` });
+    }
     return;
   }
   if (name === 'Agent') { const r = builtinAgentReviewReason(input); if (r) deny(r, 'builtin_agent_review', hookCwd); return; }

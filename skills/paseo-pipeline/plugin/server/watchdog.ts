@@ -488,13 +488,10 @@ export async function auditMainSessionTurn(
   const wt = selectedWtPath ? inspectWorktreeFast(selectedWtPath) : null;
   if (!wt || !wt.isLinked || !wt.branch || ["main", "master"].includes(wt.branch) || /^(?:slice|task)\//i.test(wt.branch)) return { audited: false, continued: false };
   // Never auto-continue if active child leases/slices/reviews/readers or another active agent occupy wtRoot.
-  const wtReal = realOr(wt.wtRoot);
-  if (
-    store.listLeases(wt.wtRoot, false).length > 0 ||
-    store.listReviews(wt.primaryRoot, false).some((r) => r.branch === wt.branch) ||
-    store.findActiveInWorktree(wt.wtRoot).some((a) => a.agentId !== agent.id) ||
-    store.listActiveAgents(wt.primaryRoot).some((a) => a.agentId !== agent.id && a.inTurn && ((a.activeWorktree && realOr(a.activeWorktree) === wtReal) || (a.wtRoot && realOr(a.wtRoot) === wtReal) || (a.cwd && realOr(a.cwd) === wtReal) || (a.access === "reader" && a.role === "chanpin" && a.parentAgentId === agent.id)))
-  ) { return { audited: false, continued: false }; }
+  // If only this caller's own review is running on wt.branch, still record commit telemetry + usage before returning.
+  const wtReal = realOr(wt.wtRoot), activeRevs = store.listReviews(wt.primaryRoot, false).filter((r) => r.branch === wt.branch);
+  const hasOwnRunningReview = activeRevs.some((r) => r.parentAgentId === agent.id);
+  if (activeRevs.some((r) => r.parentAgentId !== agent.id) || store.listLeases(wt.wtRoot, false).length > 0 || store.findActiveInWorktree(wt.wtRoot).some((a) => a.agentId !== agent.id) || store.listActiveAgents(wt.primaryRoot).some((a) => a.agentId !== agent.id && a.inTurn && ((a.activeWorktree && realOr(a.activeWorktree) === wtReal) || (a.wtRoot && realOr(a.wtRoot) === wtReal) || (a.cwd && realOr(a.cwd) === wtReal) || (a.access === "reader" && a.role === "chanpin" && a.parentAgentId === agent.id)))) { return { audited: false, continued: false }; }
   let headSha = "";
   let commitsAhead = 0;
   let sourceFilesAhead = 0;
@@ -518,7 +515,7 @@ export async function auditMainSessionTurn(
   const receipt = readVerifyReceipt(wt.gitDir);
   const verifiedAtHead = Boolean(receipt && receipt.allVerifyPassed === true && receipt.tip === headSha);
   let reviewRequired = Boolean(riskState?.reviewRequired === true);
-  if (madeNewCommit && (!riskState || riskState.tip !== headSha)) {
+  if (!hasOwnRunningReview && madeNewCommit && (!riskState || riskState.tip !== headSha)) {
     try {
       const liveRs = await runPipelineJson(["risk-scan", defaultBranch, headSha, "--cwd", wt.wtRoot, "--tracked-only", "--json"], {
         cwd: wt.wtRoot,
@@ -535,17 +532,18 @@ export async function auditMainSessionTurn(
     lastTurnHead: headSha,
     ...(madeNewCommit ? { hasLocalEdits: true } : {}),
   });
+  if (madeNewCommit || tracked?.hasLocalEdits) {
+    const hasBranchLeases = store.listLeases(wt.wtRoot, true).some((l) => l.branch === wt.branch);
+    const usage = await readAgentUsageSnapshot(paseo, agent.id);
+    const turnDurationMs = turnDurationFrom(turnStartedAt);
+    emitTelemetry({ event: "change_turn_audit", branch: wt.branch, agentId: agent.id, ...(tracked?.providerPair ? { providerPair: tracked.providerPair } : {}), commitsAhead, sourceFilesAhead, boundMode: bound?.mode ?? "unbound", verifiedAtHead, reviewRequired, reviewSatisfied, uncheckedTasks: tasksSummary?.unchecked.length ?? 0, hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits), delegated: Boolean(hasBranchLeases || agent.parentAgentId || tracked?.parentAgentId || hasOwnRunningReview), ...(turnDurationMs !== undefined ? { turnDurationMs } : {}), ...(usage ? { usage } : {}), cwd: wt.wtRoot });
+  }
+  if (hasOwnRunningReview) return { audited: false, continued: false };
   // A fast reviewer can finish before the dispatching turn ends. Its wake
   // owns continuation, including after a BLOCKED verdict.
   if (store.listReviews(wt.primaryRoot, true).some(r => r.parentAgentId === agent.id && r.branch === wt.branch &&
       r.sha === headSha && (r.status === "running" || r.result))) {
     return { audited: true, continued: false, reason: "review_handoff" };
-  }
-  if (madeNewCommit || tracked?.hasLocalEdits) {
-    const hasBranchLeases = store.listLeases(wt.wtRoot, true).some((l) => l.branch === wt.branch);
-    const usage = await readAgentUsageSnapshot(paseo, agent.id);
-    const turnDurationMs = turnDurationFrom(turnStartedAt);
-    emitTelemetry({ event: "change_turn_audit", branch: wt.branch, agentId: agent.id, ...(tracked?.providerPair ? { providerPair: tracked.providerPair } : {}), commitsAhead, sourceFilesAhead, boundMode: bound?.mode ?? "unbound", verifiedAtHead, reviewRequired, reviewSatisfied, uncheckedTasks: tasksSummary?.unchecked.length ?? 0, hasLocalEdits: Boolean(madeNewCommit || tracked?.hasLocalEdits), delegated: Boolean(hasBranchLeases || agent.parentAgentId || tracked?.parentAgentId), ...(turnDurationMs !== undefined ? { turnDurationMs } : {}), ...(usage ? { usage } : {}), cwd: wt.wtRoot });
   }
   // Check bounded auto-continue for new commits OR uncommitted real dirty edits.
   if (!isAutoContinueEnabled()) return { audited: true, continued: false, reason: !madeNewCommit ? "no_new_commit" : "disabled" };

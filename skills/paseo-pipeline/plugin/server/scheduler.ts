@@ -289,7 +289,8 @@ export async function selectProviderPair(opts: { paseo?: PaseoApi | null; role: 
   const tried: string[] = [];
   for (let i = 0, fb = resolveHealthyFallback(opts.role, []); i < 6 && fb; i += 1, fb = resolveHealthyFallback(opts.role, tried)) { push(fb.pair, fb.profile, "fallback"); tried.push(fb.pair); }
   const signals = await readSdkSignals(opts.paseo, candidates.map((c) => c.pair.split("/")[0] || ""));
-  const eligible: ProviderSelection[] = [];
+  const provOf = (p: string) => p.split("/")[0]?.trim().toLowerCase() || "";
+  const eligible: ProviderSelection[] = []; let healthyPrimary: ProviderSelection | null = null;
   for (const cand of candidates) {
     if (excluded.has(cand.pair) || isProviderCoolingDown(cand.pair)) continue;
     const fam = providerFamily(cand.pair);
@@ -298,25 +299,23 @@ export async function selectProviderPair(opts: { paseo?: PaseoApi | null; role: 
     if (signals.unavailable.has(full) || signals.unavailable.has(bare)) continue;
     const u = signals.usage.get(full) ?? signals.usage.get(bare);
     if (u?.exhausted) continue;
-    const sel: ProviderSelection = {
-      pair: cand.pair, family: fam, profile: cand.profile, modeId: cand.profile?.modeId ?? primaryProf?.modeId,
-      thinkingOptionId: cand.profile?.thinkingOptionId ?? primaryProf?.thinkingOptionId,
-      remainingPct: u?.remainingPct ?? null, source: u?.remainingPct != null ? "sdk" : cand.source,
-    };
-    if (cand.source === "primary" && !preferredAvoid.has(cand.pair) && (sel.remainingPct == null || sel.remainingPct > 20)) return sel;
+    const sel: ProviderSelection = { pair: cand.pair, family: fam, profile: cand.profile, modeId: cand.profile?.modeId ?? primaryProf?.modeId, thinkingOptionId: cand.profile?.thinkingOptionId ?? primaryProf?.thinkingOptionId, remainingPct: u?.remainingPct ?? null, source: u?.remainingPct != null ? "sdk" : cand.source };
+    if (cand.source === "primary" && (sel.remainingPct == null || sel.remainingPct > 20)) { healthyPrimary = sel; if (!preferredAvoid.has(cand.pair)) return sel; }
     eligible.push(sel);
   }
   if (!eligible.length) return null;
-  const preferred = preferredAvoid.size > 0
-    ? eligible.filter((s) => !preferredAvoid.has(s.pair) && (s.remainingPct == null || s.remainingPct > 20))
-    : [];
+  const preferred = preferredAvoid.size > 0 ? eligible.filter((s) => !preferredAvoid.has(s.pair) && (s.remainingPct == null || s.remainingPct > 20)) : [];
+  if (healthyPrimary && preferred.length > 0 && !preferred.some((s) => provOf(s.pair) !== provOf(healthyPrimary!.pair))) return healthyPrimary;
   const pool = preferred.length > 0 ? preferred : eligible;
   return pool.reduce((best, sel) => ((sel.remainingPct ?? 50) > (best.remainingPct ?? 50) ? sel : best));
 }
 
+export const sortBlockedReviewsNewestFirst = (reviews: readonly TrackedReviewRecord[]): TrackedReviewRecord[] =>
+  [...reviews].sort((a, b) => ((b.round ?? 0) - (a.round ?? 0)) || ((b.result?.completedAt ?? b.createdAt ?? 0) - (a.result?.completedAt ?? a.createdAt ?? 0)));
+
 export const getWarmReviewer = (store: ControlStateStore, repoRoot: string, branch: string, tip: string, excludedSet: Set<string>): TrackedReviewRecord | null => {
   const excludedFamilies = new Set([...excludedSet].map(providerFamily).filter((f) => f && f !== "unknown"));
-  return store.listReviews(repoRoot, true).find((r) =>
+  return sortBlockedReviewsNewestFirst(store.listReviews(repoRoot, true)).find((r) =>
     r.branch === branch && r.status === "completed" && r.verdict === "BLOCKED" && r.sha && r.sha !== tip
     && Boolean(r.agentId && r.providerPair) && !isProviderCoolingDown(r.providerPair!)
     && !excludedSet.has(r.providerPair!) && !excludedFamilies.has(providerFamily(r.providerPair!)),

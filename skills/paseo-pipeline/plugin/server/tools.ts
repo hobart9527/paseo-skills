@@ -15,7 +15,7 @@ import {
   activeReaderBatchLaunches, archiveWorkspaceSafe, assessWaveOverload, captureDirtyBaseline, cascadeBlockDependents, classifyOrchestrationRoute,
   createReconSnapshot, deferredReaderSettles, dispatchLeasedWorker, dispatchReadOnlyWorker, getWarmReviewer, isConstrainedModuleGlob, isProviderHealthyForReuse,
   isWaveConcurrentReady, listImmediateReservations, openOrCreateWorktreeWorkspace, pickReadyQueuedTasksForRepo, providerFamily, releaseImmediateLease,
-  removeReconSnapshot, reserveImmediateLease, selectProviderPair, validateWaveDag, type DagMetric, type ProviderSelection,
+  removeReconSnapshot, reserveImmediateLease, selectProviderPair, sortBlockedReviewsNewestFirst, validateWaveDag, type DagMetric, type ProviderSelection,
 } from "./scheduler";
 import type { ControlStateStore } from "./state";
 
@@ -745,7 +745,7 @@ export function createPipelineTools(store: ControlStateStore): AgentToolDefiniti
       let { pair, modeId, thinkingOptionId } = selectedReviewer;
       const priorBlockedReview = blockedRounds > 0
         ? getWarmReviewer(store, sourceWt.primaryRoot, branchName, tip, excludedSet) ||
-          store.listReviews(sourceWt.primaryRoot, true).find((r) => r.branch === branchName && r.status === "completed" && r.verdict === "BLOCKED" && r.sha && r.sha !== tip) || null
+          sortBlockedReviewsNewestFirst(store.listReviews(sourceWt.primaryRoot, true)).find((r) => r.branch === branchName && r.status === "completed" && r.verdict === "BLOCKED" && r.sha && r.sha !== tip) || null
         : null;
       const priorFindings = (priorBlockedReview?.findings ?? []).filter((f) => f.severity === "P0" || f.severity === "P1");
       const priorFindingsText = priorFindings.length > 0

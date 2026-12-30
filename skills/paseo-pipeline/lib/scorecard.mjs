@@ -335,8 +335,19 @@ export function buildScorecard({ days = 7, since = null, cwd = process.cwd(), re
   const recheckAttempts = recheckFlags.length, warmReusedCount = recheckFlags.filter(Boolean).length;
   verifyDurations.sort((a, b) => a - b);
   const d5Usage = summarizeUsageRows(cleanRows);
-  const gitDirs = root ? [commonGitDir(root), gitDirOf(root)] : [];
-  const reviewEntries = gitDirs.length ? readReviewLedger(gitDirs) : [];
+  const loadAllRepoReviews = () => {
+    const seen = new Map(), sib = primaryFromCommon || root ? path.dirname(primaryFromCommon || root) : null;
+    const add = (c) => {
+      if (!c || typeof c !== 'string' || !path.isAbsolute(c) || !fs.existsSync(c)) return;
+      const top = repoTopLevel(c), cd = top ? commonGitDir(top) : null; if (!cd) return;
+      let key = cd; try { key = fs.realpathSync(cd); } catch {}
+      if (!seen.has(key)) seen.set(key, { dirs: [key, gitDirOf(top)].filter(Boolean), base: path.basename(path.basename(key) === '.git' ? path.dirname(key) : top) });
+    };
+    add(root);
+    for (const r of cleanRows) { const rc = typeof r.repo === 'string' ? r.repo.trim() : ''; add(typeof r.cwd === 'string' && path.isAbsolute(r.cwd) ? r.cwd : (path.isAbsolute(rc) ? rc : (rc && sib && /^[A-Za-z0-9._-]+$/.test(rc) ? path.join(sib, rc) : null))); }
+    return [...seen.values()].flatMap(({ dirs, base }) => readReviewLedger(dirs).map((e) => (seen.size > 1 ? { ...e, branch: `${base}::${e.branch || 'detached'}` } : e)));
+  };
+  const reviewEntries = allRepos ? loadAllRepoReviews() : (root ? readReviewLedger([commonGitDir(root), gitDirOf(root)]) : []);
   const reviewStats = { ...computeD3Reviews(reviewEntries, sinceMs), recheckAttempts, warmReusedCount, warmReuseRate: pct(warmReusedCount, recheckAttempts) };
   const r48 = computeD3Reviews(reviewEntries, now - 48 * 3_600_000);
   const recent48h = { totalRounds: r48.totalRounds, branches: r48.branches, r1Total: r48.r1Total, r1Pass: r48.r1Pass, r1PassRate: r48.r1PassRate, humanAcceptCount: r48.humanAcceptCount, resolvedCycles: r48.resolvedCycles, humanAcceptEscapeRate: r48.humanAcceptEscapeRate };
